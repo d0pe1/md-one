@@ -156,25 +156,68 @@ uint8_t drone_bench_level(void) { return bench_level; }
 #define BENCH_ITERS 200000u
 #define BENCH_IPI   3u          /* counted in the disassembly, see above */
 
+/* The UNROLLED counterpart, and the reason there are two of these.
+ *
+ * The mixed loop above measured 94.4 MIPS on the device. That single
+ * number cannot say WHY: at 240 MHz it means 7.6 cycles for those three
+ * instructions, which a read-modify-write plus an unpredicted taken branch
+ * would explain; at 95 MHz it means one cycle each, which would mean the
+ * clock is a quarter of what every figure in this repository assumes.
+ *
+ * Eight dependent register adds between branches amortise the branch and
+ * touch no memory, so this one approaches the core's retire rate. The two
+ * together separate the clock from the stalls:
+ *
+ *   both near 95     the core really is running at about 95-110 MHz, and
+ *                    a PLL nobody configures is the largest win available
+ *   this one much
+ *   higher           the clock is high and the first loop was paying for
+ *                    memory and branches, which is ordinary
+ *
+ * The adds are a dependency CHAIN on purpose -- a += b; b += c; ... -- so
+ * the compiler cannot reorder them into something shorter, and the result
+ * is sunk into a volatile so the whole thing cannot be folded away.
+ */
+#define BENCH_UITERS 100000u
+/* NINE, counted in the disassembly: eight adds and a FUSED decrement-and-
+ * branch (`if (--r6 != 0) goto -20`). Reading the C says ten -- eight adds,
+ * an increment and a test -- and that is the second time in this function
+ * that counting the source would have been wrong, in the same direction.
+ * Re-count after any compiler or flag change. */
+#define BENCH_UIPI   9u
+
 static uint32_t bench_mips_x10;
+static uint32_t bench_peak_x10;
 
 uint32_t drone_bench_mips_x10(void) { return bench_mips_x10; }
+uint32_t drone_bench_peak_x10(void) { return bench_peak_x10; }
 
 void drone_bench_measure_mips(void)
 {
-    volatile uint32_t sink = 0;
+    static volatile uint32_t sink;
     uint32_t t0, dt, i;
 
+    sink = 0;
     t0 = fm1_ticks();
     for (i = 0; i < BENCH_ITERS; i++) sink += i;
     dt = fm1_ticks() - t0;
-    if (!dt) { bench_mips_x10 = 0; return; }
+    /* instructions / microseconds, in tenths. Ticks are 24 MHz, so
+     * microseconds = dt / 24 and MIPS*10 = insns * 240 / dt. Scaled by
+     * 100 first so the constant stays inside u32. */
+    bench_mips_x10 = dt ? (BENCH_ITERS / 100u) * BENCH_IPI * 24000u / dt : 0u;
 
-    /* instructions / microseconds, in tenths.
-     * ticks are 24 MHz, so microseconds = dt / 24.
-     * MIPS*10 = insns * 10 / us = insns * 240 / dt.
-     * insns is 800,000, so insns/100 * 24000 / dt keeps it inside u32. */
-    bench_mips_x10 = (BENCH_ITERS / 100u) * BENCH_IPI * 24000u / dt;
+    {
+        uint32_t a = 1u, b = 2u, c = 3u, d = 4u;
+        t0 = fm1_ticks();
+        for (i = 0; i < BENCH_UITERS; i++) {
+            a += b; b += c; c += d; d += a;
+            a += b; b += c; c += d; d += a;
+        }
+        dt = fm1_ticks() - t0;
+        sink = a + b + c + d;
+        bench_peak_x10 = dt ? (BENCH_UITERS / 100u) * BENCH_UIPI * 24000u / dt
+                            : 0u;
+    }
 }
 
 void drone_bench_apply(uint8_t lvl)

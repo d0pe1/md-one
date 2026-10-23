@@ -41,6 +41,7 @@ extern volatile uint32_t load_ticks, load_peak, load_frames;
 uint8_t drone_bench_level(void);
 void drone_bench_apply(uint8_t lvl);
 uint32_t drone_bench_mips_x10(void);
+uint32_t drone_bench_peak_x10(void);
 void drone_bench_measure_mips(void);
 
 /* Seconds left before the rescue opens, or 0. Drawn over whatever page is
@@ -1007,6 +1008,17 @@ static void ui_body_shapes(void)
  * describes the old patch -- and a peak that cannot be cleared stops
  * meaning anything the moment you touch anything.
  */
+/* "094.4" -- three digits, a point and a tenth, from a value in tenths. */
+static void ui_mips(uint32_t x10, char *s, uint32_t *i)
+{
+    if (!x10) { ui_str(s, i, "--- "); return; }
+    ui_u8((uint8_t)(x10 / 10u > 255u ? 255u : x10 / 10u), s + *i);
+    *i += 3;
+    s[(*i)++] = '.';
+    s[(*i)++] = (char)('0' + (x10 % 10u));
+    s[(*i)++] = ' ';
+}
+
 static void ui_body_bench(void)
 {
     uint32_t n = load_frames ? load_frames : 1u;
@@ -1045,23 +1057,23 @@ static void ui_body_bench(void)
      * against a 240 MHz that docs/HARDWARE_ARCHITECTURE.md marks
      * "[community]", and this firmware sets no PLL of its own. */
     i = 0; line[0] = 0;
-    ui_str(line, &i, "CORE ");
-    {
-        uint32_t m = drone_bench_mips_x10();
-        if (!m) {
-            ui_str(line, &i, "--- ");
-        } else {
-            uint32_t whole = m / 10u;
-            ui_u8((uint8_t)(whole > 255u ? 255u : whole), line + i);
-            i += 3;
-            line[i++] = '.';
-            line[i++] = (char)('0' + (m % 10u));
-            line[i++] = ' ';
-        }
-    }
-    ui_str(line, &i, "MIPS");
+    ui_str(line, &i, "MIX ");
+    ui_mips(drone_bench_mips_x10(), line, &i);
+    ui_str(line, &i, "ALU ");
+    ui_mips(drone_bench_peak_x10(), line, &i);
     line[i] = 0;
-    draw_text_box(8, Y_BODY + 68, 232, &FONT_S, line, C_ON, 0);
+    draw_text_box(8, Y_BODY + 66, 232, &FONT_S, line, C_ON, 0);
+
+    /* Read out of the PLL block, not assumed. Nothing here writes it. */
+    i = 0; line[0] = 0;
+    ui_str(line, &i, "PLL ");
+    ui_int_unit(fm1_clk_vco_mhz(), "M", line + i);
+    while (line[i]) i++;
+    ui_str(line, &i, "  REF ");
+    ui_int_unit(fm1_clk_ref_mhz(), "M", line + i);
+    while (line[i]) i++;
+    line[i] = 0;
+    draw_text_box(8, Y_BODY + 84, 232, &FONT_S, line, C_ACC, 0);
 
     draw_text_box(8, Y_BODY + 90, 232, &FONT_S,
                   "ALGORITHM selects. SHIFT+HOME", C_GREY, 0);
