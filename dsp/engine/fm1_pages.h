@@ -110,7 +110,20 @@ typedef struct {
 } fm1_page_t;
 
 /* Page bodies that are not inferable from the parameters on the page. */
-enum { PB_AUTO = 0, PB_CHAN, PB_SUM, PB_MODS, PB_ENV };
+enum { PB_AUTO = 0, PB_CHAN, PB_SUM, PB_MODS, PB_ENV, PB_BENCH };
+
+/* The built-in load tests, selected on ALGORITHM on the BENCH page.
+ *
+ * A CPU figure is only comparable if the patch behind it is identical, and
+ * "set up the heavy patch again" is not a reproducible instruction -- the
+ * 92% that started this came from a patch nobody can rebuild exactly. These
+ * are fixed configurations the firmware applies to itself, so two builds can
+ * be compared by reading one number off the same screen. */
+enum { BM_OFF = 0, BM_ONE, BM_FOUR, BM_CHAIN, BM_MAX, BM_NLEVELS };
+
+static const char *const FM1_BENCH_NAME[BM_NLEVELS] = {
+    "OFF", "1 VOICE", "4 VOICES", "4V +CHAIN", "4V +4FX"
+};
 
 /* SCOPE_VOICE is 0, which is what makes the trailing-zero default above mean
  * "inherit" rather than "force voice scope". */
@@ -355,6 +368,13 @@ static const fm1_page_t FM1_PG_GLO[] = {
     { "GLOBAL", { G_MASTER, G_SPREAD, G_HAAS, PG_NONE },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       PG_NONE, SUBJ_NONE, 0 },
+    /* No knobs: ALGORITHM picks the load test and applying it is the only
+     * thing this page does. It overwrites the LIVE patch and deliberately
+     * does not mark it dirty, so it can never be saved over the stored one
+     * -- power-cycling brings the real patch back. */
+    { "BENCH",  { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
+      { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
+      PG_NONE, SUBJ_NONE, 0, 0, 0, 0, 0, PB_BENCH },
 };
 
 /* --- HOME and SAVE: no knobs --------------------------------------------- */

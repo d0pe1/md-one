@@ -98,6 +98,86 @@ static int ui_patch_dirty(void);
 
 #include "ui.c"
 
+/* --- the built-in load tests ---------------------------------------------
+ *
+ * A CPU figure only means something if the patch behind it is fixed. The
+ * 92% that started the optimisation work came from a patch nobody can
+ * rebuild exactly, and two builds cannot be compared by eye across two
+ * different configurations. These are applied by the firmware to itself,
+ * so a build is measured by turning ALGORITHM on the GLO/BENCH page and
+ * reading one number off the screen.
+ *
+ * They overwrite the LIVE patch and never mark it dirty, so nothing here
+ * can be written over the stored one: power-cycle and the real patch comes
+ * back. That is why this needs no confirmation.
+ *
+ * BM_MAX is the configuration worth defending -- four voices with both
+ * filters at 24 dB, both insert slots, all three EQ bands and drive, each
+ * into its own effect channel, with a reverb among them. It is heavier
+ * than anything reached by accident.
+ *
+ * Below the include because the BM_* names live in fm1_pages.h, which
+ * arrives with ui.c; ui.c declares these two itself.
+ */
+static uint8_t bench_level;
+
+uint8_t drone_bench_level(void) { return bench_level; }
+
+void drone_bench_apply(uint8_t lvl)
+{
+    static const uint8_t kFx[4] = { FD_FX_VERB, FD_FX_DELAY,
+                                    FD_FX_CHORUS, FD_FX_LP };
+    uint8_t v, f, voices, chain, fx;
+
+    if (lvl >= BM_NLEVELS) lvl = 0;
+    bench_level = lvl;
+    if (lvl == BM_OFF) return;
+
+    voices = (lvl == BM_ONE) ? 1u : (uint8_t)NV;
+    chain  = (uint8_t)(lvl >= BM_CHAIN);
+    fx     = (uint8_t)(lvl >= BM_MAX);
+
+    for (f = 0; f < 4; f++) {
+        fm1_drone_set_global((uint8_t)FD_G_FX(f, FD_G_FX_TYPE),
+                             fx ? kFx[f] : (uint8_t)FD_FX_NONE);
+        fm1_drone_set_global((uint8_t)FD_G_FX(f, FD_G_FX_DEST),
+                             fx ? (uint8_t)FD_DEST_OUT : (uint8_t)0);
+    }
+
+    for (v = 0; v < NV; v++) {
+        uint8_t on = (uint8_t)(v < voices);
+        fm1_drone_set_param(v, FD_P_LEVEL, on ? 100u : 0u);
+        fm1_drone_set_param(v, FD_P_DEST,
+                            !on ? 0u : (fx ? (uint8_t)(FD_DEST_FX1 + v)
+                                           : (uint8_t)FD_DEST_OUT));
+        st.on[v] = on;
+        if (!on) { fm1_drone_set_gate(v, 0); continue; }
+
+        /* A shape with three oscillators in it, and a note low enough that
+         * the insert slots have something to chew on. */
+        fm1_drone_set_param(v, FD_P_SHAPE,  2u);
+        fm1_drone_set_param(v, FD_P_DETUNE, (uint8_t)(60u + v * 3u));
+        fm1_drone_set_param(v, FD_P_ENV_MODE, (uint8_t)FD_ENV_M_DRONE);
+
+        fm1_drone_set_param(v, FD_P_F1_TYPE, chain ? 1u : 0u);
+        fm1_drone_set_param(v, FD_P_F2_TYPE, chain ? 1u : 0u);
+        fm1_drone_set_param(v, FD_P_F1_POLE, chain ? 2u : 0u);
+        fm1_drone_set_param(v, FD_P_F2_POLE, chain ? 2u : 0u);
+        fm1_drone_set_param(v, (uint8_t)FD_P_SL(0, FD_P_SL_TYPE), chain ? 1u : 0u);
+        fm1_drone_set_param(v, (uint8_t)FD_P_SL(1, FD_P_SL_TYPE), chain ? 2u : 0u);
+        fm1_drone_set_param(v, FD_P_DRIVE, chain ? 80u : 0u);
+        { uint8_t b;
+          for (b = 0; b < 3; b++)
+              fm1_drone_set_param(v, (uint8_t)FD_P_EQ(b, FD_P_EQ_GAIN),
+                                  chain ? 90u : 64u); }
+
+        st.note[v] = (uint8_t)(36 + v * 5);
+        fm1_drone_note_on(v, st.note[v]);
+        fm1_drone_set_gate(v, 1);
+    }
+    load_peak = 0;              /* the old peak describes the old patch */
+}
+
 /* A voice sounds if it is unmuted and nothing else is soloed. Applied with
  * SetGate so mute and solo never re-strike -- un-soloing a bowed voice should
  * bring it back as it was, not re-bow it. */

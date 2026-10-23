@@ -37,6 +37,9 @@ static uint8_t ui_note_of(uint8_t voice);
 
 /* Measured in the audio ISR by drone.c, displayed here. */
 extern volatile uint32_t load_ticks, load_peak, load_frames;
+/* The built-in load tests (drone.c): ALGORITHM on GLO/BENCH drives these. */
+uint8_t drone_bench_level(void);
+void drone_bench_apply(uint8_t lvl);
 
 /* Seconds left before the rescue opens, or 0. Drawn over whatever page is
  * showing: this is the one message that must not be missed, and it is the
@@ -990,6 +993,59 @@ static void ui_body_shapes(void)
     }
 }
 
+/* --- BENCH: the load tests, and what they cost ---------------------------
+ *
+ * A CPU reading only means something if the patch behind it is fixed. The
+ * 92% that set off the optimisation work came from a patch nobody can
+ * rebuild exactly, so two builds could not be compared. ALGORITHM picks a
+ * configuration, the firmware applies it to itself, and the number under it
+ * is the answer.
+ *
+ * PEAK is cleared whenever a test is applied, because the old peak
+ * describes the old patch -- and a peak that cannot be cleared stops
+ * meaning anything the moment you touch anything.
+ */
+static void ui_body_bench(void)
+{
+    uint32_t n = load_frames ? load_frames : 1u;
+    uint32_t now = (load_ticks * 441u) / (2400u * n);
+    uint32_t pk  = (load_peak  * 441u) / (2400u * n);
+    uint8_t  lvl = drone_bench_level();
+    char line[56];
+    uint32_t i = 0;
+
+    line[0] = 0;
+    ui_str(line, &i, "< ");
+    ui_str(line, &i, FM1_BENCH_NAME[lvl % BM_NLEVELS]);
+    ui_str(line, &i, " >");
+    line[i] = 0;
+    draw_text_box(8, Y_BODY, 232, &FONT_S, line, C_ACC, 0);
+
+    i = 0; line[0] = 0;
+    ui_str(line, &i, "NOW  ");
+    ui_u8((uint8_t)(now > 255u ? 255u : now), line + i);
+    i += 3;
+    ui_str(line, &i, " %");
+    line[i] = 0;
+    draw_text_box(8, Y_BODY + 26, 232, &FONT_S, line, C_MID, 0);
+
+    i = 0; line[0] = 0;
+    ui_str(line, &i, "PEAK ");
+    ui_u8((uint8_t)(pk > 255u ? 255u : pk), line + i);
+    i += 3;
+    ui_str(line, &i, " %");
+    line[i] = 0;
+    draw_text_box(8, Y_BODY + 46, 232, &FONT_S, line,
+                  pk >= 90u ? C_RED : (pk >= 60u ? C_ACC : C_GREEN), 0);
+
+    draw_text_box(8, Y_BODY + 74, 232, &FONT_S,
+                  "ALGORITHM selects. SHIFT+HOME", C_GREY, 0);
+    draw_text_box(8, Y_BODY + 90, 232, &FONT_S,
+                  "clears PEAK. Live patch only:", C_GREY, 0);
+    draw_text_box(8, Y_BODY + 106, 232, &FONT_S,
+                  "power-cycle to get yours back.", C_GREY, 0);
+}
+
 /* Where this node's signal goes. Routing is a property of a thing, so it sits
  * with that thing -- there is no patchbay page. */
 static void ui_body_route(int dest_id)
@@ -1789,6 +1845,7 @@ static void ui_draw_body(int clear)
     /* Named, not inferred. This used to test `menu == M_MIX`, which was
      * true of BOTH mix pages -- so the bus page drew the voice mixer and
      * showed four voice strips where the channels should have been. */
+    if (p->body == PB_BENCH)   { ui_body_bench(); return; }
     if (p->body == PB_CHAN)    { ui_body_chan(); return; }
     if (p->body == PB_SUM)     { ui_body_sum();  return; }
     if (p->body == PB_MODS)    { ui_body_mods(); return; }
@@ -1988,7 +2045,17 @@ static int ui_encoders(void)
         /* On a table page ALGORITHM chooses the LINE rather than editing a
          * value. Nothing is stored by moving it -- it is where you are
          * standing, like SELECT -- so it repaints and nothing more. */
-        if (fm1_nav_page(&ui_nav)->rows) {
+        if (fm1_nav_page(&ui_nav)->body == PB_BENCH) {
+            /* Only UI_CH_DRAW, never UI_CH_PATCH: a load test overwrites
+             * the live patch and must not be able to reach the stored one.
+             * Marking it dirty here would let the idle save write a
+             * benchmark over somebody's work. */
+            int32_t l = (int32_t)drone_bench_level() + (e > 0 ? 1 : -1);
+            if (l < 0) l = 0;
+            if (l >= BM_NLEVELS) l = BM_NLEVELS - 1;
+            drone_bench_apply((uint8_t)l);
+            changed |= UI_CH_DRAW;
+        } else if (fm1_nav_page(&ui_nav)->rows) {
             fm1_nav_row_move(&ui_nav, e);
             changed |= UI_CH_DRAW;
         } else if (alg != PG_NONE) {
