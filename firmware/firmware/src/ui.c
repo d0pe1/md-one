@@ -1150,10 +1150,14 @@ static void ui_body_bench(void)
         int sh;
         ui_str(line, &i, cs == 1u ? "2 CORES" : "1 CORE");
         ui_str(line, &i, cs == 2u ? " BADJOB " : (cs == 3u ? " TIMEOUT " : "  "));
-        /* How the voices are actually divided this block -- not what was
-         * asked for. A worker that declined or was held leaves every voice
-         * here, and the only way to tell is to print what the engine is
-         * doing rather than what it was told. */
+        /* The split as REQUESTED -- "2/1" means two voices here and one
+         * offered to the worker. It is not proof the worker took them: a
+         * declined or held hand-over still reads 2/1, and the engine does
+         * all three itself.
+         *
+         * "1 CORE" to the left is what settles that, and C1 to the right
+         * says how far the second core got: 00000000 never reached its
+         * entry stub, C1000001 reached it, C1000002 is in its own loop. */
         ui_str(line, &i, "V");
         line[i++] = (char)('0' + fm1_drone_split());
         line[i++] = '/';

@@ -335,21 +335,37 @@ static int par_wait(void) { return fm1_cpu1_wait(); }
 
 static const fm1_par_ops_t fm1_par_cpu1 = { par_on, par_run, par_wait };
 
-/* FX held at power-on: bring the second core up this boot.
+/* FX HELD AT POWER-ON: STAY ON ONE CORE. The escape hatch, not the switch.
  *
- * Deliberately a held KEY and not a stored setting. A stored one would have
- * to live in the patch -- the global parameter table is full at 255 -- and
- * a machine-wide switch does not belong in a patch. A key is also the right
- * shape for what this is: a measurement you opt into, not a preference.
+ * It was the other way round for one build -- the second core only came up
+ * if FX was held -- and that was wrong twice over. The split is the feature,
+ * so it belongs on by default; and the window below starts the moment this
+ * is called, before the screen is up, so anyone pressing FX when they see
+ * something has already missed it. A control that is easy to miss is a poor
+ * way to enable a feature and a fine way to escape one.
  *
- * Held throughout a short window rather than glimpsed, as recovery_key does,
- * because a key bouncing at power-on must not decide this. */
-static int cpu1_key(void)
+ * What it escapes: a unit where the split turns out to be slower, or any
+ * doubt about the second core at all. bootguard covers a boot that HANGS;
+ * this covers one that merely disappoints.
+ *
+ * A held key and not a stored setting, deliberately. A stored one would have
+ * to live in the patch -- the global parameter table is full at 255 -- and a
+ * machine-wide switch does not belong in a patch.
+ *
+ * Held THROUGHOUT a window rather than glimpsed, as recovery_key does, after
+ * a settle, because a key bouncing at power-on must not decide this. */
+static int cpu1_off_key(void)
 {
     uint32_t start, agree = 0;
 
     start = fm1_ticks();
-    while ((uint32_t)(fm1_ticks() - start) < 60u * 1000u * FM1_TICKS_PER_US) {
+    while ((uint32_t)(fm1_ticks() - start) < 40u * 1000u * FM1_TICKS_PER_US) {
+        fm1_wdt_feed();
+        fm1_input_scan();                    /* settle: scanned, not read */
+    }
+
+    start = fm1_ticks();
+    while ((uint32_t)(fm1_ticks() - start) < 150u * 1000u * FM1_TICKS_PER_US) {
         fm1_wdt_feed();
         fm1_input_scan();
         if (fm1_in.buttons & (1u << BTN_FX)) {
@@ -421,15 +437,12 @@ void fm1_cstart(void)
      * brought up at boot. Felucca defaults its own 2ND CORE to off for
      * what is probably this reason.
      *
-     * So it starts only when FX is HELD AT POWER-ON. Until the render is
-     * actually split (step 4), running it is a measurement, not a feature.
+     * That cost 3 points when it was started with nothing to do -- 96% to
+     * 99% on the heaviest patch, into audible artefacts. It is only worth
+     * running because the render is now SPLIT across it (fm1_par.h,
+     * Drone::RenderVoiceRange), which should be worth far more than the 3.
      *
-     * Holding FX is also the A/B that separates the two candidate causes
-     * of that 3 points: this core spinning, or the 160 bytes .c1_text
-     * added before .fast_text moving the audio path's cache alignment --
-     * .fast_text is ~40 KB against a 32 KB I-cache, so it does not fit and
-     * which lines collide depends on where it starts. Same binary, two
-     * boots, and the BENCH page answers it.
+     * HOLD FX AT POWER-ON TO STAY ON ONE CORE, if it ever is not.
      *
      * Starting at all must happen HERE: at power-on, before the audio and
      * the timers, because started later it never reaches its entry
@@ -441,7 +454,7 @@ void fm1_cstart(void)
      * SKIPPED AFTER A FAILED BOOT: bootguard.failed counts boots that did
      * not complete, so if bringing core 1 up is what hangs us, the next
      * boot does not try. */
-    if (!bootguard.failed && cpu1_key()) {
+    if (!bootguard.failed && !cpu1_off_key()) {
         fm1_guard_pc_open();
         fm1_cpu1_start();
         fm1_guard_enable(FM1_GUARD_PC);
