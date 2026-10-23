@@ -50,7 +50,12 @@ enum { SCOPE_VOICE, SCOPE_GLOBAL };
 enum { SUBJ_NONE, SUBJ_VOICE, SUBJ_FX, SUBJ_BAND, SUBJ_LFO,
        SUBJ_SLOT, SUBJ_ENV, SUBJ_NKIND };
 
-static const uint8_t FM1_SUBJ_COUNT[SUBJ_NKIND] = { 1, 4, 4, 3, 4, 2, 4 };
+/* VOICE is 3, and that is FM1_VOICES rather than a coincidence: SELECT
+ * walks this count, so a stale 4 here is a Subject you can choose, edit and
+ * never hear. It is a literal because this header is MIT and plain C while
+ * FM1_VOICES lives in the C++ engine header -- test_pages.c asserts the two
+ * agree, which is the only thing keeping them honest. */
+static const uint8_t FM1_SUBJ_COUNT[SUBJ_NKIND] = { 1, 3, 4, 3, 4, 2, 4 };
 static const char *const FM1_SUBJ_NAME[SUBJ_NKIND] = {
     "", "VOICE", "FX", "BAND", "LFO", "SLOT", "ENV"
 };
@@ -122,7 +127,7 @@ enum { PB_AUTO = 0, PB_CHAN, PB_SUM, PB_MODS, PB_ENV, PB_BENCH };
 enum { BM_OFF = 0, BM_ONE, BM_FOUR, BM_CHAIN, BM_MAX, BM_NLEVELS };
 
 static const char *const FM1_BENCH_NAME[BM_NLEVELS] = {
-    "OFF", "1 VOICE", "4 VOICES", "4V +CHAIN", "4V +4FX"
+    "OFF", "1 VOICE", "3 VOICES", "3V +CHAIN", "3V +4FX"
 };
 
 /* SCOPE_VOICE is 0, which is what makes the trailing-zero default above mean

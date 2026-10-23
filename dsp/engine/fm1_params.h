@@ -216,9 +216,12 @@ static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
 
 /* What starts one. FREE runs on its own; the rest follow a voice's gate, so
  * an envelope can shadow the voice it is shaping without being wired to it. */
-enum { ENT_FREE = 0, ENT_V1, ENT_V2, ENT_V3, ENT_V4, ENT_NTRIG };
+/* One entry per voice, so this list shortened with FM1_VOICES. A trigger
+ * aimed at a voice that no longer exists is a control that silently never
+ * fires, which is why the K_ENTRIG maxima below move with it. */
+enum { ENT_FREE = 0, ENT_V1, ENT_V2, ENT_V3, ENT_NTRIG };
 static const char *const FM1_ENTRIG_NAME[ENT_NTRIG] = {
-    "FREE", "V1", "V2", "V3", "V4"
+    "FREE", "V1", "V2", "V3"
 };
 
 /* Mix bus n (0..3), control j. Same shape as G_FX() and P_EQ(). */
@@ -639,7 +642,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_LFO1_MODE]  = {"LFO1 MODE",  6,   0, K_LFOMODE, 0},
     [G_LFO1_JIT]   = {"LFO1 JITTER",127,  0, K_PCT,     0},
     [G_LFO1_ENG]   = {"LFO1 ENERGY",127,127, K_PCT,     0},
-    [G_LFO1_TRIG]  = {"LFO1 TRIG",    4,   0, K_ENTRIG,  0},
+    [G_LFO1_TRIG]  = {"LFO1 TRIG",    3,   0, K_ENTRIG,  0},
     [G_LFO1_POL]   = {"LFO1 POL",     2,   0, K_LFOPOL,  0},
     [G_LFO2_RATE]  = {"LFO2 RATE",127,  30, K_RATE,    0},
     [G_LFO2_AMT]   = {"LFO2 AMOUNT",127,   0, K_NUM,     0},
@@ -647,7 +650,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_LFO2_MODE]  = {"LFO2 MODE",  6,   0, K_LFOMODE, 0},
     [G_LFO2_JIT]   = {"LFO2 JITTER",127,  0, K_PCT,     0},
     [G_LFO2_ENG]   = {"LFO2 ENERGY",127,127, K_PCT,     0},
-    [G_LFO2_TRIG]  = {"LFO2 TRIG",    4,   0, K_ENTRIG,  0},
+    [G_LFO2_TRIG]  = {"LFO2 TRIG",    3,   0, K_ENTRIG,  0},
     [G_LFO2_POL]   = {"LFO2 POL",     2,   0, K_LFOPOL,  0},
     [G_LFO3_RATE]  = {"LFO3 RATE",127,  18, K_RATE,    0},
     [G_LFO3_AMT]   = {"LFO3 AMOUNT",127,   0, K_NUM,     0},
@@ -655,7 +658,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_LFO3_MODE]  = {"LFO3 MODE",  6,   6, K_LFOMODE, 0},   /* SMOOTH */
     [G_LFO3_JIT]   = {"LFO3 JITTER",127,  0, K_PCT,     0},
     [G_LFO3_ENG]   = {"LFO3 ENERGY",127,127, K_PCT,     0},
-    [G_LFO3_TRIG]  = {"LFO3 TRIG",    4,   0, K_ENTRIG,  0},
+    [G_LFO3_TRIG]  = {"LFO3 TRIG",    3,   0, K_ENTRIG,  0},
     [G_LFO3_POL]   = {"LFO3 POL",     2,   0, K_LFOPOL,  0},
     [G_LFO4_RATE]  = {"LFO4 RATE",127,  36, K_RATE,    0},
     [G_LFO4_AMT]   = {"LFO4 AMOUNT",127,   0, K_NUM,     0},
@@ -663,7 +666,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_LFO4_MODE]  = {"LFO4 MODE",  6,   0, K_LFOMODE, 0},
     [G_LFO4_JIT]   = {"LFO4 JITTER",127,  0, K_PCT,     0},
     [G_LFO4_ENG]   = {"LFO4 ENERGY",127,127, K_PCT,     0},
-    [G_LFO4_TRIG]  = {"LFO4 TRIG",    4,   0, K_ENTRIG,  0},
+    [G_LFO4_TRIG]  = {"LFO4 TRIG",    3,   0, K_ENTRIG,  0},
     [G_LFO4_POL]   = {"LFO4 POL",     2,   0, K_LFOPOL,  0},
 
     /* Last, because the mix buses are last in the enum and C++ wants
@@ -675,7 +678,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_EN1_REL]  = {"EN1 REL",127, 20, K_MS,     0},
     [G_EN1_ACRV] = {"EN1 ACURV",127,127, K_PCT,    0},
     [G_EN1_RCRV] = {"EN1 RCURV",127,127, K_PCT,    0},
-    [G_EN1_TRIG] = {"EN1 TRIG",    4,  0, K_ENTRIG,  0},
+    [G_EN1_TRIG] = {"EN1 TRIG",    3,  0, K_ENTRIG,  0},
     [G_EN1_LOOP] = {"EN1 LOOP",    1,  0, K_ONOFF,   0},
     [G_EN2_ATK]  = {"EN2 ATT",127,  8, K_MS,      0},
     [G_EN2_HOLD] = {"EN2 HOLD", 127,   0, K_MS,      0},
@@ -684,7 +687,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_EN2_REL]  = {"EN2 REL",127, 20, K_MS,     0},
     [G_EN2_ACRV] = {"EN2 ACURV",127,127, K_PCT,    0},
     [G_EN2_RCRV] = {"EN2 RCURV",127,127, K_PCT,    0},
-    [G_EN2_TRIG] = {"EN2 TRIG",    4,  0, K_ENTRIG,  0},
+    [G_EN2_TRIG] = {"EN2 TRIG",    3,  0, K_ENTRIG,  0},
     [G_EN2_LOOP] = {"EN2 LOOP",    1,  0, K_ONOFF,   0},
     [G_EN3_ATK]  = {"EN3 ATT",127,  8, K_MS,      0},
     [G_EN3_HOLD] = {"EN3 HOLD", 127,   0, K_MS,      0},
@@ -693,7 +696,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_EN3_REL]  = {"EN3 REL",127, 20, K_MS,     0},
     [G_EN3_ACRV] = {"EN3 ACURV",127,127, K_PCT,    0},
     [G_EN3_RCRV] = {"EN3 RCURV",127,127, K_PCT,    0},
-    [G_EN3_TRIG] = {"EN3 TRIG",    4,  0, K_ENTRIG,  0},
+    [G_EN3_TRIG] = {"EN3 TRIG",    3,  0, K_ENTRIG,  0},
     [G_EN3_LOOP] = {"EN3 LOOP",    1,  0, K_ONOFF,   0},
     [G_EN4_ATK]  = {"EN4 ATT",127,  8, K_MS,      0},
     [G_EN4_HOLD] = {"EN4 HOLD", 127,   0, K_MS,      0},
@@ -702,7 +705,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_EN4_REL]  = {"EN4 REL",127, 20, K_MS,     0},
     [G_EN4_ACRV] = {"EN4 ACURV",127,127, K_PCT,    0},
     [G_EN4_RCRV] = {"EN4 RCURV",127,127, K_PCT,    0},
-    [G_EN4_TRIG] = {"EN4 TRIG",    4,  0, K_ENTRIG,  0},
+    [G_EN4_TRIG] = {"EN4 TRIG",    3,  0, K_ENTRIG,  0},
     [G_EN4_LOOP] = {"EN4 LOOP",    1,  0, K_ONOFF,   0},
     [G_MIX1_LEVEL] = {"MIX1 LVL",127, 100, K_NUM,     0},
     [G_MIX1_PAN]   = {"MIX1 PAN",127,  64, K_BIP,     0},

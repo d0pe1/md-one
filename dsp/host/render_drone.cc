@@ -43,36 +43,44 @@ static const Preset kPresets[] = {
  * across. Now each voice is a different family -- saw stack, swarm, additive,
  * ringing sine -- and the comb depth rises with register so the top voice
  * sings rather than thickening the same texture. */
-{ "drift", "detuned stacks under an additive top, voices in contrast", 24, {
+/* Three voices now, and SAW_SWARM is the one that went: it and TRIPLE_SAW
+ * were the only pair from the same family, and "voices in contrast" is the
+ * entire idea of this preset. */
+{ "drift", "a detuned stack under an additive top, voices in contrast", 24, {
     { 29, braids::MACRO_OSC_SHAPE_TRIPLE_SAW,   70, 64, 64,  14, 46, 64,  40, 30, 104,  26 },
-    { 36, braids::MACRO_OSC_SHAPE_SAW_SWARM,    84, 70, 68,  10, 58, 64,  52, 40,  88, 100 },
     { 43, braids::MACRO_OSC_SHAPE_HARMONICS,    46, 80, 60,  22, 66, 52,  74, 56,  72,  46 },
     { 55, braids::MACRO_OSC_SHAPE_TRIPLE_SINE,  40, 64, 66,   8, 38, 40,  96, 72,  58,  86 }}},
 
 /* The grizzle was the comb clipping internally, not the voicing, so the
  * structure stands. Feedback raised now that it resonates instead of
  * limiting. */
-{ "bell",  "struck bells over a bowed bed, long comb tails",    12, {
+/* The second STRUCK_BELL went. Two of them at different notes was the
+ * "bells" plural, but it was also the only doubled shape here, and losing
+ * the pluck would have cost the preset its attack. */
+{ "bell",  "a struck bell over a bowed bed, long comb tails",   12, {
     { 29, braids::MACRO_OSC_SHAPE_BOWED,        60, 50, 64,   6, 35, 64,  40, 22,  96,  64 },
     { 53, braids::MACRO_OSC_SHAPE_STRUCK_BELL,  80, 70, 64,  12, 20, 52, 110, 92,  76,  30 },
-    { 60, braids::MACRO_OSC_SHAPE_STRUCK_BELL,  64, 90, 68,  16, 28, 40, 106, 88,  66, 100 },
     { 41, braids::MACRO_OSC_SHAPE_PLUCKED,      70, 60, 60,  22, 44, 64,  98, 80,  64,  78 }}},
 
 /* The noise was carrying the preset instead of colouring it, and a high-Q
  * comb on noise is where the screech came from. Noise dropped 54 -> 22 with
  * almost no comb, vowel moved down an octave and detuned off the flute, and
  * the two wind voices now lead. */
+/* VOWEL_FOF went, not the noise. The note above says the two wind voices
+ * lead and the noise is colour -- dropping the noise would have taken away
+ * the thing the preset is named after. */
 { "breath","flute and reed, noise as colour not as bed",        30, {
     { 34, braids::MACRO_OSC_SHAPE_FLUTED,       72, 60, 64,  18, 50, 64,  46, 40, 104,  36 },
     { 41, braids::MACRO_OSC_SHAPE_BLOWN,        56, 50, 58,  14, 44, 64,  34, 30,  92,  96 },
-    { 34, braids::MACRO_OSC_SHAPE_VOWEL_FOF,    52, 64, 72,  24, 58, 58,  28, 24,  64,  70 },
     { 29, braids::MACRO_OSC_SHAPE_FILTERED_NOISE,34,86, 64,  30, 70, 72,  10,  8,  22,  52 }}},
 
 /* The one that worked, so only more of what made it work: deeper drift. */
+/* The second HARMONICS went -- the only doubled shape, and the one whose
+ * job the first already does. This is the preset the listening notes
+ * called the most convincing, so it lost the least. */
 { "glass", "harmonics and wavetables, slow spectral morph",     18, {
     { 36, braids::MACRO_OSC_SHAPE_HARMONICS,    30, 64, 64,   9, 78, 64,  44, 30,  96,  52 },
     { 48, braids::MACRO_OSC_SHAPE_WAVETABLES,   50, 72, 70,  13, 74, 64,  52, 40,  80,  76 },
-    { 43, braids::MACRO_OSC_SHAPE_HARMONICS,    90, 40, 58,   7, 62, 52,  60, 46,  72,  28 },
     { 55, braids::MACRO_OSC_SHAPE_SAW_COMB,     64, 88, 66,  17, 54, 64,  76, 62,  56, 100 }}},
 };
 static const int kPresetCount = (int)(sizeof kPresets / sizeof *kPresets);

@@ -230,7 +230,9 @@ extern "C" {
 #define FD_FX_SHIMR      10
 #define FD_FX_NTYPES     11
 
-#define FD_VOICES         4
+/* Mirrors FM1_VOICES in fm1_drone.h, which carries the reason it is three.
+ * fm1_drone_c.cc static_asserts the pair. */
+#define FD_VOICES         3
 
 void fm1_drone_init(void);
 

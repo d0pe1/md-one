@@ -349,7 +349,12 @@ typedef struct {
  * and a stale patch that still loads is worse than one that is ignored. */
 /* DA -> DB: SINE went in at the FRONT of the LFO wave list, so every stored
  * wave byte now names the shape above the one it meant. */
-#define PATCH_MAGIC 0xDB
+/* DB -> DC: FOUR VOICES BECAME THREE. Every per-voice array in patch_t is
+ * one element shorter, so a DB patch's bytes land a whole voice out of
+ * step from the second voice onwards -- the loudest possible version of
+ * the failure this byte exists to prevent. The envelope and LFO trigger
+ * lists lost V4 with it, so a stored trigger of 4 now means nothing. */
+#define PATCH_MAGIC 0xDC
 
 static void patch_store(patch_t *q)
 {

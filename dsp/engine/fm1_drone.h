@@ -29,7 +29,27 @@
 #include "fm1_lfo.h"
 #include "fm1_rack.h"
 
-#define FM1_VOICES 4
+/* THREE, not four.
+ *
+ * Four voices with the full chain -- both filters at 24 dB, both insert
+ * slots, three EQ bands, drive -- measured 96% of the device with no
+ * effect loaded at all, and 116% with a rack. The fourth voice was the
+ * one that did not fit.
+ *
+ * It is a cheap loss and that is the owner's argument, not a
+ * rationalisation: Braids already has chord and multi-oscillator shapes,
+ * so one voice carries what two of a plainer oscillator would, and three
+ * of them is a bed with room to move. A fourth identical voice bought
+ * density that TRIPLE_SAW or a chord shape gives away for nothing.
+ *
+ * What it buys back is about 170,000 cycles a block -- roughly 23 points
+ * of the device -- plus 17,152 B of .pool per voice removed.
+ *
+ * Everything downstream derives from this: the patch layout, the MIDI
+ * voice channels, SPREAD's fan, the envelope and LFO trigger lists. The
+ * one thing it does NOT touch is the four MIXER channels or the four FX
+ * channels, which were never per-voice. */
+#define FM1_VOICES 3
 #define FM1_BLOCK  256      /* the firmware's audio ISR block */
 
 namespace fm1 {

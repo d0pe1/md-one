@@ -15,6 +15,11 @@
  * comment.
  */
 #include "../engine/fm1_pages.h"
+/* For FD_VOICES. fm1_pages.h cannot include the C++ engine header, so the
+ * voice count appears in both and this test is what stops them drifting --
+ * a SUBJ_VOICE count above the real one is a Subject you can select and
+ * edit and never hear. */
+#include "../engine/fm1_drone_c.h"
 /* For the per-type bipolar flags the UI reads. Both are plain C and
  * carry no engine state. */
 #include "../engine/fm1_slot.h"
@@ -637,6 +642,14 @@ static void test_bipolar(void)
           "and the ones that run from zero are not", 0);
     check(FM1_FX_P1_KIND[FX_WIDTH] == K_BIP && FM1_FX_P2_KIND[FX_FOLD] == K_BIP,
           "the effect rack agrees about its own two", 0);
+    /* The voice count is written down in three places -- FM1_VOICES in the
+     * engine, FD_VOICES in the C mirror, and SELECT's walk length here.
+     * fm1_drone_c.cc static_asserts the first two; this is the third. */
+    check(FM1_SUBJ_COUNT[SUBJ_VOICE] == FD_VOICES,
+          "SELECT walks exactly as many voices as the engine has", 0);
+    /* And the envelope/LFO trigger list is one FREE plus one per voice. */
+    check(ENT_NTRIG == FD_VOICES + 1,
+          "the trigger list has an entry per voice and no more", 0);
     /* The rack's cutoff is a MIDI note handed straight to fm1_tpt_set_pitch,
      * exactly like the voice filter's, and used to print as a raw byte while
      * the voice filter printed hertz. */
