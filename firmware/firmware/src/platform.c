@@ -315,6 +315,32 @@ static void fm1_fault(const fm1_crash_t *c)
     fm1_reboot();
 }
 
+/* FX held at power-on: bring the second core up this boot.
+ *
+ * Deliberately a held KEY and not a stored setting. A stored one would have
+ * to live in the patch -- the global parameter table is full at 255 -- and
+ * a machine-wide switch does not belong in a patch. A key is also the right
+ * shape for what this is: a measurement you opt into, not a preference.
+ *
+ * Held throughout a short window rather than glimpsed, as recovery_key does,
+ * because a key bouncing at power-on must not decide this. */
+static int cpu1_key(void)
+{
+    uint32_t start, agree = 0;
+
+    start = fm1_ticks();
+    while ((uint32_t)(fm1_ticks() - start) < 60u * 1000u * FM1_TICKS_PER_US) {
+        fm1_wdt_feed();
+        fm1_input_scan();
+        if (fm1_in.buttons & (1u << BTN_FX)) {
+            if (++agree >= 8u) return 1;
+        } else {
+            agree = 0;
+        }
+    }
+    return 0;
+}
+
 void fm1_cstart(void)
 {
     extern uint32_t _data_start[], _data_end[], _data_load[], _bss_start[], _bss_end[];
@@ -365,22 +391,37 @@ void fm1_cstart(void)
     fm1_input_init();
     fm1_adc_init();
 
-    /* START THE SECOND CORE, at power-on and before the audio and the
-     * timers -- started later it never reaches its entry (Felucca).
+    /* THE SECOND CORE, AND WHY IT IS OFF BY DEFAULT.
      *
-     * It boots through the chip's ROM, which the PC limits refuse, so they
-     * are open across the call and re-armed the moment it has reported in.
-     * Before fm1_guard_lock_top() below, too: its entry word lives at
-     * 0x01C7FFF8, inside the region that call write-protects.
+     * AN IDLE CORE 1 IS NOT FREE. It sits in a spin loop reading the
+     * mailbox with a csync every iteration, at full clock, and THE CORES
+     * SHARE THE CACHES (hal/fm1_cpu1.h). Started with nothing to do it
+     * buys nothing and costs contention: the device went from 96% to 99%
+     * on the heaviest patch, into audible artefacts, the moment it was
+     * brought up at boot. Felucca defaults its own 2ND CORE to off for
+     * what is probably this reason.
      *
-     * SKIPPED AFTER A FAILED BOOT. bootguard.failed counts boots that did
-     * not complete, so if starting core 1 is what hangs us, the next boot
-     * does not try -- which is the escape hatch that makes this safe to
-     * ship before anything depends on it.
+     * So it starts only when FX is HELD AT POWER-ON. Until the render is
+     * actually split (step 4), running it is a measurement, not a feature.
      *
-     * Nothing is handed to it yet. This step only proves it starts, reaches
-     * its own loop and answers; the render is still entirely core 0's. */
-    if (!bootguard.failed) {
+     * Holding FX is also the A/B that separates the two candidate causes
+     * of that 3 points: this core spinning, or the 160 bytes .c1_text
+     * added before .fast_text moving the audio path's cache alignment --
+     * .fast_text is ~40 KB against a 32 KB I-cache, so it does not fit and
+     * which lines collide depends on where it starts. Same binary, two
+     * boots, and the BENCH page answers it.
+     *
+     * Starting at all must happen HERE: at power-on, before the audio and
+     * the timers, because started later it never reaches its entry
+     * (Felucca). It boots through the chip's ROM, which the PC limits
+     * refuse, so they are open across the call and re-armed the moment it
+     * has reported in -- and before fm1_guard_lock_top() below, since its
+     * entry word at 0x01C7FFF8 is inside the region that write-protects.
+     *
+     * SKIPPED AFTER A FAILED BOOT: bootguard.failed counts boots that did
+     * not complete, so if bringing core 1 up is what hangs us, the next
+     * boot does not try. */
+    if (!bootguard.failed && cpu1_key()) {
         fm1_guard_pc_open();
         fm1_cpu1_start();
         fm1_guard_enable(FM1_GUARD_PC);
