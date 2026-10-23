@@ -741,19 +741,19 @@ static void test_verb(void)
      * and fm1_drone.cc static_asserts the total as a literal because C++
      * will not read a `static const` array in a constant expression. This
      * is the other half of that assertion: that the literal is still the
-     * truth. 16375 of 16384 -- there is no room to be careless. */
+     * truth. 8180 of 16384 since the network went to half rate. */
     {
         int hall  = fm1::FX_RV_B[fm1::RV_G_HALL][FM1_RV_NLINE - 1]
                   + fm1::FX_RV_L[fm1::RV_G_HALL][FM1_RV_NLINE - 1];
         int plate = fm1::FX_RV_B[fm1::RV_G_PLATE][FM1_RV_NLINE - 1]
                   + fm1::FX_RV_L[fm1::RV_G_PLATE][FM1_RV_NLINE - 1];
-        ok(hall == 16375 && hall <= (int)FM1_FX_LINE,
+        ok(hall == 8180 && hall <= (int)FM1_FX_LINE,
            "the hall's ten lines fit the channel line, at the asserted total",
            "FX_RV_B/FX_RV_L moved -- update the literal in fm1_drone.cc");
         /* The shimmer's pitch buffer is stacked straight on top of the
          * plate's lines, so FX_SH_B and the plate's total are one number
          * written in two places. */
-        ok(plate == 10122 && (int)FX_SH_B == plate &&
+        ok(plate == 5062 && (int)FX_SH_B == plate &&
            plate + (int)FX_SH_N <= (int)FM1_FX_LINE,
            "the plate's lines end exactly where the pitch buffer begins",
            "FX_SH_B and the plate geometry have drifted apart -- the "
@@ -924,6 +924,50 @@ static void test_verb(void)
                "the loop gain is above 1: this is the shimmer-summed-into-"
                "the-loop fault, or a decay mapped past unity");
         }
+    }
+
+    /* --- the budget --------------------------------------------------- */
+    {
+        uint32_t ch;
+        int capped = 1, others_free = 1, releases = 1;
+
+        /* Fill channels with reverbs until the rack says no. A patch that
+         * asks for more CPU than exists does not degrade, it drops out. */
+        fx_rack_init(&r);
+        for (ch = 0; ch < FM1_FX_CHANS; ch++)
+            fx_rack_set_type(&r, ch, FX_VERB);
+        {
+            uint32_t n = 0;
+            for (ch = 0; ch < FM1_FX_CHANS; ch++)
+                if (FX_IS_VERB(r.ch[ch].type)) n++;
+            printf("    asked for %d reverbs, got %u (cap is %d)\n",
+                   FM1_FX_CHANS, n, FM1_RV_MAX);
+            capped = (n == FM1_RV_MAX);
+        }
+        ok(capped, "the rack loads only as many reverbs as it can run",
+           "the cap is not being enforced -- a patch can be built that "
+           "drops out, with nothing on the panel to say why");
+
+        /* Everything else still fits anywhere. The cap is on reverbs, not
+         * on effects. */
+        for (ch = 0; ch < FM1_FX_CHANS; ch++) {
+            fx_rack_set_type(&r, ch, FX_DELAY);
+            if (r.ch[ch].type != FX_DELAY) others_free = 0;
+        }
+        ok(others_free, "and refuses nothing else", "the cap is too broad");
+
+        /* Taking one out frees the slot again -- the count is live, not a
+         * high-water mark. */
+        fx_rack_init(&r);
+        fx_rack_set_type(&r, 0, FX_VERB);
+        fx_rack_set_type(&r, 1, FX_VERB);
+        fx_rack_set_type(&r, 2, FX_PLATE);      /* over the cap: refused */
+        if (r.ch[2].type == FX_PLATE) releases = 0;
+        fx_rack_set_type(&r, 0, FX_NONE);       /* give one back */
+        fx_rack_set_type(&r, 2, FX_PLATE);      /* now it fits */
+        if (r.ch[2].type != FX_PLATE) releases = 0;
+        ok(releases, "and frees the slot again when one is removed",
+           "the count is a high-water mark rather than what is loaded");
     }
 
     /* Both paths, as for every other effect. The reverb carries its own

@@ -150,11 +150,22 @@ cable loop runs once per BLOCK per node and an unplugged cable hits
 compares a block. The cost is per cable actually PLUGGED (a 512-sample
 multiply-add-clamp pass), and that is already pay-for-what-you-use.
 
-**The one worth doing: half-rate the reverb.** Run `fx_rv1` every other
-sample and interpolate the wet. ~22% to ~12% of the device, and it frees
-about 8 KiB a channel. The only thing lost is tail content above 11 kHz,
-which the damping filter in the loop is already removing — Clouds runs
-this identical topology at 32 kHz for exactly that reason.
+**Done: the reverb runs at half rate**, and the rack now refuses to load
+more reverbs than it can run (`FM1_RV_MAX` in `fm1_rack.h`, enforced by
+`fx_rack_set_type`, which is the only way a type should be set). The three
+reverb types are the last entries in the list, so a channel that cannot
+have one simply stops at DELAY on ALGORITHM — no hole in the middle to
+navigate.
+
+It saves CPU and only CPU. It does **not** free pool: the channel line is
+shared with the delay, which needs all 16,384 samples for its 371 ms at
+full rate, so the reverb leaves the top half unused.
+
+**Still open, in rough order of return:** the ~13,200 cycles a channel
+pays before its effect runs (the `fxin_` clear could fold into the first
+write; the dry/wet branch could come out of the sample loop — maybe 2-3%
+across four channels), and then the voice chain, where Braids is only 46%
+and the other 41,000 cycles are ours.
 
 `.pool` is 336 KiB, **294,644 B used, ~48 KiB free** — the FX lines took
 128 KiB of it. `FM1_FX_LINE` in `fm1_route.h` is the single number to change

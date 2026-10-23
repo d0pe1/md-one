@@ -26,15 +26,16 @@ static_assert(FX_NTYPES - 1 == 10,
  * write past the end of it, silently, into whatever follows this channel
  * in .pool.
  *
- * Two rooms and a pitch buffer, so two totals: the hall's 11593 + 4782,
- * and the plate's 7159 + 2963 with the shimmer's 4096-sample buffer stacked
- * on top of it at 10122. Written out for the same reason the maxima above
- * are literals: FX_RV_B is `static const`, not constexpr, and C++ will not
- * read an array element in a constant expression. test_mix checks the
- * arrays still add up to them. */
-static_assert(16375 <= FM1_FX_LINE,
+ * Two rooms and a pitch buffer, so two totals: the hall's 5791 + 2389,
+ * and the plate's 3581 + 1481 with the shimmer's 2048-sample buffer stacked
+ * on top of it at 5062. Both halved when the network went to half rate.
+ *
+ * Written out for the same reason the maxima above are literals: FX_RV_B
+ * is `static const`, not constexpr, and C++ will not read an array element
+ * in a constant expression. test_mix checks the arrays still add up. */
+static_assert(8180 <= FM1_FX_LINE,
               "the hall's delay network no longer fits the channel line");
-static_assert(10122 + 4096 <= FM1_FX_LINE,
+static_assert(5062 + 2048 <= FM1_FX_LINE,
               "the plate plus the shimmer's pitch buffer no longer fit");
 static_assert(DEST_NDEST - 1 == 9,
               "destination count changed -- update P_DEST and G_FX*_DEST max");
@@ -544,7 +545,7 @@ void Drone::ApplyGlobal(uint8_t param, uint8_t value)
         uint8_t what = (uint8_t)((param - G_FX_BASE) % G_FX_STRIDE);
         fx_chan_t *c = &rack_.ch[slot];
         switch (what) {
-        case G_FX_TYPE: fx_chan_set_type(c, value); break;
+        case G_FX_TYPE: fx_rack_set_type(&rack_, slot, value); break;
         case G_FX_P1:   fx_chan_set_p1_q8(c, gacc_[param]); break;
         case G_FX_P2:   fx_chan_set_p2_q8(c, gacc_[param]); break;
         case G_FX_MIX:  c->mix = value;             break;

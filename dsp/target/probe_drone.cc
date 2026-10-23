@@ -66,6 +66,15 @@
 #ifndef COMB_MIX
 #define COMB_MIX 64
 #endif
+/* What is actually in a voice, so the 41,000 cycles that are NOT Braids can
+ * be taken apart. SLOT1 off and F1_MODE off together leave the bare
+ * oscillator plus drift, envelope, pan and mix. */
+#ifndef SLOT1
+#define SLOT1 SL_COMB
+#endif
+#ifndef F1_MODE
+#define F1_MODE F_LP
+#endif
 
 static fm1::Drone drone;
 static int16_t out[FM1_BLOCK * 2];      /* stereo */
@@ -145,7 +154,8 @@ extern "C" int main(void)
         /* The comb is a filter mode now; F1 in COMB mode is the chain this
          * probe has always measured. COMB_MIX keeps its name as the build
          * knob that selects it. */
-        drone.SetParam(v, P_SL(0, P_SL_TYPE), SL_COMB);
+        drone.SetParam(v, P_SL(0, P_SL_TYPE), SLOT1);
+        drone.SetParam(v, P_F1_TYPE,          F1_MODE);
         drone.SetParam(v, P_SL(0, P_SL_MIX),  COMB_MIX);
         drone.SetParam(v, P_SL(0, P_SL_P2),   90);
         /* F2 defaults to bypass, so the headline figure stays comparable with

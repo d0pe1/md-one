@@ -35,8 +35,21 @@ using namespace fm1;
 static fx_rack_t r;
 static int32_t out_l[SR * 12];
 
-/* An impulse through one FX channel, per-sample path, into out_l. */
-static void impulse(uint8_t type, uint8_t p1, uint8_t p2, long n)
+/* Drive one FX channel for n samples and keep the left output.
+ *
+ * `burst` is how many samples of 220 Hz tone go in before the silence. 0
+ * means a single impulse, which is the right excitation for measuring
+ * DENSITY -- it puts all the energy in one place and lets the diffusion be
+ * seen.
+ *
+ * It is the WRONG excitation for measuring a decay time, and that mattered
+ * the moment the network went to half rate: 2:1 decimation averages each
+ * pair of input samples, so an impulse arrives with half its energy by
+ * construction. The tails appeared to shorten by a second and nothing had
+ * changed. A burst is what a drone release actually is, and it fills the
+ * network to the level it really runs at before the decay starts.
+ */
+static void excite(uint8_t type, uint8_t p1, uint8_t p2, long n, long burst)
 {
     int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
 
@@ -51,13 +64,22 @@ static void impulse(uint8_t type, uint8_t p1, uint8_t p2, long n)
         int32_t ol = 0, orr = 0;
         uint8_t act[FM1_FX_CHANS];
         uint32_t nact;
-        if (i == 0) { in_l[0] += 20000; in_r[0] += 20000; }
+        if (burst == 0) {
+            if (i == 0) { in_l[0] += 20000; in_r[0] += 20000; }
+        } else if (i < burst) {
+            int32_t s = (int32_t)(26000.0 *
+                                  sin(2.0 * M_PI * 220.0 * (double)i / SR));
+            in_l[0] += s; in_r[0] += s;
+        }
         nact = fx_rack_active(&r, act);
         fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
         r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
         out_l[i] = ol;
     }
 }
+
+static void impulse(uint8_t type, uint8_t p1, uint8_t p2, long n)
+{ excite(type, p1, p2, n, 0); }
 
 static void density(const char *label, uint8_t type, uint8_t p1, uint8_t p2)
 {
@@ -92,8 +114,11 @@ static void envelope(const char *label, uint8_t type,
 {
     long n = (long)(secs * SR);
     long step = n / 12;
-    impulse(type, p1, p2, n);
-    printf("\n  %s -- mean |L| per %.2f s\n    ", label, secs / 12.0);
+    long burst = SR / 2;                /* half a second of tone, then release */
+
+    excite(type, p1, p2, n, burst);
+    printf("\n  %s -- mean |L| per %.2f s, after a 0.5 s burst\n    ",
+           label, secs / 12.0);
     for (long w = 0; w + step <= n; w += step) {
         double s = 0.0;
         for (long i = w; i < w + step; i++) s += fabs((double)out_l[i]);
@@ -169,9 +194,77 @@ static void shifter_gain(void)
            "1/this)\n", sqrt(out_sq / in_sq));
 }
 
+/* Does the half-rate network fold high input content down into the tail?
+ *
+ * The decimator is a two-tap mean, which is only 3 dB down at 11 kHz, so
+ * anything above that aliases about 22.05 kHz: a 15 kHz input comes back
+ * as 7.05 kHz, which is nothing like inaudible. This is the one real risk
+ * of running the network at half rate and the one thing a decay or density
+ * measurement would never show.
+ *
+ * Measured as the wet output's zero-crossing rate. A tail that is really
+ * made of the input frequency crosses at about 2f; one made of an alias
+ * crosses at about 2(22050 - f). The two answers are far apart and need no
+ * FFT to tell apart.
+ */
+static void alias(double hz)
+{
+    int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+    long n = SR * 2, counted = 0;
+    double sq = 0.0, lp_sq = 0.0;
+    /* Four one-poles at 8 kHz, in double because this is host-only code.
+     * Anything an input above 11 kHz puts through THIS is an alias: the
+     * genuine signal cannot be down here. */
+    double lp[4] = { 0, 0, 0, 0 };
+    const double a = 1.0 - exp(-2.0 * M_PI * 8000.0 / SR);
+
+    fx_rack_init(&r);
+    fx_chan_set_p1(&r.ch[0], 110);
+    fx_chan_set_p2(&r.ch[0], 0);            /* no damping: worst case */
+    fx_chan_set_type(&r.ch[0], FX_VERB);
+    fx_chan_set_dest(&r.ch[0], DEST_OUT);
+    for (uint32_t i = 0; i < FM1_FX_CHANS; i++) in_l[i] = in_r[i] = 0;
+
+    for (long i = 0; i < n; i++) {
+        int32_t ol = 0, orr = 0;
+        uint8_t act[FM1_FX_CHANS];
+        uint32_t nact;
+        int32_t s = (int32_t)(26000.0 * sin(2.0 * M_PI * hz * (double)i / SR));
+        in_l[0] += s; in_r[0] += s;
+        nact = fx_rack_active(&r, act);
+        fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
+        r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
+        {
+            double x = (double)ol;
+            int k;
+            for (k = 0; k < 4; k++) { lp[k] += a * (x - lp[k]); x = lp[k]; }
+            if (i > SR / 2) {               /* once the network has filled */
+                sq    += (double)ol * (double)ol;
+                lp_sq += x * x;
+                counted++;
+            }
+        }
+    }
+    {
+        double rms = sqrt(sq / (double)counted);
+        double low = sqrt(lp_sq / (double)counted);
+        printf("  %6.0f Hz in -> wet rms %7.0f, of which below 8 kHz %7.0f "
+               "(%5.1f%%)%s\n", hz, rms, low, 100.0 * low / (rms > 1 ? rms : 1),
+               hz > 11025.0 ? "   <- all of this is alias" : "");
+    }
+}
+
 int main(void)
 {
     shifter_gain();
+
+    printf("\n\nAliasing: the network runs at half rate, so what does a\n"
+           "high input fold down to? DAMP 0, which is the worst case.\n");
+    alias(1000.0);
+    alias(5000.0);
+    alias(9000.0);
+    alias(15000.0);
+    alias(19000.0);
     printf("\nREVERB -- echo density in the first half second.\n");
     printf("Crest near 3.5 is noise (dense). 8 and up is separate echoes.\n");
 

@@ -134,18 +134,37 @@ enum { RV_AP1, RV_AP2, RV_AP3, RV_AP4,
  * hall; a plate has no room to have early reflections in. */
 enum { RV_G_HALL, RV_G_PLATE, RV_G_NGEO };
 
+/* THE NETWORK RUNS AT HALF THE SAMPLE RATE, so every length here is about
+ * half Clouds', rounded to the nearest prime. The ROOM is the same size --
+ * 8180 samples at 22.05 kHz is the same 371 ms the hall always had -- for
+ * half the arithmetic.
+ *
+ * It does NOT halve the pool. The line is shared with the delay, which
+ * needs all 16,384 of it for 371 ms at full rate, so the reverb simply
+ * leaves the top half unused. The saving here is CPU and only CPU.
+ *
+ * That is affordable because a reverb tail has nothing above 11 kHz that
+ * the damping filter in the loop has not already removed, and it was
+ * necessary because four reverb channels measured 139.7% of the device
+ * budget: not expensive, impossible. Clouds runs this same topology at
+ * 32 kHz for the same reason.
+ *
+ * Primes, still, and re-chosen rather than divided: half of 2038 is 1019,
+ * which happens to be prime, but half of 2113 is 1056.5 and the nearest
+ * prime is 1051. Dividing and rounding would have produced composites and
+ * the modes would have started lining up. */
 static const uint16_t FX_RV_B[RV_G_NGEO][FM1_RV_NLINE] = {
-    { 0, 113, 275, 516, 915, 2568, 4606, 8017, 9930, 11593 },  /* 16375 */
-    { 0,  71, 172, 321, 548, 1569, 2828, 4941, 6128,  7159 },  /* 10122 */
+    { 0, 59, 142, 255, 454, 1281, 2300, 4009, 4962, 5791 },    /* 8180 */
+    { 0, 37,  90, 163, 276,  785, 1416, 2467, 3060, 3581 },    /* 5062 */
 };
 static const uint16_t FX_RV_L[RV_G_NGEO][FM1_RV_NLINE] = {
-    { 113, 162, 241, 399, 1653, 2038, 3411, 1913, 1663, 4782 },
-    {  71, 101, 149, 227, 1021, 1259, 2113, 1187, 1031, 2963 },
+    { 59, 83, 113, 199, 827, 1019, 1709, 953, 829, 2389 },
+    { 37, 53,  73, 113, 509,  631, 1051, 593, 521, 1481 },
 };
 /* Where del2 is tapped, short of its own length so the write head is never
- * overtaken -- and short by enough to leave room for the LFO's 100 on top.
- * Hall: 4680 + 100 against 4782. Plate: 2820 + 100 against 2963. */
-static const uint16_t FX_RV_TAP2[RV_G_NGEO] = { 4680, 2820 };
+ * overtaken -- and short by enough to leave room for the LFO's 50 on top.
+ * Hall: 2320 + 50 against 2389. Plate: 1410 + 50 against 1481. */
+static const uint16_t FX_RV_TAP2[RV_G_NGEO] = { 2320, 1410 };
 
 /* The AP1 smear's three offsets -- read base, LFO depth, write point -- per
  * room, because they are a fraction of AP1 and AP1 is 113 samples in one
@@ -158,8 +177,8 @@ static const uint16_t FX_RV_TAP2[RV_G_NGEO] = { 4680, 2820 };
  * on the first host run, which is the good version of that outcome -- on
  * the device it would have quietly chewed the next channel's buffer. */
 static const uint16_t FX_RV_SMEAR[RV_G_NGEO][3] = {
-    { 10, 60, 100 },        /* hall,  AP1 = 113 */
-    {  6, 38,  63 },        /* plate, AP1 =  71 */
+    { 5, 30, 50 },          /* hall,  AP1 = 59 */
+    { 3, 19, 32 },          /* plate, AP1 = 37 */
 };
 
 /* Input gain, Q12, PER ROOM.
@@ -213,16 +232,17 @@ static const uint16_t FM1_RV_GAIN[RV_G_NGEO] = { 819, 300 };
  * is correct here because the two taps are the same signal at different
  * delays and correlate rather than add in quadrature.
  *
- * 4096 samples is a 93 ms window: long enough that the warble is slow, and
- * the longest it can be without pushing the plate out of the line. */
-#define FX_SH_B     10122u
-#define FX_SH_N      4096u
+ * 2048 samples at the network's 22.05 kHz is a 93 ms window: long enough
+ * that the warble is slow, and it sits above the plate's 5062. */
+#define FX_SH_B      5062u
+#define FX_SH_N      2048u
 #define FX_SH_MASK  (FX_SH_N - 1u)
-#define FX_SH_INC   0x100000u   /* 2^32 / 4096: one window per N samples */
-/* 0.5 Hz and 0.3 Hz at 44.1 kHz, as a 32-bit phase increment. Mutually
+#define FX_SH_INC   0x200000u   /* 2^32 / 2048: one window per N samples */
+/* 0.5 Hz and 0.3 Hz, as a 32-bit phase increment at the HALF rate the
+ * network runs at -- twice what they would be at 44.1 kHz. Mutually
  * irrational enough that the two never settle into a pattern. */
-#define FM1_RV_INC1 48695u
-#define FM1_RV_INC2 29217u
+#define FM1_RV_INC1 97390u
+#define FM1_RV_INC2 58434u
 
 struct fx_chan_t {
     uint8_t  type;
@@ -311,6 +331,13 @@ struct fx_chan_t {
     int32_t  rv_shim;                   /* how much octave is fed back, Q12 */
     uint32_t rv_shp;                    /* crossfade phase */
     uint16_t rv_shw;                    /* write head in the pitch buffer */
+    /* Half-rate plumbing: which sample of the pair we are on, the first
+     * sample's input held for averaging, and the last two network outputs
+     * to interpolate between. */
+    uint8_t  rv_odd;
+    int32_t  rv_hin[2];                 /* this pair's even sample */
+    int32_t  rv_hpv[2];                 /* the previous pair's odd sample */
+    int32_t  rv_hl[2], rv_hr[2];
 
     /* Input accumulator. Persists ACROSS samples, which is what gives a
      * backward cable its one-sample delay for free. */
@@ -520,7 +547,10 @@ static inline int32_t fm1_rv_krt(uint8_t p1)
  * in parallel with the one they actually turned. */
 static inline int32_t fm1_rv_klp(uint8_t p2)
 {
-    return 4096 - ((int32_t)(p2 & 127u) * 2867) / 127;   /* 1.0 .. 0.3 */
+    /* The bottom is 0.45 rather than 0.3 because the filter now runs at
+     * half the sample rate, where the same coefficient is the same corner
+     * an octave lower. This keeps the darkest setting where it was. */
+    return 4096 - ((int32_t)(p2 & 127u) * 2253) / 127;   /* 1.0 .. 0.45 */
 }
 
 /* SHIMMER -> how much of the octave goes back into the loop, Q12.
@@ -594,6 +624,11 @@ static inline void fx_chan_init(fx_chan_t *c)
     c->rv_shim = 0;
     c->rv_shp  = 0;
     c->rv_shw  = 0;
+    c->rv_odd  = 0;
+    c->rv_hin[0] = c->rv_hin[1] = 0;
+    c->rv_hpv[0] = c->rv_hpv[1] = 0;
+    c->rv_hl[0] = c->rv_hl[1] = 0;
+    c->rv_hr[0] = c->rv_hr[1] = 0;
     /* Not both zero, or the two LFOs start in phase and the first second of
      * every reverb is one modulation rather than two. */
     c->rv_ph[0] = 0;
@@ -670,6 +705,53 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
             fm1_tpt_set_pitch(&c->tpt[s], (int32_t)c->p1 << 7);
         }
     }
+}
+
+/* --- how many reverbs the device can afford ------------------------------
+ *
+ * A patch that asks for more CPU than exists does not degrade, it drops
+ * out, and nothing on the panel warns you first. Four reverb channels
+ * measured 139.7% of the audio budget before the network went to half
+ * rate -- not expensive, impossible -- so the rack refuses to load more
+ * than it can run.
+ *
+ * The number comes from measurement and nothing else: a reverb channel
+ * costs FM1_RV_MAX_* of the device, four voices cost about half of it, and
+ * the rest of a full rack perhaps a tenth. See the table in
+ * docs/HANDOFF.md and re-derive this if either figure moves.
+ *
+ * The three reverb types are the LAST entries in the type list, which is
+ * why refusing them needs no special handling in the UI: ALGORITHM simply
+ * stops at DELAY on a channel that cannot have one, rather than skipping a
+ * hole in the middle of the list.
+ */
+#define FM1_RV_MAX 2
+
+/* How many channels OTHER than `except` are holding a reverb. */
+static inline uint32_t fx_rack_verbs(const fx_rack_t *r, uint32_t except)
+{
+    uint32_t n = 0, i;
+    for (i = 0; i < FM1_FX_CHANS; i++)
+        if (i != except && FX_IS_VERB(r->ch[i].type)) n++;
+    return n;
+}
+
+static inline int fx_rack_type_ok(const fx_rack_t *r, uint32_t chan, uint8_t t)
+{
+    if (t >= FX_NTYPES) return 0;
+    if (!FX_IS_VERB(t)) return 1;
+    return fx_rack_verbs(r, chan) < FM1_RV_MAX;
+}
+
+/* The only way a type should be set. Going through fx_chan_set_type
+ * directly bypasses the budget, which matters because a patch arrives one
+ * SetGlobal at a time: a saved file with three reverbs in it has to be
+ * resolved on load, and the rule is first come, first served -- the later
+ * channels keep whatever they already held. */
+static inline void fx_rack_set_type(fx_rack_t *r, uint32_t chan, uint8_t t)
+{
+    if (chan < FM1_FX_CHANS && fx_rack_type_ok(r, chan, t))
+        fx_chan_set_type(&r->ch[chan], t);
 }
 
 /* Q8, so the rack's filter gets the same sub-step cutoff the voice filters
@@ -1125,6 +1207,55 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
         if (++c->rv_c[n] >= c->rv_len[n]) c->rv_c[n] = 0;
 }
 
+/* The reverb at HALF RATE, which is the only reason it is affordable.
+ *
+ * Four channels of it measured 139.7% of the device's audio budget --
+ * not expensive, impossible -- and the tail has nothing above 11 kHz that
+ * the damping filter in the loop has not already taken out. So the network
+ * runs on every second sample and this is the plumbing around it.
+ *
+ * DOWN: a [1,2,1]/4 filter centred on the pair's first sample.
+ *
+ * The obvious choice is a two-tap mean, and it was the first one here --
+ * but `make -C dsp verb` measures what a high input folds down to, and a
+ * 15 kHz tone put 23% of the wet below 8 kHz, which is alias and nothing
+ * else. Widening to three taps costs one add and one stored sample and
+ * takes about 6 dB off that. It is still not a steep filter; what it is
+ * protecting is a reverb tail rather than a signal path, and the dry is
+ * untouched.
+ *
+ * UP: linear interpolation between the last two network outputs. Holding
+ * the last one instead is a zero-order hold, which is a comb with a null
+ * at 11 kHz and a staircase that is audible as grit on a bright tail.
+ * Interpolating costs an add and a shift.
+ *
+ * The half-sample delay this introduces is 11 microseconds and lands on
+ * the wet path only, where it is indistinguishable from the room.
+ */
+static inline void fx_rv_half(fx_chan_t *c, int32_t il, int32_t ir,
+                              int32_t *wl, int32_t *wr)
+{
+    if (c->rv_odd) {
+        /* Second of the pair: filter the three samples centred on the
+         * first and run the network on the result. */
+        int32_t dl = (c->rv_hpv[0] + 2 * c->rv_hin[0] + il) >> 2;
+        int32_t dr = (c->rv_hpv[1] + 2 * c->rv_hin[1] + ir) >> 2;
+        c->rv_hpv[0] = il;
+        c->rv_hpv[1] = ir;
+        c->rv_hl[0] = c->rv_hl[1];
+        c->rv_hr[0] = c->rv_hr[1];
+        fx_rv1(c, dl, dr, &c->rv_hl[1], &c->rv_hr[1]);
+        *wl = c->rv_hl[1];
+        *wr = c->rv_hr[1];
+    } else {
+        c->rv_hin[0] = il;
+        c->rv_hin[1] = ir;
+        *wl = (c->rv_hl[0] + c->rv_hl[1]) >> 1;
+        *wr = (c->rv_hr[0] + c->rv_hr[1]) >> 1;
+    }
+    c->rv_odd ^= 1u;
+}
+
 static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,
                                 int32_t il, int32_t ir,
                                 int32_t *ol, int32_t *orr)
@@ -1226,7 +1357,7 @@ static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,
         fx_delay1(c, w, il, ir, &wl, &wr);
         break;
     case FX_VERB: case FX_PLATE: case FX_SHIMR:
-        fx_rv1(c, il, ir, &wl, &wr);
+        fx_rv_half(c, il, ir, &wl, &wr);
         break;
     default:
         break;      /* FX_NONE: the channel is a wire, wet is dry */
@@ -1408,7 +1539,7 @@ static inline void fx_chan_block(fx_chan_t *c, uint32_t w0,
     /* The reverb carries its own eight cursors, so unlike the delay and the
      * chorus it does not look at w0 at all. */
     case FX_VERB: case FX_PLATE: case FX_SHIMR:
-        FX_BLK({ fx_rv1(c, il, ir, &wl, &wr); })
+        FX_BLK({ fx_rv_half(c, il, ir, &wl, &wr); })
         break;
     case FX_LP: case FX_HP: {
         fm1_tpt_t s0 = c->tpt[0], s1 = c->tpt[1];
