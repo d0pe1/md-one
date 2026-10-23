@@ -7,7 +7,7 @@ top to bottom, before touching anything.
 
 ## What this is
 
-**MD-One**: a four-voice drone synthesiser firmware for the **M-VAVE FM-1**
+**MD-One**: a THREE-voice drone synthesiser firmware for the **M-VAVE FM-1**
 (JieLi AC791N, `pi32v2` ISA, **no FPU**, no 64-bit divide), built on Mutable
 Instruments Braids oscillators and delivering audio into a DAW over USB.
 
@@ -54,7 +54,11 @@ Useful measurement targets:
 Cycle measurement on real `pi32v2` goes through the emulator harness —
 `scripts/measure-drone-cycles.sh`, and ad-hoc ladder scripts in the session
 scratchpad. **The emulator is ~1.92× optimistic**; a device/emulator ratio of
-**1.96×** was confirmed independently twice.
+**1.90-1.96×** has been confirmed four times, and it is simply CYCLES PER
+INSTRUCTION. The BENCH page measures 199 MIPS on a register-only loop (core
+~240 MHz) and 94 on one with a memory round trip and a taken branch. Real
+DSP code averages about two cycles an instruction; the emulator counts one.
+Not fetch stalls, not a slow clock.
 
 ## Current state
 
@@ -63,7 +67,7 @@ Everything below is on the device and green (`12 passed, nothing failed`).
 **Signal path**
 
 ```
-voice 1..4 ─┐                           ┌─ CH1..4 ─┐
+voice 1..3 ─┐                           ┌─ CH1..4 ─┐
             ├─ 4 cables each, DEST+GAIN ┤          ├─ SUM ─ master ─ OUT
 FX 1..4   ──┘                           └──────────┘
 ```
@@ -160,9 +164,12 @@ defensible.
 
 Three things follow, and they are the whole brief:
 
-1. **Four voices alone are half the device.** That is the floor before one
-   effect is switched on. Braids is only 46% of a voice; the other 41,000
-   cycles are our comb/filter/drift/envelope/pan/mix.
+1. **The voices alone are most of the device.** Three with the full chain
+   are 75% before one effect is switched on. Braids is only about a
+   quarter of a voice; the rest is our filters, slots, EQ, drive, drift,
+   envelope, pan and mix. A 6-op FM voice is ~60 instructions a sample
+   against our ~665, which is why other firmwares fit more: FM makes
+   timbre from arithmetic, subtractive makes it from filters.
 2. **The reverb is the only discretionary item big enough to matter.** Four
    of them is 40% OVER budget. Everything else on the rack is rounding
    error beside it.
