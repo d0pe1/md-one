@@ -2,13 +2,14 @@
  * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments */
 /* Felucca memory map.
  * Most code + constants execute in place from XIP (app.bin offset 0 =
- * 0x02000120). RAMTEXT 0x01C00000..0x01C0C000 holds two sections: .ram_text,
- * code that must run while the flash is busy (the flash driver), and
- * .fast_text, the audio path -- moved off XIP because the vendor's own
- * engine does the same and because flash fetches go through a cache whose
- * size nobody here knows. They are CONTIGUOUS and in that order, because
- * the PC guard has two execution windows, one is XIP, and the other has to
- * span both (fm1_guard.h; build.py checks it).
+ * 0x02000120). RAMTEXT 0x01C00000..0x01C0C000 holds three sections:
+ * .ram_text, code that must run while the flash is busy (the flash driver);
+ * .c1_text, the second core's waiting loop; and .fast_text, the audio path
+ * -- moved off XIP because the vendor's own engine does the same. (The
+ * cache is in fact 32 KB 8-way, per the AC7911B datasheet, which is why
+ * that move bought only ~8%.) The three are CONTIGUOUS and in that order,
+ * because the PC guard has two execution windows, one is XIP, and the other
+ * has to span all three (fm1_guard.h; build.py checks it).
  * RAM  : .data/.bss (80 KiB)
  * POOL : big zero-initialised buffers (FX lines, canvases), section .pool
  * STACKS with 256-byte guard bands; NOINIT survives resets and UBOOT entry.
@@ -69,6 +70,22 @@ SECTIONS
     } > XIP
     .ram_text : { _rt_start = .; KEEP(*(.ram_text*)) . = ALIGN(4); _rt_end = .; } > RAMTEXT AT > XIP
     _rt_load = LOADADDR(.ram_text);
+    /* The second core's waiting loop (hal/fm1_cpu1.h fm1_c1_main), so an
+     * idle core 1 never fetches from the flash.
+     *
+     * BETWEEN the other two, not after, and that placement is load-bearing.
+     * The PC guard has exactly two execution windows; one is spent on XIP,
+     * so the other must span every byte of RAM-executed code as ONE range
+     * -- fm1_guard.h takes _rt_start to _ft_end. Putting .c1_text after
+     * .fast_text would leave it outside that range unless the guard changed
+     * too, and putting it anywhere non-contiguous cannot work at all.
+     *
+     * build.py checks the three are contiguous and in this order. That
+     * check exists because the previous version of this problem -- the
+     * audio path left outside the window -- bricked a device, and the
+     * emulator reported a clean boot throughout. */
+    .c1_text : { _c1_start = .; KEEP(*(.c1_text*)) . = ALIGN(4); _c1_end = .; } > RAMTEXT AT > XIP
+    _c1_load = LOADADDR(.c1_text);
     .fast_text : {
         . = ALIGN(4); _ft_start = .;
         *fm1_drone.o(.text* .rodata*)

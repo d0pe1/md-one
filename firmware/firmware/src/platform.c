@@ -32,6 +32,7 @@ enum { ENC_SELECT = 0, ENC_ALGORITHM = 1, ENC_KNOB1 = 2, ENC_KNOB2 = 3, ENC_KNOB
 #include "fm1_sys.h"
 #include "fm1_irq.h"
 #include "fm1_guard.h"
+#include "fm1_cpu1.h"                           /* the second core (hal/) */
 #include "fm1_input.h"
 #include "fm1_timer.h"
 #include "fm1_lcd_hw.h"
@@ -319,7 +320,17 @@ void fm1_cstart(void)
     extern uint32_t _data_start[], _data_end[], _data_load[], _bss_start[], _bss_end[];
     extern uint32_t _pool_start[], _pool_end[], _rt_start[], _rt_end[], _rt_load[];
     extern uint32_t _ft_start[], _ft_end[], _ft_load[];
+    extern uint32_t _c1_start[], _c1_end[], _c1_load[];
     uint32_t *s, *d, p3, boot_mode;
+    /* HOLD THE SECOND CORE FIRST, before anything else and before the RAM
+     * below is cleared.
+     *
+     * Not because we started it -- this runs on the very first boot too --
+     * but because a reset that did not hold it leaves it running in RAM we
+     * are about to zero, executing whatever lands there. A watchdog reset,
+     * a fault, or another firmware entirely can arrive here with core 1
+     * live. Registers only, so it is safe when it has never run. */
+    fm1_cpu1_halt();
     fm1_time_init();
     fm1_reset_reason();
     p3 = fm1_boot.p3_rst;
@@ -339,6 +350,9 @@ void fm1_cstart(void)
      * flash access to pay for. It must land before fm1_guard_enable below,
      * which is what then allows the PC to enter it. */
     for (s = _ft_load, d = _ft_start; d < _ft_end; s++, d++) *d = *s;
+    /* The second core's waiting loop, for the same reason as the flash
+     * driver: an idle core 1 must never fetch from the flash. */
+    for (s = _c1_load, d = _c1_start; d < _c1_end; s++, d++) *d = *s;
     fm1_mailbox_clear();
     fm1_guard_enable(FM1_GUARD_STACK | FM1_GUARD_WRITE | FM1_GUARD_BUS | FM1_GUARD_PC);
     fm1_boot.p3_rst = (uint8_t)p3;
@@ -350,6 +364,28 @@ void fm1_cstart(void)
     lcd_fill(0, 0, 240, 240, C_BLACK);
     fm1_input_init();
     fm1_adc_init();
+
+    /* START THE SECOND CORE, at power-on and before the audio and the
+     * timers -- started later it never reaches its entry (Felucca).
+     *
+     * It boots through the chip's ROM, which the PC limits refuse, so they
+     * are open across the call and re-armed the moment it has reported in.
+     * Before fm1_guard_lock_top() below, too: its entry word lives at
+     * 0x01C7FFF8, inside the region that call write-protects.
+     *
+     * SKIPPED AFTER A FAILED BOOT. bootguard.failed counts boots that did
+     * not complete, so if starting core 1 is what hangs us, the next boot
+     * does not try -- which is the escape hatch that makes this safe to
+     * ship before anything depends on it.
+     *
+     * Nothing is handed to it yet. This step only proves it starts, reaches
+     * its own loop and answers; the render is still entirely core 0's. */
+    if (!bootguard.failed) {
+        fm1_guard_pc_open();
+        fm1_cpu1_start();
+        fm1_guard_enable(FM1_GUARD_PC);
+    }
+
     fm1_audio_init(abuf, HALF_WORDS, isr_alnk0, 3);   /* (abuf is zero: .bss) */
     usb_start();
     fm1_timer5_start(isr_timer5, 4);

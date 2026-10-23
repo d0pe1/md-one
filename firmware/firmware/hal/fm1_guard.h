@@ -98,6 +98,32 @@ static void fm1_guard_enable(uint32_t which)
     fm1__dbg_lock();
 }
 
+/* BOTH PC WINDOWS WIDE OPEN, for as long as core 1 is starting.
+ *
+ * Core 1 boots through the chip's ROM -- which is outside every window this
+ * file arms, so with the PC limits on it traps before it reaches a single
+ * instruction of ours. The limits are opened, fm1_cpu1_start() runs, and
+ * the caller re-arms with fm1_guard_enable(FM1_GUARD_PC) the moment core 1
+ * has reported in from its own loop.
+ *
+ * This is the same hazard that bricked a device here once already, from the
+ * other direction: that time .fast_text was left OUTSIDE the window and the
+ * audio path trapped on its first instruction. The emulator models neither
+ * case, so check-all passes either way -- the only proof is a device that
+ * boots.
+ *
+ * Open, not merely widened: the ROM's address is not something this file
+ * should pretend to know. */
+static void fm1_guard_pc_open(void)
+{
+    fm1__dbg_unlock();
+    FM1_PC_LIMIT0_L = 0u;
+    FM1_PC_LIMIT0_H = 0xFFFFFFFFu;
+    FM1_PC_LIMIT1_L = 0u;
+    FM1_PC_LIMIT1_H = 0xFFFFFFFFu;
+    fm1__dbg_lock();
+}
+
 /* write-protect 0x01C7FD50..0x01C7FFFF (boot info, mailbox, vectors):
  * call after the last fm1_irq_attach */
 static void fm1_guard_lock_top(void)

@@ -1129,24 +1129,34 @@ static void ui_body_bench(void)
     line[i] = 0;
     draw_text_box(8, Y_BODY + 58, 232, &FONT_S, line, C_ON, 0);
 
-    /* The PLL register, RAW, and nothing derived from it. It reads 0 on
-     * this device; deriving a frequency from that produced a convincing
-     * "24 MHz" that was pure arithmetic on an absent register. The ALU
-     * figure above answers the clock question without it. */
+    /* THE SECOND CORE. This line used to show the PLL register raw, which
+     * reads 0 on this device and has said so for every build since -- it
+     * closed the clock question and then had nothing left to tell anybody.
+     * The ALU figure above answers that question now.
+     *
+     * What goes here instead is whether core 1 started, because there is
+     * no other way to find out: it renders nothing yet, so a core that
+     * never came up sounds exactly like one that did.
+     *
+     * C1 is the breadcrumb the core itself writes: C1000001 from its entry
+     * stub, C1000002 once it is in its own loop. 00000000 means it never
+     * reached even the entry -- a different failure from reaching it and
+     * not answering, and the two want different fixes.
+     *
+     * fm1_clk_pll_raw() is still in hal/fm1_clk.h if it is ever wanted. */
     i = 0; line[0] = 0;
-    ui_str(line, &i, "PLL REG ");
     {
-        uint32_t r = fm1_clk_pll_raw();
-        if (!r) {
-            ui_str(line, &i, "0 (unreadable)");
-        } else {
-            int sh;
-            for (sh = 28; sh >= 0; sh -= 4)
-                line[i++] = "0123456789ABCDEF"[(r >> sh) & 0xFu];
-        }
+        uint8_t cs = fm1_cpu1_state();
+        int sh;
+        ui_str(line, &i, cs == 1u ? "2 CORES" : "1 CORE");
+        ui_str(line, &i, cs == 2u ? " BADJOB " : (cs == 3u ? " TIMEOUT " : "  "));
+        ui_str(line, &i, "C1 ");
+        for (sh = 28; sh >= 0; sh -= 4)
+            line[i++] = "0123456789ABCDEF"[(fm1_c1_trace >> sh) & 0xFu];
+        line[i] = 0;
+        draw_text_box(8, Y_BODY + 76, 232, &FONT_S, line,
+                      cs == 1u ? C_GREEN : (cs ? C_RED : C_GREY), 0);
     }
-    line[i] = 0;
-    draw_text_box(8, Y_BODY + 76, 232, &FONT_S, line, C_GREY, 0);
 
     draw_text_box(8, Y_BODY + 98, 232, &FONT_S,
                   "ALGORITHM picks. SHIFT+HOME=PEAK", C_GREY, 0);

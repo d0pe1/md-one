@@ -208,6 +208,8 @@ def build_app():
     cmds = [("cc", "-c", FW / "crt0.S", "-o", OUT / "crt0.o"),
             ("cc", "-c", FW / "hal" / "fm1_vec.S", "-o", OUT / "fm1_vec.o"),
             ("cc", "-c", FW / "hal" / "fm1_isr.S", "-o", OUT / "fm1_isr.o"),
+            # The second core's entry stub and its two stacks (hal/fm1_cpu1.S).
+            ("cc", "-c", FW / "hal" / "fm1_cpu1.S", "-o", OUT / "fm1_cpu1.o"),
             ("cc", *flags, "-c", FW / "src" / APP_C, "-o", OUT / "app.o")]
     eng_objs = []
     for s in ENGINE_SRC:
@@ -217,12 +219,13 @@ def build_app():
     tc_all(*cmds)
     elf = OUT / "dinghy.elf"
     tc("pi32v2/bin/ld", "--gc-sections", "-e", "_start", "-T", FW / "app.ld", OUT / "crt0.o", OUT / "fm1_vec.o",
-       OUT / "fm1_isr.o", OUT / "app.o", *eng_objs, "-o", elf)
-    for sect in ("text.bin", "data.bin", "ramtext.bin", "fasttext.bin"):
+       OUT / "fm1_isr.o", OUT / "fm1_cpu1.o", OUT / "app.o", *eng_objs, "-o", elf)
+    for sect in ("text.bin", "data.bin", "ramtext.bin", "c1text.bin", "fasttext.bin"):
         (OUT / sect).unlink(missing_ok=True)
     *_, syms, dis, rt = tc_all(("common/bin/objcopy", "-O", "binary", "-j", ".text", elf, OUT / "text.bin"),
                                ("common/bin/objcopy", "-O", "binary", "-j", ".data", elf, OUT / "data.bin"),
                                ("common/bin/objcopy", "-O", "binary", "-j", ".ram_text", elf, OUT / "ramtext.bin"),
+                               ("common/bin/objcopy", "-O", "binary", "-j", ".c1_text", elf, OUT / "c1text.bin"),
                                ("common/bin/objcopy", "-O", "binary", "-j", ".fast_text", elf, OUT / "fasttext.bin"),
                                ("common/bin/objdump", "-t", elf),
                                ("common/bin/objdump", "-d", elf),
@@ -233,8 +236,10 @@ def build_app():
         return int(re.search(r"^([0-9a-f]+) .*\s" + name + r"$", syms, re.M).group(1), 16)
     img = bytearray((OUT / "text.bin").read_bytes())
     # .ram_text and .data follow .text at their load addresses; crt0 copies them by words
-    for sect, lname in (("ramtext.bin", "_rt_load"), ("fasttext.bin", "_ft_load"),
-                        ("data.bin", "_data_load")):
+    # In RAMTEXT order, which is also load-address order: .ram_text,
+    # .c1_text, .fast_text. crt0 copies each by words.
+    for sect, lname in (("ramtext.bin", "_rt_load"), ("c1text.bin", "_c1_load"),
+                        ("fasttext.bin", "_ft_load"), ("data.bin", "_data_load")):
         load = symv(lname)
         if load % 4:
             raise SystemExit(f"{lname} {load:#x} is not word aligned")
@@ -291,8 +296,21 @@ def check(img, syms, dis, rt):
     # not contiguous and in that order, part of the code is unreachable and
     # the device traps on entry -- which is exactly how the first attempt
     # at RAM execution failed, with the emulator reporting a clean boot.
-    if sym("_ft_start") and sym("_ft_start") < sym("_rt_end"):
+    #
+    # THREE sections now: .ram_text, .c1_text (the second core's waiting
+    # loop) and .fast_text. Core 1 executing outside the window traps the
+    # same way core 0 would, and a core that traps during boot is a device
+    # that goes to recovery.
+    rt_end, c1_start, c1_end, ft_start = (sym("_rt_end"), sym("_c1_start"),
+                                          sym("_c1_end"), sym("_ft_start"))
+    if c1_start and c1_start < rt_end:
+        errors.append("_c1_start is below _rt_end: the PC guard window cannot span both")
+    if ft_start and c1_end and ft_start < c1_end:
+        errors.append("_ft_start is below _c1_end: the PC guard window cannot span both")
+    if ft_start and not c1_start and ft_start < rt_end:
         errors.append("_ft_start is below _rt_end: the PC guard window cannot span both")
+    if c1_start:
+        notes.append(f".c1_text: {c1_end - c1_start} B (the second core's loop)")
     return errors, notes
 
 

@@ -14,6 +14,8 @@
  *   fm1_updata_parm_clear()  zero the record (CRC 0: ignored on a warm reset)
  *   fm1_mailbox_clear()  zero 0x01C7FD80..0x01C7FDFF (boot info, mailbox) at cold start
  *   fm1_mem_readable(a, n) / fm1_peek8(a)   debug reads of RAM / XIP only
+ *   (FM1_CPU1_USED: every reset path holds the second core first,
+ *   fm1_cpu1_halt; registers only, harmless when it never ran)
  */
 #pragma once
 #include <stdint.h>
@@ -26,6 +28,67 @@
 #define FM1_PWR_CON (*(volatile uint32_t *)0x10000u)
 #define FM1_UPDATA_PARM ((volatile uint8_t *)0x01C7FD88u)
 #define FM1_UPDATA_PARM_LEN 112u
+
+/* ------------------------------------------------------- second core ---
+ *
+ * From Felucca 1.6.1's fm1_sys.h (Leo Kuroshita, GPL-3.0) -- the platform
+ * this firmware is built on -- which carries X0X's work (Charles Vestal),
+ * Melodee's findings (Kerem Kilic) and Jangada's hardening (zednaked).
+ *
+ * EVERY RESET PATH HOLDS CORE 1 FIRST. Its waiting loop sits in RAM that
+ * the ROM, the SPL and the update loader use at boot, so a core left
+ * running there executes whatever they put in it. Hold is C1_CON bit 1
+ * set, then bit 3 (enable) cleared; registers only, so it is safe to call
+ * when core 1 has never run -- which is why it is unconditional rather
+ * than guarded on a flag that could be wrong.
+ *
+ * THE BUS-INVALID TRAPS COME OFF AROUND THE HOLD. Holding core 1 cuts the
+ * read its waiting loop has on the bus, and the chip flags that a few
+ * instructions later as an AXI read invalid (DBG_MSG bit 4). With
+ * FM1_GUARD_BUS armed, CORE 0 takes the exception -- Felucca measured one
+ * in six updates ending in a crash report and a plain reboot, with the SPL
+ * then starting the app instead of the update loader. So: traps off, hold,
+ * let the flag arrive, clear it, traps back exactly as they were.
+ *
+ * This is invisible until it is on a device, and it is the reason this
+ * file is borrowed rather than re-derived. */
+#ifndef FM1_CPU1_USED
+#define FM1_CPU1_USED 1
+#endif
+#if FM1_CPU1_USED
+#define FM1_C1_CON (*(volatile uint32_t *)0x1EEE004u)
+/* fm1_irq.h defines FM1_DBG_* but is included after this header, so these
+ * are spelled again rather than reordering the includes. */
+#define FM1__DBG_WR_EN (*(volatile uint32_t *)0x1EEE240u)
+#define FM1__DBG_MSG_CLR (*(volatile uint32_t *)0x1EEE248u)
+#define FM1__DBG_EN (*(volatile uint32_t *)0x1EEE340u)
+#define FM1__DBG_BUS 0x003F0030u   /* AXI rd/wr (4, 5), C0/C1 fetch/rd/wr (16..21) */
+FM1_INLINE void fm1_cpu1_halt(void)
+{
+    uint32_t locked = !(FM1__DBG_WR_EN & 1u), en, bus = FM1__DBG_BUS;
+    volatile uint32_t n;
+    __asm__("" : "+r"(bus));                /* keep ~bus out of a constant */
+    if (locked)
+        FM1__DBG_WR_EN = 0xE7u;             /* unlock, as fm1_guard.h does */
+    en = FM1__DBG_EN;
+    FM1__DBG_EN = en & ~bus;
+    __asm__ volatile("csync" ::: "memory");
+    FM1_C1_CON |= 0x2u;                     /* hold, then disable */
+    FM1_C1_CON &= ~0x8u;
+    __asm__ volatile("csync" ::: "memory");
+    for (n = 0; n < 256u; n++)              /* the flag lands a few instructions later */
+        ;
+    FM1__DBG_MSG_CLR = FM1__DBG_BUS;
+    __asm__ volatile("csync" ::: "memory");
+    FM1__DBG_EN = en;
+    if (locked && (FM1__DBG_WR_EN & 1u))
+        FM1__DBG_WR_EN = 0xE7u;             /* lock again */
+    __asm__ volatile("csync" ::: "memory");
+}
+#define FM1_RESET_PREP() fm1_cpu1_halt()
+#else
+#define FM1_RESET_PREP() ((void)0)
+#endif
 
 static uint32_t fm1_p33_timeouts;
 
@@ -109,6 +172,7 @@ static void fm1_reset_reason(void)
 static void fm1_reboot(void)
 {
     __asm__ volatile("cli");
+    FM1_RESET_PREP();                       /* core 1 held before the reset */
     fm1_p33_or(FM1_P3_PR_PWR, 0x10);
     for (;;)
         ;
@@ -119,6 +183,10 @@ static void fm1_enter_uboot(void)
     static const char k[16] = "usb_update_mode";
     uint32_t i;
     __asm__ volatile("cli");
+    FM1_RESET_PREP();                       /* before the mailbox write: a
+                                             * running core 1 would execute
+                                             * whatever the loader puts in
+                                             * the RAM its loop sits in */
     /* CPU0 write limits (fm1_guard.h) may cover the mailbox: drop them all */
     if (!(*(volatile uint32_t *)0x1EEE240u & 1u))
         *(volatile uint32_t *)0x1EEE240u = 0xE7u;
@@ -132,6 +200,7 @@ static void fm1_enter_uboot(void)
 
 FM1_INLINE void fm1_core_reset(void)
 {
+    FM1_RESET_PREP();
     FM1_PWR_CON |= 0x10u;
     for (;;)
         ;
@@ -141,6 +210,10 @@ FM1_INLINE void fm1_enter_update(const uint8_t *parm)
 {
     uint32_t i;
     __asm__ volatile("cli");
+    FM1_RESET_PREP();                       /* again in fm1_core_reset below:
+                                             * this one is before the record
+                                             * is written, which is the half
+                                             * that matters */
     if (!(*(volatile uint32_t *)0x1EEE240u & 1u))       /* drop CPU0 write limits, as fm1_enter_uboot */
         *(volatile uint32_t *)0x1EEE240u = 0xE7u;
     *(volatile uint32_t *)0x1EEE348u = 0;
