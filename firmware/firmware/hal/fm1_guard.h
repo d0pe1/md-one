@@ -35,7 +35,7 @@
 #define FM1_EMU_USP_L (*(volatile uint32_t *)0x1EEF0E4u)
 
 extern char _guard0[], _ustack_lo[], _guard1[], _sstack_lo[], _sstack_top[], _etext[];
-extern uint32_t _rt_start[], _rt_end[];
+extern uint32_t _rt_start[], _rt_end[], _ft_start[], _ft_end[];
 
 enum { FM1_GUARD_STACK = 1, FM1_GUARD_WRITE = 2, FM1_GUARD_BUS = 4, FM1_GUARD_PC = 8 };
 
@@ -75,8 +75,22 @@ static void fm1_guard_enable(uint32_t which)
     if (which & FM1_GUARD_PC) {
         FM1_PC_LIMIT0_L = 0x02000120u;
         FM1_PC_LIMIT0_H = (uint32_t)(uintptr_t)_etext;
-        {   /* RAM code (.ram_text); with none, repeat the XIP window */
-            volatile uint32_t rs = (uint32_t)(uintptr_t)_rt_start, re = (uint32_t)(uintptr_t)_rt_end;
+        {   /* ALL the RAM code: .ram_text and .fast_text, which app.ld lays
+             * down contiguously in RAMTEXT. ONE window has to cover both --
+             * the hardware has two and the first is spent on XIP.
+             *
+             * This read _rt_end, and the audio path moved into .fast_text
+             * just above it. Every instruction of it was then outside both
+             * windows: the device trapped on the first call into the engine
+             * and the bootguard dropped it into recovery, three times, with
+             * the emulator reporting a clean boot throughout because it does
+             * not model the guard. Taking the END of the later section is
+             * the whole fix.
+             *
+             * With no RAM code at all, repeat the XIP window. */
+            volatile uint32_t rs = (uint32_t)(uintptr_t)_rt_start;
+            volatile uint32_t re = (uint32_t)(uintptr_t)_ft_end;
+            if (re < (uint32_t)(uintptr_t)_rt_end) re = (uint32_t)(uintptr_t)_rt_end;
             FM1_PC_LIMIT1_L = re > rs ? rs : 0x02000120u;
             FM1_PC_LIMIT1_H = re > rs ? re - 1u : (uint32_t)(uintptr_t)_etext;
         }

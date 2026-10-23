@@ -333,9 +333,10 @@ void fm1_cstart(void)
     for (d = _pool_start; d < _pool_end; d++) *d = 0;
     for (s = _data_load, d = _data_start; d < _data_end; s++, d++) *d = *s;
     for (s = _rt_load, d = _rt_start; d < _rt_end; s++, d++) *d = *s;
-    /* The audio path, copied out of flash ONCE. This is static
-     * placement, not an overlay: nothing is paged back in later, so
-     * there is no run-time flash access to pay for. */
+    /* The audio path, copied out of flash ONCE. Static placement, not an
+     * overlay: nothing is paged back in later, so there is no run-time
+     * flash access to pay for. It must land before fm1_guard_enable below,
+     * which is what then allows the PC to enter it. */
     for (s = _ft_load, d = _ft_start; d < _ft_end; s++, d++) *d = *s;
     fm1_mailbox_clear();
     fm1_guard_enable(FM1_GUARD_STACK | FM1_GUARD_WRITE | FM1_GUARD_BUS | FM1_GUARD_PC);

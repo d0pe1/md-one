@@ -278,7 +278,7 @@ def check(img, syms, dis, rt):
     ram = sym("_bss_end") - 0x01C0C000
     pool = sym("_pool_end") - 0x01C20000
     # RAMTEXT holds the flash driver AND the audio path now, so its ceiling
-    # is a brick check too: overflow it and .fast_text runs off into .data.
+    # is a brick check too: overflow it and .fast_text runs into .data.
     ramtext = sym("_ft_end") - 0x01C00000
     notes.append(f"image {len(img)} B of {APP_SLOT}; RAM .data+.bss {ram} B of 81920; "
                  f"ramtext {ramtext} B of 49152; pool {pool} B of 344064")
@@ -286,6 +286,13 @@ def check(img, syms, dis, rt):
         errors.append(f"RAM .data+.bss {ram} B > 80 KiB")
     if ramtext > 48 * 1024:
         errors.append(f"RAMTEXT {ramtext} B > 48 KiB -- the audio path no longer fits")
+    # The PC guard has two execution windows and the first is XIP, so the
+    # second must span .ram_text AND .fast_text (fm1_guard.h). If they are
+    # not contiguous and in that order, part of the code is unreachable and
+    # the device traps on entry -- which is exactly how the first attempt
+    # at RAM execution failed, with the emulator reporting a clean boot.
+    if sym("_ft_start") and sym("_ft_start") < sym("_rt_end"):
+        errors.append("_ft_start is below _rt_end: the PC guard window cannot span both")
     return errors, notes
 
 
