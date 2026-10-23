@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "fm1_drone.h"
 #include "../shared/fm1_pan_table.h"
+#include "../shared/fm1_par.h"
 /* For stmlib::Random, whose state a voice swaps in around its own render --
  * see the comment at the Render call. */
 #include "stmlib/utils/random.h"
@@ -1844,3 +1845,35 @@ void Drone::Render(int16_t *out, uint32_t n)
 }
 
 }  // namespace fm1
+
+/* --- the second-worker seam -----------------------------------------------
+ *
+ * Defined here rather than in a file of its own so that anything linking the
+ * engine gets them with no build change: the firmware already links this
+ * object and so does every host tool.
+ *
+ * extern "C", because the firmware binding is C and the whole point of the
+ * seam is that the GPL-3.0 HAL on the other side of it never meets a C++
+ * symbol from this MIT tree. */
+extern "C" {
+
+static int fm1__par_off_on(void) { return 0; }
+static int fm1__par_off_run(void (*fn)(uint32_t), uint32_t arg)
+{
+    (void)fn; (void)arg;
+    return 0;                       /* not taken: the caller does its own */
+}
+static int fm1__par_off_wait(void) { return 0; }
+
+const fm1_par_ops_t fm1_par_single = {
+    fm1__par_off_on, fm1__par_off_run, fm1__par_off_wait
+};
+
+const fm1_par_ops_t *fm1_par = &fm1_par_single;
+
+void fm1_par_bind(const fm1_par_ops_t *ops)
+{
+    fm1_par = ops ? ops : &fm1_par_single;
+}
+
+}  // extern "C"

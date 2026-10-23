@@ -75,7 +75,25 @@ $(BUILD)/test_mix: tests/test_mix.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) |
 $(BUILD)/test_pages: tests/test_pages.c $(ENG_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_pages.c
 
-test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_mix $(BUILD)/test_pages
+# The second-worker seam and its host double: the harness the render split is
+# verified with, tested before anything depends on it. Links the engine only
+# for the seam's storage (fm1_par / fm1_par_bind live in fm1_drone.cc so that
+# nothing else needed a build change), not for any DSP.
+#
+# -pthread, and `make test-race` builds the same thing under ThreadSanitizer:
+# "the output is the same" and "there is no data race" are different
+# questions and neither answers the other.
+$(BUILD)/test_par: tests/test_par.cc tests/par_double.cc shared/fm1_par.h $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -pthread -o $@ tests/test_par.cc $(ENG_SRC) $(MI_SRC)
+
+$(BUILD)/test_par_tsan: tests/test_par.cc tests/par_double.cc shared/fm1_par.h $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) -O1 -g -fsanitize=thread -fno-exceptions -fno-rtti $(MI_INC) -pthread 	    -o $@ tests/test_par.cc $(ENG_SRC) $(MI_SRC)
+
+.PHONY: test-race
+test-race: $(BUILD)/test_par_tsan
+	./$(BUILD)/test_par_tsan
+
+test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_mix $(BUILD)/test_pages $(BUILD)/test_par
 	./$(BUILD)/test_osc
 	@echo
 	./$(BUILD)/test_comb
@@ -83,6 +101,8 @@ test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_mix $(BUILD)/test_pages
 	./$(BUILD)/test_mix
 	@echo
 	./$(BUILD)/test_pages
+	@echo
+	./$(BUILD)/test_par
 
 bench: $(BUILD)/bench
 	./$(BUILD)/bench
