@@ -95,6 +95,18 @@ N=32
 BUDGET=$(( 240000000 / 44100 * 256 ))
 
 echo
+# Print the probe's DEFAULTS with every table.
+#
+# A build knob whose default differs from the engine's default is not a
+# knob, it is a different instrument -- and an invisible one. F1_MODE was
+# added defaulting to F_LP where P_F1_TYPE defaults to F_OFF, which put
+# 65,000 cycles into two published figures before the discrepancy showed
+# up. Printing the configuration means no table can be quoted without the
+# conditions it was taken under.
+echo "probe defaults:"
+sed -n 's/^#define \(BLOCKS\|VOICES_ON\|F2_MODE\|SLOT1\|F1_MODE\|EQ_BANDS_ON\|DRIVE_ON\|COMB_MIX\|RACK[1-4]\|FX_PARALLEL\) /  \1 = /p' \
+    "$ROOT/dsp/target/probe_drone.cc" | sed 's/$//'
+echo
 echo "Drone engine on pi32v2, shape $SHAPE, comb + drift + stereo mix, rack $RACK"
 echo "Budget: 256 frames at 44.1 kHz = 5.805 ms = $BUDGET cycles"
 echo

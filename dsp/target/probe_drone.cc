@@ -72,8 +72,14 @@
 #ifndef SLOT1
 #define SLOT1 SL_COMB
 #endif
+/* F_OFF, which is what P_F1_TYPE defaults to in fm1_params.h and therefore
+ * what every figure published before this knob existed was measured with.
+ * Defaulting it to F_LP instead -- which I did -- silently added 65,000
+ * cycles to any row built afterwards, and two measurements went out wrong
+ * before the discrepancy showed up. A build knob that changes the default
+ * configuration is not a knob, it is a different instrument. */
 #ifndef F1_MODE
-#define F1_MODE F_LP
+#define F1_MODE F_OFF
 #endif
 
 static fm1::Drone drone;

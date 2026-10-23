@@ -112,7 +112,7 @@ switching one rack channel on:
 | `FX_WIDTH` | 131,854 | 1.06% | 2.1% |
 | `FX_CRUSH` | 132,009 | 1.07% | 2.1% |
 | `FX_DELAY` | 154,703 | 2.70% | 5.3% |
-| the three reverbs, at half rate | — | ~4.7% | **~9.3%** |
+| the three reverbs, at half rate | ~51,100 | ~3.7% | **~7.3%** |
 
 The reverbs were 22–25% of the device before the network went to half rate.
 They are priced from the four-parallel table below rather than one at a
@@ -129,12 +129,18 @@ not what anybody patches. `probe_drone.cc` takes `-DFX_PARALLEL=1` with
 |---|---|---|---|
 | nothing | 347,188 | 24.9% | **49.8%** |
 | 4 × WIDTH | 400,057 | 28.7% | 57.4% |
-| HALL + DELAY + CHORUS + LP | 555,466 | 39.9% | **79.7%** |
-| 4 × HALL | 611,223 | 43.9% | **87.7%** |
+| HALL + DELAY + CHORUS + LP | 558,498 | 40.1% | **80.2%** |
+| 4 × HALL | 551,618 | 39.6% | **79.2%** |
 
 The last two were 88.7% and 139.7% at full rate — four reverbs were
-impossible and now fit, with no other effect loaded and the probe's
-minimal voice chain (F2 off, EQ off, one slot).
+impossible and now fit. A reverb channel is about **51,100 cycles, 7.3% of
+the device**, down from 22%.
+
+That is on the probe's MINIMAL voice chain (F2 off, EQ off, one slot).
+With F1 and the comb slot on, four voices are 412,202 rather than 347,188,
+so a realistic patch reads about 17 points higher: two reverbs ≈ 74%,
+three ≈ 81%, four ≈ 88%. `FM1_RV_MAX` is 2 on that basis; 3 would be
+defensible.
 
 Three things follow, and they are the whole brief:
 
@@ -217,11 +223,45 @@ vendor's intent is proven, the sizes are measured, the mechanism exists,
 but nobody has moved code and re-measured. The experiment is cheap — move
 the hot path, flash, have the owner re-read the same patch.
 
-Cost: it eats RAM currently spare, and `firmware/tools/build.py`'s brick
-check asserts `.ram_text` contains no calls. That constraint exists for the
-FLASH DRIVER, which must not call into flash while flash is busy; DSP code
-calling within RAM is fine, but the check needs scoping to the driver
-rather than applying to the whole section.
+**RAM is not the obstacle — there is about 157 KiB free:**
+
+| region | size | used | free |
+|---|---|---|---|
+| RAMTEXT `0x01C00000` | 24 KiB | 3.6 KiB (the flash driver) | 21 KiB |
+| unassigned gap `0x01C06000` | 8 KiB | — | 8 KiB |
+| RAM `0x01C08000` | 96 KiB | 16.2 KiB | 82 KiB |
+| POOL `0x01C20000` | 336 KiB | 288 KiB | 48 KiB |
+
+**It is NOT an overlay, and that distinction is the whole safety of it.**
+Paging code in and out at run time means a flash read on every swap and can
+easily cost more than it saves — a worry raised early in this project and a
+correct one. `.ram_text` is not that: `firmware/src/platform.c:334` copies
+it from its flash load address once at boot and never touches flash again.
+
+**But moving CODE only fixes instruction fetches.** Data stays in XIP:
+
+| | rodata in flash |
+|---|---|
+| `resources.o` — Braids wavetables | 55,444 B |
+| `fm1_drone.o` — our tables (tan, sine, LFO, env, crush, pan) | 7,940 B |
+| `app.o` — fonts and UI | 45,567 B (cold) |
+
+Our 7,940 B is read every sample — the TPT tan table on each retune, the
+sine table twice per reverb sample. Move the code and leave those behind
+and you capture perhaps half the win. One piece of luck:
+**`analog_oscillator.o` has zero rodata**, so TRIPLE_SAW computes rather
+than looks up and Braids' 55 KB only matters for the digital shapes. For a
+triple-saw patch the hot set is ~28.6 KB of code plus ~8 KB of tables.
+
+Cost: `firmware/tools/build.py`'s brick check asserts `.ram_text` contains
+no calls. That constraint exists for the FLASH DRIVER, which must not call
+into flash while flash is busy; DSP code calling within RAM is fine, but
+the check needs scoping to the driver rather than the whole section.
+
+**And the honest caveat: nobody has shown the 2× IS XIP stall.** If the
+part has an instruction cache, a tight 256-sample loop would mostly hit it
+and this buys much less. No authoritative statement was found either way.
+Which is the argument for doing the experiment rather than more analysis.
 
 ### Then, smaller
 
