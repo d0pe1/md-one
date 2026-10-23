@@ -128,7 +128,8 @@ typedef struct {
 } fm1_page_t;
 
 /* Page bodies that are not inferable from the parameters on the page. */
-enum { PB_AUTO = 0, PB_CHAN, PB_SUM, PB_MODS, PB_ENV, PB_BENCH, PB_MTX };
+enum { PB_AUTO = 0, PB_CHAN, PB_SUM, PB_MODS, PB_ENV, PB_BENCH, PB_MTX,
+       PB_FXROWS };
 
 /* The built-in load tests, selected on ALGORITHM on the BENCH page.
  *
@@ -258,31 +259,28 @@ static const fm1_page_t FM1_PG_FX[] = {
      * P4 exists in the table and is not on this page yet. When something
      * needs it, this page becomes a `rows` page like MATRIX -- two rows of
      * four -- rather than growing a fifth knob it does not have. */
-    /* TWO BANKS OF FOUR, turned by SHIFT + PRESETS, with ALGORITHM still on
-     * TYPE -- which is the whole point of banks having moved off that
-     * encoder. An effect can have as many controls as it needs now without
-     * giving up its type selector.
+    /* ONE PAGE, FOUR ROWS OF FOUR, all drawn at once with a box around
+     * the row the knobs are driving. SHIFT + PRESETS moves the box.
      *
-     * Bank 1 is the four every effect wants: its two main parameters, the
-     * third, and MIX. Bank 2 is P4..P7, which only the big effects use --
-     * a reverb has a Valhalla-shaped set of them (diffusion, pre-delay, the
-     * two EQ corners) and a CHORUS shows `----` four times.
+     * Sixteen controls per effect, which is what a reverb worth the name
+     * needs and what the old two-parameter rack could never express. The
+     * row is a BANK -- knobs 1..4 follow it -- and the whole table stays on
+     * screen so you can see what the effect has rather than discovering it
+     * by scrolling.
      *
-     * MIX stays in bank 1 deliberately: it is the control you reach for
-     * while listening, and burying it one bank deep would be the kind of
-     * saving that costs more than it saves.
+     * ALGORITHM is still TYPE, which is the entire reason banks moved off
+     * that encoder: an effect can have sixteen controls AND a type
+     * selector. SELECT is still the channel.
      *
-     * bankknobs is 4 and bstride 4 -- the whole knob row moves, and P4 sits
-     * four parameters past P3. */
-    { "EFFECT", { G_FX(0, G_FX_P1), G_FX(0, G_FX_P2),
-                  G_FX(0, G_FX_MIX), G_FX(0, G_FX_P3) },
+     * P1 is MIX for every type, so the first knob of the first row is
+     * always the dry/wet -- the control you reach for while listening. */
+    { "EFFECT", { G_FX(0, G_FX_P(1)), G_FX(0, G_FX_P(2)),
+                  G_FX(0, G_FX_P(3)), G_FX(0, G_FX_P(4)) },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       G_FX(0, G_FX_TYPE), SUBJ_FX, G_FX_STRIDE, 0,
-      0, 0, 0 },
-    { "EFFECT+", { G_FX(0, G_FX_P4), G_FX(0, G_FX_P5),
-                   G_FX(0, G_FX_P6), G_FX(0, G_FX_P7) },
-      { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
-      G_FX(0, G_FX_TYPE), SUBJ_FX, G_FX_STRIDE },
+      /* four banks, four parameters apart, all four knobs following */
+      FM1_FX_NPARM / FM1_KNOBS, FM1_KNOBS, FM1_KNOBS,
+      PB_FXROWS },
     /* The same four-cable table a voice has, so an effect fans out the same
      * way: SELECT picks the channel, ALGORITHM picks the cable. */
     { "ROUTE",  { G_FX_OUT(0, 0, 0), G_FX_OUT(0, 0, 1), PG_NONE, PG_NONE },

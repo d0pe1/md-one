@@ -396,22 +396,82 @@ enum {
      * DEST is what makes this a patchbay rather than an insert rack: set it
      * to OFF and everything feeding that channel goes silent, because the
      * cable is unplugged. */
-    G_FX1_TYPE, G_FX1_P1, G_FX1_P2, G_FX1_MIX,
+    G_FX1_TYPE,
     G_FX1_DEST, G_FX1_O1GAIN, G_FX1_O2DEST, G_FX1_O2GAIN,
     G_FX1_O3DEST, G_FX1_O3GAIN, G_FX1_O4DEST, G_FX1_O4GAIN,
-    G_FX1_P3, G_FX1_P4, G_FX1_P5, G_FX1_P6, G_FX1_P7,
-    G_FX2_TYPE, G_FX2_P1, G_FX2_P2, G_FX2_MIX,
+    G_FX1_P1,
+    G_FX1_P2,
+    G_FX1_P3,
+    G_FX1_P4,
+    G_FX1_P5,
+    G_FX1_P6,
+    G_FX1_P7,
+    G_FX1_P8,
+    G_FX1_P9,
+    G_FX1_P10,
+    G_FX1_P11,
+    G_FX1_P12,
+    G_FX1_P13,
+    G_FX1_P14,
+    G_FX1_P15,
+    G_FX1_P16,
+    G_FX2_TYPE,
     G_FX2_DEST, G_FX2_O1GAIN, G_FX2_O2DEST, G_FX2_O2GAIN,
     G_FX2_O3DEST, G_FX2_O3GAIN, G_FX2_O4DEST, G_FX2_O4GAIN,
-    G_FX2_P3, G_FX2_P4, G_FX2_P5, G_FX2_P6, G_FX2_P7,
-    G_FX3_TYPE, G_FX3_P1, G_FX3_P2, G_FX3_MIX,
+    G_FX2_P1,
+    G_FX2_P2,
+    G_FX2_P3,
+    G_FX2_P4,
+    G_FX2_P5,
+    G_FX2_P6,
+    G_FX2_P7,
+    G_FX2_P8,
+    G_FX2_P9,
+    G_FX2_P10,
+    G_FX2_P11,
+    G_FX2_P12,
+    G_FX2_P13,
+    G_FX2_P14,
+    G_FX2_P15,
+    G_FX2_P16,
+    G_FX3_TYPE,
     G_FX3_DEST, G_FX3_O1GAIN, G_FX3_O2DEST, G_FX3_O2GAIN,
     G_FX3_O3DEST, G_FX3_O3GAIN, G_FX3_O4DEST, G_FX3_O4GAIN,
-    G_FX3_P3, G_FX3_P4, G_FX3_P5, G_FX3_P6, G_FX3_P7,
-    G_FX4_TYPE, G_FX4_P1, G_FX4_P2, G_FX4_MIX,
+    G_FX3_P1,
+    G_FX3_P2,
+    G_FX3_P3,
+    G_FX3_P4,
+    G_FX3_P5,
+    G_FX3_P6,
+    G_FX3_P7,
+    G_FX3_P8,
+    G_FX3_P9,
+    G_FX3_P10,
+    G_FX3_P11,
+    G_FX3_P12,
+    G_FX3_P13,
+    G_FX3_P14,
+    G_FX3_P15,
+    G_FX3_P16,
+    G_FX4_TYPE,
     G_FX4_DEST, G_FX4_O1GAIN, G_FX4_O2DEST, G_FX4_O2GAIN,
     G_FX4_O3DEST, G_FX4_O3GAIN, G_FX4_O4DEST, G_FX4_O4GAIN,
-    G_FX4_P3, G_FX4_P4, G_FX4_P5, G_FX4_P6, G_FX4_P7,
+    G_FX4_P1,
+    G_FX4_P2,
+    G_FX4_P3,
+    G_FX4_P4,
+    G_FX4_P5,
+    G_FX4_P6,
+    G_FX4_P7,
+    G_FX4_P8,
+    G_FX4_P9,
+    G_FX4_P10,
+    G_FX4_P11,
+    G_FX4_P12,
+    G_FX4_P13,
+    G_FX4_P14,
+    G_FX4_P15,
+    G_FX4_P16,
     /* Four LFOs, four controls each -- exactly one Page. Global rather than
      * per-voice on purpose: per-voice independence is already what the drift
      * gives, and what these add is the opposite, all four voices moving
@@ -574,30 +634,26 @@ static const char *const FM1_LFOPOL_NAME[LFP_NPOL] = { "BI", "POS", "NEG" };
 /* Channel n (0-based) parameter j. The five-per-channel stride is relied on
  * by the engine's SetGlobal and by any UI that walks the patchbay. */
 #define G_FX_BASE    G_FX1_TYPE
-#define G_FX_STRIDE  17
+#define G_FX_STRIDE  25
 #define G_FX(n, j)   (G_FX_BASE + (n) * G_FX_STRIDE + (j))
 #define G_FX_TYPE    0
-#define G_FX_P1      1
-#define G_FX_P2      2
-#define G_FX_MIX     3
-#define G_FX_DEST    4
-/* P3 and P4, APPENDED after the cable block rather than placed beside P1
- * and P2 where they read best.
+#define G_FX_DEST    1
+/* SIXTEEN PARAMETER SLOTS, four rows of four on one page.
  *
- * Putting them at 3 and 4 would have moved MIX, DEST and all four cables,
- * and G_FX_OUT's arithmetic with them -- for a tidiness nobody can see,
- * since the EFFECT page names each knob explicitly and does not care
- * whether the parameters are contiguous.
+ * P1 IS MIX FOR EVERY TYPE. It is the control you reach for while
+ * listening, so it sits on the first knob of the first row -- the most
+ * reachable position on the instrument -- rather than being a special case
+ * beside the routing. Every other slot is whatever the TYPE says it is
+ * (FM1_FX_PN / FM1_FX_PKIND in fm1_route.h).
  *
- * They exist because every effect had a FREE FOURTH KNOB on that page
- * ({ P1, P2, MIX, --- }) and nothing to put on it: a third effect
- * parameter costs four globals, one per channel, and the table was full at
- * 255 until the index widened. */
-#define G_FX_P3      12
-#define G_FX_P4      13
-#define G_FX_P5      14
-#define G_FX_P6      15
-#define G_FX_P7      16
+ * Sixteen because four rows of four is what the screen shows at once with
+ * a box around the one the knobs are driving. A reverb worth the name
+ * needs a dozen; WIDTH needs two. The ones a type does not use read
+ * `----` and are inert. */
+#define G_FX_P1      9
+#define G_FX_P(k)    (G_FX_P1 + (k) - 1)
+#define FM1_FX_NPARM 16
+
 /* Cable c (0..3) of effect channel n: DEST then GAIN, four times, starting
  * where the single DEST used to be. An effect fans out exactly the way a
  * voice does -- same four cables, same `---` for unplugged -- which is the
@@ -657,7 +713,8 @@ enum {
     K_DMS,      /* a DELAY time, fm1_fx_delay_q8 in fm1_route.h */
     K_MODTGT,   /* a matrix target: composed by fm1_modtgt_decode above */
     K_MODCRV,   /* a matrix curve, FM1_MODCRV_NAME above */
-    K_FXPOLE    /* the rack's filter slope: fm1_fx_poles() in fm1_route.h */
+    K_FXPOLE,   /* the rack's filter slope: fm1_fx_poles() in fm1_route.h */
+    K_ROOM      /* a reverb room, FM1_RVROOM_NAME in fm1_route.h */
 };
 
 typedef struct {
@@ -828,10 +885,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
      * fm1_rack.h; fm1_drone.cc static_asserts both. Every channel starts
      * unplugged (DEST OFF), so a patch opts into the FX rather than having
      * to switch them off. */
-    [G_FX1_TYPE]   = {"FX1 TYPE", 10,   0, K_FXTYPE,  0},
-    [G_FX1_P1]     = {"FX1 P1", 127,  64, K_NUM,     0},
-    [G_FX1_P2]     = {"FX1 P2", 127,  64, K_NUM,     0},
-    [G_FX1_MIX]    = {"FX1 MIX",127, 127, K_PCT,     0},
+    [G_FX1_TYPE]   = {"FX1 TYPE",  8,   0, K_FXTYPE,  0},
     [G_FX1_DEST]   = {"FX1 O1 TO",  9,   0, K_DEST,    0},
     [G_FX1_O1GAIN] = {"FX1 O1 SEND",127, 127, K_PCT,     0},
     [G_FX1_O2DEST] = {"FX1 O2 TO",  9,   0, K_DEST,    0},
@@ -840,15 +894,23 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX1_O3GAIN] = {"FX1 O3 SEND",127, 127, K_PCT,     0},
     [G_FX1_O4DEST] = {"FX1 O4 TO",  9,   0, K_DEST,    0},
     [G_FX1_O4GAIN] = {"FX1 O4 SEND",127, 127, K_PCT,     0},
+    [G_FX1_P1]     = {"FX1 MIX", 127, 127, K_PCT,     0},
+    [G_FX1_P2]     = {"FX1 P2", 127,  64, K_NUM,     0},
     [G_FX1_P3]     = {"FX1 P3", 127,  64, K_NUM,     0},
-    [G_FX1_P4]     = {"FX1 P4", 127,   0, K_NUM,     0},
-    [G_FX1_P5]     = {"FX1 P5", 127,   0, K_NUM,     0},
-    [G_FX1_P6]     = {"FX1 P6", 127,   0, K_NUM,     0},
-    [G_FX1_P7]     = {"FX1 P7", 127,   0, K_NUM,     0},
-    [G_FX2_TYPE]   = {"FX2 TYPE", 10,   0, K_FXTYPE,  0},
-    [G_FX2_P1]     = {"FX2 P1", 127,  64, K_NUM,     0},
-    [G_FX2_P2]     = {"FX2 P2", 127,  64, K_NUM,     0},
-    [G_FX2_MIX]    = {"FX2 MIX",127, 127, K_PCT,     0},
+    [G_FX1_P4]     = {"FX1 P4", 127,  64, K_NUM,     0},
+    [G_FX1_P5]     = {"FX1 P5", 127,  64, K_NUM,     0},
+    [G_FX1_P6]     = {"FX1 P6", 127,  64, K_NUM,     0},
+    [G_FX1_P7]     = {"FX1 P7", 127,  64, K_NUM,     0},
+    [G_FX1_P8]     = {"FX1 P8", 127,  64, K_NUM,     0},
+    [G_FX1_P9]     = {"FX1 P9", 127,  64, K_NUM,     0},
+    [G_FX1_P10]     = {"FX1 P10", 127,  64, K_NUM,     0},
+    [G_FX1_P11]     = {"FX1 P11", 127,  64, K_NUM,     0},
+    [G_FX1_P12]     = {"FX1 P12", 127,  64, K_NUM,     0},
+    [G_FX1_P13]     = {"FX1 P13", 127,  64, K_NUM,     0},
+    [G_FX1_P14]     = {"FX1 P14", 127,  64, K_NUM,     0},
+    [G_FX1_P15]     = {"FX1 P15", 127,  64, K_NUM,     0},
+    [G_FX1_P16]     = {"FX1 P16", 127,  64, K_NUM,     0},
+    [G_FX2_TYPE]   = {"FX2 TYPE",  8,   0, K_FXTYPE,  0},
     [G_FX2_DEST]   = {"FX2 O1 TO",  9,   0, K_DEST,    0},
     [G_FX2_O1GAIN] = {"FX2 O1 SEND",127, 127, K_PCT,     0},
     [G_FX2_O2DEST] = {"FX2 O2 TO",  9,   0, K_DEST,    0},
@@ -857,15 +919,23 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX2_O3GAIN] = {"FX2 O3 SEND",127, 127, K_PCT,     0},
     [G_FX2_O4DEST] = {"FX2 O4 TO",  9,   0, K_DEST,    0},
     [G_FX2_O4GAIN] = {"FX2 O4 SEND",127, 127, K_PCT,     0},
+    [G_FX2_P1]     = {"FX2 MIX", 127, 127, K_PCT,     0},
+    [G_FX2_P2]     = {"FX2 P2", 127,  64, K_NUM,     0},
     [G_FX2_P3]     = {"FX2 P3", 127,  64, K_NUM,     0},
-    [G_FX2_P4]     = {"FX2 P4", 127,   0, K_NUM,     0},
-    [G_FX2_P5]     = {"FX2 P5", 127,   0, K_NUM,     0},
-    [G_FX2_P6]     = {"FX2 P6", 127,   0, K_NUM,     0},
-    [G_FX2_P7]     = {"FX2 P7", 127,   0, K_NUM,     0},
-    [G_FX3_TYPE]   = {"FX3 TYPE", 10,   0, K_FXTYPE,  0},
-    [G_FX3_P1]     = {"FX3 P1", 127,  64, K_NUM,     0},
-    [G_FX3_P2]     = {"FX3 P2", 127,  64, K_NUM,     0},
-    [G_FX3_MIX]    = {"FX3 MIX",127, 127, K_PCT,     0},
+    [G_FX2_P4]     = {"FX2 P4", 127,  64, K_NUM,     0},
+    [G_FX2_P5]     = {"FX2 P5", 127,  64, K_NUM,     0},
+    [G_FX2_P6]     = {"FX2 P6", 127,  64, K_NUM,     0},
+    [G_FX2_P7]     = {"FX2 P7", 127,  64, K_NUM,     0},
+    [G_FX2_P8]     = {"FX2 P8", 127,  64, K_NUM,     0},
+    [G_FX2_P9]     = {"FX2 P9", 127,  64, K_NUM,     0},
+    [G_FX2_P10]     = {"FX2 P10", 127,  64, K_NUM,     0},
+    [G_FX2_P11]     = {"FX2 P11", 127,  64, K_NUM,     0},
+    [G_FX2_P12]     = {"FX2 P12", 127,  64, K_NUM,     0},
+    [G_FX2_P13]     = {"FX2 P13", 127,  64, K_NUM,     0},
+    [G_FX2_P14]     = {"FX2 P14", 127,  64, K_NUM,     0},
+    [G_FX2_P15]     = {"FX2 P15", 127,  64, K_NUM,     0},
+    [G_FX2_P16]     = {"FX2 P16", 127,  64, K_NUM,     0},
+    [G_FX3_TYPE]   = {"FX3 TYPE",  8,   0, K_FXTYPE,  0},
     [G_FX3_DEST]   = {"FX3 O1 TO",  9,   0, K_DEST,    0},
     [G_FX3_O1GAIN] = {"FX3 O1 SEND",127, 127, K_PCT,     0},
     [G_FX3_O2DEST] = {"FX3 O2 TO",  9,   0, K_DEST,    0},
@@ -874,15 +944,23 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX3_O3GAIN] = {"FX3 O3 SEND",127, 127, K_PCT,     0},
     [G_FX3_O4DEST] = {"FX3 O4 TO",  9,   0, K_DEST,    0},
     [G_FX3_O4GAIN] = {"FX3 O4 SEND",127, 127, K_PCT,     0},
+    [G_FX3_P1]     = {"FX3 MIX", 127, 127, K_PCT,     0},
+    [G_FX3_P2]     = {"FX3 P2", 127,  64, K_NUM,     0},
     [G_FX3_P3]     = {"FX3 P3", 127,  64, K_NUM,     0},
-    [G_FX3_P4]     = {"FX3 P4", 127,   0, K_NUM,     0},
-    [G_FX3_P5]     = {"FX3 P5", 127,   0, K_NUM,     0},
-    [G_FX3_P6]     = {"FX3 P6", 127,   0, K_NUM,     0},
-    [G_FX3_P7]     = {"FX3 P7", 127,   0, K_NUM,     0},
-    [G_FX4_TYPE]   = {"FX4 TYPE", 10,   0, K_FXTYPE,  0},
-    [G_FX4_P1]     = {"FX4 P1", 127,  64, K_NUM,     0},
-    [G_FX4_P2]     = {"FX4 P2", 127,  64, K_NUM,     0},
-    [G_FX4_MIX]    = {"FX4 MIX",127, 127, K_PCT,     0},
+    [G_FX3_P4]     = {"FX3 P4", 127,  64, K_NUM,     0},
+    [G_FX3_P5]     = {"FX3 P5", 127,  64, K_NUM,     0},
+    [G_FX3_P6]     = {"FX3 P6", 127,  64, K_NUM,     0},
+    [G_FX3_P7]     = {"FX3 P7", 127,  64, K_NUM,     0},
+    [G_FX3_P8]     = {"FX3 P8", 127,  64, K_NUM,     0},
+    [G_FX3_P9]     = {"FX3 P9", 127,  64, K_NUM,     0},
+    [G_FX3_P10]     = {"FX3 P10", 127,  64, K_NUM,     0},
+    [G_FX3_P11]     = {"FX3 P11", 127,  64, K_NUM,     0},
+    [G_FX3_P12]     = {"FX3 P12", 127,  64, K_NUM,     0},
+    [G_FX3_P13]     = {"FX3 P13", 127,  64, K_NUM,     0},
+    [G_FX3_P14]     = {"FX3 P14", 127,  64, K_NUM,     0},
+    [G_FX3_P15]     = {"FX3 P15", 127,  64, K_NUM,     0},
+    [G_FX3_P16]     = {"FX3 P16", 127,  64, K_NUM,     0},
+    [G_FX4_TYPE]   = {"FX4 TYPE",  8,   0, K_FXTYPE,  0},
     [G_FX4_DEST]   = {"FX4 O1 TO",  9,   0, K_DEST,    0},
     [G_FX4_O1GAIN] = {"FX4 O1 SEND",127, 127, K_PCT,     0},
     [G_FX4_O2DEST] = {"FX4 O2 TO",  9,   0, K_DEST,    0},
@@ -891,11 +969,22 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX4_O3GAIN] = {"FX4 O3 SEND",127, 127, K_PCT,     0},
     [G_FX4_O4DEST] = {"FX4 O4 TO",  9,   0, K_DEST,    0},
     [G_FX4_O4GAIN] = {"FX4 O4 SEND",127, 127, K_PCT,     0},
+    [G_FX4_P1]     = {"FX4 MIX", 127, 127, K_PCT,     0},
+    [G_FX4_P2]     = {"FX4 P2", 127,  64, K_NUM,     0},
     [G_FX4_P3]     = {"FX4 P3", 127,  64, K_NUM,     0},
-    [G_FX4_P4]     = {"FX4 P4", 127,   0, K_NUM,     0},
-    [G_FX4_P5]     = {"FX4 P5", 127,   0, K_NUM,     0},
-    [G_FX4_P6]     = {"FX4 P6", 127,   0, K_NUM,     0},
-    [G_FX4_P7]     = {"FX4 P7", 127,   0, K_NUM,     0},
+    [G_FX4_P4]     = {"FX4 P4", 127,  64, K_NUM,     0},
+    [G_FX4_P5]     = {"FX4 P5", 127,  64, K_NUM,     0},
+    [G_FX4_P6]     = {"FX4 P6", 127,  64, K_NUM,     0},
+    [G_FX4_P7]     = {"FX4 P7", 127,  64, K_NUM,     0},
+    [G_FX4_P8]     = {"FX4 P8", 127,  64, K_NUM,     0},
+    [G_FX4_P9]     = {"FX4 P9", 127,  64, K_NUM,     0},
+    [G_FX4_P10]     = {"FX4 P10", 127,  64, K_NUM,     0},
+    [G_FX4_P11]     = {"FX4 P11", 127,  64, K_NUM,     0},
+    [G_FX4_P12]     = {"FX4 P12", 127,  64, K_NUM,     0},
+    [G_FX4_P13]     = {"FX4 P13", 127,  64, K_NUM,     0},
+    [G_FX4_P14]     = {"FX4 P14", 127,  64, K_NUM,     0},
+    [G_FX4_P15]     = {"FX4 P15", 127,  64, K_NUM,     0},
+    [G_FX4_P16]     = {"FX4 P16", 127,  64, K_NUM,     0},
 
     /* AMOUNT defaults to 0: an LFO that is running but reaching nothing is
      * the right state to switch on in. RATE defaults slow -- 24 of 127 on an

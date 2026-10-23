@@ -40,122 +40,95 @@ enum {
     FX_HP,
     FX_CRUSH,       /* sample-and-hold downsampler plus a bit mask */
     FX_DELAY,       /* ping-pong, one mono line, damped feedback */
-    /* Three rooms, one topology. They are separate TYPES rather than one
-     * reverb with a mode byte because ALGORITHM on the EFFECT page already
-     * selects the type -- so "another algorithm" IS another entry here,
-     * and LOWPASS and HIGHPASS set the precedent for two names over one
-     * implementation. */
-    FX_VERB,        /* Griesinger plate, Clouds' lengths: the big one */
-    FX_PLATE,       /* the same, two thirds the size and more diffused */
-    FX_SHIMR,       /* plate plus an octave-up pitch shifter in the loop */
+    /* ONE REVERB. Griesinger plate; the room is a PARAMETER (RV_ROOM
+     * below), not three types.
+     *
+     * It was three -- HALL, PLATE and SHIMMER -- on the argument that
+     * ALGORITHM already selects the type so another algorithm IS another
+     * entry here. That was wrong for a reason the type list could not
+     * show: they share one delay line and FM1_RV_MAX caps how many may
+     * load, so they can NEVER coexist. Three mutually exclusive entries
+     * pretending to be three choices. */
+    FX_VERB,
     FX_NTYPES
 };
 
 static const char *const FM1_FXNAME[FX_NTYPES] = {
     "OFF", "CHORUS", "FOLD", "WIDTH", "LOWPASS", "HIGHPASS", "CRUSH",
-    "DELAY", "HALL", "PLATE", "SHIMMER"
+    "DELAY", "REVERB"
 };
 
-/* What P1 and P2 mean per effect, and how each is SHOWN.
+/* The reverb's rooms, on its ROOM parameter. HALL and PLATE are two
+ * geometries; SHIMMER is the plate with the octave-up shifter crossfaded
+ * into one loop tap. */
+enum { RV_HALL = 0, RV_PLATE, RV_SHIMMER, RV_NROOM };
+static const char *const FM1_RVROOM_NAME[RV_NROOM] = {
+    "HALL", "PLATE", "SHIMMER"
+};
+static inline uint8_t fm1_fx_room(uint8_t v)
+{
+    uint32_t n = ((uint32_t)v * (uint32_t)RV_NROOM) / 128u;
+    return (uint8_t)(n < (uint32_t)RV_NROOM ? n : (uint32_t)RV_NROOM - 1u);
+}
+
+/* WHAT EACH OF THE SIXTEEN SLOTS MEANS, PER EFFECT, and how it is shown.
  *
- * Same argument as the slots: "FX1 P1" on a screen is a knob nobody trusts.
- * WIDTH's P1 is centred -- 64 is the image unchanged, below it narrows
- * toward mono and above it widens -- and FOLD's P2 pushes the fold either
- * side of zero. Both read as "half" rather than "none" on a plain scale.
+ * Four rows of four on one page, all drawn, with a box round the row the
+ * knobs are driving. P1 is MIX for every type -- first knob, first row.
  *
- * These were two uint8 "is it bipolar" flags. They carry the whole K_* kind
- * now, because bipolarity was not the only thing the screen was getting
- * wrong: an effect channel's CUTOFF is a MIDI note -- fx_chan_set_p1_q8
- * hands it to fm1_tpt_set_pitch exactly as the voice filter does -- and the
- * voice filter has printed it in hertz since K_HZ existed while the rack
- * printed the raw byte. One table, one answer. */
-static const char *const FM1_FX_P1[FX_NTYPES] = {
-    "----", "RATE", "DRIVE", "WIDTH", "CUTOFF", "CUTOFF", "RATE", "TIME",
-    "DECAY", "DECAY", "DECAY"
-};
-/* SHIMMER spends its second knob on the octave rather than on damping.
- * Decay and the amount of shimmer are the two things that control what it
- * sounds like; its damping is fixed slightly dark, because an octave-up
- * feedback path that is not damped at all accumulates in the top and turns
- * to glass. */
-static const char *const FM1_FX_P2[FX_NTYPES] = {
-    "----", "DEPTH", "BIAS", "----", "RES", "RES", "BITS", "FEEDBK",
-    "DAMP", "DAMP", "SHIMMR"
-};
-static const uint8_t FM1_FX_P1_KIND[FX_NTYPES] = {
-    K_NUM, K_NUM, K_NUM, K_BIP, K_HZ, K_HZ, K_SRATE, K_DMS,
-    K_PCT, K_PCT, K_PCT
-};
-static const uint8_t FM1_FX_P2_KIND[FX_NTYPES] = {
-    K_NUM, K_NUM, K_BIP, K_NUM, K_NUM, K_NUM, K_BITS, K_PCT,
-    K_PCT, K_PCT, K_PCT
+ * "----" is a slot the type does not use. Those are inert and greyed, and
+ * there are fewer of them than there used to be: a reverb earns a dozen.
+ *
+ * The screen label comes from here rather than from FM1_GDEF because the
+ * meaning is per TYPE, not per parameter -- "FX2 P7" is a knob nobody
+ * trusts. Same reason the slots carry their own display kinds: an effect
+ * cutoff is a MIDI note and prints in hertz, CRUSH's two are a sample rate
+ * and a word length.
+ */
+#define FXP(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p)     { a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p }
+
+static const char *const FM1_FX_PN[FX_NTYPES][FM1_FX_NPARM] = {
+/* NONE   */ FXP("MIX","----","----","----","----","----","----","----",
+                 "----","----","----","----","----","----","----","----"),
+/* CHORUS */ FXP("MIX","RATE","DEPTH","----","----","----","----","----",
+                 "----","----","----","----","----","----","----","----"),
+/* FOLD   */ FXP("MIX","DRIVE","BIAS","----","----","----","----","----",
+                 "----","----","----","----","----","----","----","----"),
+/* WIDTH  */ FXP("MIX","WIDTH","----","----","----","----","----","----",
+                 "----","----","----","----","----","----","----","----"),
+/* LP     */ FXP("MIX","CUTOFF","RES","SLOPE","----","----","----","----",
+                 "----","----","----","----","----","----","----","----"),
+/* HP     */ FXP("MIX","CUTOFF","RES","SLOPE","----","----","----","----",
+                 "----","----","----","----","----","----","----","----"),
+/* CRUSH  */ FXP("MIX","RATE","BITS","----","----","----","----","----",
+                 "----","----","----","----","----","----","----","----"),
+/* DELAY  */ FXP("MIX","TIME","FEEDBK","DAMP","----","----","----","----",
+                 "----","----","----","----","----","----","----","----"),
+/* REVERB */ FXP("MIX","ROOM","DECAY","DAMP","DIFFUS","SHIMMR","----","----",
+                 "----","----","----","----","----","----","----","----"),
 };
 
-/* P3. Every effect had a free fourth knob on the EFFECT page and
- * nothing to put on it; a third parameter costs four globals and the table
- * was full until the index widened.
- *
- * SLOPE is the first one filled, and it is the gap the owner found: the
- * voice filters have had 6 / 12 / 24 dB since they gained a fourth knob,
- * while the rack's LOWPASS and HIGHPASS were fixed at 12 and there was
- * nowhere to say otherwise.
- *
- * "----" means the effect ignores it. The knob still shows, greyed, rather
- * than being hidden -- a page whose controls move around as you change the
- * type is harder to learn than one with a blank in it. */
-static const char *const FM1_FX_P3[FX_NTYPES] = {
-    "----", "----", "----", "----", "SLOPE", "SLOPE", "----", "----",
-    "----", "----", "----"
+static const uint8_t FM1_FX_PKIND[FX_NTYPES][FM1_FX_NPARM] = {
+/* NONE   */ FXP(K_PCT,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,
+                 K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
+/* CHORUS */ FXP(K_PCT,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,
+                 K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
+/* FOLD   */ FXP(K_PCT,K_NUM,K_BIP,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,
+                 K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
+/* WIDTH  */ FXP(K_PCT,K_BIP,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,
+                 K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
+/* LP     */ FXP(K_PCT,K_HZ,K_NUM,K_FXPOLE,K_NUM,K_NUM,K_NUM,K_NUM,
+                 K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
+/* HP     */ FXP(K_PCT,K_HZ,K_NUM,K_FXPOLE,K_NUM,K_NUM,K_NUM,K_NUM,
+                 K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
+/* CRUSH  */ FXP(K_PCT,K_SRATE,K_BITS,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,
+                 K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
+/* DELAY  */ FXP(K_PCT,K_DMS,K_PCT,K_PCT,K_NUM,K_NUM,K_NUM,K_NUM,
+                 K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
+/* REVERB */ FXP(K_PCT,K_ROOM,K_PCT,K_PCT,K_PCT,K_PCT,K_NUM,K_NUM,
+                 K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
 };
-static const uint8_t FM1_FX_P3_KIND[FX_NTYPES] = {
-    K_NUM, K_NUM, K_NUM, K_NUM, K_FXPOLE, K_FXPOLE, K_NUM, K_NUM,
-    K_NUM, K_NUM, K_NUM
-};
-
-/* P3 -> a filter slope, for the rack's LOWPASS and HIGHPASS.
- *
- * Scaled across the knob rather than taken as 0/1/2, because FM1_GDEF
- * carries one `max` PER PARAMETER and not one per type -- P3 is 0..127
- * whatever the channel is loaded with, exactly as P2 is 0..127 and means
- * FEEDBACK on a delay and BITS on a crusher. CRUSH's word length already
- * works this way.
- *
- * K_FXPOLE rather than K_POLES: the voice filters' kind indexes
- * FM1_FPOLE_NAME directly because their parameter's max IS 2, and reusing
- * it here would have shown the three names cycling over and over across the
- * knob. */
-static const char *const FM1_FX_P4[FX_NTYPES] = {
-    "----", "----", "----", "----", "----", "----", "----", "----",
-    "----", "----", "----"
-};
-static const char *const FM1_FX_P5[FX_NTYPES] = {
-    "----", "----", "----", "----", "----", "----", "----", "----",
-    "----", "----", "----"
-};
-static const char *const FM1_FX_P6[FX_NTYPES] = {
-    "----", "----", "----", "----", "----", "----", "----", "----",
-    "----", "----", "----"
-};
-static const char *const FM1_FX_P7[FX_NTYPES] = {
-    "----", "----", "----", "----", "----", "----", "----", "----",
-    "----", "----", "----"
-};
-static const uint8_t FM1_FX_P4_KIND[FX_NTYPES] = {
-    K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM,
-    K_NUM, K_NUM, K_NUM
-};
-static const uint8_t FM1_FX_P5_KIND[FX_NTYPES] = {
-    K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM,
-    K_NUM, K_NUM, K_NUM
-};
-static const uint8_t FM1_FX_P6_KIND[FX_NTYPES] = {
-    K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM,
-    K_NUM, K_NUM, K_NUM
-};
-static const uint8_t FM1_FX_P7_KIND[FX_NTYPES] = {
-    K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM,
-    K_NUM, K_NUM, K_NUM
-};
+#undef FXP
 
 static inline uint8_t fm1_fx_poles(uint8_t p3)
 {
@@ -325,7 +298,7 @@ static inline uint32_t fm1_fx_delay_stage(int32_t samples, uint32_t cur)
  * rather than listing them -- the same discipline DEST_IS_FX follows below,
  * and for the same reason: a test written as `t >= FX_VERB` would silently
  * swallow whatever gets appended next. */
-#define FX_IS_VERB(t)   ((t) == FX_VERB || (t) == FX_PLATE || (t) == FX_SHIMR)
+#define FX_IS_VERB(t)   ((t) == FX_VERB)
 
 #define DEST_IS_FX(d)   ((d) >= DEST_FX1  && (d) < DEST_FX1  + FM1_FX_CHANS)
 #define DEST_IS_MIX(d)  ((d) >= DEST_MIX1 && (d) < DEST_MIX1 + FM1_MIX_CHANS)

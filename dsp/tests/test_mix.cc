@@ -808,12 +808,20 @@ static void rv_run(fm1::fx_rack_t *r, int32_t amp, uint32_t frames,
     }
 }
 
+/* TYPE FIRST, THEN THE SLOTS -- which is the order the engine itself uses
+ * (ApplyGlobal sets a type, then parameters arrive).
+ *
+ * It used to be the other way round and that broke the moment the reverb's
+ * controls became slots: fx_chan_set_type replays a reverb's slots from
+ * c->p[], so anything set beforehand was overwritten by the defaults.
+ * DECAY 10 and DECAY 120 then measured identical, which is what test_verb
+ * reported. */
 static void rv_patch(fm1::fx_rack_t *r, uint8_t decay, uint8_t damp)
 {
     fx_rack_init(r);
-    fx_chan_set_p1(&r->ch[0], decay);
-    fx_chan_set_p2(&r->ch[0], damp);
     fx_chan_set_type(&r->ch[0], FX_VERB);
+    fx_chan_set_slot_q8(&r->ch[0], 2, (int32_t)decay << 8);   /* DECAY */
+    fx_chan_set_slot_q8(&r->ch[0], 3, (int32_t)damp  << 8);   /* DAMP  */
     fx_chan_set_dest(&r->ch[0], DEST_OUT);
 }
 
@@ -970,9 +978,12 @@ static void test_verb(void)
      * to the rail in six seconds; it is a crossfade on one tap now, so the
      * loop gain stays krt^2 whatever SHIMMER is set to. */
     {
-        static const struct { uint8_t t; const char *n; } room[2] = {
-            { FX_PLATE, "PLATE"   },
-            { FX_SHIMR, "SHIMMER" },
+        /* PLATE and SHIMMER are ROOMS now, not types -- one REVERB with a
+         * ROOM slot. The knob value that selects each is what changes
+         * here; the topology under test did not. */
+        static const struct { uint8_t room; const char *n; } room[2] = {
+            { 48,  "PLATE"   },      /* fm1_fx_room -> RV_PLATE   */
+            { 120, "SHIMMER" },      /* fm1_fx_room -> RV_SHIMMER */
         };
         for (int k = 0; k < 2; k++) {
             int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
@@ -982,7 +993,8 @@ static void test_verb(void)
             fx_rack_init(&r);
             fx_chan_set_p1(&r.ch[0], 127);      /* longest decay */
             fx_chan_set_p2(&r.ch[0], 127);      /* darkest / most shimmer */
-            fx_chan_set_type(&r.ch[0], room[k].t);
+            fx_chan_set_type(&r.ch[0], FX_VERB);
+            fx_chan_set_slot_q8(&r.ch[0], 1, (int32_t)room[k].room << 8);
             fx_chan_set_dest(&r.ch[0], DEST_OUT);
             for (uint32_t n = 0; n < FM1_FX_CHANS; n++) in_l[n] = in_r[n] = 0;
 
@@ -1047,11 +1059,11 @@ static void test_verb(void)
         fx_rack_init(&r);
         fx_rack_set_type(&r, 0, FX_VERB);
         fx_rack_set_type(&r, 1, FX_VERB);
-        fx_rack_set_type(&r, 2, FX_PLATE);      /* over the cap: refused */
-        if (r.ch[2].type == FX_PLATE) releases = 0;
+        fx_rack_set_type(&r, 2, FX_VERB);       /* over the cap: refused */
+        if (r.ch[2].type == FX_VERB) releases = 0;
         fx_rack_set_type(&r, 0, FX_NONE);       /* give one back */
-        fx_rack_set_type(&r, 2, FX_PLATE);      /* now it fits */
-        if (r.ch[2].type != FX_PLATE) releases = 0;
+        fx_rack_set_type(&r, 2, FX_VERB);       /* now it fits */
+        if (r.ch[2].type != FX_VERB) releases = 0;
         ok(releases, "and frees the slot again when one is removed",
            "the count is a high-water mark rather than what is loaded");
     }
@@ -2829,9 +2841,10 @@ static void test_fine_global(void)
 {
     printf("\nfine editing reaches the globals\n");
 
-    ok(fm1::Drone::HasFineGlobal(G_FX(0, G_FX_P1)) &&
-       fm1::Drone::HasFineGlobal(G_FX(3, G_FX_P2)),
-       "an effect's P1 and P2 carry a fraction", "they do not");
+    ok(fm1::Drone::HasFineGlobal(G_FX(0, G_FX_P(2))) &&
+       fm1::Drone::HasFineGlobal(G_FX(3, G_FX_P(3))),
+       "an effect's first two type parameters carry a fraction",
+       "they do not -- slot 1 is MIX, so the fine ones are 2 and 3");
     ok(fm1::Drone::HasFineGlobal(G_LFO(2, G_LFO_RATE)),
        "and an LFO's rate", "it does not");
     ok(!fm1::Drone::HasFineGlobal(G_FX(0, G_FX_TYPE)) &&

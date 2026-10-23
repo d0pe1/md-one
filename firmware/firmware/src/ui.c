@@ -458,13 +458,19 @@ static uint8_t ui_kind(int id, const fm1_pdef_t *d)
              * is a MIDI note like every other cutoff in the instrument and
              * is now printed in hertz; CRUSH's two knobs are a sample rate
              * and a word length and are printed as those. */
-            if (id == G_FX(n, G_FX_P1)) return FM1_FX_P1_KIND[t];
-            if (id == G_FX(n, G_FX_P2)) return FM1_FX_P2_KIND[t];
-            if (id == G_FX(n, G_FX_P3)) return FM1_FX_P3_KIND[t];
-            if (id == G_FX(n, G_FX_P4)) return FM1_FX_P4_KIND[t];
-            if (id == G_FX(n, G_FX_P5)) return FM1_FX_P5_KIND[t];
-            if (id == G_FX(n, G_FX_P6)) return FM1_FX_P6_KIND[t];
-            if (id == G_FX(n, G_FX_P7)) return FM1_FX_P7_KIND[t];
+            /* One indexed lookup, not sixteen compares: the slot number falls
+
+             * straight out of the parameter's offset within the channel. */
+
+            {
+
+                int off = id - G_FX(n, 0);
+
+                if (off >= G_FX_P1 && off < G_FX_P1 + FM1_FX_NPARM)
+
+                    return FM1_FX_PKIND[t][off - G_FX_P1];
+
+            }
         }
     }
     return d->kind;
@@ -587,6 +593,10 @@ static void ui_fmt(int id, char *out)
         ui_str(out, &i, FM1_FPOLE_NAME[fm1_fx_poles(v)]);
         out[i] = 0;
         break;
+    case K_ROOM:
+        ui_str(out, &i, FM1_RVROOM_NAME[fm1_fx_room(v)]);
+        out[i] = 0;
+        break;
     case K_EQMODE:
         ui_str(out, &i,
                FM1_EQ_MODE_NAME[ui_nav.sel[SUBJ_BAND] % EQ_BANDS][v & 1u]);
@@ -642,13 +652,15 @@ static const char *ui_label(int id)
         for (fn = 0; fn < FM1_FX_CHANS; fn++) {
             uint8_t t = fm1_drone_get_global(
                             (uint8_t)FD_G_FX(fn, FD_G_FX_TYPE)) % FX_NTYPES;
-            if (id == G_FX(fn, G_FX_P1)) return FM1_FX_P1[t];
-            if (id == G_FX(fn, G_FX_P2)) return FM1_FX_P2[t];
-            if (id == G_FX(fn, G_FX_P3)) return FM1_FX_P3[t];
-            if (id == G_FX(fn, G_FX_P4)) return FM1_FX_P4[t];
-            if (id == G_FX(fn, G_FX_P5)) return FM1_FX_P5[t];
-            if (id == G_FX(fn, G_FX_P6)) return FM1_FX_P6[t];
-            if (id == G_FX(fn, G_FX_P7)) return FM1_FX_P7[t];
+            {
+
+                int off = id - G_FX(fn, 0);
+
+                if (off >= G_FX_P1 && off < G_FX_P1 + FM1_FX_NPARM)
+
+                    return FM1_FX_PN[t][off - G_FX_P1];
+
+            }
         }
     }
 
@@ -1602,6 +1614,64 @@ static void ui_body_matrix(void)
     }
 }
 
+/* --- an effect's sixteen controls, four rows of four ---------------------
+ *
+ * All four rows on screen at once, each showing its four parameters with
+ * the TYPE's own names for them, and a box around the row the knobs are
+ * driving. SHIFT + PRESETS moves the box.
+ *
+ * The whole table is visible on purpose. A reverb has a dozen controls and
+ * a WIDTH has two; showing the set means you can see what an effect HAS
+ * rather than finding out by scrolling through empty rows. The unused ones
+ * read `----` and sit there greyed, which is information too.
+ *
+ * Drawn per row rather than per knob because the box is the point -- it is
+ * what says "these four knobs are these four values", and without it the
+ * four encoders would be editing a row nobody can identify.
+ */
+static void ui_body_fxrows(void)
+{
+    const fm1_page_t *p = fm1_nav_page(&ui_nav);
+    uint8_t act = fm1_nav_bank_of(&ui_nav);
+    uint8_t ch  = ui_nav.sel[SUBJ_FX];
+    uint8_t t   = fm1_drone_get_global((uint16_t)G_FX(ch, G_FX_TYPE));
+    uint8_t r, k;
+
+    if (t >= FX_NTYPES) t = 0;
+
+    for (r = 0; r < p->banks && r < 4u; r++) {
+        int32_t y = Y_BODY + 2 + (int32_t)r * 28;
+        uint16_t col = (r == act) ? C_ACC : C_GREY;
+
+        /* The box: drawn as four thin fills rather than a rect outline,
+         * because gfx.c has no rectangle primitive and a filled box would
+         * erase the text under it. */
+        if (r == act) {
+            lcd_fill(2, (uint32_t)y - 2, 236, 1, C_ACC);
+            lcd_fill(2, (uint32_t)y + 25, 236, 1, C_ACC);
+            lcd_fill(2, (uint32_t)y - 2, 1, 28, C_ACC);
+            lcd_fill(237, (uint32_t)y - 2, 1, 28, C_ACC);
+        }
+
+        for (k = 0; k < FM1_KNOBS; k++) {
+            int      id = G_FX(ch, G_FX_P(1 + r * FM1_KNOBS + k));
+            uint8_t  pk = (uint8_t)(r * FM1_KNOBS + k);
+            int32_t  x  = 6 + (int32_t)k * 58;
+            char     val[20];
+            const char *nm = FM1_FX_PN[t][pk];
+            int      used = nm[0] != '-';
+
+            draw_text_cached((uint8_t)(16 + r * 2), x, y, 56, &FONT_S,
+                             nm, used ? col : C_TRACK, 0);
+            if (used) {
+                ui_fmt(id, val);
+                draw_text_cached((uint8_t)(17 + r * 2), x, y + 12, 56,
+                                 &FONT_S, val, used ? C_ON : C_TRACK, 0);
+            }
+        }
+    }
+}
+
 /* --- what the engine actually costs --------------------------------------
  *
  * Measured on the device. Every performance figure in this project so far
@@ -2017,6 +2087,7 @@ static void ui_draw_body(int clear)
     if (p->body == PB_SUM)     { ui_body_sum();  return; }
     if (p->body == PB_MODS)    { ui_body_mods(); return; }
     if (p->body == PB_MTX)     { ui_body_matrix(); return; }
+    if (p->body == PB_FXROWS)  { ui_body_fxrows(); return; }
     if (p->body == PB_ENV)     { ui_body_menv(); return; }
     if (p->banks)               { ui_body_rows();  return; }
     if (ui_nav.menu == M_HOME) { ui_body_home();  return; }

@@ -649,8 +649,26 @@ static void test_bipolar(void)
           "comb FEEDBACK and the two BIAS controls are too", 0);
     check(!FM1_SLOT_P2_BIP[SL_RESO] && !FM1_SLOT_P1_BIP[SL_DRIVE],
           "and the ones that run from zero are not", 0);
-    check(FM1_FX_P1_KIND[FX_WIDTH] == K_BIP && FM1_FX_P2_KIND[FX_FOLD] == K_BIP,
-          "the effect rack agrees about its own two", 0);
+    /* Slot 1 is MIX for every type, so a type's own first parameter is
+     * slot 2 -- that is where WIDTH's bipolar width and FOLD's bipolar
+     * bias live. */
+    check(FM1_FX_PKIND[FX_WIDTH][1] == K_BIP &&
+          FM1_FX_PKIND[FX_FOLD][2] == K_BIP,
+          "the effect rack agrees about its own bipolar controls", 0);
+    check(FM1_FX_PKIND[FX_VERB][1] == K_ROOM &&
+          strcmp(FM1_FX_PN[FX_VERB][1], "ROOM") == 0,
+          "the reverb's room is a parameter, not three types",
+          "HALL/PLATE/SHIMMER share one line and can never coexist");
+    {
+        int filled = 0, k;
+        for (k = 0; k < FM1_FX_NPARM; k++)
+            if (FM1_FX_PN[FX_VERB][k][0] != '-') filled++;
+        printf("    the reverb names %d of its %d slots\n",
+               filled, FM1_FX_NPARM);
+        check(filled >= 6,
+              "and the slots it claims are actually filled",
+              "a row of `----` is what the sixteen slots exist to avoid");
+    }
     /* The voice count is written down in three places -- FM1_VOICES in the
      * engine, FD_VOICES in the C mirror, and SELECT's walk length here.
      * fm1_drone_c.cc static_asserts the first two; this is the third. */
@@ -668,11 +686,11 @@ static void test_bipolar(void)
     /* The rack's cutoff is a MIDI note handed straight to fm1_tpt_set_pitch,
      * exactly like the voice filter's, and used to print as a raw byte while
      * the voice filter printed hertz. */
-    check(FM1_FX_P1_KIND[FX_LP] == K_HZ && FM1_FX_P1_KIND[FX_HP] == K_HZ &&
+    check(FM1_FX_PKIND[FX_LP][1] == K_HZ && FM1_FX_PKIND[FX_HP][1] == K_HZ &&
           FM1_PDEF[P_F1_CUT].kind == K_HZ,
           "an effect cutoff is shown in hertz like every other cutoff", 0);
-    check(FM1_FX_P1_KIND[FX_CRUSH] == K_SRATE &&
-          FM1_FX_P2_KIND[FX_CRUSH] == K_BITS,
+    check(FM1_FX_PKIND[FX_CRUSH][1] == K_SRATE &&
+          FM1_FX_PKIND[FX_CRUSH][2] == K_BITS,
           "CRUSH shows a sample rate and a word length, not two bytes", 0);
 }
 

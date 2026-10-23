@@ -22,7 +22,7 @@ static_assert(SL_NTYPES - 1 == 4,
               "slot type count changed -- update P_SL*_TYPE max in fm1_params.h");
 static_assert(F_OFF == 0,
               "F_OFF moved -- update P_F1_TYPE/P_F2_TYPE def in fm1_params.h");
-static_assert(FX_NTYPES - 1 == 10,
+static_assert(FX_NTYPES - 1 == 8,
               "effect count changed -- update G_FX*_TYPE max in fm1_params.h");
 /* The reverb's lines are carved from the same buffer the delay uses, at
  * literal offsets, and int16 again: the Griesinger topology needs ten lines and Q15 is enough for a loop that recirculates three times a second.
@@ -62,10 +62,10 @@ static_assert(G_FX(FM1_FX_CHANS - 1, G_FX_STRIDE - 1) + 1 == G_LFO_BASE,
  * stayed as it was. What still has to hold is that the cable block is
  * contiguous and that P3/P4 follow it, because ApplyGlobal's default arm
  * reaches the cables by arithmetic from G_FX_DEST. */
-static_assert(G_FX_OUT(0, FM1_NODE_OUTS - 1, 1) + 1 == G_FX(0, G_FX_P3),
-              "P3 does not follow the FX cable block");
-static_assert(G_FX_P7 == G_FX_STRIDE - 1,
-              "P7 is not the tail of an FX channel");
+static_assert(G_FX_OUT(0, FM1_NODE_OUTS - 1, 1) + 1 == G_FX(0, G_FX_P1),
+              "the sixteen parameter slots do not follow the cable block");
+static_assert(G_FX_P(FM1_FX_NPARM) == G_FX_STRIDE - 1,
+              "the slots are not the tail of an FX channel");
 /* The global table is a stack of blocks and ApplyGlobal dispatches by
  * testing lower bounds from the top down, so each block must start exactly
  * where the one below it ends. These four asserts are the whole contract. */
@@ -590,29 +590,27 @@ void Drone::ApplyGlobal(fm1_gidx_t param, uint8_t value)
         uint8_t slot = (uint8_t)((param - G_FX_BASE) / G_FX_STRIDE);
         uint8_t what = (uint8_t)((param - G_FX_BASE) % G_FX_STRIDE);
         fx_chan_t *c = &rack_.ch[slot];
-        switch (what) {
-        case G_FX_TYPE: fx_rack_set_type(&rack_, slot, value); break;
-        case G_FX_P1:   fx_chan_set_p1_q8(c, gacc_[param]); break;
-        case G_FX_P2:   fx_chan_set_p2_q8(c, gacc_[param]); break;
-        case G_FX_MIX:  c->mix = value;             break;
-        case G_FX_P3:   fx_chan_set_p3(c, value);   break;
-        /* P4..P7 exist and no effect reads them yet. They are listed so the
-         * default arm below -- which reaches the CABLES by arithmetic from
-         * G_FX_DEST -- never sees them. */
-        case G_FX_P4: case G_FX_P5: case G_FX_P6: case G_FX_P7:
-            break;
-        default:
+        if (what == G_FX_TYPE) {
+            fx_rack_set_type(&rack_, slot, value);
+        } else if (what >= G_FX_P1) {
+            /* ONE OF THE SIXTEEN SLOTS. What it MEANS is the type's
+             * business and not this function's: fx_chan_set_slot_q8 is the
+             * single place that knows a slot is DAMP on a delay, SLOPE on a
+             * filter and ROOM on a reverb.
+             *
+             * From gacc_ (Q8), so a slot carrying a fine value -- a cutoff,
+             * a delay time -- keeps it instead of being rounded back to the
+             * nearest knob step every block. */
+            fx_chan_set_slot_q8(c, (uint8_t)(what - G_FX_P1), gacc_[param]);
+        } else {
             /* The cable block: DEST then GAIN, four times, starting at
              * G_FX_DEST. Arithmetic rather than eight cases, because the
              * layout is the thing that defines them. */
-            if (what >= G_FX_DEST) {
-                uint8_t o = (uint8_t)((what - G_FX_DEST) / 2u);
-                if (o < FM1_NODE_OUTS) {
-                    if ((what - G_FX_DEST) & 1u) c->gain[o] = value;
-                    else if (value < DEST_NDEST) c->dest[o] = value;
-                }
+            uint8_t o = (uint8_t)((what - G_FX_DEST) / 2u);
+            if (o < FM1_NODE_OUTS) {
+                if ((what - G_FX_DEST) & 1u) c->gain[o] = value;
+                else if (value < DEST_NDEST) c->dest[o] = value;
             }
-            break;
         }
     }
 }
@@ -744,11 +742,16 @@ int Drone::HasFineGlobal(fm1_gidx_t param)
         return off == G_LFO_RATE;
     }
     {
-        /* An effect's P1 and P2 are a cutoff and a resonance on the two
-         * filters and a rate and a depth on the chorus -- all continuous,
-         * all worth a fraction. */
+        /* The slots that carry a FRACTION: the type's first two
+         * parameters, which are a cutoff and a resonance on the filters, a
+         * time and a feedback on the delay, a rate and a depth on the
+         * chorus -- all continuous, all worth more than 128 steps.
+         *
+         * Slot 0 is MIX and the rest are enums or coarse amounts, so they
+         * are not offered fine editing: a 1/256 step of ROOM would be a
+         * knob that moves nothing. */
         uint32_t off = (uint32_t)(param - G_FX_BASE) % G_FX_STRIDE;
-        return off == G_FX_P1 || off == G_FX_P2;
+        return off == G_FX_P(2) || off == G_FX_P(3);
     }
 }
 
@@ -1207,7 +1210,7 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
     for (uint32_t k = 0; k < fx_n; k++)
         for (uint32_t i = 0; i < chunk * 2u; i++) a_fxin[fx_act[k]][i] = 0;
 
-        for (uint8_t vi = lo; vi < hi; vi++) {
+    for (uint8_t vi = lo; vi < hi; vi++) {
             DroneVoice &d = v_[vi];
             /* NOT `if (!gate) continue`. That stopped a voice mid-waveform
              * -- a step straight to zero, which is a click on every mute.

@@ -194,6 +194,24 @@ static const uint16_t FM1_RV_GAIN[RV_G_NGEO] = { 819, 300 };
 
 #define FM1_RV_KAP   2560       /* hall diffusion,  0.625 in Q12 */
 #define FM1_RV_KAPP  2867       /* plate diffusion, 0.700 -- denser */
+
+/* DIFFUSION, from a knob, around the room's own figure.
+ *
+ * rv_kap was already a per-channel variable that the three reverb TYPES
+ * set from one of the two constants above; it only ever needed a control
+ * pointed at it. The centre of the knob IS the room's value, so a patch
+ * that does not touch it sounds exactly as it did.
+ *
+ * Bounded well short of 1.0: an allpass coefficient at unity is not more
+ * diffuse, it is a resonator, and the whole topology depends on these
+ * staying allpasses. 0.30 .. 0.86 in Q12. */
+static inline int32_t fm1_rv_kap(uint8_t v, uint8_t room)
+{
+    int32_t mid = (room == RV_HALL) ? FM1_RV_KAP : FM1_RV_KAPP;
+    int32_t lo = 1229, hi = 3523;               /* 0.30 .. 0.86 */
+    return v < 64 ? lo + ((mid - lo) * (int32_t)v) / 64
+                  : mid + ((hi - mid) * ((int32_t)v - 64)) / 63;
+}
 /* Shimmer's fixed damping. Brighter than it looks it should be, because
  * the damping is what EVENTUALLY stops the octaves climbing -- too much of
  * it and the shifted content is eaten after two passes and there is no
@@ -247,7 +265,10 @@ static const uint16_t FM1_RV_GAIN[RV_G_NGEO] = { 819, 300 };
 struct fx_chan_t {
     uint8_t  type;
     uint8_t  p1, p2;
-    uint8_t  p3;        /* the fourth knob, per type (FM1_FX_P3) */        /* meaning is per type; see fx_chan_tick */
+    /* THE SIXTEEN SLOTS AS SET. p1/p2/p3 above stay as the engine's own
+     * names for the first three type parameters; this is what the screen
+     * and the patch read back, and what the per-type dispatch writes. */
+    uint8_t  p[FM1_FX_NPARM];        /* meaning is per type; see fx_chan_tick */
     uint8_t  mix;           /* dry/wet for this channel, 0..127 */
     /* FOUR cables out, each a destination and a gain -- the same fan-out a
      * voice has. An effect with one cable could only ever be in series;
@@ -619,6 +640,18 @@ static inline void fx_chan_init(fx_chan_t *c)
     c->taps = 0;
     c->p1 = 64; c->p1_q8 = 64 << 8; c->p2 = 64;
     c->mix = 127;
+    /* THE SIXTEEN SLOTS AT THEIR DEFAULTS, matching FM1_GDEF: slot 1 is
+     * MIX and starts wide open, the rest start centred.
+     *
+     * Leaving these zero is not a cosmetic bug. fx_chan_set_type replays a
+     * reverb's slots through the dispatcher, so a zeroed DECAY slot loaded
+     * a reverb with no tail at all -- which is exactly what test_verb
+     * reported the moment the slots went in. */
+    {
+        uint8_t k;
+        c->p[0] = 127;
+        for (k = 1; k < FM1_FX_NPARM; k++) c->p[k] = 64;
+    }
     /* Primed so the FIRST sample latches. Starting at zero would hold the
      * initial cr_hold -- silence -- for up to 220 samples at the slowest
      * rate, which reads as the effect being broken for 5 ms every time it
@@ -692,10 +725,16 @@ static inline void fx_rack_init(fx_rack_t *r)
     r->cursor = 0;
 }
 
+/* Defined below, beside the setters it dispatches to: this replays a
+ * reverb's slots through it when the type changes. */
+static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8);
+
 static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
 {
     if (t >= FX_NTYPES || t == c->type) return;
     uint8_t p1 = c->p1, p2 = c->p2, mix = c->mix;
+    uint8_t psave[FM1_FX_NPARM];
+    { uint8_t k; for (k = 0; k < FM1_FX_NPARM; k++) psave[k] = c->p[k]; }
     /* The FRACTION of P1 survives too. It did not: fx_chan_init reset
      * p1_q8 to the default 64 << 8 while p1 was restored to whatever the
      * player had set, so after a type change the byte and the Q8 value the
@@ -711,6 +750,9 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
     c->type = t;
     c->taps = (uint8_t)(t == FX_CHORUS);
     c->p1 = p1; c->p1_q8 = p1_q8; c->p2 = p2; c->mix = mix;
+    /* and the slots, for the same reason the three above survive: changing
+     * the TYPE must not silently move the controls. */
+    { uint8_t k; for (k = 0; k < FM1_FX_NPARM; k++) c->p[k] = psave[k]; }
     /* The cables survive a type change: where a channel goes is a patch
      * decision, not a property of what it happens to contain. */
     for (o = 0; o < FM1_NODE_OUTS; o++) { c->dest[o] = dst[o]; c->gain[o] = gn[o]; }
@@ -739,11 +781,15 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
         /* Which room, and what the second knob does in it. The geometry,
          * the diffusion and the damping all follow the type; only DECAY
          * means the same thing in all three. */
-        fx_rv_setgeo(c, (uint8_t)((t == FX_VERB) ? RV_G_HALL : RV_G_PLATE));
-        c->rv_kap  = (t == FX_VERB) ? FM1_RV_KAP : FM1_RV_KAPP;
-        c->rv_krt  = fm1_rv_krt(c->p1);
-        c->rv_klp  = (t == FX_SHIMR) ? FM1_RV_KLPS : fm1_rv_klp(c->p2);
-        c->rv_shim = (t == FX_SHIMR) ? fm1_rv_shim(c->p2) : 0;
+        /* The room, the damping, the diffusion and the shimmer all come
+         * from SLOTS now rather than from which of three types this was.
+         * Replayed through the dispatcher so there is one place that knows
+         * what a reverb slot means. */
+        {
+            uint8_t k;
+            for (k = 1; k <= 5; k++)
+                fx_chan_set_slot_q8(c, k, (int32_t)c->p[k] << 8);
+        }
     }
     if (t == FX_LP || t == FX_HP) {
         for (int s = 0; s < 2; s++) {
@@ -864,10 +910,9 @@ static inline void fx_chan_set_p2_q8(fx_chan_t *c, int32_t q8)
         c->cr_step = fm1_crush_step(c->p2);
     else if (c->type == FX_DELAY)
         c->fb = ((int32_t)c->p2 * 122) / 127;
-    else if (c->type == FX_SHIMR)
-        c->rv_shim = fm1_rv_shim(c->p2);
-    else if (FX_IS_VERB(c->type))
-        c->rv_klp = fm1_rv_klp(c->p2);
+    /* The reverb's second slot is ROOM, not DAMP -- it does not come
+     * through here at all. fx_chan_set_slot_q8 owns every reverb control
+     * so there is one place that knows what each slot means. */
 }
 static inline void fx_chan_set_p2(fx_chan_t *c, uint8_t v)
 { fx_chan_set_p2_q8(c, (int32_t)v << 8); }
@@ -880,7 +925,7 @@ static inline void fx_chan_set_p2(fx_chan_t *c, uint8_t v)
  * sample after the change depend on whatever the unused stage last held. */
 static inline void fx_chan_set_p3(fx_chan_t *c, uint8_t v)
 {
-    c->p3 = v;
+    c->p[3] = v;
     if (c->type == FX_LP || c->type == FX_HP) {
         uint8_t n = fm1_fx_poles(v);
         if (n != c->poles) {
@@ -893,6 +938,63 @@ static inline void fx_chan_set_p3(fx_chan_t *c, uint8_t v)
     }
 }
 
+
+/* ONE SLOT OF SIXTEEN, dispatched by TYPE.
+ *
+ * Slot 0 is MIX for every effect -- first knob of the first row. The rest
+ * mean whatever FM1_FX_PN says they mean, which is why this is a switch on
+ * the type and not a table of setters: "slot 4" is DAMP on a delay, SLOPE
+ * on a filter and nothing at all on a wavefolder.
+ *
+ * The reverb is the one that earns sixteen. ROOM picks its geometry (and
+ * whether the octave shifter is crossfaded in); DECAY, DAMP, DIFFUSION and
+ * SHIMMER were already per-channel variables that the three old reverb
+ * TYPES set from constants -- they only ever needed a knob pointed at them. */
+static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8)
+{
+    uint8_t v;
+    if (q8 < 0) q8 = 0;
+    if (q8 > 127 << 8) q8 = 127 << 8;
+    v = (uint8_t)(q8 >> 8);
+    if (k >= FM1_FX_NPARM) return;
+    c->p[k] = v;
+
+    if (k == 0) { c->mix = v; return; }          /* MIX, every type */
+
+    if (FX_IS_VERB(c->type)) {
+        switch (k) {
+        case 1: {                                 /* ROOM */
+            uint8_t room = fm1_fx_room(v);
+            fx_rv_setgeo(c, (uint8_t)(room == RV_HALL ? RV_G_HALL : RV_G_PLATE));
+            /* SHIMMER is the plate plus the octave; leaving the shifter on
+             * when the room changes away from it is how it would otherwise
+             * keep shimmering in a hall. */
+            c->rv_shim = (room == RV_SHIMMER) ? fm1_rv_shim(c->p[5]) : 0;
+            c->rv_klp  = (room == RV_SHIMMER) ? FM1_RV_KLPS
+                                              : fm1_rv_klp(c->p[3]);
+            c->rv_kap  = fm1_rv_kap(c->p[4], room);
+            break;
+        }
+        case 2: c->rv_krt = fm1_rv_krt(v); break;            /* DECAY */
+        case 3: if (fm1_fx_room(c->p[1]) != RV_SHIMMER)       /* DAMP */
+                    c->rv_klp = fm1_rv_klp(v);
+                break;
+        case 4: c->rv_kap = fm1_rv_kap(v, fm1_fx_room(c->p[1])); break;
+        case 5: if (fm1_fx_room(c->p[1]) == RV_SHIMMER)       /* SHIMMER */
+                    c->rv_shim = fm1_rv_shim(v);
+                break;
+        default: break;
+        }
+        return;
+    }
+
+    switch (k) {
+    case 1: fx_chan_set_p1_q8(c, q8); break;
+    case 2: fx_chan_set_p2_q8(c, q8); break;
+    case 3: fx_chan_set_p3(c, v);     break;
+    default: break;                  /* this type does not use the slot */
+    }
+}
 
 static inline void fx_chan_set_dest(fx_chan_t *c, uint8_t d)
 {
@@ -1503,7 +1605,7 @@ static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,
     case FX_DELAY:
         fx_delay1(c, w, il, ir, &wl, &wr);
         break;
-    case FX_VERB: case FX_PLATE: case FX_SHIMR:
+    case FX_VERB:
         fx_rv_half(c, il, ir, &wl, &wr);
         break;
     default:
@@ -1685,7 +1787,7 @@ static inline void fx_chan_block(fx_chan_t *c, uint32_t w0,
         break;
     /* The reverb carries its own eight cursors, so unlike the delay and the
      * chorus it does not look at w0 at all. */
-    case FX_VERB: case FX_PLATE: case FX_SHIMR:
+    case FX_VERB:
         FX_BLK({ fx_rv_half(c, il, ir, &wl, &wr); })
         break;
     case FX_LP: case FX_HP: {

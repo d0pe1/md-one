@@ -7,7 +7,8 @@
 static_assert(FD_P_ENV_MODE   == P_ENV_MODE,    "param mirror drifted");
 static_assert(FD_P_ENV_ACRV   == P_ENV_ACRV,    "param mirror drifted");
 static_assert(FD_P_ENV_RCRV   == P_ENV_RCRV,    "param mirror drifted");
-static_assert(FD_G_FX_P3      == G_FX_P3,       "patchbay P3 mirror drifted");
+static_assert(FD_G_FX_P1      == G_FX_P1,       "patchbay slot base mirror drifted");
+static_assert(FD_FX_NPARM     == FM1_FX_NPARM,  "patchbay slot count mirror drifted");
 static_assert(FD_ENV_M_DRONE  == ENV_M_DRONE,   "env mode mirror drifted");
 static_assert(FD_ENV_M_DIGITAL == ENV_M_DIGITAL, "env mode mirror drifted");
 static_assert(ENV_M_NMODES - 1 == 2,
@@ -69,7 +70,7 @@ static_assert(FD_G_MIX_BASE   == G_MIX_BASE,    "mix bus base mirror drifted");
 static_assert(FD_G_MIX(3, FD_G_MIX_PAN) == G_MIX(3, G_MIX_PAN), "mix bus index mirror drifted");
 static_assert(FD_G_FX_BASE    == G_FX_BASE,     "patchbay base mirror drifted");
 static_assert(FD_G_FX_STRIDE  == G_FX_STRIDE,   "patchbay stride mirror drifted");
-static_assert(FD_G_FX(2, FD_G_FX_MIX) == G_FX(2, G_FX_MIX), "patchbay index mirror drifted");
+static_assert(FD_G_FX(2, FD_G_FX_P(16)) == G_FX(2, G_FX_P(16)), "patchbay index mirror drifted");
 static_assert(FD_G_FX_DEST    == G_FX_DEST,     "patchbay dest mirror drifted");
 static_assert(FD_G_FX_OUT(3, 3, 1) == G_FX_OUT(3, 3, 1), "fx cable mirror drifted");
 static_assert(FD_DEST_OFF     == DEST_OFF,      "dest mirror drifted");

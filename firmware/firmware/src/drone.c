@@ -222,6 +222,8 @@ void drone_bench_measure_mips(void)
 
 void drone_bench_apply(uint8_t lvl)
 {
+    /* One reverb type now; the room is a parameter. The bench still
+     * loads a reverb, a delay, a chorus and a filter. */
     static const uint8_t kFx[4] = { FD_FX_VERB, FD_FX_DELAY,
                                     FD_FX_CHORUS, FD_FX_LP };
     uint8_t v, f, voices, chain, fx;
@@ -380,6 +382,9 @@ typedef struct {
  * at its tail. A DC patch loaded into this layout would put a slot TYPE
  * where a modulation depth was: an instrument that comes back as a different
  * instrument, which is the loudest version of what this byte prevents. */
+/* DF -> E0: the FX channels carry SIXTEEN slots (stride 25) and HALL,
+ * PLATE and SHIMMER stopped being types -- one REVERB with a ROOM slot, so
+ * every effect type above DELAY renumbered too. */
 /* DE -> DF: the FX channels grew to SEVEN parameters (P1..P7, stride 17)
  * when the EFFECT page gained a second bank of knobs. Every global from 71
  * upward moved again. */
@@ -388,7 +393,7 @@ typedef struct {
  * the LFOs, the modulation envelopes, the mix buses and the whole matrix --
  * every global from 59 upward. A DD patch loaded here would put an LFO rate
  * where a cable gain was. */
-#define PATCH_MAGIC 0xDF
+#define PATCH_MAGIC 0xE0
 
 static void patch_store(patch_t *q)
 {
