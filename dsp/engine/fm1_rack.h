@@ -123,16 +123,102 @@ namespace fm1 {
 enum { RV_AP1, RV_AP2, RV_AP3, RV_AP4,
        RV_D1A, RV_D1B, RV_DEL1, RV_D2A, RV_D2B, RV_DEL2 };
 
-static const uint16_t FX_RV_B[FM1_RV_NLINE] = {
-    0, 113, 275, 516, 915, 2568, 4606, 8017, 9930, 11593
+/* TWO ROOMS, not three: SHIMMER is a PLATE with a pitch shifter, and the
+ * difference between HALL and PLATE is the size of the room itself.
+ *
+ * HALL is Clouds' lengths. PLATE is the same set at about two thirds --
+ * still all prime, so the modes still do not line up. The loop comes to
+ * 9,574 samples against the hall's 15,460, which means it recirculates
+ * 4.6 times a second instead of 2.9: the echoes merge sooner and the tail
+ * is brighter and tighter. That IS what distinguishes a plate from a
+ * hall; a plate has no room to have early reflections in. */
+enum { RV_G_HALL, RV_G_PLATE, RV_G_NGEO };
+
+static const uint16_t FX_RV_B[RV_G_NGEO][FM1_RV_NLINE] = {
+    { 0, 113, 275, 516, 915, 2568, 4606, 8017, 9930, 11593 },  /* 16375 */
+    { 0,  71, 172, 321, 548, 1569, 2828, 4941, 6128,  7159 },  /* 10122 */
 };
-static const uint16_t FX_RV_L[FM1_RV_NLINE] = {
-    113, 162, 241, 399, 1653, 2038, 3411, 1913, 1663, 4782
+static const uint16_t FX_RV_L[RV_G_NGEO][FM1_RV_NLINE] = {
+    { 113, 162, 241, 399, 1653, 2038, 3411, 1913, 1663, 4782 },
+    {  71, 101, 149, 227, 1021, 1259, 2113, 1187, 1031, 2963 },
+};
+/* Where del2 is tapped, short of its own length so the write head is never
+ * overtaken -- and short by enough to leave room for the LFO's 100 on top.
+ * Hall: 4680 + 100 against 4782. Plate: 2820 + 100 against 2963. */
+static const uint16_t FX_RV_TAP2[RV_G_NGEO] = { 4680, 2820 };
+
+/* The AP1 smear's three offsets -- read base, LFO depth, write point -- per
+ * room, because they are a fraction of AP1 and AP1 is 113 samples in one
+ * room and 71 in the other.
+ *
+ * Not a detail. Clouds writes the smear at offset 100 of its 113-sample
+ * AP1; carried over to the plate unchanged, that is an offset of 100 into a
+ * line of 71, and fx_rv_at's single conditional subtract does not bring it
+ * back in range. It indexed off the end of the channel and dropped a core
+ * on the first host run, which is the good version of that outcome -- on
+ * the device it would have quietly chewed the next channel's buffer. */
+static const uint16_t FX_RV_SMEAR[RV_G_NGEO][3] = {
+    { 10, 60, 100 },        /* hall,  AP1 = 113 */
+    {  6, 38,  63 },        /* plate, AP1 =  71 */
 };
 
-#define FM1_RV_KAP   2560       /* diffusion, 0.625 in Q12 */
-#define FM1_RV_GAIN   819       /* input gain, 0.2 in Q12 */
-#define FM1_RV_TAP2  4680       /* where del2 is read, of its 4782 */
+/* Input gain, Q12, PER ROOM.
+ *
+ * Clouds' 0.2 is right for the hall. The plate is two thirds the size with
+ * more diffusion, so the same input settles nearly twice as hot: on a plain
+ * 220 Hz tone it measured 1.48x the dry signal and railed against the
+ * saturation. A reverb whose wet is louder than its dry cannot be set with
+ * the MIX knob, so the plate gets its own number -- 0.073, chosen by
+ * measurement rather than by scaling, which lands all three rooms between
+ * 0.77x and 0.94x of dry. */
+static const uint16_t FM1_RV_GAIN[RV_G_NGEO] = { 819, 300 };
+
+#define FM1_RV_KAP   2560       /* hall diffusion,  0.625 in Q12 */
+#define FM1_RV_KAPP  2867       /* plate diffusion, 0.700 -- denser */
+/* Shimmer's fixed damping. Brighter than it looks it should be, because
+ * the damping is what EVENTUALLY stops the octaves climbing -- too much of
+ * it and the shifted content is eaten after two passes and there is no
+ * shimmer, only a dull reverb. */
+#define FM1_RV_KLPS  3686       /* 0.90 */
+
+/* Makeup for the pitch shifter's own loss.
+ *
+ * Two taps half a buffer apart read the same signal at different phases,
+ * so where they cross-fade they partly cancel: the shifter is not unity.
+ * `make -C dsp verb` measures it at 0.858 on a 220 Hz tone. Left
+ * uncorrected, each trip round the loop loses that on top of the decay and
+ * the shimmer dies faster than the reverb under it, which is backwards.
+ *
+ * 1.14, set BELOW the 1.166 that would cancel the loss exactly. The
+ * shifted tap is inside the loop, so a makeup that over-corrects turns a
+ * decay of krt^2 into something above 1.0 -- which is the same mistake the
+ * first shimmer made in a different form, and the reason this number came
+ * from the probe rather than from arithmetic. */
+#define FM1_RV_SHMK  4669       /* 1.14 in Q12 */
+
+/* --- the shimmer's pitch shifter ------------------------------------------
+ *
+ * Lives above the plate's lines, which end at 10122, so only the plate-sized
+ * rooms can carry one. 10122 + 4096 = 14218 of 16384.
+ *
+ * Two taps reading the same buffer twice as fast as it is written, half a
+ * buffer apart, crossfaded triangularly so the wrap is never heard. That is
+ * the oldest trick for an octave up and it is the right one here: it needs
+ * no FFT, no window table, and its artefacts -- a slight warble at the
+ * crossfade rate -- are inaudible inside a reverb tail, which is the one
+ * place a cheap pitch shifter is flattered rather than exposed.
+ *
+ * The two gains are triangles half a cycle apart, so they sum to exactly
+ * 1.0 at every phase. Constant amplitude rather than constant power, which
+ * is correct here because the two taps are the same signal at different
+ * delays and correlate rather than add in quadrature.
+ *
+ * 4096 samples is a 93 ms window: long enough that the warble is slow, and
+ * the longest it can be without pushing the plate out of the line. */
+#define FX_SH_B     10122u
+#define FX_SH_N      4096u
+#define FX_SH_MASK  (FX_SH_N - 1u)
+#define FX_SH_INC   0x100000u   /* 2^32 / 4096: one window per N samples */
 /* 0.5 Hz and 0.3 Hz at 44.1 kHz, as a 32-bit phase increment. Mutually
  * irrational enough that the two never settle into a pattern. */
 #define FM1_RV_INC1 48695u
@@ -205,6 +291,26 @@ struct fx_chan_t {
     uint32_t rv_ph[2];                  /* the two modulation LFOs */
     int32_t  rv_krt;                    /* DECAY, Q12 */
     int32_t  rv_klp;                    /* DAMP, Q12: 4096 is a wire */
+    int32_t  rv_kap;                    /* diffusion, Q12: per room */
+    uint8_t  rv_geo;                    /* RV_G_HALL or RV_G_PLATE */
+    /* THE ROOM'S GEOMETRY, COPIED IN rather than indexed out of a table
+     * by room on every access.
+     *
+     * Indexing FX_RV_B[rv_geo][n] in the sample loop cost 31,232 cycles a
+     * block -- 2.2% of the audio budget -- over the one-dimensional
+     * version, because every one of the twenty-odd line accesses per
+     * sample grew a row computation. Forty-eight bytes a channel buys all
+     * of it back. */
+    uint16_t rv_b[FM1_RV_NLINE];        /* base of each line */
+    uint16_t rv_len[FM1_RV_NLINE];      /* and its length */
+    uint16_t rv_tap2;                   /* where del2 is read */
+    uint16_t rv_sm[3];                  /* AP1 smear: base, depth, write */
+    int32_t  rv_gain;                   /* input gain, Q12 */
+    /* SHIMMER only. rv_shim is zero for the other two rooms, which is what
+     * switches the pitch shifter off -- there is no second code path. */
+    int32_t  rv_shim;                   /* how much octave is fed back, Q12 */
+    uint32_t rv_shp;                    /* crossfade phase */
+    uint16_t rv_shw;                    /* write head in the pitch buffer */
 
     /* Input accumulator. Persists ACROSS samples, which is what gives a
      * backward cable its one-sample delay for free. */
@@ -417,6 +523,33 @@ static inline int32_t fm1_rv_klp(uint8_t p2)
     return 4096 - ((int32_t)(p2 & 127u) * 2867) / 127;   /* 1.0 .. 0.3 */
 }
 
+/* SHIMMER -> how much of the octave goes back into the loop, Q12.
+ *
+ * It is a CROSSFADE, not a send, so the full 0..1 is safe: at 4096 the
+ * loop tap is entirely the shifted signal and the loop gain is still
+ * krt^2. What it costs at the top is the dry tail -- everything climbs,
+ * nothing stays put -- which is a sound people want and is why the knob
+ * is allowed to reach it. */
+static inline int32_t fm1_rv_shim(uint8_t p2)
+{
+    return ((int32_t)(p2 & 127u) * 4096) / 127;          /* 0 .. 1.0 */
+}
+
+/* Load one room's geometry into the channel. Called when the type changes,
+ * never in the sample loop. */
+static inline void fx_rv_setgeo(fx_chan_t *c, uint8_t geo)
+{
+    uint32_t n;
+    c->rv_geo = geo;
+    for (n = 0; n < FM1_RV_NLINE; n++) {
+        c->rv_b[n]   = FX_RV_B[geo][n];
+        c->rv_len[n] = FX_RV_L[geo][n];
+    }
+    c->rv_tap2 = FX_RV_TAP2[geo];
+    for (n = 0; n < 3; n++) c->rv_sm[n] = FX_RV_SMEAR[geo][n];
+    c->rv_gain = FM1_RV_GAIN[geo];
+}
+
 static inline void fx_chan_init(fx_chan_t *c)
 {
     c->type = FX_NONE;
@@ -456,6 +589,11 @@ static inline void fx_chan_init(fx_chan_t *c)
 
     for (uint32_t i = 0; i < FM1_RV_NLINE; i++) c->rv_c[i] = 0;
     c->rv_lp[0] = c->rv_lp[1] = 0;
+    fx_rv_setgeo(c, RV_G_HALL);
+    c->rv_kap  = FM1_RV_KAP;
+    c->rv_shim = 0;
+    c->rv_shp  = 0;
+    c->rv_shw  = 0;
     /* Not both zero, or the two LFOs start in phase and the first second of
      * every reverb is one modulation rather than two. */
     c->rv_ph[0] = 0;
@@ -512,9 +650,15 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
         c->d_tgt = c->d_q8 = fm1_fx_delay_q8(c->p1_q8);
         c->fb    = ((int32_t)c->p2 * 122) / 127;
     }
-    if (t == FX_VERB) {
-        c->rv_krt = fm1_rv_krt(c->p1);
-        c->rv_klp = fm1_rv_klp(c->p2);
+    if (FX_IS_VERB(t)) {
+        /* Which room, and what the second knob does in it. The geometry,
+         * the diffusion and the damping all follow the type; only DECAY
+         * means the same thing in all three. */
+        fx_rv_setgeo(c, (uint8_t)((t == FX_VERB) ? RV_G_HALL : RV_G_PLATE));
+        c->rv_kap  = (t == FX_VERB) ? FM1_RV_KAP : FM1_RV_KAPP;
+        c->rv_krt  = fm1_rv_krt(c->p1);
+        c->rv_klp  = (t == FX_SHIMR) ? FM1_RV_KLPS : fm1_rv_klp(c->p2);
+        c->rv_shim = (t == FX_SHIMR) ? fm1_rv_shim(c->p2) : 0;
     }
     if (t == FX_LP || t == FX_HP) {
         for (int s = 0; s < 2; s++) {
@@ -545,7 +689,7 @@ static inline void fx_chan_set_p1_q8(fx_chan_t *c, int32_t q8)
         c->cr_inc = fm1_crush_inc_q8(q8);
     else if (c->type == FX_DELAY)
         c->d_tgt = fm1_fx_delay_q8(q8);     /* d_q8 chases it, in fx_delay1 */
-    else if (c->type == FX_VERB)
+    else if (FX_IS_VERB(c->type))
         c->rv_krt = fm1_rv_krt(c->p1);
 }
 static inline void fx_chan_set_p1(fx_chan_t *c, uint8_t v)
@@ -563,7 +707,9 @@ static inline void fx_chan_set_p2_q8(fx_chan_t *c, int32_t q8)
         c->cr_step = fm1_crush_step(c->p2);
     else if (c->type == FX_DELAY)
         c->fb = ((int32_t)c->p2 * 122) / 127;
-    else if (c->type == FX_VERB)
+    else if (c->type == FX_SHIMR)
+        c->rv_shim = fm1_rv_shim(c->p2);
+    else if (FX_IS_VERB(c->type))
         c->rv_klp = fm1_rv_klp(c->p2);
 }
 static inline void fx_chan_set_p2(fx_chan_t *c, uint8_t v)
@@ -760,15 +906,26 @@ static inline int16_t fx_rv_pack(int32_t v)
  * and why those do not come through here. */
 static inline uint32_t fx_rv_at(const fx_chan_t *c, uint32_t n, uint32_t o)
 {
-    uint32_t len = FX_RV_L[n];
-    uint32_t i = (uint32_t)c->rv_c[n] + len - o;
+    uint32_t len = c->rv_len[n];
+    uint32_t i;
+
+    /* Clamped, not trusted. One conditional subtract below only brings the
+     * index back in range for o <= len, and an o larger than that is not a
+     * wrapped read -- it is a write into whatever follows this line. That
+     * is how the plate's AP1 smear went off the end of the channel. */
+    if (o < 1u)   o = 1u;
+    if (o > len)  o = len;
+    i = (uint32_t)c->rv_c[n] + len - o;
     if (i >= len) i -= len;
-    return (uint32_t)FX_RV_B[n] + i;
+    return (uint32_t)c->rv_b[n] + i;
 }
 
 /* The oldest sample of line n, lifted into the accumulator's Q4. */
 #define FX_RV_TAIL(c, n) \
-    (((int32_t)(c)->line.s16[FX_RV_B[n] + (c)->rv_c[n]]) << FX_RV_Q)
+    (((int32_t)(c)->line.s16[(c)->rv_b[n] + (c)->rv_c[n]]) << FX_RV_Q)
+
+/* Where line n is written this sample. */
+#define FX_RV_HEAD(c, n)  ((c)->rv_b[n] + (c)->rv_c[n])
 
 /* One allpass stage, reading its tail and writing its head:
  *
@@ -782,7 +939,7 @@ static inline uint32_t fx_rv_at(const fx_chan_t *c, uint32_t n, uint32_t o)
  * first attempt rang. */
 static inline int32_t fx_rv_ap(fx_chan_t *c, uint32_t n, int32_t x, int32_t g)
 {
-    uint32_t p = (uint32_t)FX_RV_B[n] + c->rv_c[n];
+    uint32_t p = FX_RV_HEAD(c, n);
     int32_t  r = ((int32_t)c->line.s16[p]) << FX_RV_Q;
     int32_t  v = fx_rv_sat(x + fx_rv_mul(r, g));
 
@@ -813,17 +970,60 @@ static inline int32_t fx_rv_frac(const fx_chan_t *c, uint32_t n, int32_t o_q8)
     int32_t  a, b;
 
     if (o < 1u) o = 1u;
-    if (o > (uint32_t)FX_RV_L[n] - 1u) o = (uint32_t)FX_RV_L[n] - 1u;
+    if (o > (uint32_t)c->rv_len[n] - 2u) o = (uint32_t)c->rv_len[n] - 2u;
     a = (int32_t)c->line.s16[fx_rv_at(c, n, o)];
     b = (int32_t)c->line.s16[fx_rv_at(c, n, o + 1u)];
     return (a << FX_RV_Q) + (((b - a) * (int32_t)f) >> (8 - FX_RV_Q));
+}
+
+/* --- the octave-up shifter ------------------------------------------------
+ *
+ * Reads its buffer twice as fast as it is written, which is the same thing
+ * as a delay that shrinks by one sample per sample. Two taps half a buffer
+ * apart, each faded in and out by a triangle, so the moment one tap runs
+ * off the end the other is at full gain in the middle of the buffer.
+ */
+static inline int32_t fx_sh_tap(const fx_chan_t *c, int32_t d_q8)
+{
+    uint32_t di = (uint32_t)(d_q8 >> 8), f = (uint32_t)(d_q8 & 255);
+    uint32_t a = ((uint32_t)c->rv_shw - di) & FX_SH_MASK;
+    uint32_t b = (a - 1u) & FX_SH_MASK;
+    int32_t  x = (int32_t)c->line.s16[FX_SH_B + a];
+    int32_t  y = (int32_t)c->line.s16[FX_SH_B + b];
+
+    return (x << FX_RV_Q) + (((y - x) * (int32_t)f) >> (8 - FX_RV_Q));
+}
+
+/* The triangle, Q12, from a Q16 position in the window. */
+static inline int32_t fx_sh_win(uint32_t p)
+{
+    return (int32_t)(p < 32768u ? (p >> 3) : ((65536u - p) >> 3));
+}
+
+/* One sample of octave up, in Q4. */
+static inline int32_t fx_sh_tick(fx_chan_t *c, int32_t in)
+{
+    uint32_t pa = c->rv_shp >> 16, pb = (pa + 32768u) & 0xFFFFu;
+    int32_t  out;
+
+    /* Delay runs from the whole buffer down to nothing, so the read moves
+     * through the buffer at twice the write's speed. */
+    out  = fx_rv_mul(fx_sh_tap(c, (int32_t)(((65536u - pa) * FX_SH_N) >> 8)),
+                     fx_sh_win(pa));
+    out += fx_rv_mul(fx_sh_tap(c, (int32_t)(((65536u - pb) * FX_SH_N) >> 8)),
+                     fx_sh_win(pb));
+
+    c->line.s16[FX_SH_B + c->rv_shw] = fx_rv_pack(in);
+    c->rv_shw = (uint16_t)(((uint32_t)c->rv_shw + 1u) & FX_SH_MASK);
+    c->rv_shp += FX_SH_INC;
+    return fx_rv_muls(out, FM1_RV_SHMK);
 }
 
 /* REVERB, one sample. Shared by both paths, like fx_crush1 and fx_delay1. */
 static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
                           int32_t *wl, int32_t *wr)
 {
-    const int32_t kap = FM1_RV_KAP, krt = c->rv_krt, klp = c->rv_klp;
+    const int32_t kap = c->rv_kap, krt = c->rv_krt, klp = c->rv_klp;
     int32_t acc, apout, t1, t2;
     uint32_t n;
 
@@ -840,16 +1040,19 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
      * not need this -- its write pointer decrements, so its head and its
      * tail are different slots. */
     t2 = fx_rv_frac(c, RV_DEL2,
-                    (FM1_RV_TAP2 << 8) + ((fx_rv_lfo(c->rv_ph[1]) * 100) >> 7));
+                    ((int32_t)c->rv_tap2 << 8)
+                        + ((fx_rv_lfo(c->rv_ph[1]) * 100) >> 7));
     t1 = FX_RV_TAIL(c, RV_DEL1);
 
     /* The smear inside AP1: a modulated tap of its own buffer, written back
      * 100 samples down. It costs one read and one write and it is the
      * cheapest decorrelation in the whole structure. */
     {
-        int32_t o = (10 << 8) + ((fx_rv_lfo(c->rv_ph[0]) * 60) >> 7);
+        const uint16_t *sm = c->rv_sm;
+        int32_t o = ((int32_t)sm[0] << 8)
+                  + ((fx_rv_lfo(c->rv_ph[0]) * (int32_t)sm[1]) >> 7);
         int32_t v = fx_rv_frac(c, RV_AP1, o);
-        c->line.s16[fx_rv_at(c, RV_AP1, 100)] = fx_rv_pack(v);
+        c->line.s16[fx_rv_at(c, RV_AP1, sm[2])] = fx_rv_pack(v);
     }
 
     /* In, summed to mono and scaled to the level this network is tuned for.
@@ -861,7 +1064,7 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
      * would put (il + ir) << 4 into the multiply, which at a 4.0 bus is
      * 6.9e9 and wraps. This is the input, once, outside the loop -- the
      * fraction it drops is not the fraction that mattered. */
-    acc = fx_rv_mul(il + ir, FM1_RV_GAIN) << FX_RV_Q;
+    acc = fx_rv_mul(il + ir, c->rv_gain) << FX_RV_Q;
 
     /* Diffuse. The sign of the coefficient alternates, which is what stops
      * the four stages from reinforcing each other into a single longer
@@ -871,6 +1074,26 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
     acc = fx_rv_ap(c, RV_AP3, acc,  kap);
     acc = fx_rv_ap(c, RV_AP4, acc,  kap);
     apout = fx_rv_sat(acc);
+
+    /* SHIMMER: the octave goes IN SERIES with the loop, not beside it.
+     *
+     * The first version added the shifted signal to apout, which is the
+     * obvious thing and is wrong: that is a second feedback path alongside
+     * the one DECAY already drives, so the two loop gains SUM. At DECAY
+     * 100 the reverb's own round trip is 0.90 and a shimmer of 0.44 took
+     * the total to 1.34 -- measured, it climbed to the rail in six seconds
+     * and stayed there.
+     *
+     * Crossfading one of the two loop taps instead leaves the loop gain
+     * exactly krt^2 whatever SHIMMER is set to. At 0 the tap is the plain
+     * tail; at full it is entirely the octave, so every trip round shifts
+     * again and the shimmer climbs, which is the whole point of it. What
+     * stops THAT is the damping: content that has climbed far enough
+     * leaves the band the low pass passes.
+     *
+     * rv_shim is zero for HALL and PLATE, so they pay one compare. */
+    if (c->rv_shim)
+        t1 = t1 + fx_rv_muls(fx_sh_tick(c, t1) - t1, c->rv_shim);
 
     /* Left half of the figure of eight: apout plus the OTHER half's long
      * delay, damped, diffused twice, into this half's long delay. */
@@ -882,7 +1105,7 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
     acc = fx_rv_ap(c, RV_D1A, acc, -kap);
     acc = fx_rv_ap(c, RV_D1B, acc,  kap);
     acc = fx_rv_sat(acc);
-    c->line.s16[FX_RV_B[RV_DEL1] + c->rv_c[RV_DEL1]] = fx_rv_pack(acc);
+    c->line.s16[FX_RV_HEAD(c, RV_DEL1)] = fx_rv_pack(acc);
     /* x2, as Clouds writes it, then back down out of Q4. */
     *wl = acc >> (FX_RV_Q - 1);
 
@@ -893,13 +1116,13 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
     acc = fx_rv_ap(c, RV_D2A, acc,  kap);
     acc = fx_rv_ap(c, RV_D2B, acc, -kap);
     acc = fx_rv_sat(acc);
-    c->line.s16[FX_RV_B[RV_DEL2] + c->rv_c[RV_DEL2]] = fx_rv_pack(acc);
+    c->line.s16[FX_RV_HEAD(c, RV_DEL2)] = fx_rv_pack(acc);
     *wr = acc >> (FX_RV_Q - 1);
 
     /* Every line advances together. They are read before they are written,
      * so this is the only place a cursor moves. */
     for (n = 0; n < FM1_RV_NLINE; n++)
-        if (++c->rv_c[n] >= FX_RV_L[n]) c->rv_c[n] = 0;
+        if (++c->rv_c[n] >= c->rv_len[n]) c->rv_c[n] = 0;
 }
 
 static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,
@@ -1002,7 +1225,7 @@ static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,
     case FX_DELAY:
         fx_delay1(c, w, il, ir, &wl, &wr);
         break;
-    case FX_VERB:
+    case FX_VERB: case FX_PLATE: case FX_SHIMR:
         fx_rv1(c, il, ir, &wl, &wr);
         break;
     default:
@@ -1184,7 +1407,7 @@ static inline void fx_chan_block(fx_chan_t *c, uint32_t w0,
         break;
     /* The reverb carries its own eight cursors, so unlike the delay and the
      * chorus it does not look at w0 at all. */
-    case FX_VERB:
+    case FX_VERB: case FX_PLATE: case FX_SHIMR:
         FX_BLK({ fx_rv1(c, il, ir, &wl, &wr); })
         break;
     case FX_LP: case FX_HP: {

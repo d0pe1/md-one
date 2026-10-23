@@ -82,7 +82,9 @@ waves SINE·TRI·SAW·RAMP·SQR·S&H·SMOOTH) and **4 modulation envelopes** (AH
 per-segment curves + trigger + loop), all available as matrix sources.
 
 **Effects** — `FX_NTYPES` is `NONE, CHORUS, FOLD, WIDTH, LP, HP, CRUSH,
-DELAY, VERB`. Each channel owns one **32 KiB line**, handed to whichever
+DELAY, VERB, PLATE, SHIMR` — the last three are one reverb in three rooms,
+shown as HALL / PLATE / SHIMMER and selected on ALGORITHM like any other
+type. Each channel owns one **32 KiB line**, handed to whichever
 effect is loaded: the chorus keeps a 1024-sample window at each end, the
 delay takes the whole thing as int16 (371 ms), and the reverb carves it
 into ten lines totalling 16,375 of the 16,384.
@@ -94,6 +96,13 @@ pass and two more allpasses — following Clouds
 reimplemented in integer. Its first version was a Hadamard FDN that passed
 every test and sounded like a chirpy resonator; see bug family 9.
 
+PLATE is the same topology at two thirds the size with more diffusion — a
+9,574-sample loop against the hall's 15,460, so it recirculates 4.6 times a
+second instead of 2.9 and the echoes merge sooner. SHIMMER is the plate
+plus an octave-up pitch shifter CROSSFADED INTO one loop tap, which is what
+keeps the loop gain at `krt²` whatever the knob says; summing it in instead
+put the total at 1.34 and it climbed to the rail in six seconds.
+
 **CPU**, measured one voice / triple saw / same build, as the cost of
 switching one rack channel on:
 
@@ -103,12 +112,19 @@ switching one rack channel on:
 | `FX_WIDTH` | 131,854 | 1.06% | 2.1% |
 | `FX_CRUSH` | 132,009 | 1.07% | 2.1% |
 | `FX_DELAY` | 154,703 | 2.70% | 5.3% |
-| `FX_VERB` | 255,745 | 9.95% | 19.5% |
+| `FX_VERB` (hall) | 273,665 | 11.24% | 22.0% |
+| `FX_PLATE` | 273,835 | 11.25% | 22.1% |
+| `FX_SHIMR` | 296,410 | 12.87% | 25.2% |
 
 About 13,200 of every row is channel plumbing each effect pays regardless.
-Four voices with a full chain ≈ **29.5% emulator ≈ 58% device**, so a reverb
-on top of that lands near 78%. It is the one block worth being deliberate
-about, and it is one channel rather than four.
+
+**CPU IS NOW THE BINDING CONSTRAINT.** The owner reached **92% on the
+device** with one effect on each of the four FX channels, one voice routed
+to each, and not even every voice slot filled. The reverbs are the biggest
+single item but they are not the whole story — four active channels pay
+~53,000 cycles of plumbing between them before any effect runs, and a voice
+costs ~76,300 on its own. This is the next thing to work on, ahead of the
+matrix.
 
 `.pool` is 336 KiB, **294,644 B used, ~48 KiB free** — the FX lines took
 128 KiB of it. `FM1_FX_LINE` in `fm1_route.h` is the single number to change
@@ -120,7 +136,14 @@ stack guard so the probe can hold what the firmware holds.
 
 ## Outstanding work, in the order I'd take it
 
-### 1. The 32-slot global modulation matrix
+### 1. CPU headroom -- the owner hit 92% on the device
+
+See the cost table above. Four FX channels plus four voices is already at
+the edge, and that was WITHOUT every voice slot filled. Worth attacking in
+this order: the per-channel plumbing (~13,200 cycles each, paid whatever
+the effect is), then the reverb, then the per-voice cost.
+
+### 2. The 32-slot global modulation matrix
 
 The agreed design, not yet built. Everything it needs now exists.
 
@@ -137,7 +160,7 @@ The agreed design, not yet built. Everything it needs now exists.
   stride**. That fits 32 identical slots. It did *not* fit the 9 envelope
   controls, which is why those are two pages.
 
-### 2. Smaller, known
+### 3. Smaller, known
 
 - **FM and MOD are hardwired matrix rows.** They are drift→pitch and
   drift→timbre attenuverters inherited from Braids' CV panel. Once the matrix

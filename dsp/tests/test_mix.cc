@@ -742,10 +742,23 @@ static void test_verb(void)
      * will not read a `static const` array in a constant expression. This
      * is the other half of that assertion: that the literal is still the
      * truth. 16375 of 16384 -- there is no room to be careless. */
-    ok(fm1::FX_RV_B[FM1_RV_NLINE - 1] + fm1::FX_RV_L[FM1_RV_NLINE - 1] == 16375 &&
-       16375 <= (int)FM1_FX_LINE,
-       "the reverb's ten lines fit the channel line, at the asserted total",
-       "FX_RV_B/FX_RV_L moved -- update the literal in fm1_drone.cc");
+    {
+        int hall  = fm1::FX_RV_B[fm1::RV_G_HALL][FM1_RV_NLINE - 1]
+                  + fm1::FX_RV_L[fm1::RV_G_HALL][FM1_RV_NLINE - 1];
+        int plate = fm1::FX_RV_B[fm1::RV_G_PLATE][FM1_RV_NLINE - 1]
+                  + fm1::FX_RV_L[fm1::RV_G_PLATE][FM1_RV_NLINE - 1];
+        ok(hall == 16375 && hall <= (int)FM1_FX_LINE,
+           "the hall's ten lines fit the channel line, at the asserted total",
+           "FX_RV_B/FX_RV_L moved -- update the literal in fm1_drone.cc");
+        /* The shimmer's pitch buffer is stacked straight on top of the
+         * plate's lines, so FX_SH_B and the plate's total are one number
+         * written in two places. */
+        ok(plate == 10122 && (int)FX_SH_B == plate &&
+           plate + (int)FX_SH_N <= (int)FM1_FX_LINE,
+           "the plate's lines end exactly where the pitch buffer begins",
+           "FX_SH_B and the plate geometry have drifted apart -- the "
+           "shimmer is writing over the reverb");
+    }
 
     /* A short room and a long one, from the same impulse. The TAIL figure
      * is the last tenth of the run, so a decay that has already finished
@@ -853,6 +866,64 @@ static void test_verb(void)
            "REVERB's tail is diffuse, not a train of echoes",
            "crest is high -- the echoes have not merged, and this is what "
            "'chirpy resonator' sounds like");
+    }
+
+    /* --- the other two rooms ---------------------------------------------
+     *
+     * PLATE and SHIMMER share fx_rv1 with HALL and differ only in their
+     * geometry, their diffusion and their input gain -- so what has to be
+     * checked is the things that are NOT shared, and both of them have
+     * already been wrong once.
+     *
+     * The plate indexes a different, shorter set of lines. Carrying the
+     * hall's AP1 smear offset of 100 into a 71-sample AP1 walked off the
+     * end of the channel and dropped a core on the first host run.
+     *
+     * The shimmer adds a second path round the same loop. Summing it into
+     * the diffuser output put the total loop gain at 1.34 and it climbed
+     * to the rail in six seconds; it is a crossfade on one tap now, so the
+     * loop gain stays krt^2 whatever SHIMMER is set to. */
+    {
+        static const struct { uint8_t t; const char *n; } room[2] = {
+            { FX_PLATE, "PLATE"   },
+            { FX_SHIMR, "SHIMMER" },
+        };
+        for (int k = 0; k < 2; k++) {
+            int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+            int32_t peak = 0, early = 0;
+            int bounded = 1;
+
+            fx_rack_init(&r);
+            fx_chan_set_p1(&r.ch[0], 127);      /* longest decay */
+            fx_chan_set_p2(&r.ch[0], 127);      /* darkest / most shimmer */
+            fx_chan_set_type(&r.ch[0], room[k].t);
+            fx_chan_set_dest(&r.ch[0], DEST_OUT);
+            for (uint32_t n = 0; n < FM1_FX_CHANS; n++) in_l[n] = in_r[n] = 0;
+
+            /* Thirty seconds of continuous full scale. A loop gain over 1
+             * shows up as the LAST second being louder than the first. */
+            for (long i = 0; i < 44100L * 30; i++) {
+                int32_t ol = 0, orr = 0, a;
+                uint8_t act[FM1_FX_CHANS];
+                uint32_t nact;
+                in_l[0] += 32768; in_r[0] += 32768;
+                nact = fx_rack_active(&r, act);
+                fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
+                r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
+                a = ol < 0 ? -ol : ol;
+                if (i == 44100L * 2) early = peak;
+                if (a > peak) peak = a;
+                if (a > 5 * 32768) { bounded = 0; break; }
+            }
+            printf("    %s at DECAY 127: peak after 2 s %d, after 30 s %d\n",
+                   room[k].n, early, peak);
+            ok(bounded, "the room stays bounded under continuous full scale",
+               "it escaped -- check the loop gain");
+            ok(peak < early + early / 2,
+               "and is not still growing thirty seconds in",
+               "the loop gain is above 1: this is the shimmer-summed-into-"
+               "the-loop fault, or a decay mapped past unity");
+        }
     }
 
     /* Both paths, as for every other effect. The reverb carries its own

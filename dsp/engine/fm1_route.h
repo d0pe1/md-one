@@ -35,13 +35,20 @@ enum {
     FX_HP,
     FX_CRUSH,       /* sample-and-hold downsampler plus a bit mask */
     FX_DELAY,       /* ping-pong, one mono line, damped feedback */
-    FX_VERB,        /* 4x4 feedback delay network, Hadamard mixing */
+    /* Three rooms, one topology. They are separate TYPES rather than one
+     * reverb with a mode byte because ALGORITHM on the EFFECT page already
+     * selects the type -- so "another algorithm" IS another entry here,
+     * and LOWPASS and HIGHPASS set the precedent for two names over one
+     * implementation. */
+    FX_VERB,        /* Griesinger plate, Clouds' lengths: the big one */
+    FX_PLATE,       /* the same, two thirds the size and more diffused */
+    FX_SHIMR,       /* plate plus an octave-up pitch shifter in the loop */
     FX_NTYPES
 };
 
 static const char *const FM1_FXNAME[FX_NTYPES] = {
     "OFF", "CHORUS", "FOLD", "WIDTH", "LOWPASS", "HIGHPASS", "CRUSH",
-    "DELAY", "REVERB"
+    "DELAY", "HALL", "PLATE", "SHIMMER"
 };
 
 /* What P1 and P2 mean per effect, and how each is SHOWN.
@@ -59,17 +66,24 @@ static const char *const FM1_FXNAME[FX_NTYPES] = {
  * printed the raw byte. One table, one answer. */
 static const char *const FM1_FX_P1[FX_NTYPES] = {
     "----", "RATE", "DRIVE", "WIDTH", "CUTOFF", "CUTOFF", "RATE", "TIME",
-    "DECAY"
+    "DECAY", "DECAY", "DECAY"
 };
+/* SHIMMER spends its second knob on the octave rather than on damping.
+ * Decay and the amount of shimmer are the two things that control what it
+ * sounds like; its damping is fixed slightly dark, because an octave-up
+ * feedback path that is not damped at all accumulates in the top and turns
+ * to glass. */
 static const char *const FM1_FX_P2[FX_NTYPES] = {
     "----", "DEPTH", "BIAS", "----", "RES", "RES", "BITS", "FEEDBK",
-    "DAMP"
+    "DAMP", "DAMP", "SHIMMR"
 };
 static const uint8_t FM1_FX_P1_KIND[FX_NTYPES] = {
-    K_NUM, K_NUM, K_NUM, K_BIP, K_HZ, K_HZ, K_SRATE, K_DMS, K_PCT
+    K_NUM, K_NUM, K_NUM, K_BIP, K_HZ, K_HZ, K_SRATE, K_DMS,
+    K_PCT, K_PCT, K_PCT
 };
 static const uint8_t FM1_FX_P2_KIND[FX_NTYPES] = {
-    K_NUM, K_NUM, K_BIP, K_NUM, K_NUM, K_NUM, K_BITS, K_PCT, K_PCT
+    K_NUM, K_NUM, K_BIP, K_NUM, K_NUM, K_NUM, K_BITS, K_PCT,
+    K_PCT, K_PCT, K_PCT
 };
 
 /* Where a node's output goes. One value, one cable. Shared by voices and
@@ -168,6 +182,12 @@ static inline int32_t fm1_fx_delay_q8(int32_t q8)
  * channel", which was true only while the effects were the last thing before
  * OUT. Adding the mix buses between them would have made that test quietly
  * include a bus and index fx[] past its end. */
+/* The three rooms share one implementation, so the rack asks by predicate
+ * rather than listing them -- the same discipline DEST_IS_FX follows below,
+ * and for the same reason: a test written as `t >= FX_VERB` would silently
+ * swallow whatever gets appended next. */
+#define FX_IS_VERB(t)   ((t) == FX_VERB || (t) == FX_PLATE || (t) == FX_SHIMR)
+
 #define DEST_IS_FX(d)   ((d) >= DEST_FX1  && (d) < DEST_FX1  + FM1_FX_CHANS)
 #define DEST_IS_MIX(d)  ((d) >= DEST_MIX1 && (d) < DEST_MIX1 + FM1_MIX_CHANS)
 #define DEST_FX_IDX(d)  ((uint32_t)((d) - DEST_FX1))
