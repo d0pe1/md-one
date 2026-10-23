@@ -351,12 +351,20 @@ only — derived by asking every other node where it is pointing. You never set
 an input anywhere; routing *to* a channel is what fills it.
 
 P1 and P2 are relabelled per effect (RATE/DEPTH for chorus, DRIVE/BIAS for
-fold, WIDTH/— for width, CUTOFF/RES for the filters), from the same table that
+fold, WIDTH/— for width, CUTOFF/RES for the filters, RATE/BITS for crush,
+TIME/FEEDBK for delay, DECAY/DAMP for reverb), from the same table that
 supplies the CC number.
 
-Deliberately no reverb and no delay. The output goes to a DAW over USB audio
-where both are free and better; the RAM buys tuned resonance and a patchbay
-instead.
+That table carries the **display kind** too, not just the label, so each knob
+reads in its own units: an effect cutoff in hertz like every other cutoff in
+the instrument, a crush rate in hertz, a delay time in milliseconds.
+
+**There is a reverb and a delay.** The old argument against them — the output
+goes to a DAW where both are free — was an argument about *mixing*. This is an
+instrument you play, and a drone shaped through its own tail while you are
+turning the knob is a different act from one printed dry and treated
+afterwards. Both come out of one 32 KiB line per channel, handed to whichever
+effect is loaded; see `dsp/engine/fm1_route.h` for the size arithmetic.
 
 ### MIX — Mixer *(Subject: channel 1–4)*
 

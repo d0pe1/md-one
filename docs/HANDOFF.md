@@ -57,8 +57,8 @@ scratchpad. **The emulator is ~1.92× optimistic**; a device/emulator ratio of
 
 ## Current state
 
-Everything below is on the device and green (`12 passed, nothing failed`).
-HEAD is `f11b74b`.
+Everything below is green (`12 passed, nothing failed`). HEAD is `32de9aa`;
+the three FX blocks are built but **not yet flashed to the device**.
 
 **Signal path**
 
@@ -81,27 +81,40 @@ FX 1..4   ──┘                           └──────────�
 waves SINE·TRI·SAW·RAMP·SQR·S&H·SMOOTH) and **4 modulation envelopes** (AHDSR +
 per-segment curves + trigger + loop), all available as matrix sources.
 
-**CPU**: four voices with a full chain ≈ **29.5% emulator ≈ 58% device**.
-`.pool` is 336 KiB, ~191 KiB used, **~145 KiB free**.
+**Effects** — `FX_NTYPES` is `NONE, CHORUS, FOLD, WIDTH, LP, HP, CRUSH,
+DELAY, VERB`. Each channel owns one **32 KiB line**, handed to whichever
+effect is loaded: the chorus keeps a 1024-sample window at each end, the
+delay takes the whole thing as int16 (371 ms), the reverb reads the same
+bytes as 8192 **int32** words. That last one is not an optimisation, it is
+the only thing that made the tail decay — see the commit message on
+`32de9aa`.
+
+**CPU**, measured one voice / triple saw / same build, as the cost of
+switching one rack channel on:
+
+| rack | cycles/block | % budget (emu) | ≈ device |
+|---|---|---|---|
+| `FX_NONE` | 117,082 | — | — |
+| `FX_WIDTH` | 131,854 | 1.06% | 2.1% |
+| `FX_CRUSH` | 132,009 | 1.07% | 2.1% |
+| `FX_DELAY` | 154,703 | 2.70% | 5.3% |
+| `FX_VERB` | 210,531 | 6.71% | 13.1% |
+
+About 13,200 of every row is channel plumbing each effect pays regardless.
+Four voices with a full chain ≈ **29.5% emulator ≈ 58% device**, so a reverb
+on top of that lands near 71%.
+
+`.pool` is 336 KiB, **294,644 B used, ~48 KiB free** — the FX lines took
+128 KiB of it. `FM1_FX_LINE` in `fm1_route.h` is the single number to change
+if that trade ever needs revisiting; the arithmetic is written out there.
+
+Measurement harness: `scripts/measure-drone-cycles.sh [SHAPE] [FX]` takes an
+effect name now, and `dsp/target/probe.ld`'s RAM region was raised to the
+stack guard so the probe can hold what the firmware holds.
 
 ## Outstanding work, in the order I'd take it
 
-### 1. The three missing FX blocks — the user's live request
-
-`FX_NTYPES` is currently `NONE, CHORUS, FOLD, WIDTH, LP, HP`. Still wanted:
-
-- **Downsample / bitcrush** — trivial. Sample-and-hold at a reduced rate plus a
-  bit mask. ~0.1% CPU, no RAM. Do this first; it's an afternoon.
-- **Delay** — ~88 KiB for 500 ms stereo, ~1% CPU. Fits in `.pool` comfortably.
-- **Reverb** — ~64 KiB; **measure CPU before committing**, since four voices
-  already sit near 58% on the device.
-
-Adding a type means: `fm1_route.h` enum + names + the per-type `P1`/`P2` label
-and bipolar-flag tables, `fx_chan_tick` (per-sample path) **and**
-`fx_chan_block` (block path — both must agree), the `FX_NTYPES` static_assert,
-and `G_FX*_TYPE` max in `fm1_params.h`.
-
-### 2. The 32-slot global modulation matrix
+### 1. The 32-slot global modulation matrix
 
 The agreed design, not yet built. Everything it needs now exists.
 
@@ -118,7 +131,7 @@ The agreed design, not yet built. Everything it needs now exists.
   stride**. That fits 32 identical slots. It did *not* fit the 9 envelope
   controls, which is why those are two pages.
 
-### 3. Smaller, known
+### 2. Smaller, known
 
 - **FM and MOD are hardwired matrix rows.** They are drift→pitch and
   drift→timbre attenuverters inherited from Braids' CV panel. Once the matrix
@@ -174,7 +187,23 @@ These have each bitten **more than once**. Check for them by reflex.
    `FEEDBK`.
 8. **The test can be wrong instead of the engine.** Two cables measured 1.79×
    (the limiter, working); the LFO sine measured 2.5% error (the test sampling a
-   block early). Check the harness before believing a failure.
+   block early). Check the harness before believing a failure. The delay's
+   headroom case was the same: it asserted a figure I had never computed,
+   and the engine was doing exactly what the design said.
+9. **Anything inside a feedback loop pays its rounding error once per pass.**
+   Outside a loop a half-LSB is a half-LSB. Inside one it is multiplied by
+   `1/(1-g)`, and every choice is wrong in a different direction: a floor is
+   DC, round-to-nearest **amplifies** sub-LSB values into a limit cycle
+   (measured: a reverb impulse that got *louder*), and truncation toward zero
+   is an energy sink that eats the tail. The reverb went through all three
+   before the answer turned out to be "stop quantising" — read the `32de9aa`
+   commit before re-deriving it.
+10. **A filter inside a feedback loop is not a tone control.** The player
+    hears its per-pass attenuation, not its corner. The reverb's damper at a
+    12.5 kHz corner — the top of the instrument's tuning table, which should
+    sound like nothing at all — removed 4.2 dB of broadband energy *per
+    pass*, 24 times a second, and turned a 20-second tail into a 4-second
+    one. Its "off" position has to be a literal coefficient of 1.0.
 
 ## Things that are true and easy to doubt
 

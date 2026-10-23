@@ -90,9 +90,11 @@ space to roughly triple it.
 | 120 | ALL SOUND OFF | — | — | standard |
 | 123 | ALL NOTES OFF | — | — | standard; also clears LATCH |
 
-Deliberately **no reverb or delay mix**. The instrument's output goes straight
-into Ableton over USB audio, where space is better and free. The pool buys
-tuned combs and resonators instead — see `docs/BRAIDS_PORT.md`.
+There is no global reverb or delay *send*, and there does not need to be: both
+exist as **effect channel types** (`FX_DELAY`, `FX_VERB`), so their mix,
+destination and depth are that channel's own `FX*_MIX` and `FX*_O1..4`
+controls rather than a second set of globals meaning the same thing. Anything
+that wants space points a cable at the channel.
 
 ## The parameter table
 
