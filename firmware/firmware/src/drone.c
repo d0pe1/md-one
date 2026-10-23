@@ -250,9 +250,19 @@ void drone_bench_apply(uint8_t lvl)
         st.on[v] = on;
         if (!on) { fm1_drone_set_gate(v, 0); continue; }
 
-        /* A shape with three oscillators in it, and a note low enough that
-         * the insert slots have something to chew on. */
-        fm1_drone_set_param(v, FD_P_SHAPE,  2u);
+        /* TRIPLE SAW -- index 9, and the index matters twice over.
+         *
+         * It is three oscillators, so it is a fair worst case, and it is
+         * the shape every cycle figure in docs/ was measured with, so a
+         * BENCH reading can be held against the emulator's numbers.
+         *
+         * This said 2, which is SAW SQUARE: two oscillators, cheaper, and
+         * the comment here claimed it was a triple. The benchmark was
+         * therefore under-reporting the thing it exists to report -- the
+         * device read 92% where the emulator predicted 109% for a LIGHTER
+         * configuration, and that gap is what gave it away. Naming a shape
+         * by number without opening FM1_SHAPE_NAME is how that happens. */
+        fm1_drone_set_param(v, FD_P_SHAPE,  9u);
         fm1_drone_set_param(v, FD_P_DETUNE, (uint8_t)(60u + v * 3u));
         fm1_drone_set_param(v, FD_P_ENV_MODE, (uint8_t)FD_ENV_M_DRONE);
 

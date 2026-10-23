@@ -650,6 +650,12 @@ static void test_bipolar(void)
     /* And the envelope/LFO trigger list is one FREE plus one per voice. */
     check(ENT_NTRIG == FD_VOICES + 1,
           "the trigger list has an entry per voice and no more", 0);
+    /* The load test names a shape by NUMBER, which is how it ended up
+     * benchmarking SAW SQUARE while its comment said three oscillators.
+     * Shape 9 is the one every published cycle figure was taken with, so
+     * pin it by name here rather than trusting the literal over there. */
+    check(FM1_NSHAPES > 9 && strcmp(FM1_SHAPE_NAME[9], "TRIPLE SAW") == 0,
+          "shape 9 is still TRIPLE SAW, which BENCH measures with", 0);
     /* The rack's cutoff is a MIDI note handed straight to fm1_tpt_set_pitch,
      * exactly like the voice filter's, and used to print as a raw byte while
      * the voice filter printed hertz. */
