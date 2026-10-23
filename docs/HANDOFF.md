@@ -57,8 +57,7 @@ scratchpad. **The emulator is ~1.92× optimistic**; a device/emulator ratio of
 
 ## Current state
 
-Everything below is green (`12 passed, nothing failed`). HEAD is `32de9aa`;
-the three FX blocks are built but **not yet flashed to the device**.
+Everything below is on the device and green (`12 passed, nothing failed`).
 
 **Signal path**
 
