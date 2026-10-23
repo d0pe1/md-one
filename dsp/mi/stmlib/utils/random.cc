@@ -31,6 +31,8 @@
 namespace stmlib {
 
 /* static */
-uint32_t Random::rng_state_ = 0x21;
+// MD-ONE LOCAL CHANGE: one state word per core, each from the same seed.
+// See random.h and dsp/mi/patches/0001-random-per-core.patch.
+uint32_t Random::rng_state_[FM1_NCORES] = { 0x21, 0x21 };
 
 }  // namespace stmlib

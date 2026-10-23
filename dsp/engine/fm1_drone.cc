@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include "fm1_drone.h"
 #include "../shared/fm1_pan_table.h"
+/* For stmlib::Random, whose state a voice swaps in around its own render --
+ * see the comment at the Render call. */
+#include "stmlib/utils/random.h"
 
 namespace fm1 {
 
@@ -229,6 +232,8 @@ void Drone::Init(uint32_t seed)
         d.drive_q12 = Q12_ONE;
         /* a different seed per voice, or all four drift in lockstep */
         fm1_drift_init(&d.drift, seed + v * 0x9E3779B9u);
+        /* and the same for its Braids noise, for the same reason */
+        d.rng = seed ^ (0x21u + v * 0x85EBCA6Bu);
         d.note = 36 + 12 * v;          /* spread across octaves by default */
         d.gate = 0;
         d.osc.set_shape((braids::MacroOscillatorShape)d.p[P_SHAPE]);
@@ -1436,7 +1441,31 @@ void Drone::Render(int16_t *out, uint32_t n)
                 }
             }
 
+            /* THE VOICE'S OWN NOISE STREAM, swapped in around the render.
+             *
+             * Braids draws from one generator (stmlib::Random) at a dozen
+             * sites in digital_oscillator.cc -- breath, particle, plucked,
+             * filtered noise. Shared, every voice pulled from the same
+             * sequence, so two voices on a noisy shape were correlated and
+             * which one drew first decided what each got.
+             *
+             * Per voice is better on its own terms -- three voices of
+             * FILTERED NOISE are three different noises now -- but the
+             * reason it is here is the second core: a voice's sound must
+             * not depend on WHICH CORE rendered it, or the same patch
+             * sounds different with the split on and no test can hold it
+             * to anything.
+             *
+             * The generator's state word is per-core too (see
+             * dsp/mi/patches/0001-random-per-core.patch); that stops the
+             * race. This stops the OUTPUT from depending on the split.
+             * Both are needed and they fix different things.
+             *
+             * Analog shapes never draw, so this costs them a store and a
+             * load per block and nothing else. */
+            stmlib::Random::Seed(d.rng);
             d.osc.Render(d.scratch, chunk);
+            d.rng = stmlib::Random::state();
 
             /* --- per-sample: F1, VCA, F2, pan ---------------------------- */
             int32_t lvl = d.p[P_LEVEL];                 /* 0..127 */

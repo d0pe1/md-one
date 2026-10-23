@@ -1743,6 +1743,87 @@ static void test_mod_matrix(void)
     }
 }
 
+/* A VOICE MUST SOUND THE SAME WHATEVER THE OTHER VOICES ARE DOING.
+ *
+ * This is the invariant the second core rests on. If voice 3's output
+ * depends on what voices 1 and 2 did, then it depends on the ORDER they
+ * rendered in -- and the moment a split puts them on different cores that
+ * order stops being fixed. The same patch would sound different with the
+ * split on, intermittently, and no hash-based test could hold it to
+ * anything.
+ *
+ * It was NOT true until now. Braids draws from stmlib::Random at a dozen
+ * sites in digital_oscillator.cc, and that generator was ONE static word
+ * shared by every voice: how many draws voice 1 made decided what voice 3
+ * got. Each voice carries its own stream now (DroneVoice::rng, swapped in
+ * around the render), and the state word itself is per-core
+ * (dsp/mi/patches/0001-random-per-core.patch) so two cores cannot step it
+ * at once.
+ *
+ * Measured on a shape that actually draws. The ANALOG oscillator never
+ * does -- so TRIPLE SAW, which every cycle figure in docs/ was taken with,
+ * would have passed this test before the fix and after it.
+ */
+static void test_voice_independence(void)
+{
+    printf("\na voice does not depend on the other voices\n");
+
+    static fm1::Drone d;
+    static int16_t buf[FM1_BLOCK * 2];
+    static int16_t alone[64][FM1_BLOCK * 2];
+    const uint8_t NOISY = 41;           /* FILTERED NOISE: draws every sample */
+    int blocks = 64, b, differing = 0;
+    uint32_t i;
+
+    /* Voice 3 by itself, with 1 and 2 silent. */
+    auto setup = [&](int others) {
+        d.Init();
+        d.SetGlobal(G_SPREAD, 0);
+        for (uint8_t v = 0; v < FM1_VOICES; v++) {
+            d.SetParam(v, P_SHAPE, NOISY);
+            d.SetParam(v, P_F1_TYPE, F_OFF);
+            d.SetParam(v, P_F2_TYPE, F_OFF);
+            d.SetParam(v, P_FM, 64);
+            d.SetParam(v, P_MOD, 64);
+            /* Only the LAST voice reaches the output either way: the others
+             * are routed nowhere, so any difference in the sum is voice 3's
+             * own output changing, not theirs being added. */
+            d.SetParam(v, P_OUT(0, P_OUT_DEST),
+                       v == FM1_VOICES - 1 ? DEST_OUT : DEST_OFF);
+            {
+                int on = (v == FM1_VOICES - 1) || others;
+                d.SetGate(v, (uint8_t)on);
+                if (on) d.NoteOn(v, (uint8_t)(45 + v * 5));
+            }
+        }
+        d.SnapParams();
+    };
+
+    setup(0);
+    for (b = 0; b < blocks; b++) {
+        for (i = 0; i < FM1_BLOCK * 2u; i++) alone[b][i] = 0;
+        d.Render(alone[b], FM1_BLOCK);
+    }
+
+    /* The same voice, with two more noisy voices rendering beside it and
+     * drawing from the generator. Before the fix those draws moved voice
+     * 3's sequence along and this came back different. */
+    setup(1);
+    for (b = 0; b < blocks; b++) {
+        for (i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+        for (i = 0; i < FM1_BLOCK * 2u; i++)
+            if (buf[i] != alone[b][i]) { differing++; break; }
+    }
+
+    printf("    %d of %d blocks differ with two other noisy voices running\n",
+           differing, blocks);
+    ok(differing == 0,
+       "a voice renders identically whatever else is sounding",
+       "its noise stream is shared, so the render ORDER is audible -- "
+       "which a split across two cores would make non-deterministic");
+}
+
 /* WHAT THE GLOBAL MATRIX CAN REACH THAT THE PER-VOICE ONE COULD NOT.
  *
  * Every assertion here is a routing that was unbuildable before: a master
@@ -2793,6 +2874,7 @@ int main(void)
     test_lfo();
     test_mod_matrix();
     test_matrix_reach();
+    test_voice_independence();
     test_late_additions();
     test_fine();
     test_fine_moves_something();

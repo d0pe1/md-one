@@ -1,0 +1,80 @@
+MD-One: stmlib::Random keeps its state per CORE, not globally.
+
+Mutable's generator holds one static word shared by every caller. That is
+correct on a single-core STM32 and wrong here: the second core renders
+voices alongside the first, so two cores step the same word concurrently.
+It is a data race, and -- the part that actually costs us -- it makes the
+output non-deterministic, which takes every hash-based test of the split
+with it.
+
+fm1_core_id() (dsp/shared/fm1_core.h) reads the pi32v2 `cnum` register in
+one instruction and returns 0 on a host, so single-core builds and the
+whole host test suite are bit-for-bit unchanged.
+
+Only the DIGITAL shapes draw from this generator; analog_oscillator.cc
+never does. TRIPLE SAW -- the shape every cycle figure in docs/ was
+measured with -- would never have shown the problem.
+
+Re-applied by scripts/vendor-mi.sh after every re-vendor. If it ever fails
+to apply, upstream has changed this file and the change above has to be
+re-made by hand rather than skipped: skipping it brings the race back with
+no symptom until somebody plays a noisy shape on two cores.
+
+Licence: stmlib is MIT (c) Emilie Gillet. Modifying it is permitted; the
+header stays intact and this patch is the record of what we changed.
+--- a/stmlib/utils/random.h
++++ b/stmlib/utils/random.h
+@@ -31,19 +31,28 @@
+ 
+ #include "stmlib/stmlib.h"
+ 
++// MD-ONE LOCAL CHANGE -- dsp/mi/patches/0001-random-per-core.patch.
++// The generator state is one word PER CORE rather than one word, because the
++// second core renders voices alongside the first and a single shared word is
++// both a data race and a source of non-determinism (which would take every
++// hash-based test with it). fm1_core_id() is 0 on a host and on single-core
++// builds, so nothing changes there. See docs/BRAIDS_PORT.md.
++#include "../../../shared/fm1_core.h"
++
+ namespace stmlib {
+ 
+ class Random {
+  public:
+-  static inline uint32_t state() { return rng_state_; }
++  static inline uint32_t state() { return rng_state_[fm1_core_id()]; }
+ 
+   static inline void Seed(uint32_t seed) {
+-    rng_state_ = seed;
++    rng_state_[fm1_core_id()] = seed;
+   }
+ 
+   static inline uint32_t GetWord() {
+-    rng_state_ = rng_state_ * 1664525L + 1013904223L;
+-    return state();
++    uint32_t& s = rng_state_[fm1_core_id()];
++    s = s * 1664525L + 1013904223L;
++    return s;
+   }
+   
+   static inline int16_t GetSample() {
+@@ -55,7 +64,7 @@
+   }
+ 
+  private:
+-  static uint32_t rng_state_;
++  static uint32_t rng_state_[FM1_NCORES];
+ 
+   DISALLOW_COPY_AND_ASSIGN(Random);
+ };
+--- a/stmlib/utils/random.cc
++++ b/stmlib/utils/random.cc
+@@ -31,6 +31,8 @@
+ namespace stmlib {
+ 
+ /* static */
+-uint32_t Random::rng_state_ = 0x21;
++// MD-ONE LOCAL CHANGE: one state word per core, each from the same seed.
++// See random.h and dsp/mi/patches/0001-random-per-core.patch.
++uint32_t Random::rng_state_[FM1_NCORES] = { 0x21, 0x21 };
+ 
+ }  // namespace stmlib

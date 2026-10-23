@@ -221,6 +221,35 @@ else.
 `scripts/vendor-mi.sh` copies the minimal set and writes `dsp/mi/PROVENANCE.md`
 with a SHA-256 per file.
 
+### The one place we diverge from upstream
+
+`dsp/mi/patches/0001-random-per-core.patch` — **`stmlib::Random` keeps its
+generator state per CORE**, applied by `vendor-mi.sh` after every copy so a
+re-vendor cannot silently drop it.
+
+Upstream holds one static word shared by every caller, which is right on a
+single-core STM32 and wrong here: the second core renders voices alongside
+the first, so two cores step that word at once. It is a data race, and —
+the part that actually costs us — it makes the output non-deterministic,
+which would take every hash-based test of the split with it.
+`fm1_core_id()` (`dsp/shared/fm1_core.h`) reads the `cnum` register in one
+instruction and returns 0 on a host, so the host suite is unchanged.
+
+Separately, and in **our** code rather than theirs, each voice now carries
+its own stream (`DroneVoice::rng`, swapped in around `osc.Render`). The two
+fix different things: the patch stops the race, the swap stops a voice's
+output from depending on which core rendered it or on what the other voices
+drew. `test_voice_independence` in `test_mix.cc` is the guard — verified to
+fail (64 of 64 blocks differing) with the swap removed.
+
+Only the **digital** shapes draw from this generator. `analog_oscillator.cc`
+never does, which is why TRIPLE SAW — the shape every cycle figure in
+`docs/` was measured with — would pass that test either way.
+
+**If the patch ever fails to apply**, upstream has changed `random.h` and the
+change has to be re-made by hand. Do not skip it: the failure is invisible
+until somebody plays a noisy shape on two cores.
+
 ## What it took to compile
 
 The toolchain does support C++ (`clang++` is a symlink to `clang`,

@@ -31,19 +31,28 @@
 
 #include "stmlib/stmlib.h"
 
+// MD-ONE LOCAL CHANGE -- dsp/mi/patches/0001-random-per-core.patch.
+// The generator state is one word PER CORE rather than one word, because the
+// second core renders voices alongside the first and a single shared word is
+// both a data race and a source of non-determinism (which would take every
+// hash-based test with it). fm1_core_id() is 0 on a host and on single-core
+// builds, so nothing changes there. See docs/BRAIDS_PORT.md.
+#include "../../../shared/fm1_core.h"
+
 namespace stmlib {
 
 class Random {
  public:
-  static inline uint32_t state() { return rng_state_; }
+  static inline uint32_t state() { return rng_state_[fm1_core_id()]; }
 
   static inline void Seed(uint32_t seed) {
-    rng_state_ = seed;
+    rng_state_[fm1_core_id()] = seed;
   }
 
   static inline uint32_t GetWord() {
-    rng_state_ = rng_state_ * 1664525L + 1013904223L;
-    return state();
+    uint32_t& s = rng_state_[fm1_core_id()];
+    s = s * 1664525L + 1013904223L;
+    return s;
   }
   
   static inline int16_t GetSample() {
@@ -55,7 +64,7 @@ class Random {
   }
 
  private:
-  static uint32_t rng_state_;
+  static uint32_t rng_state_[FM1_NCORES];
 
   DISALLOW_COPY_AND_ASSIGN(Random);
 };

@@ -43,6 +43,26 @@ cp "$SRC"/stmlib/utils/random.h           "$DEST/stmlib/utils/"
 cp "$SRC"/stmlib/utils/random.cc          "$DEST/stmlib/utils/" 2>/dev/null || true
 
 # Record exactly what came from where, so provenance survives.
+# --- our local changes, re-applied ------------------------------------------
+#
+# The files are copied UNMODIFIED above; anything we have to change lives as a
+# patch here so a re-vendor cannot silently drop it. There is one today:
+# stmlib::Random's generator state has to be per-core, or the second core and
+# the first race on one word and the output stops being deterministic.
+#
+# A patch that no longer applies means upstream changed that file. Make the
+# change by hand -- do NOT carry on without it. The failure is invisible until
+# somebody plays a digital shape on two cores.
+for p in "$ROOT"/dsp/mi/patches/*.patch; do
+    [ -e "$p" ] || break
+    if patch -p1 -d "$DEST" --forward --silent < "$p"; then
+        echo "  applied: $(basename "$p")"
+    else
+        echo "  FAILED TO APPLY: $(basename "$p") -- re-make it by hand" >&2
+        exit 1
+    fi
+done
+
 {
     echo "# Vendored Mutable Instruments source"
     echo
@@ -51,7 +71,7 @@ cp "$SRC"/stmlib/utils/random.cc          "$DEST/stmlib/utils/" 2>/dev/null || t
     echo "Vendored: $(date -u +%Y-%m-%d) (UTC)"
     echo "Licence:  MIT, (c) Emilie Gillet -- header retained in every file"
     echo
-    echo "Copied unmodified:"
+    echo "Copied from upstream, then patched by dsp/mi/patches/*.patch:"
     echo
     echo '| File | SHA-256 |'
     echo '| --- | --- |'

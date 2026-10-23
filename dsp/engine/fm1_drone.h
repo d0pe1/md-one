@@ -108,6 +108,10 @@ struct DroneVoice {
      * different instrument from one the note slides against. */
     int32_t      pitch_now;
     int32_t      drift_now;     /* this block's drift, Q15, for the matrix */
+    /* This voice's Braids noise stream, swapped into stmlib::Random around
+     * its render. Per voice so three noisy voices are three noises, and so
+     * that a voice sounds the same whichever core renders it. */
+    uint32_t     rng;
     uint8_t      gate;          /* sounding at all */
 
     /* WHAT THE MATRIX IS DELIVERING TO THIS VOICE, Q15 bipolar, one entry
