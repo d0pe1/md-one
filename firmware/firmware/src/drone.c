@@ -385,6 +385,7 @@ typedef struct {
 static void patch_store(patch_t *q)
 {
     uint8_t v, i;
+    uint16_t gi;
     q->magic = PATCH_MAGIC;
     for (v = 0; v < NV; v++) {
         q->note[v] = st.note[v];
@@ -394,13 +395,17 @@ static void patch_store(patch_t *q)
             q->fine[v][i] = fm1_drone_get_fine(v, i);
         }
     }
-    for (i = 0; i < FD_NGPARAM; i++) q->g[i] = fm1_drone_get_global(i);
+    /* gi, not i: the global index is a uint16_t now (fm1_drone_c.h). With a
+     * byte this loop still terminated at 255 by luck -- and would have spun
+     * forever at 256. */
+    for (gi = 0; gi < FD_NGPARAM; gi++) q->g[gi] = fm1_drone_get_global(gi);
 }
 
 static void patch_apply(const patch_t *q)
 {
     uint8_t v, i;
-    for (i = 0; i < FD_NGPARAM; i++) fm1_drone_set_global(i, q->g[i]);
+    uint16_t gi;
+    for (gi = 0; gi < FD_NGPARAM; gi++) fm1_drone_set_global(gi, q->g[gi]);
     for (v = 0; v < NV; v++) {
         for (i = 0; i < FD_NPARAM; i++) {
             fm1_drone_set_param(v, i, q->p[v][i]);

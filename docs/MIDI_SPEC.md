@@ -15,9 +15,35 @@ the CC number. Nothing is addressable in two places.
 
 | Channel | Role |
 | --- | --- |
-| **1–4** | voices 1–4: notes, and that voice's own parameters |
-| **16** | global: master, unison, width, the modulation engine |
-| 5–15 | unused, reserved |
+| **1–3** | voices 1–3: notes, and that voice's own parameters |
+| 4 | **reserved for a fourth voice**, currently ignored |
+| **16** | global: master, spread, the FX rack, the modulation matrix |
+| 5–15 | unused — see "Reaching every global" below |
+
+The voice count went from four to three (`FM1_VOICES`), so channel 4 is
+dispatched nowhere: `fm1_drone_midi_cc` tests `channel < FM1_VOICES` and
+notes test `ch < NV`. It is left reserved rather than repurposed, because a
+fourth voice is plausible again now the second core freed 21 points of the
+audio budget, and it should find its channel waiting.
+
+## Reaching every global
+
+There are **255 global parameters** and 128 CC numbers, so the auto-assigner
+covers 109 of them and 146 have no CC at all. The address space is not the
+problem: a CC is addressed by *channel and number*, and channels 5–15 are
+ignored entirely today — eleven channels, about 1,300 addresses.
+
+So globals can be **paged** across two or three of those channels, with
+channel 16 left exactly as it is (its pinned General MIDI numbers are what
+make a generic controller useful out of the box). A page should avoid
+CC 0/32 (bank select) and 120–127 (channel mode), leaving ~120 per channel.
+
+What CC still cannot do, and what SysEx is therefore for: a patch dump or
+load (622 bytes, and it needs to be atomic), the sub-step `fine[]` fraction
+that 7 bits cannot carry, and a **descriptor dump** — the device reporting
+its own parameter table so a host never hardcodes an index. Parameter
+indices are positional, so any firmware change that alters a stride moves
+them all.
 
 Voice-per-channel rather than one channel with offsets, because in Ableton each
 voice then becomes an ordinary MIDI track with its own clip, envelopes and

@@ -161,7 +161,7 @@ class Drone {
 
     /* Set a per-voice parameter (index from fm1_params.h, value 0..max). */
     void SetParam(uint8_t voice, uint8_t param, uint8_t value);
-    void SetGlobal(uint8_t param, uint8_t value);
+    void SetGlobal(fm1_gidx_t param, uint8_t value);
 
     /* Nudge a parameter by `delta` SIXTEENTH-BIT steps -- the fine gesture.
      *
@@ -177,7 +177,7 @@ class Drone {
      *
      * Returns the new coarse value, for the screen. */
     uint8_t NudgeParam(uint8_t voice, uint8_t param, int32_t delta, int snap);
-    uint8_t NudgeGlobal(uint8_t param, int32_t delta, int snap);
+    uint8_t NudgeGlobal(fm1_gidx_t param, int32_t delta, int snap);
 
     /* Does this parameter carry more than its coarse byte to the engine?
      * Only where the extra bits reach something -- offering precision that
@@ -187,8 +187,8 @@ class Drone {
      * left the effect rack's cutoff -- a trapezoidal filter, interpolated,
      * with exactly the argument the voice cutoffs have -- stuck on whole
      * knob steps because it happens to live in the other table. */
-    static int HasFineGlobal(uint8_t param);
-    uint8_t GetFineGlobal(uint8_t param) const;
+    static int HasFineGlobal(fm1_gidx_t param);
+    uint8_t GetFineGlobal(fm1_gidx_t param) const;
 
     /* The fractional part of a target, 0..255, and a way to put it back.
      * The patch saves these: without them a fine edit survives until the
@@ -221,7 +221,7 @@ class Drone {
 
     /* The UI has to SHOW a global, not only set one. Without this the FX and
      * GLO pages could edit values they could not display. */
-    uint8_t GetGlobal(uint8_t param) const;
+    uint8_t GetGlobal(fm1_gidx_t param) const;
 
     /* Post-fader peak for the mixer meter, 0..127, with a slow fall.
      *
@@ -312,7 +312,7 @@ class Drone {
      * code -- two copies of that switch would drift apart by the second
      * parameter anyone added. */
     void ApplyParam(uint8_t voice, uint8_t param, uint8_t value);
-    void ApplyGlobal(uint8_t param, uint8_t value);
+    void ApplyGlobal(fm1_gidx_t param, uint8_t value);
 
     /* One slew step for everything in flight. Called once per block. */
     void SlewBlock();
@@ -367,7 +367,7 @@ class Drone {
     /* A global parameter with its modulation folded in, 0..127. For the
      * targets that have no setter to push through -- the mix buses, master,
      * spread -- read through this where the value is used. */
-    uint8_t ModGlobal(uint8_t target, uint8_t param) const;
+    uint8_t ModGlobal(uint8_t target, fm1_gidx_t param) const;
 
     /* What the matrix is delivering to destination n of this voice, Q15
      * bipolar. One array read now: ModBlock has already summed every slot

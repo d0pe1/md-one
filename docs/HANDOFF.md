@@ -603,22 +603,71 @@ the edge, and that was WITHOUT every voice slot filled. Worth attacking in
 this order: the per-channel plumbing (~13,200 cycles each, paid whatever
 the effect is), then the reverb, then the per-voice cost.
 
-### 2. The global parameter table is FULL
+### 2. The global parameter table has room again
 
-`NGPARAM` is **255**, and a global parameter index is a `uint8_t` — in
-`fm1_drone_c.h`'s two prototypes, the CC map's `i + 1`, and the patch loops
-in `drone.c`. The matrix took the last of the slack.
+`NGPARAM` reached exactly **255** — the last value a `uint8_t` index holds —
+and the guard that stood here turned the next addition into a compile error.
+It has fired and been answered: **a global parameter index is `fm1_gidx_t`,
+a `uint16_t`**, everywhere it travels. The engine's `SetGlobal` /
+`GetGlobal` / `ApplyGlobal`, the C mirror's prototypes, the CC map's
+`index + 1`, the firmware's patch loops, and eleven casts in `ui.c`.
 
-`fm1_global_index_fits_a_byte` in `fm1_params.h` is a negative-array-size
-guard that turns the next addition into a compile error instead of a
-silent wrap to `G_MASTER`. When it fires, **widen the index to `uint16_t`**
-— do not shrink the matrix to make room. The three places are named in the
-comment above the guard.
+Verified by behaviour rather than by compiling: `SetGlobal(300, 7)` leaves
+index 44 untouched where a byte would have written `G_FX4_P2`, and
+`SetGlobal(256, 3)` leaves `G_MASTER` alone where a byte would have turned
+the output down to 3. The render is byte-identical to before the change.
 
-Already fixed on the way in: `fm1_ccmap_build`'s `next` counter was a
-`uint8_t`, so with this many globals it ran past 255, wrapped, and began
-assigning CC 0 upward to matrix slots. Bank Select would have edited a
-modulation source. It is an `int` now.
+**The value stays a byte.** That is what the CC map, the patch format and
+the screen speak, and fine editing already lives in the Q8 accumulator.
+
+What this unblocks, and what should be done while nothing external depends
+on the numbering:
+
+- **A third and fourth effect parameter.** Knob 4 is free on the EFFECT page
+  for every type (`{ P1, P2, MIX, --- }`), and the page can become a `rows`
+  page like MATRIX. The reverb especially has diffusion, pre-delay and the
+  damping corner sitting as compile-time constants.
+- **Collapse HALL / PLATE / SHIMMER into one REVERB with a ROOM
+  algorithm.** They are three types that can never coexist — one line each,
+  and `FM1_RV_MAX` caps it — so presenting them as three choices is the
+  wrong shape.
+- **Make the heavy effects unique and repartition the lines.** FOLD, WIDTH,
+  LP, HP and CRUSH allocate *nothing* and are unconstrained. Only CHORUS
+  (2,048), DELAY (all of it) and the reverbs (16,375) need a line, and every
+  channel carries 32 KiB whether it needs one or not. One delay + one reverb
+  + a small per-channel chorus buffer is ~100 KiB against today's 128, and a
+  32768-sample delay line reaches **2.97 s**.
+- **A tempo source.** MIDI clock bytes already arrive at `usb.c:746`; there
+  is no internal tempo. Divisions (1/4, 1/8, dotted) are what the TIME knob
+  wants once there is something to divide.
+
+### The VST, and why the numbering should break NOW
+
+The owner intends an Overbridge-style plugin: every parameter reachable,
+patch management, and extra modulation slots computed host-side.
+
+**Parameter indices are positional.** `G_FX_STRIDE` 12 → 13 renumbers the
+LFOs, envelopes, mix buses and the whole matrix. A host that hardcodes an
+index gets silently pointed somewhere else, and a wrong index is a valid
+write. So every renumbering above belongs *before* a plugin exists.
+
+**CC space is far larger than it looks.** `fm1_drone_midi_cc` serves
+channels 1-3 (voices) and 16 (globals) and **returns 0 for 4-15**. Channel 4
+stays reserved for a fourth voice; 5-15 is eleven free channels, ~1,300
+addresses, against the 146 globals that currently have no CC number. Paging
+globals across two or three channels reaches all of them with no SysEx at
+all, and every DAW automates CC natively. Avoid CC 0/32 (bank select) and
+120-127 (channel mode) on a page.
+
+**SysEx is for what CC cannot do**: patch dump and load (622 bytes, needs
+atomicity), the sub-step `fine[]` fraction a 7-bit CC cannot carry, and —
+the important one — a **descriptor dump**. `FM1_PDEF` / `FM1_GDEF` already
+carry name, max, default and display kind for every parameter. Let the
+device report its own table at connect and the plugin never hardcodes an
+index, so a firmware update is a reconnect rather than a new plugin build.
+Address as **(block, instance, control)**, not a flat number.
+
+Today SysEx handles only the 6-byte UBOOT / M-UPGRADE key (`usb.c:675`).
 
 ### 3. Smaller, known
 

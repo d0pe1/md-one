@@ -195,7 +195,7 @@ void Drone::Init(uint32_t seed)
             v_[v].acc[i] = (int16_t)(FM1_PDEF[i].def << 8);
         }
     }
-    for (uint8_t i = 0; i < NGPARAM; i++) {
+    for (fm1_gidx_t i = 0; i < NGPARAM; i++) {
         g_[i]    = FM1_GDEF[i].def;
         gtgt_[i] = (int16_t)(FM1_GDEF[i].def << 8);
         gacc_[i] = (int16_t)(FM1_GDEF[i].def << 8);
@@ -509,7 +509,7 @@ void Drone::ApplyParam(uint8_t voice, uint8_t param, uint8_t value)
     }
 }
 
-void Drone::SetGlobal(uint8_t param, uint8_t value)
+void Drone::SetGlobal(fm1_gidx_t param, uint8_t value)
 {
     if (param >= NGPARAM) return;
     if (value > FM1_GDEF[param].max) value = FM1_GDEF[param].max;
@@ -522,7 +522,7 @@ void Drone::SetGlobal(uint8_t param, uint8_t value)
     }
 }
 
-void Drone::ApplyGlobal(uint8_t param, uint8_t value)
+void Drone::ApplyGlobal(fm1_gidx_t param, uint8_t value)
 {
     if (g_[param] == value) return;
     g_[param] = value;
@@ -611,7 +611,7 @@ uint8_t Drone::GetParam(uint8_t voice, uint8_t param) const
     return (uint8_t)(v_[voice].tgt[param] >> 8);
 }
 
-uint8_t Drone::GetGlobal(uint8_t param) const
+uint8_t Drone::GetGlobal(fm1_gidx_t param) const
 {
     if (param >= NGPARAM) return 0;
     return (uint8_t)(gtgt_[param] >> 8);
@@ -702,7 +702,7 @@ uint8_t Drone::NudgeParam(uint8_t voice, uint8_t param, int32_t delta, int snap)
     }
 }
 
-uint8_t Drone::NudgeGlobal(uint8_t param, int32_t delta, int snap)
+uint8_t Drone::NudgeGlobal(fm1_gidx_t param, int32_t delta, int snap)
 {
     if (param >= NGPARAM) return 0;
     {
@@ -718,7 +718,7 @@ uint8_t Drone::NudgeGlobal(uint8_t param, int32_t delta, int snap)
 
 /* Globals that carry a fraction, by the same rule as HasFine: only where
  * something reads gacc_ rather than the byte. */
-int Drone::HasFineGlobal(uint8_t param)
+int Drone::HasFineGlobal(fm1_gidx_t param)
 {
     if (param < G_FX_BASE) return 0;
     if (param >= G_LFO_BASE) {
@@ -736,7 +736,7 @@ int Drone::HasFineGlobal(uint8_t param)
     }
 }
 
-uint8_t Drone::GetFineGlobal(uint8_t param) const
+uint8_t Drone::GetFineGlobal(fm1_gidx_t param) const
 {
     if (param >= NGPARAM) return 0;
     return (uint8_t)(gtgt_[param] & 255);
@@ -770,7 +770,7 @@ void Drone::SnapParams()
             ApplyParam(v, i, (uint8_t)(d.tgt[i] >> 8));
         }
     }
-    for (uint8_t i = 0; i < NGPARAM; i++) {
+    for (fm1_gidx_t i = 0; i < NGPARAM; i++) {
         gacc_[i] = gtgt_[i];
         ApplyGlobal(i, (uint8_t)(gtgt_[i] >> 8));
     }
@@ -813,7 +813,7 @@ void Drone::SlewBlock()
         }
     }
 
-    for (uint8_t i = 0; i < NGPARAM; i++) {
+    for (fm1_gidx_t i = 0; i < NGPARAM; i++) {
         int32_t t = (int32_t)gtgt_[i];
         int32_t s = gacc_[i];
 
@@ -1089,7 +1089,7 @@ q15_t Drone::ModValue(uint8_t slot) const
  * `t` is a target, not a parameter id: the caller knows which of the two it
  * is holding, and conflating them is how a matrix ends up writing to the
  * wrong half of a stride. */
-uint8_t Drone::ModGlobal(uint8_t t, uint8_t param) const
+uint8_t Drone::ModGlobal(uint8_t t, fm1_gidx_t param) const
 {
     int32_t m, x;
 

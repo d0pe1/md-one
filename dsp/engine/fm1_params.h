@@ -508,23 +508,30 @@ enum {
 #define G_MD_CRV     2
 #define G_MD_AMT     3
 
-/* A GLOBAL PARAMETER INDEX IS A uint8_t, AND THE MATRIX TOOK THE SLACK.
+/* A GLOBAL PARAMETER INDEX IS A uint16_t.
  *
- * fm1_drone_set_global / get_global, the C mirror in fm1_drone_c.h, the MIDI
- * map's `i + 1` and the firmware's patch loops all carry the index in a
- * byte. 127 globals left plenty of room for that; 255 leaves exactly none.
+ * It was a uint8_t, and the modulation matrix took NGPARAM to exactly 255 --
+ * the last value that fits. The guard that used to stand here turned the
+ * next addition into a compile error; this is that guard having fired and
+ * been answered rather than worked around, because the table being full was
+ * blocking a third effect parameter, the reverb's room selector and a
+ * tempo division for the delay, all at once.
  *
- * The next global parameter added to this table takes NGPARAM to 256, and
- * every one of those bytes wraps -- quietly, because 256 truncates to 0 and
- * the engine happily writes G_MASTER. So this is a compile error instead.
+ * Widened everywhere the index travels: this header's helpers, the engine's
+ * SetGlobal / GetGlobal / ApplyGlobal, the C mirror's prototypes, the MIDI
+ * map's `index + 1`, and the firmware's patch loops. A uint8_t left anywhere
+ * on that path truncates silently -- 256 becomes 0 and the engine writes
+ * G_MASTER -- so the type is spelled out rather than inferred.
  *
- * To fix it when it fires: widen the index to uint16_t in fm1_drone_c.h's
- * two prototypes, fm1_drone.cc's definitions, and the loops in ui.c and
- * drone.c that walk FD_NGPARAM. Do NOT shrink the matrix to make room.
- *
- * A negative array size rather than static_assert, because this header is
- * plain C89 as well as C++ and is included from both. */
-typedef char fm1_global_index_fits_a_byte[NGPARAM <= 255 ? 1 : -1];
+ * The VALUE stays a byte. That is what the CC map, the patch format and the
+ * screen all speak, and widening it would buy resolution an enum or a table
+ * index cannot use (fine editing already lives in the Q8 accumulator). */
+typedef uint16_t fm1_gidx_t;
+
+/* Still a ceiling, just a distant one: the CC map stores `index + 1` and a
+ * patch is addressed by this type. A negative array size rather than
+ * static_assert, because this header is plain C89 as well as C++. */
+typedef char fm1_global_index_fits_a_halfword[NGPARAM <= 65534 ? 1 : -1];
 
 /* LFO n (0-based), control j. Same shape as G_FX(). */
 #define G_LFO_BASE   G_LFO1_RATE
@@ -1002,7 +1009,7 @@ static inline int fm1_param_is_smoothed(uint8_t p)
     }
 }
 
-static inline int fm1_gparam_is_smoothed(uint8_t p)
+static inline int fm1_gparam_is_smoothed(fm1_gidx_t p)
 {
     if (p >= NGPARAM) return 0;
     /* An LFO's RATE and PHASE move its oscillator, not the audio: slewing
@@ -1054,7 +1061,10 @@ static inline int fm1_gparam_is_smoothed(uint8_t p)
  * MIDI handling is a single array read per message. */
 typedef struct {
     uint8_t voice[128];     /* channels 1-4 */
-    uint8_t global[128];    /* channel 16 */
+    /* The parameter index PLUS ONE, 0 meaning unassigned -- so this has
+     * to be as wide as the index itself. It was a uint8_t when there were
+     * 127 globals. */
+    uint16_t global[128];   /* channel 16 */
 } fm1_ccmap_t;
 
 /* `next` and `i` are int, NOT uint8_t.
@@ -1092,7 +1102,7 @@ static inline void fm1_ccmap_build(fm1_ccmap_t *m)
             while (next < 128 && m->global[next]) next++;
             cc = next++;
         }
-        if (cc < 128) m->global[cc] = (uint8_t)(i + 1);
+        if (cc < 128) m->global[cc] = (uint16_t)(i + 1);
     }
 }
 

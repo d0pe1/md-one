@@ -230,6 +230,13 @@ extern "C" {
  * prototypes below take one; 255 is the last index that fits. See the
  * fm1_global_index_fits_a_byte guard in fm1_params.h before adding to this
  * table -- the overflow is silent. */
+/* A GLOBAL PARAMETER INDEX IS A uint16_t above, not a uint8_t.
+ *
+ * It was a byte until the modulation matrix took this count to exactly 255,
+ * the last value that fits. Widening it is what unblocked a third effect
+ * parameter, the reverb's room selector and a tempo division for the delay.
+ * A uint8_t left anywhere on the path truncates silently: 256 becomes 0 and
+ * the engine writes G_MASTER. The VALUE stays a byte. */
 #define FD_NGPARAM       255
 
 /* LFO shapes, mirroring the LFO_* enum in fm1_lfo.h. */
@@ -306,16 +313,16 @@ uint8_t fm1_drone_nudge_param(uint8_t voice, uint8_t param, int32_t delta,
 /* Would fine editing reach anything here? False for enums, for times, and
  * for the filters, whose table is indexed by MIDI note and so already has
  * exactly seven bits of resolution. */
-uint8_t fm1_drone_nudge_global(uint8_t param, int32_t delta, int snap);
+uint8_t fm1_drone_nudge_global(uint16_t param, int32_t delta, int snap);
 int     fm1_drone_has_fine(uint8_t param);
-int     fm1_drone_has_fine_global(uint8_t param);
-uint8_t fm1_drone_get_fine_global(uint8_t param);
+int     fm1_drone_has_fine_global(uint16_t param);
+uint8_t fm1_drone_get_fine_global(uint16_t param);
 uint8_t fm1_drone_get_fine(uint8_t voice, uint8_t param);
 void    fm1_drone_set_fine(uint8_t voice, uint8_t param, uint8_t frac);
-void    fm1_drone_set_global(uint8_t param, uint8_t value);
+void    fm1_drone_set_global(uint16_t param, uint8_t value);
 /* The UI has to SHOW a global, not only set one -- without this the FX and
  * GLO pages could edit values they could not display. */
-uint8_t fm1_drone_get_global(uint8_t param);
+uint8_t fm1_drone_get_global(uint16_t param);
 
 /* Continuous parameters are slewed toward their target over ~45 ms, so a
  * 7-bit step does not click. Call this after setting MANY at once -- loading

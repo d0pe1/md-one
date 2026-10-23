@@ -365,7 +365,7 @@ static int ui_has_fine(int id)
 {
     if (id == PG_NONE) return 0;
     return fm1_page_scope(&ui_nav) == SCOPE_GLOBAL
-         ? fm1_drone_has_fine_global((uint8_t)id)
+         ? fm1_drone_has_fine_global((uint16_t)id)
          : fm1_drone_has_fine((uint8_t)id);
 }
 
@@ -373,7 +373,7 @@ static uint8_t ui_get(int id)
 {
     if (id == PG_NONE) return 0;
     if (fm1_page_scope(&ui_nav) == SCOPE_GLOBAL)
-        return fm1_drone_get_global((uint8_t)id);
+        return fm1_drone_get_global((uint16_t)id);
     return fm1_drone_get_param(ui_voice(), (uint8_t)id);
 }
 
@@ -381,7 +381,7 @@ static void ui_set(int id, uint8_t val)
 {
     if (id == PG_NONE) return;
     if (fm1_page_scope(&ui_nav) == SCOPE_GLOBAL)
-        fm1_drone_set_global((uint8_t)id, val);
+        fm1_drone_set_global((uint16_t)id, val);
     else
         fm1_drone_set_param(ui_voice(), (uint8_t)id, val);
 }
@@ -412,7 +412,7 @@ static void ui_nudge(int id, int32_t delta)
      * right by accident. The engine knows the fraction; this does not. */
     if (ui_has_fine(id)) {
         if (fm1_page_scope(&ui_nav) == SCOPE_GLOBAL)
-            fm1_drone_nudge_global((uint8_t)id, delta, 1);
+            fm1_drone_nudge_global((uint16_t)id, delta, 1);
         else
             fm1_drone_nudge_param(ui_voice(), (uint8_t)id, delta, 1);
         return;
@@ -828,7 +828,7 @@ static void ui_draw_knobs(void)
             int finecap = ui_has_fine(id);
             uint8_t frac = !finecap ? 0u
                          : (fm1_page_scope(&ui_nav) == SCOPE_GLOBAL
-                            ? fm1_drone_get_fine_global((uint8_t)id)
+                            ? fm1_drone_get_fine_global((uint16_t)id)
                             : fm1_drone_get_fine(ui_voice(), (uint8_t)id));
 
             if (finecap && (frac || ui_shift)) {
@@ -1404,11 +1404,11 @@ static void ui_body_env_n(int mod)
         r  = fm1_drone_get_param(v, P_RELEASE);
         stage = fm1_drone_env_stage(v);
     } else {
-        a  = fm1_drone_get_global((uint8_t)FD_G_EN(mod, FD_G_EN_ATK));
-        h  = fm1_drone_get_global((uint8_t)FD_G_EN(mod, FD_G_EN_HOLD));
-        dc = fm1_drone_get_global((uint8_t)FD_G_EN(mod, FD_G_EN_DEC));
-        s  = fm1_drone_get_global((uint8_t)FD_G_EN(mod, FD_G_EN_SUS));
-        r  = fm1_drone_get_global((uint8_t)FD_G_EN(mod, FD_G_EN_REL));
+        a  = fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_ATK));
+        h  = fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_HOLD));
+        dc = fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_DEC));
+        s  = fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_SUS));
+        r  = fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_REL));
         stage = fm1_drone_env_stage_mod((uint8_t)mod);
     }
 
@@ -2299,7 +2299,7 @@ static int ui_encoders(void)
                 int32_t d = ui_accel((uint8_t)(ENC_KNOB1 + k), e, 0);
                 int32_t m = d < 0 ? -d : d;
                 if (fm1_page_scope(&ui_nav) == SCOPE_GLOBAL)
-                    fm1_drone_nudge_global((uint8_t)id, d * m, 0);
+                    fm1_drone_nudge_global((uint16_t)id, d * m, 0);
                 else
                     fm1_drone_nudge_param(ui_voice(), (uint8_t)id, d * m, 0);
                 changed |= UI_CH_DRAW | UI_CH_PATCH;

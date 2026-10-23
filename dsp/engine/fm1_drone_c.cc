@@ -154,16 +154,16 @@ uint8_t fm1_drone_nudge_param(uint8_t v, uint8_t p, int32_t d, int snap)
 { return g_drone.NudgeParam(v, p, d, snap); }
 /* NudgeGlobal has existed since the globals did and was never exposed, so
  * the UI had no way to move one by anything but a whole step. */
-uint8_t fm1_drone_nudge_global(uint8_t p, int32_t d, int snap)
+uint8_t fm1_drone_nudge_global(uint16_t p, int32_t d, int snap)
 { return g_drone.NudgeGlobal(p, d, snap); }
 
 int fm1_drone_has_fine(uint8_t p)                           { return fm1::Drone::HasFine(p); }
-int fm1_drone_has_fine_global(uint8_t p)                    { return fm1::Drone::HasFineGlobal(p); }
-uint8_t fm1_drone_get_fine_global(uint8_t p)                { return g_drone.GetFineGlobal(p); }
+int fm1_drone_has_fine_global(uint16_t p)                   { return fm1::Drone::HasFineGlobal(p); }
+uint8_t fm1_drone_get_fine_global(uint16_t p)               { return g_drone.GetFineGlobal(p); }
 uint8_t fm1_drone_get_fine(uint8_t v, uint8_t p)            { return g_drone.GetFine(v, p); }
 void fm1_drone_set_fine(uint8_t v, uint8_t p, uint8_t f)    { g_drone.SetFine(v, p, f); }
-void fm1_drone_set_global(uint8_t p, uint8_t val)           { g_drone.SetGlobal(p, val); }
-uint8_t fm1_drone_get_global(uint8_t p)                     { return g_drone.GetGlobal(p); }
+void fm1_drone_set_global(uint16_t p, uint8_t val)          { g_drone.SetGlobal(p, val); }
+uint8_t fm1_drone_get_global(uint16_t p)                    { return g_drone.GetGlobal(p); }
 void fm1_drone_snap_params(void)                            { g_drone.SnapParams(); }
 uint8_t fm1_drone_env_stage(uint8_t v)                      { return g_drone.EnvStage(v); }
 int16_t fm1_drone_lfo_value(uint8_t n)                      { return g_drone.LfoValue(n); }
@@ -194,7 +194,7 @@ int fm1_drone_midi_cc(uint8_t channel, uint8_t cc, uint8_t value)
         return 1;
     }
     if (channel == 15) {
-        uint8_t p = g_cc.global[cc];
+        uint16_t p = g_cc.global[cc];      /* index + 1: as wide as the index */
         if (!p) return 0;
         g_drone.SetGlobal((uint8_t)(p - 1), value);
         return 1;
