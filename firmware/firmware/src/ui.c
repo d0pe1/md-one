@@ -1041,7 +1041,7 @@ static void ui_body_bench(void)
     i += 3;
     ui_str(line, &i, " %");
     line[i] = 0;
-    draw_text_box(8, Y_BODY + 26, 232, &FONT_S, line, C_MID, 0);
+    draw_text_box(8, Y_BODY + 22, 232, &FONT_S, line, C_MID, 0);
 
     i = 0; line[0] = 0;
     ui_str(line, &i, "PEAK ");
@@ -1049,7 +1049,7 @@ static void ui_body_bench(void)
     i += 3;
     ui_str(line, &i, " %");
     line[i] = 0;
-    draw_text_box(8, Y_BODY + 46, 232, &FONT_S, line,
+    draw_text_box(8, Y_BODY + 40, 232, &FONT_S, line,
                   pk >= 90u ? C_RED : (pk >= 60u ? C_ACC : C_GREEN), 0);
 
     /* What the chip actually runs at, measured against the 24 MHz crystal
@@ -1062,7 +1062,7 @@ static void ui_body_bench(void)
     ui_str(line, &i, "ALU ");
     ui_mips(drone_bench_peak_x10(), line, &i);
     line[i] = 0;
-    draw_text_box(8, Y_BODY + 66, 232, &FONT_S, line, C_ON, 0);
+    draw_text_box(8, Y_BODY + 58, 232, &FONT_S, line, C_ON, 0);
 
     /* Read out of the PLL block, not assumed. Nothing here writes it. */
     i = 0; line[0] = 0;
@@ -1073,12 +1073,10 @@ static void ui_body_bench(void)
     ui_int_unit(fm1_clk_ref_mhz(), "M", line + i);
     while (line[i]) i++;
     line[i] = 0;
-    draw_text_box(8, Y_BODY + 84, 232, &FONT_S, line, C_ACC, 0);
+    draw_text_box(8, Y_BODY + 76, 232, &FONT_S, line, C_ACC, 0);
 
-    draw_text_box(8, Y_BODY + 90, 232, &FONT_S,
-                  "ALGORITHM selects. SHIFT+HOME", C_GREY, 0);
-    draw_text_box(8, Y_BODY + 106, 232, &FONT_S,
-                  "clears PEAK. Live patch only.", C_GREY, 0);
+    draw_text_box(8, Y_BODY + 98, 232, &FONT_S,
+                  "ALGORITHM picks. SHIFT+HOME=PEAK", C_GREY, 0);
 }
 
 /* Where this node's signal goes. Routing is a property of a thing, so it sits
