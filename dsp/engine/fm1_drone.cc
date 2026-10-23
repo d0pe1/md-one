@@ -18,7 +18,7 @@ static_assert(SL_NTYPES - 1 == 4,
               "slot type count changed -- update P_SL*_TYPE max in fm1_params.h");
 static_assert(F_OFF == 0,
               "F_OFF moved -- update P_F1_TYPE/P_F2_TYPE def in fm1_params.h");
-static_assert(FX_NTYPES - 1 == 6,
+static_assert(FX_NTYPES - 1 == 7,
               "effect count changed -- update G_FX*_TYPE max in fm1_params.h");
 static_assert(DEST_NDEST - 1 == 9,
               "destination count changed -- update P_DEST and G_FX*_DEST max");
@@ -1364,7 +1364,7 @@ void Drone::Render(int16_t *out, uint32_t n)
                             sink[i] = fx_clamp(sink[i] + ((fxin_[n][i] * g) >> 7));
                 }
             }
-            rack_.cursor = (rack_.cursor + chunk) & FM1_FX_DMASK;
+            rack_.cursor = (rack_.cursor + chunk) & FM1_FX_LMASK;
         } else if (fx_n) {
             int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
             for (uint32_t n = 0; n < FM1_FX_CHANS; n++) in_l[n] = in_r[n] = 0;
@@ -1383,7 +1383,7 @@ void Drone::Render(int16_t *out, uint32_t n)
                     mixin_[m][2 * i + 1] += rack_.mix_r[m];
                     rack_.mix_l[m] = rack_.mix_r[m] = 0;
                 }
-                rack_.cursor = (rack_.cursor + 1u) & FM1_FX_DMASK;
+                rack_.cursor = (rack_.cursor + 1u) & FM1_FX_LMASK;
             }
         }
 

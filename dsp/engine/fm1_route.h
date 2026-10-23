@@ -34,11 +34,12 @@ enum {
     FX_LP,          /* state-variable low pass, stereo */
     FX_HP,
     FX_CRUSH,       /* sample-and-hold downsampler plus a bit mask */
+    FX_DELAY,       /* ping-pong, one mono line, damped feedback */
     FX_NTYPES
 };
 
 static const char *const FM1_FXNAME[FX_NTYPES] = {
-    "OFF", "CHORUS", "FOLD", "WIDTH", "LOWPASS", "HIGHPASS", "CRUSH"
+    "OFF", "CHORUS", "FOLD", "WIDTH", "LOWPASS", "HIGHPASS", "CRUSH", "DELAY"
 };
 
 /* What P1 and P2 mean per effect, and how each is SHOWN.
@@ -55,16 +56,16 @@ static const char *const FM1_FXNAME[FX_NTYPES] = {
  * voice filter has printed it in hertz since K_HZ existed while the rack
  * printed the raw byte. One table, one answer. */
 static const char *const FM1_FX_P1[FX_NTYPES] = {
-    "----", "RATE", "DRIVE", "WIDTH", "CUTOFF", "CUTOFF", "RATE"
+    "----", "RATE", "DRIVE", "WIDTH", "CUTOFF", "CUTOFF", "RATE", "TIME"
 };
 static const char *const FM1_FX_P2[FX_NTYPES] = {
-    "----", "DEPTH", "BIAS", "----", "RES", "RES", "BITS"
+    "----", "DEPTH", "BIAS", "----", "RES", "RES", "BITS", "FEEDBK"
 };
 static const uint8_t FM1_FX_P1_KIND[FX_NTYPES] = {
-    K_NUM, K_NUM, K_NUM, K_BIP, K_HZ, K_HZ, K_SRATE
+    K_NUM, K_NUM, K_NUM, K_BIP, K_HZ, K_HZ, K_SRATE, K_DMS
 };
 static const uint8_t FM1_FX_P2_KIND[FX_NTYPES] = {
-    K_NUM, K_NUM, K_BIP, K_NUM, K_NUM, K_NUM, K_BITS
+    K_NUM, K_NUM, K_BIP, K_NUM, K_NUM, K_NUM, K_BITS, K_PCT
 };
 
 /* Where a node's output goes. One value, one cable. Shared by voices and
@@ -100,6 +101,62 @@ static const char *const FM1_DESTNAME[DEST_NDEST] = {
 
 #define FM1_FX_CHANS   4
 #define FM1_MIX_CHANS  4
+
+/* --- the per-channel sample line -------------------------------------------
+ *
+ * One buffer per effect channel, shared by every effect that needs memory.
+ * The chorus had its own 8 KiB of int32 and nothing else had any, which is
+ * why there was no delay and no reverb; this is that buffer grown to the
+ * size the pool can afford and handed to whichever effect is loaded.
+ *
+ * The size is an arithmetic result, not a preference. .pool is 336 KiB and
+ * the engine already used 191 KiB of it, so with four channels:
+ *
+ *     16384 int16 = 32 KiB a channel = 128 KiB,  48 KiB of pool left over
+ *     20480 int16 = 40 KiB a channel = 160 KiB,  21 KiB left over
+ *
+ * The second buys 93 ms more delay and spends more than half the remaining
+ * headroom to get it. If that trade is ever worth making, this is the only
+ * number that has to change.
+ *
+ * int16, which the chorus deliberately was not -- "this sits on a bus
+ * carrying up to 4.0, so an int16 line would clip on every loud patch".
+ * That stays true of a RAW int16 line and is why fx_line_pack exists: the
+ * bus is scaled by four on the way in, so the line reaches 4.0 and only
+ * soft-clips above it, at the cost of two bits of resolution. A 1.0 signal
+ * keeps 13 bits, about 78 dB, which is below anything a delay tail or a
+ * chorus's wet path can show. Four bytes a sample would have bought those
+ * two bits back for half the delay time, which is the worse trade.
+ *
+ * The geometry lives here rather than in fm1_rack.h because the UI has to
+ * turn the TIME knob into milliseconds and fm1_rack.h is C++ only.
+ */
+#define FM1_FX_LINE   16384u                    /* int16 samples per channel */
+#define FM1_FX_LMASK  (FM1_FX_LINE - 1u)
+
+/* The chorus's tap window, a small region at the bottom of the line. It
+ * needs 20 ms, not 371, and it needs two of them -- so the right side
+ * lives at the midpoint and the two never meet. */
+#define FM1_FX_CWIN   1024u                     /* 23 ms at 44.1 kHz */
+#define FM1_FX_CMASK  (FM1_FX_CWIN - 1u)
+#define FM1_FX_CSIDE  (FM1_FX_LINE / 2u)        /* where the right side starts */
+
+/* DELAY time, in samples. Linear in TIME rather than exponential, unlike
+ * every other rate in the instrument: an LFO is set by feel and a delay is
+ * set against a tempo, so even steps of 2.9 ms are what the knob wants.
+ * Two samples short of the line so the interpolator's second tap cannot
+ * reach past the write pointer. */
+#define FM1_FX_DMIN   441                       /* 10.0 ms */
+#define FM1_FX_DMAX   ((int32_t)FM1_FX_LINE - 2)/* 371.4 ms */
+
+/* Q8 samples for a Q8 knob position. The multiply peaks at 15941 * 32512,
+ * which is 518 million -- inside int32 with a factor of four to spare. */
+static inline int32_t fm1_fx_delay_q8(int32_t q8)
+{
+    if (q8 < 0) q8 = 0;
+    if (q8 > 127 << 8) q8 = 127 << 8;
+    return (FM1_FX_DMIN << 8) + ((FM1_FX_DMAX - FM1_FX_DMIN) * q8) / 127;
+}
 
 /* Asked by predicate, never by arithmetic on the enum.
  *

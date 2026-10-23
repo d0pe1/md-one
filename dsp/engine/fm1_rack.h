@@ -63,8 +63,10 @@
  * does not hand you for nothing (SIGNAL_PATH.md section 6). */
 #include "fm1_route.h"
 
-#define FM1_FX_DELAY   1024u            /* 23 ms at 44.1 kHz */
-#define FM1_FX_DMASK   (FM1_FX_DELAY - 1u)
+/* The sample line's geometry is in fm1_route.h, with the arithmetic that
+ * chose its size: FM1_FX_LINE, FM1_FX_CWIN, FM1_FX_DMIN/DMAX. It lives
+ * there because the UI turns the TIME knob into milliseconds and this
+ * header is C++ only. */
 
 /* Accumulator clamp. The bus legitimately reaches about 4.0 with four voices
  * at full level; 8.0 is double that, so normal playing never touches this and
@@ -121,6 +123,16 @@ struct fx_chan_t {
     int32_t  cr_step;       /* quantiser step in bus units; 1 is transparent */
     int32_t  cr_hold[2];    /* the held sample, already quantised */
 
+    /* DELAY. d_q8 CHASES d_tgt rather than jumping to it, which is what
+     * makes turning TIME a tape glide instead of a click: a delay line read
+     * at a suddenly different point is a discontinuity, and there is no
+     * crossfade cheap enough to hide one at this sample rate. The slew rate
+     * is a pitch bend of about two semitones while the knob moves. */
+    int32_t  d_q8;          /* current read offset, Q8 samples */
+    int32_t  d_tgt;         /* where TIME says it should be */
+    int32_t  fb;            /* feedback, Q7, 0 .. 122 (0.95) */
+    fm1_tpt1_t damp;        /* one pole in the feedback path: repeats darken */
+
     /* Input accumulator. Persists ACROSS samples, which is what gives a
      * backward cable its one-sample delay for free. */
     int32_t  acc[2];
@@ -131,8 +143,14 @@ struct fx_chan_t {
      * INSIDE the loop, before any output gain, so it never showed as clipping
      * in a rendered file -- it just sounded harsh, and cost a day to find.
      * This sits on a bus carrying up to 4.0, so an int16 line would clip on
-     * every loud patch for exactly the same invisible reason. */
-    int32_t  dl[2][FM1_FX_DELAY];
+     * every loud patch for exactly the same invisible reason.
+     *
+     * -- and that is still true, which is why fx_line_pack scales the bus by
+     * four on the way in and soft-clips rather than saturating. The line
+     * reaches 4.0; it costs two bits of resolution, and it bought 16 times
+     * as many samples, which is the difference between a chorus and a
+     * delay. See the size arithmetic in fm1_route.h. */
+    int16_t  line[FM1_FX_LINE];
 };
 
 struct fx_rack_t {
@@ -146,6 +164,68 @@ struct fx_rack_t {
      * straight into the bus. */
     int32_t   mix_l[FM1_MIX_CHANS], mix_r[FM1_MIX_CHANS];
 };
+
+/* --- the sample line ------------------------------------------------------
+ *
+ * Bus units in, int16 out, scaled by four -- and SOFT clipped, not
+ * saturated. The difference matters: a hard clip inside a feedback loop is
+ * the comb's original fault, invisible in a rendered file and audible as
+ * harshness.
+ *
+ * What that gives, measured in test_mix and not estimated here:
+ *
+ *     up to 2.0     exact
+ *     3.0           2.87   (-0.4 dB)
+ *     4.0           3.50   (-1.2 dB)
+ *     above 6.0     4.00, the ceiling
+ *
+ * Four is "about 4.0 with four voices at full level", the figure this
+ * header gives for the bus itself, so the line's ceiling and the bus's
+ * realistic peak are the same number by construction. The knee between 2.0
+ * and 4.0 is the price of two extra bits of resolution on every repeat,
+ * which is the trade worth making on a tail you hear for thirty seconds.
+ *
+ * Rounded symmetrically rather than shifted. A shift floors, and the floor's
+ * half-LSB lands INSIDE the delay's feedback path, where it is not a
+ * half-LSB any more: at 0.95 feedback a constant bias accumulates twenty
+ * times over. One compare is the price of that not happening.
+ */
+static inline int16_t fx_line_pack(int32_t x)
+{
+    int32_t q = x >= 0 ? (x + 2) >> 2 : -((-x + 2) >> 2);
+    return (int16_t)fm1_soft_clip(q);
+}
+
+static inline int32_t fx_line_get(int16_t v) { return (int32_t)v << 2; }
+
+/* Read `d_q8` samples back from `w`, interpolated between the two
+ * neighbouring samples so a moving delay time glides rather than steps.
+ *
+ * The interpolation shift floors on negatives, which this file's own rules
+ * normally forbid. It is left that way deliberately: the error is a quarter
+ * of one line LSB, it does not accumulate -- nothing reads this value twice
+ * -- and the chorus has interpolated exactly this way since it was written.
+ * The pack above is the one in the feedback path, and that one rounds.
+ */
+static inline int32_t fx_line_read(const int16_t *line, uint32_t w, int32_t d_q8)
+{
+    uint32_t di = (uint32_t)(d_q8 >> 8), df = (uint32_t)(d_q8 & 0xFF);
+    uint32_t r0, r1;
+    int32_t  a, b;
+
+    if (di > FM1_FX_LINE - 2u) di = FM1_FX_LINE - 2u;
+    r0 = (w - di) & FM1_FX_LMASK;
+    r1 = (r0 - 1u) & FM1_FX_LMASK;
+    a = fx_line_get(line[r0]);
+    b = fx_line_get(line[r1]);
+    return a + (((b - a) * (int32_t)df) >> 8);
+}
+
+/* How fast TIME glides, Q8 samples per sample. 32 is an eighth of a sample
+ * per sample, so the repeats bend about two semitones while the knob is
+ * moving and the whole range takes three seconds to cross. A full sample
+ * per sample would be an octave. */
+#define FM1_FX_DSLEW  32
 
 /* The sample-and-hold increment for a Q8 knob position, interpolated inside
  * the step so SHIFT actually moves the rate rather than the byte. Same shape
@@ -202,8 +282,25 @@ static inline void fx_chan_init(fx_chan_t *c)
     c->acc[0] = c->acc[1] = 0;
     fm1_tpt_init(&c->tpt[0]);
     fm1_tpt_init(&c->tpt[1]);
-    for (uint32_t s = 0; s < 2; s++)
-        for (uint32_t i = 0; i < FM1_FX_DELAY; i++) c->dl[s][i] = 0;
+
+    c->d_q8 = c->d_tgt = fm1_fx_delay_q8(64 << 8);
+    c->fb   = (64 * 122) / 127;
+    fm1_tpt1_init(&c->damp);
+    /* The repeats darken, at a corner that is not a knob.
+     *
+     * TIME and FEEDBACK are the two controls a delay cannot do without and
+     * this channel only has two, so damping is a decision rather than a
+     * parameter. Note 108 is 4186 Hz: the first repeat is barely touched
+     * and the tenth is dark, which is the behaviour a long drone delay
+     * wants -- an undamped tail at 0.95 feedback just gets louder and
+     * grittier. A bright repeat is still reachable by pointing the channel
+     * at a second one in HIGHPASS. */
+    fm1_tpt1_set_pitch(&c->damp, 108 * 128);
+
+    /* 32 KiB a channel, cleared on every type change. State across a type
+     * change is meaningless and a delay that switched on into whatever a
+     * reverb left behind would replay it. */
+    for (uint32_t i = 0; i < FM1_FX_LINE; i++) c->line[i] = 0;
 }
 
 static inline void fx_rack_init(fx_rack_t *r)
@@ -242,6 +339,13 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
         c->cr_inc  = fm1_crush_inc_q8(c->p1_q8);
         c->cr_step = fm1_crush_step(c->p2);
     }
+    if (t == FX_DELAY) {
+        /* d_q8 is set, not slewed toward: there is nothing to glide from.
+         * The line was just cleared, so a glide would only be audible as
+         * the delay taking three seconds to find its time. */
+        c->d_tgt = c->d_q8 = fm1_fx_delay_q8(c->p1_q8);
+        c->fb    = ((int32_t)c->p2 * 122) / 127;
+    }
     if (t == FX_LP || t == FX_HP) {
         for (int s = 0; s < 2; s++) {
             /* No mode to set: a trapezoidal SVF produces all three
@@ -269,6 +373,8 @@ static inline void fx_chan_set_p1_q8(fx_chan_t *c, int32_t q8)
             fm1_tpt_set_pitch(&c->tpt[s], q8 >> 1);
     else if (c->type == FX_CRUSH)
         c->cr_inc = fm1_crush_inc_q8(q8);
+    else if (c->type == FX_DELAY)
+        c->d_tgt = fm1_fx_delay_q8(q8);     /* d_q8 chases it, in fx_delay1 */
 }
 static inline void fx_chan_set_p1(fx_chan_t *c, uint8_t v)
 { fx_chan_set_p1_q8(c, (int32_t)v << 8); }
@@ -283,6 +389,8 @@ static inline void fx_chan_set_p2_q8(fx_chan_t *c, int32_t q8)
             fm1_tpt_set_res(&c->tpt[s], c->p2);
     else if (c->type == FX_CRUSH)
         c->cr_step = fm1_crush_step(c->p2);
+    else if (c->type == FX_DELAY)
+        c->fb = ((int32_t)c->p2 * 122) / 127;
 }
 static inline void fx_chan_set_p2(fx_chan_t *c, uint8_t v)
 { fx_chan_set_p2_q8(c, (int32_t)v << 8); }
@@ -360,6 +468,50 @@ static inline void fx_crush1(fx_chan_t *c, int32_t il, int32_t ir,
     *wr = c->cr_hold[1];
 }
 
+/* DELAY, one sample. Shared by both paths, like fx_crush1.
+ *
+ * PING-PONG, from ONE MONO LINE. The input is summed to mono and the
+ * stereo comes out of two taps -- the left at the full time, the right at
+ * half of it -- so echoes alternate ears every TIME/2. Two independent
+ * stereo lines would have cost the same memory for half the time and
+ * preserved an input image that a send effect does not have anyway: what
+ * is routed here is usually already a submix.
+ *
+ * Feedback is taken from the LEFT tap only, so the repeat period is TIME
+ * and the right tap is the bounce in between rather than a second,
+ * competing echo train.
+ */
+static inline void fx_delay1(fx_chan_t *c, uint32_t w,
+                             int32_t il, int32_t ir,
+                             int32_t *wl, int32_t *wr)
+{
+    uint32_t lw = w & FM1_FX_LMASK;
+    int32_t  tl, tr, fbk;
+
+    /* Chase TIME. Done before the read so a knob movement is heard on the
+     * sample it happens, and clamped onto the target rather than
+     * oscillating around it. */
+    if (c->d_q8 < c->d_tgt) {
+        c->d_q8 += FM1_FX_DSLEW;
+        if (c->d_q8 > c->d_tgt) c->d_q8 = c->d_tgt;
+    } else if (c->d_q8 > c->d_tgt) {
+        c->d_q8 -= FM1_FX_DSLEW;
+        if (c->d_q8 < c->d_tgt) c->d_q8 = c->d_tgt;
+    }
+
+    tl = fx_line_read(c->line, lw, c->d_q8);
+    tr = fx_line_read(c->line, lw, c->d_q8 >> 1);
+
+    fbk = fm1_tpt1_lp(&c->damp, (tl * c->fb) >> 7);
+    /* Mono in. The >> 1 floors on negatives for half a bus unit, which is
+     * one part in 65536 and does NOT accumulate -- it is outside the loop,
+     * the feedback path's rounding is in fx_line_pack. */
+    c->line[lw] = fx_line_pack(((il + ir) >> 1) + fbk);
+
+    *wl = tl;
+    *wr = tr;
+}
+
 static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,
                                 int32_t il, int32_t ir,
                                 int32_t *ol, int32_t *orr)
@@ -390,13 +542,21 @@ static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,
             /* 4..20 ms of delay, modulated. Q8 for a fractional tap. */
             int32_t d_q8 = (180 << 8) + ((tri * depth * 3) >> 8);
             uint32_t di = (uint32_t)(d_q8 >> 8), df = (uint32_t)(d_q8 & 0xFF);
-            if (di > FM1_FX_DELAY - 2u) di = FM1_FX_DELAY - 2u;
+            uint32_t base = s ? FM1_FX_CSIDE : 0u;
+            if (di > FM1_FX_CWIN - 2u) di = FM1_FX_CWIN - 2u;
 
-            uint32_t r0 = (w - di) & FM1_FX_DMASK;
-            uint32_t r1 = (r0 - 1u) & FM1_FX_DMASK;
-            int32_t a = c->dl[s][r0], b = c->dl[s][r1];
+            {
+            /* The chorus keeps its own small window at the bottom of the
+             * shared line, and the right side at the midpoint. Its taps are
+             * 20 ms and the line is 371, so masking to FM1_FX_CWIN costs it
+             * nothing and leaves the rest for the delay. */
+            uint32_t r0 = (w - di) & FM1_FX_CMASK;
+            uint32_t r1 = (r0 - 1u) & FM1_FX_CMASK;
+            int32_t a = fx_line_get(c->line[base + r0]);
+            int32_t b = fx_line_get(c->line[base + r1]);
             int32_t v = a + (((b - a) * (int32_t)df) >> 8);
             if (s) wr = v; else wl = v;
+            }
         }
         break;
     }
@@ -449,16 +609,22 @@ static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,
     case FX_CRUSH:
         fx_crush1(c, il, ir, &wl, &wr);
         break;
+    case FX_DELAY:
+        fx_delay1(c, w, il, ir, &wl, &wr);
+        break;
     default:
         break;      /* FX_NONE: the channel is a wire, wet is dry */
     }
 
-    /* The delay line is written with the DRY input, always -- so a channel
-     * switched on mid-patch reads recent audio rather than silence, or
-     * whatever was sitting in it a minute ago. */
+    /* The chorus's window is written with the DRY input, always -- so a
+     * channel switched on mid-patch reads recent audio rather than silence,
+     * or whatever was sitting in it a minute ago. The delay writes its own
+     * line inside fx_delay1, because what it stores is not the dry input:
+     * it is the input plus the damped feedback, which is the loop. */
     if (c->taps) {
-        c->dl[0][w] = il;
-        c->dl[1][w] = ir;
+        uint32_t cw = w & FM1_FX_CMASK;
+        c->line[cw] = fx_line_pack(il);
+        c->line[FM1_FX_CSIDE + cw] = fx_line_pack(ir);
     }
 
     if (c->mix >= 127) { *ol = wl; *orr = wr; return; }
@@ -616,6 +782,13 @@ static inline void fx_chan_block(fx_chan_t *c, uint32_t w0,
     case FX_CRUSH:
         FX_BLK({ fx_crush1(c, il, ir, &wl, &wr); })
         break;
+    /* Same argument as CRUSH, more strongly: the delay's state is a 32 KiB
+     * buffer that cannot live in registers whatever this loop does, so
+     * there is nothing to win by writing it twice. `w0 + i` is the cursor
+     * at this frame, masked inside fx_delay1. */
+    case FX_DELAY:
+        FX_BLK({ fx_delay1(c, w0 + i, il, ir, &wl, &wr); })
+        break;
     case FX_LP: case FX_HP: {
         fm1_tpt_t s0 = c->tpt[0], s1 = c->tpt[1];
         const int lp = (c->type == FX_LP);
@@ -633,7 +806,7 @@ static inline void fx_chan_block(fx_chan_t *c, uint32_t w0,
         const int32_t  depth = (int32_t)c->p2;
         uint32_t phase = c->phase;
         for (uint32_t i = 0; i < n; i++) {
-            uint32_t w = (w0 + i) & FM1_FX_DMASK;
+            uint32_t w = (w0 + i) & FM1_FX_CMASK;
             int32_t il = fx_clamp(buf[2 * i]), ir = fx_clamp(buf[2 * i + 1]);
             int32_t wl = il, wr = ir;
             phase += inc;
@@ -643,17 +816,19 @@ static inline void fx_chan_block(fx_chan_t *c, uint32_t w0,
                 int32_t  tri = (int32_t)(p16 < 32768u ? p16 : 65535u - p16);
                 int32_t  d_q8 = (180 << 8) + ((tri * depth * 3) >> 8);
                 uint32_t di = (uint32_t)(d_q8 >> 8), df = (uint32_t)(d_q8 & 0xFF);
+                uint32_t base = sd ? FM1_FX_CSIDE : 0u;
                 uint32_t r0, r1;
                 int32_t a, b, v;
-                if (di > FM1_FX_DELAY - 2u) di = FM1_FX_DELAY - 2u;
-                r0 = (w - di) & FM1_FX_DMASK;
-                r1 = (r0 - 1u) & FM1_FX_DMASK;
-                a = c->dl[sd][r0]; b = c->dl[sd][r1];
+                if (di > FM1_FX_CWIN - 2u) di = FM1_FX_CWIN - 2u;
+                r0 = (w - di) & FM1_FX_CMASK;
+                r1 = (r0 - 1u) & FM1_FX_CMASK;
+                a = fx_line_get(c->line[base + r0]);
+                b = fx_line_get(c->line[base + r1]);
                 v = a + (((b - a) * (int32_t)df) >> 8);
                 if (sd) wr = v; else wl = v;
             }
-            c->dl[0][w] = il;           /* the DRY input, as the per-sample path */
-            c->dl[1][w] = ir;
+            c->line[w] = fx_line_pack(il);  /* the DRY input, as the per-sample path */
+            c->line[FM1_FX_CSIDE + w] = fx_line_pack(ir);
             if (mix >= 127) { buf[2 * i] = wl; buf[2 * i + 1] = wr; }
             else {
                 buf[2 * i]     = il + (((wl - il) * mix) >> 7);

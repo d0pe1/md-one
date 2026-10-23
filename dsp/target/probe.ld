@@ -35,7 +35,14 @@
 MEMORY
 {
     XIP (rx)  : ORIGIN = 0x02000120, LENGTH = 0x40000
-    RAM (rwx) : ORIGIN = 0x01C10040, LENGTH = 0x37FC0
+    /* Up to the user stack's guard band at 0x01C74000 (firmware/app.ld), so
+     * the probe can hold what the firmware holds. It could not: the engine's
+     * FX lines grew to 128 KiB when the rack learned to delay, and the probe
+     * overflowed this region by 34 KiB -- which reads as "FAILED" on every
+     * row of the cycle table and looks like a broken engine rather than a
+     * short linker script. The harness crt0 sets sp = 0x01C7A000 and the
+     * stack grows down, so 24 KiB is left clear below it. */
+    RAM (rwx) : ORIGIN = 0x01C10040, LENGTH = 0x63FC0
 }
 SECTIONS
 {

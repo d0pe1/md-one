@@ -243,6 +243,14 @@ static void ui_rate(uint8_t knob, char *s)
     }
 }
 
+/* A DELAY time, computed with the same fm1_fx_delay_q8 the engine reads its
+ * taps with -- not a second copy of the mapping that could drift from it. */
+static void ui_dms(uint8_t knob, char *s)
+{
+    uint32_t samples = (uint32_t)(fm1_fx_delay_q8((int32_t)knob << 8) >> 8);
+    ui_ms_val((samples * 1000u) / 44100u, s);
+}
+
 /* A CRUSH sample rate, read from the table the downsampler itself counts
  * with so the screen cannot claim a rate the effect does not run at. */
 static void ui_srate(uint8_t knob, char *s)
@@ -443,6 +451,9 @@ static void ui_fmt(int id, char *out)
         break;
     case K_BITS:
         ui_bits(v, out);
+        break;
+    case K_DMS:
+        ui_dms(v, out);
         break;
     case K_ONOFF:
         ui_str(out, &i, v ? "ON" : "OFF");

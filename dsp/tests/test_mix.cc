@@ -226,7 +226,7 @@ static void rack_run(fm1::fx_rack_t *r, const int32_t *src,
         uint32_t nact = fx_rack_active(r, act);
         fx_rack_sample(r, r->cursor, act, nact, in_l, in_r,
                        &out[2 * i], &out[2 * i + 1]);
-        r->cursor = (r->cursor + 1u) & FM1_FX_DMASK;
+        r->cursor = (r->cursor + 1u) & FM1_FX_LMASK;
     }
 }
 
@@ -289,7 +289,7 @@ static void test_rack(void)
             uint8_t act[FM1_FX_CHANS];
             uint32_t nact = fx_rack_active(&r, act);
             fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
-            r.cursor = (r.cursor + 1u) & FM1_FX_DMASK;
+            r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
             if (ol != 2 * src[2 * i]) { summed = 0; break; }
         }
         ok(summed, "two sources into one channel sum at its input",
@@ -351,7 +351,7 @@ static void test_rack(void)
             uint8_t act[FM1_FX_CHANS];
             uint32_t nact = fx_rack_active(&r, act);
             fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
-            r.cursor = (r.cursor + 1u) & FM1_FX_DMASK;
+            r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
             if (r.ch[0].acc[0] > FM1_FX_CEIL || r.ch[0].acc[0] < -FM1_FX_CEIL) {
                 bounded = 0; break;
             }
@@ -481,6 +481,200 @@ static void test_rack(void)
         for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++)
             if (a[i] != b[i]) { same = 0; break; }
         ok(same, "CRUSH: the block path and the per-sample path agree",
+           "fx_chan_block and fx_chan_tick have drifted apart");
+    }
+}
+
+/* --- the delay ------------------------------------------------------------
+ *
+ * Its own function rather than another paragraph of test_rack, because it
+ * needs more frames than a block: the SHORTEST delay this offers is 441
+ * samples and test_rack's buffers are 256.
+ */
+#define DT_FRAMES 4096
+
+static int32_t dt_out[DT_FRAMES * 2];
+
+/* Drive one channel for `frames` samples through the PER-SAMPLE path.
+ * `amp` is the impulse at frame 0; everything after it is silence. */
+static void delay_impulse(fm1::fx_rack_t *r, int32_t amp, uint32_t frames)
+{
+    int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+    for (uint32_t n = 0; n < FM1_FX_CHANS; n++) in_l[n] = in_r[n] = 0;
+
+    for (uint32_t i = 0; i < frames; i++) {
+        dt_out[2 * i] = dt_out[2 * i + 1] = 0;
+        if (i == 0) { in_l[0] += amp; in_r[0] += amp; }
+        uint8_t act[FM1_FX_CHANS];
+        uint32_t nact = fx_rack_active(r, act);
+        fx_rack_sample(r, r->cursor, act, nact, in_l, in_r,
+                       &dt_out[2 * i], &dt_out[2 * i + 1]);
+        r->cursor = (r->cursor + 1u) & FM1_FX_LMASK;
+    }
+}
+
+/* Where the biggest sample of one side sits, searching from `from`. */
+static uint32_t dt_peak_at(int side, uint32_t from, uint32_t to)
+{
+    uint32_t best = from;
+    int32_t  mag = -1;
+    for (uint32_t i = from; i < to; i++) {
+        int32_t v = dt_out[2 * i + side];
+        if (v < 0) v = -v;
+        if (v > mag) { mag = v; best = i; }
+    }
+    return best;
+}
+
+static void test_delay(void)
+{
+    static fm1::fx_rack_t r;
+    printf("\ndelay\n");
+
+    /* TIME 0 is 441 samples, 10 ms. The left tap sits there and the right
+     * at half of it -- that is the ping-pong, and it is the one thing about
+     * this effect that cannot be read off a meter. */
+    fx_rack_init(&r);
+    fx_chan_set_p1(&r.ch[0], 0);
+    fx_chan_set_p2(&r.ch[0], 0);        /* no feedback: one echo, no tail */
+    fx_chan_set_type(&r.ch[0], FX_DELAY);
+    fx_chan_set_dest(&r.ch[0], DEST_OUT);
+    delay_impulse(&r, 20000, 2048);
+    {
+        uint32_t pl = dt_peak_at(0, 1, 2048);
+        uint32_t pr = dt_peak_at(1, 1, 2048);
+        printf("    TIME 0: left tap at %u, right tap at %u (expect 441/220)\n",
+               pl, pr);
+        ok(pl >= 440 && pl <= 442, "DELAY's left tap lands on the stated time",
+           "the time knob and the tap disagree");
+        ok(pr >= 219 && pr <= 222, "and the right tap at half of it",
+           "the ping-pong bounce is in the wrong place");
+    }
+
+    /* FEEDBACK has to decay and the repeats have to be spaced by TIME, not
+     * by half of it -- the loop is taken from the left tap only. */
+    fx_rack_init(&r);
+    fx_chan_set_p1(&r.ch[0], 0);
+    fx_chan_set_p2(&r.ch[0], 100);
+    fx_chan_set_type(&r.ch[0], FX_DELAY);
+    fx_chan_set_dest(&r.ch[0], DEST_OUT);
+    delay_impulse(&r, 20000, DT_FRAMES);
+    {
+        uint32_t p1 = dt_peak_at(0, 1, 700);
+        uint32_t p2 = dt_peak_at(0, 700, 1150);
+        int32_t  a1 = dt_out[2 * p1], a2 = dt_out[2 * p2];
+        if (a1 < 0) a1 = -a1;
+        if (a2 < 0) a2 = -a2;
+        printf("    repeats at %u (%d) and %u (%d)\n", p1, a1, p2, a2);
+        ok(p2 >= p1 + 439 && p2 <= p1 + 443,
+           "DELAY repeats are spaced by TIME", "the feedback tap is wrong");
+        /* The ratio here is well below the 0.75 the FEEDBACK knob sets, and
+         * that is the damping doing its job rather than a fault: an impulse
+         * is all high frequency and the one-pole in the loop is at 4186 Hz,
+         * so the SECOND pass of a click keeps about a third of it. A tone
+         * at drone pitch loses almost nothing. The bound is loose on
+         * purpose -- what it has to catch is a repeat that vanished or one
+         * that grew. */
+        ok(a2 < a1 && a2 > a1 / 8,
+           "and each repeat is quieter than the last but still there",
+           "feedback is not decaying, or has vanished");
+    }
+
+    /* Maximum feedback, driven continuously, must stay bounded. The line is
+     * int16 and anything that walked out of it would wrap into noise, which
+     * is the one failure mode that is not fun. */
+    fx_rack_init(&r);
+    fx_chan_set_p1(&r.ch[0], 20);
+    fx_chan_set_p2(&r.ch[0], 127);
+    fx_chan_set_type(&r.ch[0], FX_DELAY);
+    fx_chan_set_dest(&r.ch[0], DEST_OUT);
+    {
+        int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+        int32_t worst = 0;
+        int bounded = 1;
+        for (uint32_t n = 0; n < FM1_FX_CHANS; n++) in_l[n] = in_r[n] = 0;
+        for (uint32_t i = 0; i < 200000; i++) {
+            int32_t ol = 0, orr = 0;
+            in_l[0] += 32768; in_r[0] += 32768;     /* 1.0, for ever */
+            uint8_t act[FM1_FX_CHANS];
+            uint32_t nact = fx_rack_active(&r, act);
+            fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
+            r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
+            if (ol < 0) ol = -ol;
+            if (ol > worst) worst = ol;
+            if (ol > 5 * 32768) { bounded = 0; break; }
+        }
+        printf("    worst output under continuous 1.0 at full feedback: %d\n", worst);
+        ok(bounded, "DELAY at full feedback saturates instead of wrapping",
+           "the line escaped int16 -- a scream became white noise");
+    }
+
+    /* The HEADROOM the whole int16 scheme exists to protect, pinned at both
+     * ends of it. fx_line_pack scales by four and soft-clips, so the line
+     * is EXACT to 2.0 and knees from there to a ceiling of 4.0 -- which is
+     * "about 4.0 with four voices at full level", the number fm1_rack.h
+     * gives for the bus. What must not happen is the fault that header
+     * records twice, for the comb and then for its own filters: a hard
+     * clip at Q15, inside the loop, eighteen decibels down and invisible. */
+    {
+        static const struct { int32_t in; const char *what; } hd[2] = {
+            { 2 * 32768, "DELAY is exact to 2.0, the line's linear range" },
+            { 4 * 32768, "and knees to the bus ceiling above it, not to Q15" },
+        };
+        for (int k = 0; k < 2; k++) {
+            int32_t peak;
+            fx_rack_init(&r);
+            fx_chan_set_p1(&r.ch[0], 0);
+            fx_chan_set_p2(&r.ch[0], 0);
+            fx_chan_set_type(&r.ch[0], FX_DELAY);
+            fx_chan_set_dest(&r.ch[0], DEST_OUT);
+            delay_impulse(&r, hd[k].in, 1024);
+            peak = dt_out[2 * dt_peak_at(0, 1, 1024)];
+            if (peak < 0) peak = -peak;
+            printf("    %d.0 in, %d out (%d%%)\n", hd[k].in / 32768, peak,
+                   (int)((int64_t)peak * 100 / hd[k].in));
+            /* 2.0 within 0.1%; 4.0 must still deliver at least 3.0, which a
+             * Q15 line would have returned as 1.0. */
+            ok(k == 0 ? (peak > hd[k].in - 64 && peak <= hd[k].in + 64)
+                      : (peak >= 3 * 32768 && peak <= 4 * 32768 + 64),
+               hd[k].what,
+               "the line's scaling is not what fx_line_pack documents");
+        }
+    }
+
+    /* And the two paths agree, as for every other effect here. The delay
+     * has 32 KiB of state, so this also checks the cursor arithmetic: the
+     * block path indexes from w0 + i, the per-sample path from the rack's
+     * own cursor, and those have to be the same positions. */
+    {
+        static fm1::fx_rack_t ra, rb;
+        static int32_t a[DT_FRAMES * 2], b[DT_FRAMES * 2];
+        int same = 1;
+        uint32_t bad = 0;
+
+        fx_rack_init(&ra); fx_rack_init(&rb);
+        for (int k = 0; k < 2; k++) {
+            fm1::fx_rack_t *rr = k ? &rb : &ra;
+            fx_chan_set_p1(&rr->ch[0], 30);
+            fx_chan_set_p2(&rr->ch[0], 90);
+            fx_chan_set_type(&rr->ch[0], FX_DELAY);
+            fx_chan_set_dest(&rr->ch[0], DEST_OUT);
+        }
+
+        delay_impulse(&ra, 20000, DT_FRAMES);
+        for (uint32_t i = 0; i < DT_FRAMES * 2u; i++) a[i] = dt_out[i];
+
+        for (uint32_t i = 0; i < DT_FRAMES * 2u; i++) b[i] = 0;
+        b[0] = b[1] = 20000;
+        for (uint32_t off = 0; off < DT_FRAMES; off += FM1_BLOCK) {
+            fx_chan_block(&rb.ch[0], rb.cursor, &b[2 * off], FM1_BLOCK);
+            rb.cursor = (rb.cursor + FM1_BLOCK) & FM1_FX_LMASK;
+        }
+        for (uint32_t i = 0; i < DT_FRAMES * 2u; i++)
+            if (a[i] != b[i]) { same = 0; bad = i; break; }
+        if (!same) printf("    first difference at sample %u: %d vs %d\n",
+                          bad, a[bad], b[bad]);
+        ok(same, "DELAY: the block path and the per-sample path agree",
            "fx_chan_block and fx_chan_tick have drifted apart");
     }
 }
@@ -2064,6 +2258,7 @@ int main(void)
     test_comb_polarity();
     test_mod_envs();
     test_rack();
+    test_delay();
     test_meters();
     test_eq();
     test_saturator();
