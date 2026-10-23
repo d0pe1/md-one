@@ -217,6 +217,18 @@ static inline void fm1_filter_set_key(fm1_filter_t *f, int16_t pitch)
 
 /* --- audio ----------------------------------------------------------------- */
 
+/* ALWAYS inlined, and that is a measured decision rather than a hint.
+ *
+ * At -Os the compiler declined: this is a switch over five modes and it
+ * looked big, so it became a real call -- twice per sample per voice, each
+ * one pushing and popping thirteen registers and re-dispatching the mode
+ * through a jump table that cannot change inside a block. Four voices at
+ * 256 frames is two thousand of those calls a block, before any filtering
+ * happens.
+ *
+ * Inlined, the mode test folds into the loop the caller already has and
+ * the registers stay where they are. */
+__attribute__((always_inline))
 static inline q15_t fm1_filter_tick(fm1_filter_t *f, q15_t x)
 {
     int32_t w;
