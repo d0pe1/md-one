@@ -384,15 +384,72 @@ Current build: RAM `.data+.bss` 16,240 of 81,920; RAMTEXT 43,580 of 49,152;
 pool 268,908 of 344,064. Core 1 needs ~3 KB of stacks and `.c1_text` is 60
 bytes.
 
-#### The order to take it
+#### MEASURED ON THE DEVICE: an idle core 1 costs 3 points
 
-1. `hal/fm1_cpu1.{h,S}` from X0X with its notice, plus `fm1_guard_pc_open()`
-   and the halt-before-reboot in `fm1_sys.h`. Builds, boots, core 1 reaches
-   its loop and reports in. Nothing split yet.
-2. Per-voice RNG, and golden-hash renders on the host that must not change.
-3. The host double and `cpu1.h`'s three calls.
-4. The split behind a switch, defaulting OFF, with the 8 ms fallback.
-5. Device, with recovery one button away.
+Step 1 is built and flashed (`hal/fm1_cpu1.{h,S}`, borrowed from Felucca
+1.6.1).
+
+**Core 1 is running — INFERRED, not yet read off the screen.** The BENCH
+line that states it (`2 CORES  C1 C1000002`) has not been reported back.
+What has been measured is the cost below, and a core that failed to start
+cannot produce it: `fm1_cpu1_start()` holds it after a 20 ms timeout, and
+a held core costs nothing. Only a running one spins. Confirm the line
+anyway — "it must be running because it is expensive" is exactly the kind
+of reasoning this document's rule 4 exists to distrust.
+
+It produced the first real number, by regressing:
+
+| `3V +4FX`, device peak | |
+|---|---|
+| core 1 held | **96%** |
+| core 1 started, given NOTHING to do | **99%**, audible artefacts |
+
+Its wait loop reads the mailbox with a `csync` every iteration at full
+clock, and the cores share the caches. **A spinning core 1 is not idle in
+any sense that matters to the one doing the work.** It is therefore off
+unless **FX is held at power-on** — until the render is split, running it
+is a measurement, not a feature.
+
+**That 3 points is a floor on the overhead the split has to beat**, and it
+makes the "96 → ~50" projection above too optimistic. Note also that
+`fm1_cpu1_wait()` spins the same way, so during the join BOTH cores are
+burning cache bandwidth — which is an argument for a BALANCED split, where
+neither waits long, rather than merely a large one.
+
+**And it retired the other suspect, which is the good news.** `.c1_text`
+inserted 160 bytes in front of `.fast_text`, moving the whole audio path.
+`.fast_text` is ~40 KB against a 32 KB I-cache, so it does not fit and
+which lines collide depends on where it starts — a few points were
+plausible. A normal boot came back at exactly 96%. **The audio path's cost
+is not sitting on a cache-alignment accident**, so RAMTEXT can be changed
+without re-measuring everything.
+
+#### The order to take it — REVISED, and the first split is the FX rack
+
+The per-voice RNG work below is **not needed for the first split**, which
+changes the order:
+
+1. ~~bring-up~~ **done.**
+2. **Golden-hash renders on the host.** A split is only correct if it is
+   bit-identical, and that needs a baseline that fails loudly.
+3. **The host double of core 1** — `cpu1_run` / `cpu1_wait` / `cpu1_on`
+   redefined for a PC, run as `CORES=1`, `CORES=2`, `CHAOS`, a lost job,
+   and under ThreadSanitizer. Hashes identical in every mode.
+4. **Split the FX RACK onto core 1.** Behind a switch, default off, with
+   the 4 ms fallback. `fxin_` already carries whole blocks in and out, the
+   channels share no state, and — the reason this goes first — **the rack
+   touches no random source at all.** Checked: the only matches for
+   "random" in `fm1_rack.h` are in comments.
+5. Device.
+
+That is **~21 points moved** (the rack's share of the 96), against the 3
+the contention costs. Smaller than a voice split and far cheaper to get
+right.
+
+**The voice split comes after**, and only then does `stmlib::Random` have
+to be solved. Worth knowing when it is: the ISA has **`cnum`, the core id**
+(`fm1-emu/docs/isa-notes.md`), so per-core RNG storage is reachable without
+inventing a thread-local.
 
 ### Done, and worth less than it sounded: run the audio path from RAM
 
