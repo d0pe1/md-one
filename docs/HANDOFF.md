@@ -118,13 +118,43 @@ switching one rack channel on:
 
 About 13,200 of every row is channel plumbing each effect pays regardless.
 
-**CPU IS NOW THE BINDING CONSTRAINT.** The owner reached **92% on the
-device** with one effect on each of the four FX channels, one voice routed
-to each, and not even every voice slot filled. The reverbs are the biggest
-single item but they are not the whole story — four active channels pay
-~53,000 cycles of plumbing between them before any effect runs, and a voice
-costs ~76,300 on its own. This is the next thing to work on, ahead of the
-matrix.
+**CPU IS NOW THE BINDING CONSTRAINT**, and the table above is the wrong
+shape for reasoning about it — it prices ONE channel at a time, which is
+not what anybody patches. `probe_drone.cc` takes `-DFX_PARALLEL=1` with
+`RACK1..RACK4` now, so the real thing can be measured:
+
+| four voices, plus… | cycles/block | emu | ≈ device |
+|---|---|---|---|
+| nothing | 347,188 | 24.9% | **49.8%** |
+| 4 × WIDTH | 400,057 | 28.7% | 57.4% |
+| HALL + DELAY + CHORUS + LP | 617,904 | 44.4% | **88.7%** |
+| 4 × HALL | 973,381 | 69.9% | **139.7%** |
+
+Three things follow, and they are the whole brief:
+
+1. **Four voices alone are half the device.** That is the floor before one
+   effect is switched on. Braids is only 46% of a voice; the other 41,000
+   cycles are our comb/filter/drift/envelope/pan/mix.
+2. **The reverb is the only discretionary item big enough to matter.** Four
+   of them is 40% OVER budget. Everything else on the rack is rounding
+   error beside it.
+3. **A channel costs ~13,200 cycles before its effect runs** — the `fxin_`
+   clear, the dry/wet blend, the deposit pass.
+
+The third row is the owner's own 92% patch, and the harness reproduces it
+to within 3%, so this model can be trusted to choose between fixes.
+
+**What is NOT worth doing:** reducing `FM1_NODE_OUTS` from 4 to 2. The
+cable loop runs once per BLOCK per node and an unplugged cable hits
+`continue` on the first compare, so the change would save about eight
+compares a block. The cost is per cable actually PLUGGED (a 512-sample
+multiply-add-clamp pass), and that is already pay-for-what-you-use.
+
+**The one worth doing: half-rate the reverb.** Run `fx_rv1` every other
+sample and interpolate the wet. ~22% to ~12% of the device, and it frees
+about 8 KiB a channel. The only thing lost is tail content above 11 kHz,
+which the damping filter in the loop is already removing — Clouds runs
+this identical topology at 32 kHz for exactly that reason.
 
 `.pool` is 336 KiB, **294,644 B used, ~48 KiB free** — the FX lines took
 128 KiB of it. `FM1_FX_LINE` in `fm1_route.h` is the single number to change

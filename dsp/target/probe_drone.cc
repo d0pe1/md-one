@@ -38,6 +38,23 @@
 #ifndef RACK2
 #define RACK2 FX_NONE
 #endif
+/* Two more channels, and a PARALLEL mode: every channel loaded, every
+ * channel cabled straight to OUT, one voice feeding each.
+ *
+ * The chained default above models an insert chain and prices ONE channel
+ * at a time, which is what every figure in docs/ was measured with. It is
+ * not what anybody actually patches. The owner reached 92% on the device
+ * with an effect on each of the four channels and a voice into each, and
+ * that configuration could not be built here at all. */
+#ifndef RACK3
+#define RACK3 FX_NONE
+#endif
+#ifndef RACK4
+#define RACK4 FX_NONE
+#endif
+#ifndef FX_PARALLEL
+#define FX_PARALLEL 0
+#endif
 /* EQ bands to make active, and DRIVE. Both default off so the headline
  * figure stays comparable with every earlier measurement. */
 #ifndef EQ_BANDS_ON
@@ -105,6 +122,16 @@ extern "C" int main(void)
      * measurement of "the effect is enabled" read as free. So: voices into
      * FX1, FX1 into FX2 if a second effect was asked for, and the last one
      * out. */
+#if FX_PARALLEL
+    {
+        static const uint8_t kRack[4] = { RACK1, RACK2, RACK3, RACK4 };
+        for (uint8_t f = 0; f < 4; f++) {
+            drone.SetGlobal(G_FX(f, G_FX_TYPE), kRack[f]);
+            if (kRack[f] != FX_NONE)
+                drone.SetGlobal(G_FX(f, G_FX_DEST), DEST_OUT);
+        }
+    }
+#else
     drone.SetGlobal(G_FX(0, G_FX_TYPE), RACK1);
     drone.SetGlobal(G_FX(1, G_FX_TYPE), RACK2);
     if (RACK1 != FX_NONE) {
@@ -112,6 +139,7 @@ extern "C" int main(void)
                         RACK2 != FX_NONE ? DEST_FX2 : DEST_OUT);
         if (RACK2 != FX_NONE) drone.SetGlobal(G_FX(1, G_FX_DEST), DEST_OUT);
     }
+#endif
     for (uint8_t v = 0; v < VOICES_ON; v++) {
         drone.SetParam(v, P_SHAPE,       (uint8_t)(SHAPE));
         /* The comb is a filter mode now; F1 in COMB mode is the chain this
@@ -125,8 +153,14 @@ extern "C" int main(void)
          * second filter. */
         drone.SetParam(v, P_F2_TYPE,     F2_MODE);
         drone.SetParam(v, P_F2_RES,      60);
-        /* Through the FX when there is any, straight out otherwise. */
+        /* Through the FX when there is any, straight out otherwise. In
+         * PARALLEL mode each voice gets its own channel, which is the
+         * patch that costs 92% on the device. */
+#if FX_PARALLEL
+        drone.SetParam(v, P_DEST, (uint8_t)(DEST_FX1 + (v & 3)));
+#else
         drone.SetParam(v, P_DEST, RACK1 != FX_NONE ? DEST_FX1 : DEST_OUT);
+#endif
         for (int b = 0; b < EQ_BANDS_ON; b++)
             drone.SetParam(v, P_EQ(b, P_EQ_GAIN), 100);     /* a boost */
         drone.SetParam(v, P_DRIVE, DRIVE_ON);

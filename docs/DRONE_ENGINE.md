@@ -76,22 +76,31 @@ saturating stereo mix. Shape TRIPLE_SAW, comb mix 50%, feedback 0.7:
 
 | Voices | cycles/block | µs | % of budget | marginal |
 | --- | --- | --- | --- | --- |
-| 1 | 55,651 | 231.9 | 4.0% | — |
-| 2 | 104,524 | 435.5 | 7.5% | 48,873 |
-| 3 | 153,397 | 639.2 | 11.0% | 48,873 |
-| 4 | **202,277** | **842.8** | **14.5%** | 48,880 |
+| 1 | 117,082 | 487.8 | 8.4% | — |
+| 2 | 193,811 | 807.5 | 13.9% | 76,729 |
+| 3 | 270,583 | 1127.4 | 19.4% | 76,772 |
+| 4 | **347,188** | **1446.6** | **24.9%** | 76,606 |
 
-The marginal cost is flat to within 7 cycles across the sweep, so the engine
+The marginal cost is flat to within 166 cycles across the sweep, so the engine
 scales linearly and there is no hidden per-voice overhead.
 
-A bare TRIPLE_SAW oscillator is 35,341 cycles, so the comb, drift, panning and
-mix add about 13,500 per voice — a 38% overhead for all of the instrument's
-character, which is a good trade.
+A bare TRIPLE_SAW oscillator is 35,341 cycles, so **Braids is only 46% of a
+voice** — the other 41,000 is the comb slot, the filters, drift, the envelope,
+panning and the mix. That is where the instrument's character lives, and also
+where any per-voice saving would have to come from.
 
-**Four voices is 14.5% of the audio budget.** Even assuming the emulator's
-1 instruction/cycle model is 3× optimistic — plausible, since Braids' tables
-all live in XIP flash — that is ~44%, still inside RULES.md's advice to stay
-under half.
+**Four voices is 24.9% of the audio budget on the emulator, about 50% on the
+device** at the 1.96× ratio measured independently twice. That is the floor
+before a single effect is switched on, and it is why CPU is now the binding
+constraint — see docs/HANDOFF.md.
+
+> These figures replace an earlier table that read 202,277 cycles and 14.5%
+> for four voices. That was measured before the insert slots, the channel EQ,
+> the second filter, the modulation envelopes and the patchbay existed; the
+> per-voice cost has gone from 48,880 to 76,606 since. The old numbers were
+> not wrong when they were taken, they were stale — which is the more
+> dangerous kind, because they read as current. Re-measure before quoting any
+> figure in this file.
 
 Flash: the whole engine plus Braids is **101,864 B (~99 KB)** of the ~526 KB
 free, of which our engine is 3,700 B.
