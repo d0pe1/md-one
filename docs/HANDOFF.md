@@ -8,8 +8,33 @@ top to bottom, before touching anything.
 ## What this is
 
 **MD-One**: a THREE-voice drone synthesiser firmware for the **M-VAVE FM-1**
-(JieLi AC791N, `pi32v2` ISA, **no FPU**, no 64-bit divide), built on Mutable
-Instruments Braids oscillators and delivering audio into a DAW over USB.
+(JieLi AC7911B8, `pi32v2` ISA, **no reachable FPU**, no 64-bit divide), built
+on Mutable Instruments Braids oscillators and delivering audio into a DAW
+over USB.
+
+**From the official JieLi AC7911B datasheet** (V1.1, 2021-09-03), which the
+owner supplied:
+
+| | |
+|---|---|
+| CPU | **double-core** 32-bit RISC, *"Support FPU"* — see below |
+| cache | **32 KB I-cache 8-way, 24 KB D-cache 6-way** |
+| clock | **DC–320 MHz**; we measure ~240 |
+| interrupts | 128 vectored, four priority levels |
+| flash | the trailing `8` of `AC7911B8` is the part-number field for **8 Mbit = 1 MB** |
+
+**The FPU is not reachable and the integer-only rule stands.** The datasheet
+says the core supports one; the toolchain cannot emit it. A float multiply,
+add, divide and even a float→int cast each compile to a library call —
+`__mulsf3`, `__addsf3`, `__divsf3`, `__fixsfsi` — which is exactly why
+JieLi's own stock firmware links those symbols out of its
+`libcompiler_rt.a`. Tested directly, not inferred. Do not relax rule 5 on
+the strength of a datasheet bullet.
+
+**The I-cache is why XIP was survivable** and why moving the audio path into
+RAM bought only ~8%: instructions were not being fetched over SPI one at a
+time, as the earlier guess in this document assumed. 32 KB against our
+23 KB `fm1_drone.o` is most of the hot path already resident.
 
 - Repo: `C:\temp\GitHub\fm1-laboratory` — public at `github.com/d0pe1/md-one`
 - WSL distro `archlinux` does all building. Windows side runs git and the flasher.
@@ -241,43 +266,133 @@ full rate, so the reverb leaves the top half unused.
 
 ### THE BIG ONE, NOT YET TRIED: the SECOND CORE
 
-**The AC7911B8 is dual-core and we use one of them.** The stock firmware
-renders its synth on cpu1. So do X0X, Melodee and ChoralRoot. MD-One is
-the outlier. SLOOP's own release notes put the gain at *"about twice the
-room for voices and INSERT effects without crackling"*.
+**The AC7911B8 is dual-core and we use one of them.** Reconnaissance is
+done; no code is written. Three GPL-3.0 firmwares on our own Felucca
+lineage already do this and are pinned in `scripts/clone-references.ps1`:
 
-The handshake is two writes, from `references/fm1-emu/docs/stock-firmware.md`:
+| | what it does |
+|---|---|
+| `references/melodee/` | Kerem Kilic — found the start-up sequence on the device first |
+| `references/sloop-fm1/` | isod89 + Andre Rezemini's `dualcore` branch. **`DUALCORE.md` is required reading**: the only written account of splitting a real render on this chip, with measured figures |
+| `references/fm-106/` | PatttF — six voices across both cores, a different split |
 
-> cpu1 starts when cpu0 sets `0x10008` bit 3 (latched at the write: X0X and
-> Melodee hold the bit only briefly), at the word in `0x01C7FFF8`.
+The canonical bring-up is **X0X's** (Charles Vestal), `hal/fm1_cpu1.{h,S}`,
+carried into SLOOP unchanged but for a notice. `firmware/` is GPL-3.0 and
+**may borrow it**; `dsp/` is MIT and must not see a line of it. The cpu1
+work is entirely `firmware/hal/`, so it falls on the right side.
 
-So: put cpu1's entry address in `0x01C7FFF8`, pulse bit 3 of `0x10008`.
-cpu1 begins in **supervisor mode** and sets its own stack (the stock stub
-does `usp = ..; sp = ..; reti = ..; rti`).
+#### The handshake, which is NOT the two writes recorded here before
 
-Why this is tractable rather than reckless:
+From the AC79 SDK's `EnableOtherCpu`, in X0X and independently in Melodee:
 
-- **The emulator models both cores** and interleaves them instruction by
-  instruction, with `FM1_DUAL_TRACE` for diffing. This can be developed
-  and verified without touching the device — which is exactly the lesson
-  the PC-guard brick taught, since `check-all` passed on that too.
-- **The audio path is already block-structured.** `fm1_drone_render_add`
-  renders a block; the FX rack is already a separate block-rate stage.
-  Splitting is a fan-out and a join, not a redesign.
-- **The failure mode is survivable**: hang → watchdog → bootguard →
-  recovery, now exercised for real.
+1. zero core 1's interrupt bank — 32 words at `0x1EEF300` (core 0's is `0x1EEF100`)
+2. entry address into `0x01C7FFF8`
+3. `0x10008` |= 8, **held across the start and restored after** — not pulsed before
+4. **`C1_CON` (`0x1EEE004`): set bit 3 (enable), clear bit 1 (out of hold)**
+5. poll an alive flag with a 20 ms timeout off TIMER4 (`0x10804`, 24 MHz)
+6. to hold it again: set bit 1, then clear bit 3
 
-Known traps before starting:
+**Step 4 was missing from this document.** `C1_CON` was not in our notes at
+all, and without it nothing starts.
 
-- `0x01C7FFF8` is inside the region `fm1_guard_lock_top()` write-protects.
-  Write the entry word before that call, or unlock around it.
-- The write limits are **per-CPU** — `fm1_sys.h:122` says "CPU0 write
-  limits". Check what cpu1 inherits before giving it buffers to write.
-- Our `.fast_text` lives in RAMTEXT; whatever cpu1 executes must be
-  reachable and inside its own PC guard, if it has one.
+#### Two traps that would have cost a device
 
-A plausible split: cpu0 keeps the voices, UI and MIDI; cpu1 takes the FX
-rack, which already consumes and produces whole blocks through `fxin_`.
+- **Core 1 boots through the chip's ROM, which the PC limits refuse.** X0X's
+  comment is explicit: the limits must be **open** until it has reported in
+  from `fm1_c1_main`, then closed. We have `fm1_guard_unlock_top()` and
+  `fm1_guard_lock_top()` but **no `fm1_guard_pc_open()`** — SLOOP added one
+  as patch 1. This is the same class of mistake as the PC-guard brick,
+  approached from the other side.
+- **Core 1 must be halted before a reboot and before the loader.** Our
+  `fm1_reboot()`, `fm1_enter_uboot()` and `fm1_enter_update()` would all
+  reset with core 1 live. SLOOP's patch 1 covers this in `fm1_sys.h`.
+
+Melodee adds one more answer: core 1 sets **its own** stack-limit guard bank
+at `0x1EEF2D0..0x1EEF2E4`. That settles "what do the per-CPU write limits do
+for cpu1" — it has a bank of its own and must configure it.
+
+#### The gain: correcting "about twice the room"
+
+That phrase is SLOOP's release note. Their own dual-core document gives the
+**measured device figure** instead:
+
+| | CPU |
+|---|---|
+| 2ND CORE OFF | 31% |
+| 2ND CORE ON | 23% |
+
+**26% of core 0's load freed, not half.** And that is for a partial split —
+one synth part plus drums.
+
+**Our load shape is better suited than theirs**, which is the one place
+optimism is warranted. Our 96% is three near-equal voices (~25 points each)
+plus the FX rack (~21). Split 2 voices on core 0 against 1 voice + the rack
+on core 1 and it is **50 against 46** — close to ideal balance, which SLOOP
+never had. So something near 2× is plausible *for us*. It is a projection
+from two device measurements, not a measurement, and the join, the 8 ms
+timeout margin and a shared cache will all take their cut.
+
+#### The correctness trap that is ours alone
+
+**`stmlib::Random` is ONE static `rng_state_` shared by every Braids voice**,
+consumed at a dozen sites in `digital_oscillator.cc` — noise, breath,
+plucked, particle, the lot. Two voices rendering on two cores is a data race
+on that word *and* non-deterministic audio, which also destroys golden-hash
+testing. SLOOP hit the same class of thing (two FORMANT parts sharing a
+breath-noise xorshift) and solved it by pinning those parts to one core.
+
+For us the better answer is **per-voice RNG state**: it removes the race and
+makes a render reproducible, which the testing below needs anyway. It is a
+small change to vendored MIT `stmlib`, so there is no licence question —
+only our own "keep it re-pullable" convention, and it belongs in
+`docs/BRAIDS_PORT.md` with the other port notes.
+
+Note which shapes are affected: the *analog* oscillator never draws, so
+TRIPLE SAW — every benchmark figure in this document — would not have shown
+this. It would have appeared the first time somebody played a noisy shape.
+
+#### How to verify it without hardware (this supersedes the emulator claim)
+
+An earlier version of this section said the emulator lets us develop and
+verify this without touching the device. **That was too strong.** `fm1-emu`
+does interleave two cores, but `fm1-emu/docs/isa-notes.md` says the real
+cpu1 entry chain is *unknown* — the runner enters cpu1 directly at stock's
+`0x01C022B6` — and **interrupts are not modelled**. It cannot tell us
+whether our handshake starts core 1 on silicon.
+
+SLOOP's answer is better and we should copy it: **a host double of core 1.**
+`firmware/src/cpu1.h` exposes three calls (`cpu1_run` / `cpu1_wait` /
+`cpu1_on`) and `tests/cpu1_host.c` redefines them, so the same render code
+runs on a PC as `CORES=1` (inline), `CORES=2` (a POSIX thread),
+`CHAOS=N` (an erratic thread), `CPU1_TIMEOUT_AT=K` (a lost job), and under
+ThreadSanitizer. Golden render hashes must be **identical in every mode**.
+That proves the split bit-exact and race-free; the device then answers only
+timing and boot.
+
+#### Robustness to copy verbatim
+
+One job at a time, a function and an argument, single writer each way,
+`csync` around each (**the cores share the caches**). `fm1_cpu1_wait()`
+carries an **8 ms timeout**: past it, core 1 is held for good and core 0
+renders its units itself. A watchdog is not the fallback — silence is
+unacceptable and a held core is merely slower.
+
+#### What we do NOT have to solve
+
+SLOOP had to invent a `.lowram` section to find room. **We are not short.**
+Current build: RAM `.data+.bss` 16,240 of 81,920; RAMTEXT 43,580 of 49,152;
+pool 268,908 of 344,064. Core 1 needs ~3 KB of stacks and `.c1_text` is 60
+bytes.
+
+#### The order to take it
+
+1. `hal/fm1_cpu1.{h,S}` from X0X with its notice, plus `fm1_guard_pc_open()`
+   and the halt-before-reboot in `fm1_sys.h`. Builds, boots, core 1 reaches
+   its loop and reports in. Nothing split yet.
+2. Per-voice RNG, and golden-hash renders on the host that must not change.
+3. The host double and `cpu1.h`'s three calls.
+4. The split behind a switch, defaulting OFF, with the 8 ms fallback.
+5. Device, with recovery one button away.
 
 ### Done, and worth less than it sounded: run the audio path from RAM
 
@@ -288,18 +403,24 @@ rack, which already consumes and produces whole blocks through `fxin_`.
 #define FM1_DSP_CODE __attribute__((section(".volatile_ram_code")))
 ```
 
-Every hot function in the stock synth carries it. Ours executes from XIP
-flash — instructions fetched over SPI, stalling on every miss. **That is
-almost certainly what the 1.96× device/emulator ratio IS.** The emulator
-counts instructions; the device pays instructions × cycles-per-instruction,
-and ~2 CPI is what XIP execution looks like.
+Every hot function in the stock synth carries it. Ours executed from XIP
+flash, and the guess written here was that instructions were *"fetched over
+SPI, stalling on every miss"*, making XIP the whole of the 1.96× ratio.
 
-Corroborating: the stock engine is **soft float** (`dsp_sin`, `dsp_exp2`,
-`float` throughout, linking `__addsf3`/`__mulsf3` from the SDK's
-`libcompiler_rt.a`). There is no FPU — that premise was right — so they are
-doing twelve voices of six-operator FM *plus* reverb *plus* delay in
-software floating point, which is far dearer per operation than our integer
-code. That only adds up if their instructions are much cheaper than ours.
+**That guess was wrong twice over, and the datasheet settles it.** There is
+a **32 KB 8-way instruction cache**, so XIP was never a fetch per
+instruction — against a 23 KB `fm1_drone.o` most of the hot path was already
+resident, which is why moving it to RAM bought only ~8% rather than halving
+anything. And the ratio was separately measured on the BENCH page to be
+cycles per instruction (199 MIPS registers-only, 94 with a memory round
+trip), which is a pipeline property, not a fetch property.
+
+Still true, and still interesting: the stock engine is **soft float**
+(`dsp_sin`, `dsp_exp2`, `float` throughout, linking `__addsf3`/`__mulsf3`
+from the SDK's `libcompiler_rt.a`) — so they do twelve voices of
+six-operator FM *plus* reverb *plus* delay in software floating point, far
+dearer per operation than our integer code. The explanation is not that
+their instructions are cheaper: it is that they run on **two cores**.
 
 The mechanism already exists here, unused. `firmware/firmware/app.ld`:
 

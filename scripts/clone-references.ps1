@@ -39,6 +39,24 @@ $repos = @(
     # is the one licence property this project has to actively defend.
     # See docs/LICENSE_REGISTER.md.
     @{ n = 'JIANT';           u = 'https://github.com/juanjiant-bit/JIANT';    sha = 'dc8d025526eecdd89d0bdf0cc3669c22cbde1b71' }
+
+    # THE THREE DUAL-CORE FIRMWARES. All GPL-3.0, all Felucca-lineage, all
+    # running audio on cpu1 -- which is the one thing this project has not
+    # done and the largest remaining lever (docs/HANDOFF.md).
+    #
+    # firmware/ is GPL-3.0 and MAY borrow from these; dsp/ is MIT and must
+    # not. The cpu1 bring-up is firmware/hal/ work, so it falls on the right
+    # side of that line -- see docs/LICENSE_REGISTER.md before moving a line
+    # of it.
+    #
+    # melodee    Kerem Kilic: found the start-up sequence on the device first.
+    # sloop-fm1  isod89's SLOOP. Its DUALCORE.md is the only written account
+    #            of splitting a real render across both cores on this chip,
+    #            with MEASURED before/after figures. Read it before anything.
+    # fm-106     PatttF: six voices across both cores, a different split.
+    @{ n = 'melodee';         u = 'https://github.com/keremimo/melodee';      sha = '398ada1e09d864c12f3b778a43e45c7c2a8031b8' }
+    @{ n = 'sloop-fm1';       u = 'https://github.com/isod89/sloop-fm1';      sha = 'd89364253b79a5c6002c0d90c5f16b3c3c16ea9d' }
+    @{ n = 'fm-106';          u = 'https://github.com/PatttF/fm-106';         sha = 'db39e046e3efc817dc547b0ba9905a3afe9a4b37' }
 )
 
 foreach ($r in $repos) {
