@@ -112,9 +112,11 @@ switching one rack channel on:
 | `FX_WIDTH` | 131,854 | 1.06% | 2.1% |
 | `FX_CRUSH` | 132,009 | 1.07% | 2.1% |
 | `FX_DELAY` | 154,703 | 2.70% | 5.3% |
-| `FX_VERB` (hall) | 273,665 | 11.24% | 22.0% |
-| `FX_PLATE` | 273,835 | 11.25% | 22.1% |
-| `FX_SHIMR` | 296,410 | 12.87% | 25.2% |
+| the three reverbs, at half rate | — | ~4.7% | **~9.3%** |
+
+The reverbs were 22–25% of the device before the network went to half rate.
+They are priced from the four-parallel table below rather than one at a
+time, because one at a time is not what anybody patches.
 
 About 13,200 of every row is channel plumbing each effect pays regardless.
 
@@ -127,8 +129,12 @@ not what anybody patches. `probe_drone.cc` takes `-DFX_PARALLEL=1` with
 |---|---|---|---|
 | nothing | 347,188 | 24.9% | **49.8%** |
 | 4 × WIDTH | 400,057 | 28.7% | 57.4% |
-| HALL + DELAY + CHORUS + LP | 617,904 | 44.4% | **88.7%** |
-| 4 × HALL | 973,381 | 69.9% | **139.7%** |
+| HALL + DELAY + CHORUS + LP | 555,466 | 39.9% | **79.7%** |
+| 4 × HALL | 611,223 | 43.9% | **87.7%** |
+
+The last two were 88.7% and 139.7% at full rate — four reverbs were
+impossible and now fit, with no other effect loaded and the probe's
+minimal voice chain (F2 off, EQ off, one slot).
 
 Three things follow, and they are the whole brief:
 
@@ -161,11 +167,70 @@ It saves CPU and only CPU. It does **not** free pool: the channel line is
 shared with the delay, which needs all 16,384 samples for its 371 ms at
 full rate, so the reverb leaves the top half unused.
 
-**Still open, in rough order of return:** the ~13,200 cycles a channel
-pays before its effect runs (the `fxin_` clear could fold into the first
-write; the dry/wet branch could come out of the sample loop — maybe 2-3%
-across four channels), and then the voice chain, where Braids is only 46%
-and the other 41,000 cycles are ours.
+### THE BIG ONE, NOT YET TRIED: run the audio path from RAM
+
+**The vendor's engine does, and ours does not.** From their own SDK,
+`references/mvave-sdk/x/app/synth/engine.h`:
+
+```c
+#define FM1_DSP_CODE __attribute__((section(".volatile_ram_code")))
+```
+
+Every hot function in the stock synth carries it. Ours executes from XIP
+flash — instructions fetched over SPI, stalling on every miss. **That is
+almost certainly what the 1.96× device/emulator ratio IS.** The emulator
+counts instructions; the device pays instructions × cycles-per-instruction,
+and ~2 CPI is what XIP execution looks like.
+
+Corroborating: the stock engine is **soft float** (`dsp_sin`, `dsp_exp2`,
+`float` throughout, linking `__addsf3`/`__mulsf3` from the SDK's
+`libcompiler_rt.a`). There is no FPU — that premise was right — so they are
+doing twelve voices of six-operator FM *plus* reverb *plus* delay in
+software floating point, which is far dearer per operation than our integer
+code. That only adds up if their instructions are much cheaper than ours.
+
+The mechanism already exists here, unused. `firmware/firmware/app.ld`:
+
+```
+RAMTEXT (rwx): ORIGIN = 0x01C00000, LENGTH = 0x6000     /* 24 KiB */
+.ram_text : { KEEP(*(.ram_text*)) } > RAMTEXT AT > XIP
+```
+
+We put **901 instructions** in it — the flash driver, and nothing else.
+Measured `.text` per object in `firmware/build/`:
+
+| object | bytes |
+|---|---|
+| `fm1_drone.o` (engine + FX rack) | 23,420 |
+| `analog_oscillator.o` (triple saw) | 3,048 |
+| `macro_oscillator.o` | 1,746 |
+| `fm1_braids.o` | 402 |
+| **hot path** | **~28.6 KB** |
+| `digital_oscillator.o` (exotic shapes, cold) | 16,596 |
+
+RAMTEXT has ~20 KiB free already, there is an 8 KiB "RAM-run debug" gap
+beside it, and the 96 KiB RAM region uses only 16 KiB. **It fits.**
+
+If the hypothesis holds this roughly HALVES every device figure in this
+document and makes the reverb cap unnecessary. It is a hypothesis: the
+vendor's intent is proven, the sizes are measured, the mechanism exists,
+but nobody has moved code and re-measured. The experiment is cheap — move
+the hot path, flash, have the owner re-read the same patch.
+
+Cost: it eats RAM currently spare, and `firmware/tools/build.py`'s brick
+check asserts `.ram_text` contains no calls. That constraint exists for the
+FLASH DRIVER, which must not call into flash while flash is busy; DSP code
+calling within RAM is fine, but the check needs scoping to the driver
+rather than applying to the whole section.
+
+### Then, smaller
+
+The ~13,200 cycles a channel pays before its effect runs (the `fxin_` clear
+could fold into the first write; the dry/wet branch could come out of the
+sample loop — maybe 2-3% across four channels), and the voice chain: four
+voices with NO slot and NO filter still measure 292,863 cycles, so about
+38,000 a voice is drift, envelope, pan, mix, matrix and cable distribution
+— more than the 35,341 Braids itself costs.
 
 `.pool` is 336 KiB, **294,644 B used, ~48 KiB free** — the FX lines took
 128 KiB of it. `FM1_FX_LINE` in `fm1_route.h` is the single number to change
