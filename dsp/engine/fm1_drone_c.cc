@@ -5,6 +5,9 @@
 
 /* The C header mirrors the parameter indices; keep them honest. */
 static_assert(FD_P_ENV_MODE   == P_ENV_MODE,    "param mirror drifted");
+static_assert(FD_P_ENV_ACRV   == P_ENV_ACRV,    "param mirror drifted");
+static_assert(FD_P_ENV_RCRV   == P_ENV_RCRV,    "param mirror drifted");
+static_assert(FD_G_FX_P3      == G_FX_P3,       "patchbay P3 mirror drifted");
 static_assert(FD_ENV_M_DRONE  == ENV_M_DRONE,   "env mode mirror drifted");
 static_assert(FD_ENV_M_DIGITAL == ENV_M_DIGITAL, "env mode mirror drifted");
 static_assert(ENV_M_NMODES - 1 == 2,

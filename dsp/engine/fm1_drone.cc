@@ -56,8 +56,16 @@ static_assert(DEST_MIX1 + FM1_MIX_CHANS == DEST_OUT,
  * `>= G_LFO_BASE` before `>= G_FX_BASE`, so the order matters. */
 static_assert(G_FX(FM1_FX_CHANS - 1, G_FX_STRIDE - 1) + 1 == G_LFO_BASE,
               "the patchbay and LFO parameter blocks are no longer adjacent");
-static_assert(G_FX_OUT(0, FM1_NODE_OUTS - 1, 1) == G_FX(0, G_FX_STRIDE - 1),
-              "the FX cable block is not the tail of an FX channel");
+/* The cables used to be the tail of a channel. P3 and P4 are, now -- they
+ * were appended there rather than placed beside P1 and P2, so that MIX,
+ * DEST and all four cables kept their offsets and G_FX_OUT's arithmetic
+ * stayed as it was. What still has to hold is that the cable block is
+ * contiguous and that P3/P4 follow it, because ApplyGlobal's default arm
+ * reaches the cables by arithmetic from G_FX_DEST. */
+static_assert(G_FX_OUT(0, FM1_NODE_OUTS - 1, 1) + 1 == G_FX(0, G_FX_P3),
+              "P3 does not follow the FX cable block");
+static_assert(G_FX_P3 == G_FX_STRIDE - 1,
+              "P3 is not the tail of an FX channel");
 /* The global table is a stack of blocks and ApplyGlobal dispatches by
  * testing lower bounds from the top down, so each block must start exactly
  * where the one below it ends. These four asserts are the whole contract. */
@@ -468,6 +476,8 @@ void Drone::ApplyParam(uint8_t voice, uint8_t param, uint8_t value)
     case P_RELEASE: fm1_env_set_release_q8(&d.env, d.acc[P_RELEASE]); break;
     case P_SUSTAIN: fm1_env_set_sustain(&d.env, value); break;
     case P_ENV_MODE: fm1_env_set_mode(&d.env, value);   break;
+    case P_ENV_ACRV: fm1_env_set_curve_a(&d.env, value); break;
+    case P_ENV_RCRV: fm1_env_set_curve_r(&d.env, value); break;
 
     default:
         /* The insert slots, dispatched arithmetically like the EQ below. A
@@ -585,6 +595,7 @@ void Drone::ApplyGlobal(fm1_gidx_t param, uint8_t value)
         case G_FX_P1:   fx_chan_set_p1_q8(c, gacc_[param]); break;
         case G_FX_P2:   fx_chan_set_p2_q8(c, gacc_[param]); break;
         case G_FX_MIX:  c->mix = value;             break;
+        case G_FX_P3:   fx_chan_set_p3(c, value);   break;
         default:
             /* The cable block: DEST then GAIN, four times, starting at
              * G_FX_DEST. Arithmetic rather than eight cases, because the

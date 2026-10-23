@@ -460,6 +460,7 @@ static uint8_t ui_kind(int id, const fm1_pdef_t *d)
              * and a word length and are printed as those. */
             if (id == G_FX(n, G_FX_P1)) return FM1_FX_P1_KIND[t];
             if (id == G_FX(n, G_FX_P2)) return FM1_FX_P2_KIND[t];
+            if (id == G_FX(n, G_FX_P3)) return FM1_FX_P3_KIND[t];
         }
     }
     return d->kind;
@@ -575,6 +576,13 @@ static void ui_fmt(int id, char *out)
         ui_str(out, &i, FM1_MODCRV_NAME[v < MC_NCURVE ? v : 0]);
         out[i] = 0;
         break;
+    /* The rack's filter slope. Through fm1_fx_poles, not v % FP_NPOLES:
+     * this parameter is 0..127 like every other effect parameter, and the
+     * three names are spread across it the way CRUSH's word length is. */
+    case K_FXPOLE:
+        ui_str(out, &i, FM1_FPOLE_NAME[fm1_fx_poles(v)]);
+        out[i] = 0;
+        break;
     case K_EQMODE:
         ui_str(out, &i,
                FM1_EQ_MODE_NAME[ui_nav.sel[SUBJ_BAND] % EQ_BANDS][v & 1u]);
@@ -632,6 +640,7 @@ static const char *ui_label(int id)
                             (uint8_t)FD_G_FX(fn, FD_G_FX_TYPE)) % FX_NTYPES;
             if (id == G_FX(fn, G_FX_P1)) return FM1_FX_P1[t];
             if (id == G_FX(fn, G_FX_P2)) return FM1_FX_P2[t];
+            if (id == G_FX(fn, G_FX_P3)) return FM1_FX_P3[t];
         }
     }
 

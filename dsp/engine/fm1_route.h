@@ -21,6 +21,10 @@
  * from. Carried here rather than left to each caller so that declaring the
  * kind and being able to print it are the same include -- fm1_lfo.h does the
  * same with fm1_lfo_table.h for K_RATE. */
+/* FP_* and FM1_FPOLE_NAME: the rack's filters take a slope now, and
+ * they take the SAME one the voice filters do rather than inventing a
+ * second list. */
+#include "fm1_fpole.h"
 #include "../shared/fm1_crush_table.h"
 #include "../shared/fm1_delay_table.h"
 
@@ -86,6 +90,46 @@ static const uint8_t FM1_FX_P2_KIND[FX_NTYPES] = {
     K_NUM, K_NUM, K_BIP, K_NUM, K_NUM, K_NUM, K_BITS, K_PCT,
     K_PCT, K_PCT, K_PCT
 };
+
+/* P3. Every effect had a free fourth knob on the EFFECT page and
+ * nothing to put on it; a third parameter costs four globals and the table
+ * was full until the index widened.
+ *
+ * SLOPE is the first one filled, and it is the gap the owner found: the
+ * voice filters have had 6 / 12 / 24 dB since they gained a fourth knob,
+ * while the rack's LOWPASS and HIGHPASS were fixed at 12 and there was
+ * nowhere to say otherwise.
+ *
+ * "----" means the effect ignores it. The knob still shows, greyed, rather
+ * than being hidden -- a page whose controls move around as you change the
+ * type is harder to learn than one with a blank in it. */
+static const char *const FM1_FX_P3[FX_NTYPES] = {
+    "----", "----", "----", "----", "SLOPE", "SLOPE", "----", "----",
+    "----", "----", "----"
+};
+static const uint8_t FM1_FX_P3_KIND[FX_NTYPES] = {
+    K_NUM, K_NUM, K_NUM, K_NUM, K_FXPOLE, K_FXPOLE, K_NUM, K_NUM,
+    K_NUM, K_NUM, K_NUM
+};
+
+/* P3 -> a filter slope, for the rack's LOWPASS and HIGHPASS.
+ *
+ * Scaled across the knob rather than taken as 0/1/2, because FM1_GDEF
+ * carries one `max` PER PARAMETER and not one per type -- P3 is 0..127
+ * whatever the channel is loaded with, exactly as P2 is 0..127 and means
+ * FEEDBACK on a delay and BITS on a crusher. CRUSH's word length already
+ * works this way.
+ *
+ * K_FXPOLE rather than K_POLES: the voice filters' kind indexes
+ * FM1_FPOLE_NAME directly because their parameter's max IS 2, and reusing
+ * it here would have shown the three names cycling over and over across the
+ * knob. */
+static inline uint8_t fm1_fx_poles(uint8_t p3)
+{
+    uint32_t n = ((uint32_t)p3 * (uint32_t)FP_NPOLES) / 128u;
+    return (uint8_t)(n < (uint32_t)FP_NPOLES ? n : (uint32_t)FP_NPOLES - 1u);
+}
+
 
 /* Where a node's output goes. One value, one cable. Shared by voices and
  * effect channels -- a voice routes exactly the way an effect does, which is

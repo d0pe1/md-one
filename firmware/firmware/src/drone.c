@@ -380,7 +380,12 @@ typedef struct {
  * at its tail. A DC patch loaded into this layout would put a slot TYPE
  * where a modulation depth was: an instrument that comes back as a different
  * instrument, which is the loudest version of what this byte prevents. */
-#define PATCH_MAGIC 0xDD
+/* DD -> DE: THE FX CHANNELS GREW TWO PARAMETERS. G_FX_STRIDE went 12 -> 14
+ * (P3, appended after the cable block, and P4 beside it), which renumbers
+ * the LFOs, the modulation envelopes, the mix buses and the whole matrix --
+ * every global from 59 upward. A DD patch loaded here would put an LFO rate
+ * where a cable gain was. */
+#define PATCH_MAGIC 0xDE
 
 static void patch_store(patch_t *q)
 {

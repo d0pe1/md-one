@@ -246,7 +246,8 @@ static const uint16_t FM1_RV_GAIN[RV_G_NGEO] = { 819, 300 };
 
 struct fx_chan_t {
     uint8_t  type;
-    uint8_t  p1, p2;        /* meaning is per type; see fx_chan_tick */
+    uint8_t  p1, p2;
+    uint8_t  p3;        /* the fourth knob, per type (FM1_FX_P3) */        /* meaning is per type; see fx_chan_tick */
     uint8_t  mix;           /* dry/wet for this channel, 0..127 */
     /* FOUR cables out, each a destination and a gain -- the same fan-out a
      * voice has. An effect with one cable could only ever be in series;
@@ -276,7 +277,19 @@ struct fx_chan_t {
      * 1909 Hz while its panel read 12.5 kHz. The rack had it too, silently.
      *
      * Two of them, one per channel side, because the rack is stereo. */
+    /* THE RACK'S FILTERS HAVE A SLOPE NOW (P3). Three stages per side,
+     * exactly as the voice filter carries them: the one-pole for 6 dB, the
+     * SVF for 12, and the SVF twice for 24. The response is picked at the
+     * output rather than configured in, so a cascade is the same call
+     * again.
+     *
+     * 12 dB was all there was and is still the default -- P3's default maps
+     * to FP_12 (fm1_fx_poles), so no patch changes character by gaining a
+     * control. */
     fm1_tpt_t   tpt[2];
+    fm1_tpt_t   tpt2[2];    /* the second pair, for 24 dB */
+    fm1_tpt1_t  tpt1[2];    /* one pole, for 6 dB */
+    uint8_t     poles;      /* FP_* */
 
     /* CRUSH. The downsampler is a phase accumulator exactly like an
      * oscillator -- add cr_inc every sample, latch whenever it crosses 1.0
@@ -625,7 +638,12 @@ static inline void fx_chan_init(fx_chan_t *c)
     c->d_in = 0;
     c->d_pl = c->d_cl = c->d_pr = c->d_cr = 0;
     c->acc[0] = c->acc[1] = 0;
+    c->poles = fm1_fx_poles(64);        /* 12 dB, as the rack always was */
     fm1_tpt_init(&c->tpt[0]);
+    fm1_tpt_init(&c->tpt2[0]);
+    fm1_tpt_init(&c->tpt2[1]);
+    fm1_tpt1_init(&c->tpt1[0]);
+    fm1_tpt1_init(&c->tpt1[1]);
     fm1_tpt_init(&c->tpt[1]);
 
     c->d_q8 = c->d_tgt = fm1_fx_delay_q8(64 << 8);
@@ -734,7 +752,13 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
              * the output. Resonance BEFORE cutoff would be equivalent --
              * both setters re-solve the loop (fm1_tpt.h). */
             fm1_tpt_set_res(&c->tpt[s], c->p2);
+            fm1_tpt_set_res(&c->tpt2[s], c->p2);
             fm1_tpt_set_pitch(&c->tpt[s], (int32_t)c->p1 << 7);
+            /* The second stage too, or 24 dB would be one tuned filter
+             * feeding one stuck at whatever it last held. */
+            fm1_tpt_set_res(&c->tpt2[s], c->p2);
+            fm1_tpt_set_pitch(&c->tpt2[s], (int32_t)c->p1 << 7);
+            fm1_tpt1_set_pitch(&c->tpt1[s], (int32_t)c->p1 << 7);
         }
     }
 }
@@ -797,8 +821,14 @@ static inline void fx_chan_set_p1_q8(fx_chan_t *c, int32_t q8)
     c->p1 = (uint8_t)(q8 >> 8);
     c->p1_q8 = q8;
     if (c->type == FX_LP || c->type == FX_HP)
-        for (int s = 0; s < 2; s++)
+        for (int s = 0; s < 2; s++) {
+            /* ALL THREE STAGES. Tuning only the first would leave 24 dB as
+             * one tracking filter feeding one stuck where it was, and 6 dB
+             * ignoring the knob entirely. */
             fm1_tpt_set_pitch(&c->tpt[s], q8 >> 1);
+            fm1_tpt_set_pitch(&c->tpt2[s], q8 >> 1);
+            fm1_tpt1_set_pitch(&c->tpt1[s], q8 >> 1);
+        }
     else if (c->type == FX_CRUSH)
         c->cr_inc = fm1_crush_inc_q8(q8);
     else if (c->type == FX_DELAY) {
@@ -841,6 +871,28 @@ static inline void fx_chan_set_p2_q8(fx_chan_t *c, int32_t q8)
 }
 static inline void fx_chan_set_p2(fx_chan_t *c, uint8_t v)
 { fx_chan_set_p2_q8(c, (int32_t)v << 8); }
+
+/* P3. SLOPE on LOWPASS and HIGHPASS; nothing else reads it yet.
+ *
+ * Changing the slope clears the stages the new one does not use, as the
+ * voice filter does: a one-pole's state means nothing at 12 dB and the
+ * second SVF's means nothing at 6, and leaving it would make the first
+ * sample after the change depend on whatever the unused stage last held. */
+static inline void fx_chan_set_p3(fx_chan_t *c, uint8_t v)
+{
+    c->p3 = v;
+    if (c->type == FX_LP || c->type == FX_HP) {
+        uint8_t n = fm1_fx_poles(v);
+        if (n != c->poles) {
+            c->poles = n;
+            for (int s = 0; s < 2; s++) {
+                fm1_tpt1_clear(&c->tpt1[s]);
+                fm1_tpt_clear(&c->tpt2[s]);
+            }
+        }
+    }
+}
+
 
 static inline void fx_chan_set_dest(fx_chan_t *c, uint8_t d)
 {
@@ -928,6 +980,31 @@ static inline void fx_crush1(fx_chan_t *c, int32_t il, int32_t ir,
  * and the right tap is the bounce in between rather than a second,
  * competing echo train.
  */
+/* One side of the rack's LOWPASS / HIGHPASS, at the slope P3 asks for.
+ *
+ * Shared by the per-sample and the block path rather than written twice:
+ * test_rack already asserts those two agree, and the surest way to keep
+ * them agreeing is to give them one filter. Structured exactly as the
+ * voice filter's -- the one-pole, or the SVF once or twice, with the
+ * response picked at the output so a cascade is the same call again. */
+static inline int32_t fx_lphp1(fx_chan_t *c, int s, int32_t x, int lp)
+{
+    int32_t y;
+    if (c->poles == FP_6) {
+        int32_t o = fm1_tpt1_lp(&c->tpt1[s], x);
+        return fm1_q31_to_q15_sat(lp ? o : (int32_t)x - o);
+    }
+    {
+        fm1_tpt_out_t o = fm1_tpt_tick(&c->tpt[s], x);
+        y = lp ? o.lp : o.hp;
+        if (c->poles == FP_24) {
+            o = fm1_tpt_tick(&c->tpt2[s], fm1_q31_to_q15_sat(y));
+            y = lp ? o.lp : o.hp;
+        }
+    }
+    return fm1_q31_to_q15_sat(y);
+}
+
 static inline void fx_delay1(fx_chan_t *c, uint32_t w,
                              int32_t il, int32_t ir,
                              int32_t *wl, int32_t *wr)
@@ -1415,10 +1492,9 @@ static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,
          * 1 << 28 and runs the signal three bits hot internally, so the
          * headroom the bus exists to provide survives the filter. */
         {
-            fm1_tpt_out_t a = fm1_tpt_tick(&c->tpt[0], il);
-            fm1_tpt_out_t b = fm1_tpt_tick(&c->tpt[1], ir);
-            wl = (c->type == FX_LP) ? a.lp : a.hp;
-            wr = (c->type == FX_LP) ? b.lp : b.hp;
+            const int lp = (c->type == FX_LP);
+            wl = fx_lphp1(c, 0, il, lp);
+            wr = fx_lphp1(c, 1, ir, lp);
         }
         break;
     case FX_CRUSH:
@@ -1613,15 +1689,16 @@ static inline void fx_chan_block(fx_chan_t *c, uint32_t w0,
         FX_BLK({ fx_rv_half(c, il, ir, &wl, &wr); })
         break;
     case FX_LP: case FX_HP: {
-        fm1_tpt_t s0 = c->tpt[0], s1 = c->tpt[1];
+        /* No longer hoists the filter state into locals. It did, for one
+         * stage; with three per side and a slope to branch on, hoisting
+         * means copying six structs in and out and duplicating the cascade
+         * -- a second implementation of the thing the agreement test
+         * exists to catch. The shared fx_lphp1 is the trade. */
         const int lp = (c->type == FX_LP);
         FX_BLK({
-            fm1_tpt_out_t a = fm1_tpt_tick(&s0, il);
-            fm1_tpt_out_t b = fm1_tpt_tick(&s1, ir);
-            wl = lp ? a.lp : a.hp;
-            wr = lp ? b.lp : b.hp;
+            wl = fx_lphp1(c, 0, il, lp);
+            wr = fx_lphp1(c, 1, ir, lp);
         })
-        c->tpt[0] = s0; c->tpt[1] = s1;
         break;
     }
     case FX_CHORUS: {

@@ -221,7 +221,10 @@ static const fm1_page_t FM1_PG_ENV[] = {
     { "ADSR",   { P_ATTACK, P_DECAY, P_SUSTAIN, P_RELEASE },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       PG_NONE, SUBJ_VOICE, 0 },
-    { "HOLD",   { P_HOLD, P_ENV_MODE, PG_NONE, PG_NONE },
+    /* The two curve knobs sit here rather than on ADSR because ADSR's four
+     * are the four every synth has and reordering them to make room would
+     * cost more than it buys. This page had two empty slots. */
+    { "HOLD",   { P_HOLD, P_ENV_MODE, P_ENV_ACRV, P_ENV_RCRV },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       PG_NONE, SUBJ_VOICE, 0 },
 };
@@ -233,8 +236,17 @@ static const fm1_page_t FM1_PG_ENV[] = {
  * channel is what fills it.
  */
 static const fm1_page_t FM1_PG_FX[] = {
+    /* The fourth knob was PG_NONE on every effect type -- a knob showing
+     * `--` whatever was loaded, because a third effect parameter costs four
+     * globals and the table was full at 255 until the index widened. It is
+     * P3 now: SLOPE on the rack's filters, and `----` on the types that do
+     * not read it yet (FM1_FX_P3 in fm1_route.h).
+     *
+     * P4 exists in the table and is not on this page yet. When something
+     * needs it, this page becomes a `rows` page like MATRIX -- two rows of
+     * four -- rather than growing a fifth knob it does not have. */
     { "EFFECT", { G_FX(0, G_FX_P1), G_FX(0, G_FX_P2),
-                  G_FX(0, G_FX_MIX), PG_NONE },
+                  G_FX(0, G_FX_MIX), G_FX(0, G_FX_P3) },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       G_FX(0, G_FX_TYPE), SUBJ_FX, G_FX_STRIDE },
     /* The same four-cable table a voice has, so an effect fans out the same
