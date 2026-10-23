@@ -123,6 +123,60 @@ static uint8_t bench_level;
 
 uint8_t drone_bench_level(void) { return bench_level; }
 
+/* --- what speed is this chip actually running at? ------------------------
+ *
+ * Every cycle figure in this repository is quoted against 240 MHz, and
+ * docs/HARDWARE_ARCHITECTURE.md marks that number "[community]" -- it is
+ * hearsay, and this firmware never sets a PLL. The stock app does
+ * (fm1-emu's isa-notes.md finds pll_clock_init in its CRT), so we run at
+ * whatever the SPL happened to leave configured, which nobody has
+ * measured.
+ *
+ * TIMER4 is the one clock we can trust: free-running from the 24 MHz
+ * CRYSTAL (fm1_time.h), not divided from the core. So time a loop of known
+ * length against it and the core's rate falls out.
+ *
+ * BENCH_IPI is the instruction count of one iteration, TAKEN FROM THE
+ * DISASSEMBLY and not from reading the C -- I guessed four and it is
+ * three. Re-count it if the compiler or the flags change:
+ *
+ *     [r3+0] += r0        the volatile sink, a read-modify-write
+ *     r0 += 1
+ *     if (r0 != r4) goto -10
+ *
+ * The answer is MIPS, not MHz, and the loop is deliberately a MIX -- two
+ * ALU operations and one memory round trip. A pure-register loop would
+ * report the core's peak rate, which no real code ever sees; this is
+ * closer to what the engine actually experiences. So a result near 240
+ * means the clock is 240 MHz AND memory is nearly free, while a result
+ * near 130 means either a slower clock or a cycle or two per access --
+ * and the two can be told apart by what the figure does if a PLL is ever
+ * configured.
+ */
+#define BENCH_ITERS 200000u
+#define BENCH_IPI   3u          /* counted in the disassembly, see above */
+
+static uint32_t bench_mips_x10;
+
+uint32_t drone_bench_mips_x10(void) { return bench_mips_x10; }
+
+void drone_bench_measure_mips(void)
+{
+    volatile uint32_t sink = 0;
+    uint32_t t0, dt, i;
+
+    t0 = fm1_ticks();
+    for (i = 0; i < BENCH_ITERS; i++) sink += i;
+    dt = fm1_ticks() - t0;
+    if (!dt) { bench_mips_x10 = 0; return; }
+
+    /* instructions / microseconds, in tenths.
+     * ticks are 24 MHz, so microseconds = dt / 24.
+     * MIPS*10 = insns * 10 / us = insns * 240 / dt.
+     * insns is 800,000, so insns/100 * 24000 / dt keeps it inside u32. */
+    bench_mips_x10 = (BENCH_ITERS / 100u) * BENCH_IPI * 24000u / dt;
+}
+
 void drone_bench_apply(uint8_t lvl)
 {
     static const uint8_t kFx[4] = { FD_FX_VERB, FD_FX_DELAY,
@@ -421,6 +475,12 @@ static void app_main(void)
 
     fm1_drone_init();
     fm1_nav_init(&ui_nav);
+
+    /* Measure the core's rate HERE, before a note is latched and before
+     * anything is routed, so the audio ISR is rendering silence and is not
+     * stealing from the loop being timed. It costs a few milliseconds once,
+     * at a point where nothing is listening. */
+    drone_bench_measure_mips();
 
     /* A sounding default, so the instrument makes noise the moment it boots:
      * four detuned voices an octave apart with a little comb and drift. */

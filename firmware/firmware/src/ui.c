@@ -40,6 +40,8 @@ extern volatile uint32_t load_ticks, load_peak, load_frames;
 /* The built-in load tests (drone.c): ALGORITHM on GLO/BENCH drives these. */
 uint8_t drone_bench_level(void);
 void drone_bench_apply(uint8_t lvl);
+uint32_t drone_bench_mips_x10(void);
+void drone_bench_measure_mips(void);
 
 /* Seconds left before the rescue opens, or 0. Drawn over whatever page is
  * showing: this is the one message that must not be missed, and it is the
@@ -1038,12 +1040,33 @@ static void ui_body_bench(void)
     draw_text_box(8, Y_BODY + 46, 232, &FONT_S, line,
                   pk >= 90u ? C_RED : (pk >= 60u ? C_ACC : C_GREEN), 0);
 
-    draw_text_box(8, Y_BODY + 74, 232, &FONT_S,
-                  "ALGORITHM selects. SHIFT+HOME", C_GREY, 0);
+    /* What the chip actually runs at, measured against the 24 MHz crystal
+     * instead of assumed. Every cycle figure in this repository is quoted
+     * against a 240 MHz that docs/HARDWARE_ARCHITECTURE.md marks
+     * "[community]", and this firmware sets no PLL of its own. */
+    i = 0; line[0] = 0;
+    ui_str(line, &i, "CORE ");
+    {
+        uint32_t m = drone_bench_mips_x10();
+        if (!m) {
+            ui_str(line, &i, "--- ");
+        } else {
+            uint32_t whole = m / 10u;
+            ui_u8((uint8_t)(whole > 255u ? 255u : whole), line + i);
+            i += 3;
+            line[i++] = '.';
+            line[i++] = (char)('0' + (m % 10u));
+            line[i++] = ' ';
+        }
+    }
+    ui_str(line, &i, "MIPS");
+    line[i] = 0;
+    draw_text_box(8, Y_BODY + 68, 232, &FONT_S, line, C_ON, 0);
+
     draw_text_box(8, Y_BODY + 90, 232, &FONT_S,
-                  "clears PEAK. Live patch only:", C_GREY, 0);
+                  "ALGORITHM selects. SHIFT+HOME", C_GREY, 0);
     draw_text_box(8, Y_BODY + 106, 232, &FONT_S,
-                  "power-cycle to get yours back.", C_GREY, 0);
+                  "clears PEAK. Live patch only.", C_GREY, 0);
 }
 
 /* Where this node's signal goes. Routing is a property of a thing, so it sits
