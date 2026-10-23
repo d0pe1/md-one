@@ -120,10 +120,26 @@ time, because one at a time is not what anybody patches.
 
 About 13,200 of every row is channel plumbing each effect pays regardless.
 
-**CPU IS NOW THE BINDING CONSTRAINT**, and the table above is the wrong
-shape for reasoning about it — it prices ONE channel at a time, which is
-not what anybody patches. `probe_drone.cc` takes `-DFX_PARALLEL=1` with
-`RACK1..RACK4` now, so the real thing can be measured:
+**MEASURED ON THE DEVICE**, which is the only authority — GLO → BENCH
+applies fixed configurations to the running engine and reads `fm1_ticks()`,
+so these include everything that preempts the audio ISR:
+
+| BENCH, three voices | device peak |
+|---|---|
+| `3V +CHAIN` (both filters @24 dB, both slots, 3 EQ, drive) | **75%** |
+| `3V +4FX` (the above + reverb, delay, chorus, lowpass) | **96%** |
+
+So the worst case anyone can build fits, with four points to spare, and the
+four effect channels cost 21 of it. Nothing played by accident is that
+heavy on every axis at once.
+
+Device against emulator here is 75 / 39.5 = **1.90×**, which is the
+cycles-per-instruction story and not a mystery — see the clock section
+below.
+
+**The table below prices ONE channel at a time**, which is not what anybody
+patches; `probe_drone.cc` takes `-DFX_PARALLEL=1` with `RACK1..RACK4` for
+the realistic shape:
 
 | four voices, plus… | cycles/block | emu | ≈ device |
 |---|---|---|---|
@@ -173,7 +189,47 @@ It saves CPU and only CPU. It does **not** free pool: the channel line is
 shared with the delay, which needs all 16,384 samples for its 371 ms at
 full rate, so the reverb leaves the top half unused.
 
-### THE BIG ONE, NOT YET TRIED: run the audio path from RAM
+### THE BIG ONE, NOT YET TRIED: the SECOND CORE
+
+**The AC7911B8 is dual-core and we use one of them.** The stock firmware
+renders its synth on cpu1. So do X0X, Melodee and ChoralRoot. MD-One is
+the outlier. SLOOP's own release notes put the gain at *"about twice the
+room for voices and INSERT effects without crackling"*.
+
+The handshake is two writes, from `references/fm1-emu/docs/stock-firmware.md`:
+
+> cpu1 starts when cpu0 sets `0x10008` bit 3 (latched at the write: X0X and
+> Melodee hold the bit only briefly), at the word in `0x01C7FFF8`.
+
+So: put cpu1's entry address in `0x01C7FFF8`, pulse bit 3 of `0x10008`.
+cpu1 begins in **supervisor mode** and sets its own stack (the stock stub
+does `usp = ..; sp = ..; reti = ..; rti`).
+
+Why this is tractable rather than reckless:
+
+- **The emulator models both cores** and interleaves them instruction by
+  instruction, with `FM1_DUAL_TRACE` for diffing. This can be developed
+  and verified without touching the device — which is exactly the lesson
+  the PC-guard brick taught, since `check-all` passed on that too.
+- **The audio path is already block-structured.** `fm1_drone_render_add`
+  renders a block; the FX rack is already a separate block-rate stage.
+  Splitting is a fan-out and a join, not a redesign.
+- **The failure mode is survivable**: hang → watchdog → bootguard →
+  recovery, now exercised for real.
+
+Known traps before starting:
+
+- `0x01C7FFF8` is inside the region `fm1_guard_lock_top()` write-protects.
+  Write the entry word before that call, or unlock around it.
+- The write limits are **per-CPU** — `fm1_sys.h:122` says "CPU0 write
+  limits". Check what cpu1 inherits before giving it buffers to write.
+- Our `.fast_text` lives in RAMTEXT; whatever cpu1 executes must be
+  reachable and inside its own PC guard, if it has one.
+
+A plausible split: cpu0 keeps the voices, UI and MIDI; cpu1 takes the FX
+rack, which already consumes and produces whole blocks through `fxin_`.
+
+### Done, and worth less than it sounded: run the audio path from RAM
 
 **The vendor's engine does, and ours does not.** From their own SDK,
 `references/mvave-sdk/x/app/synth/engine.h`:
@@ -282,7 +338,7 @@ stack guard so the probe can hold what the firmware holds.
 
 ## Outstanding work, in the order I'd take it
 
-### 1. CPU headroom -- the owner hit 92% on the device
+### 1. The second core (see above) -- or accept the envelope
 
 See the cost table above. Four FX channels plus four voices is already at
 the edge, and that was WITHOUT every voice slot filled. Worth attacking in
