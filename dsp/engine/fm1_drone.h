@@ -110,6 +110,21 @@ struct DroneVoice {
     int32_t      drift_now;     /* this block's drift, Q15, for the matrix */
     uint8_t      gate;          /* sounding at all */
 
+    /* WHAT THE MATRIX IS DELIVERING TO THIS VOICE, Q15 bipolar, one entry
+     * per MD_* destination. Rewritten once a block by ModBlock().
+     *
+     * This is the half of the matrix rewrite that costs nothing. The old
+     * per-voice block was PULLED: every use site asked ModOf to look up a
+     * source and a depth and multiply them, and ModOf was called twice at
+     * some sites because the answer was needed to decide whether to want it.
+     * Thirty-two global slots cannot be pulled -- a use site would have to
+     * scan all thirty-two to find the ones aimed at it.
+     *
+     * So it is PUSHED: thirty-two slots are evaluated once, into here, and a
+     * use site reads one array entry. The matrix got four times bigger and
+     * the per-destination cost went DOWN. */
+    int16_t      mod[MD_NDEST];
+
     int16_t      scratch[FM1_BLOCK];
 };
 
@@ -249,6 +264,13 @@ class Drone {
     q15_t LfoValue(uint8_t n) const
     { return n < FM1_LFOS ? lfo_out_[n] : 0; }
 
+    /* What matrix slot n is delivering, Q15 bipolar -- source, curve and
+     * amount, exactly as ModBlock computes them. For the MATRIX page's live
+     * bars. Voice 1's drift and envelope for a per-voice source, which is
+     * the same answer the page can show in one bar for a row that may be
+     * feeding three voices different amounts. */
+    q15_t ModValue(uint8_t slot) const;
+
     /* Which envelope segment a voice is in, ENV_* from fm1_env.h. The ENV
      * page marks it on the curve: on a drone machine the envelope is often
      * minutes long, so "where am I" is a real question rather than a
@@ -283,12 +305,35 @@ class Drone {
     /* One slew step for everything in flight. Called once per block. */
     void SlewBlock();
 
+    /* Walk all thirty-two matrix slots and rewrite the accumulators. Once
+     * per block, before any voice renders -- the use sites read what this
+     * leaves behind, so running it late would deliver last block's
+     * modulation to this block's audio. */
+    void ModBlock();
+
+    /* Evaluate one source for one voice, Q15 bipolar. `vi` is which voice's
+     * DRIFT and VCA to read; for a target that is not a voice it is 0, and
+     * the comment at the call site says why that is the honest answer. */
+    int32_t ModSrc(uint8_t src, uint8_t vi) const;
+
+    /* Push the modulated value of every live global target through its
+     * setter. Global targets are not read from an accumulator the way voice
+     * ones are -- an effect parameter reaches the DSP through a setter that
+     * recomputes a coefficient, so the matrix has to call it. */
+    void ModPushGlobals();
+
+    /* A global parameter with its modulation folded in, 0..127. For the
+     * targets that have no setter to push through -- the mix buses, master,
+     * spread -- read through this where the value is used. */
+    uint8_t ModGlobal(uint8_t target, uint8_t param) const;
+
     /* What the matrix is delivering to destination n of this voice, Q15
-     * bipolar: the chosen LFO's output scaled by the depth knob, and zero
-     * when either is at rest. Each caller scales it into its own units,
-     * because a full-depth swing means +-12 semitones on pitch and +-64
-     * steps on a level, and nothing sensible can average the two. */
-    int32_t ModOf(const DroneVoice &d, uint8_t n) const;
+     * bipolar. One array read now: ModBlock has already summed every slot
+     * aimed here. Each caller scales it into its own units, because a
+     * full-depth swing means +-12 semitones on pitch and +-64 steps on a
+     * level, and nothing sensible can average the two. */
+    int32_t ModOf(const DroneVoice &d, uint8_t n) const
+    { return n < MD_NDEST ? d.mod[n] : 0; }
 
     /* A 0..127 parameter with its modulation already folded in and clamped.
      * ApplyPitch and the per-block filter update must agree on what a
@@ -300,6 +345,21 @@ class Drone {
     uint8_t    g_[NGPARAM];         /* in force now, as DroneVoice::p */
     int16_t    gtgt_[NGPARAM];  /* Q8, as gacc_ */
     int16_t    gacc_[NGPARAM];
+
+    /* The matrix's GLOBAL half: what it is delivering to the effect
+     * channels, the mix buses, master and spread. Q15 bipolar.
+     *
+     * Indexed by `target - MT_FBASE` rather than through a second enum,
+     * because the global targets are already one contiguous run at the top
+     * of the target map and a mapping table would be a thing to get wrong.
+     *
+     * `gmod_live_` remembers which entries were pushed last block. Without
+     * it, unplugging a slot leaves its last value standing: the setter was
+     * called with base+mod for as long as the row existed and then simply
+     * stopped being called, so a reverb stayed at whatever decay the LFO
+     * happened to be passing through. One flag, one extra push. */
+    int16_t    gmod_[FM1_GMOD_N];
+    uint8_t    gmod_live_[FM1_GMOD_N];
 
     /* Four shared modulators, stepped once per block. Shared is the point:
      * the per-voice wander is already what fm1_drift.h does, and these give

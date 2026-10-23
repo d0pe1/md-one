@@ -89,13 +89,29 @@ static_assert(FD_G_LFO(3, FD_G_LFO_MODE) == G_LFO(3, G_LFO_MODE), "LFO index mir
 static_assert(FD_LFOS         == FM1_LFOS,      "LFO count mirror drifted");
 static_assert(FD_LFO_SMOOTH   == LFO_SMOOTH,    "LFO mode mirror drifted");
 static_assert(FD_LFO_NMODES   == LFO_NMODES,    "LFO mode mirror drifted");
-static_assert(FD_P_MD_BASE    == P_MD_BASE,     "mod matrix base mirror drifted");
-static_assert(FD_P_MD_STRIDE  == P_MD_STRIDE,   "mod matrix stride mirror drifted");
-static_assert(FD_P_MD(8, FD_P_MD_SRC) == P_MD(8, P_MD_SRC), "mod index mirror drifted");
 static_assert(FD_MD_NDEST     == MD_NDEST,      "mod destination mirror drifted");
 static_assert(FD_MD_PAN       == MD_PAN,        "mod destination mirror drifted");
 static_assert(FD_MD_SRC_NONE  == MD_SRC_NONE,   "mod source mirror drifted");
 static_assert(FD_MD_SRC_DRIFT == MD_SRC_DRIFT,  "mod source mirror drifted");
+static_assert(FD_MD_SRC_ENV   == MD_SRC_ENV,    "mod source mirror drifted");
+static_assert(FD_MD_SRC_EN1   == MD_SRC_EN1,    "mod source mirror drifted");
+static_assert(FD_MD_SRC_COUNT == MD_SRC_COUNT,  "mod source mirror drifted");
+/* The matrix. Every one of these is a literal on the C side and an enum on
+ * the C++ side, and the target bases are the ones worth asserting: they are
+ * arithmetic results, so a change to MD_NDEST or the voice count moves them
+ * without anybody editing a number. */
+static_assert(FD_G_MD_BASE    == G_MD_BASE,     "matrix base mirror drifted");
+static_assert(FD_G_MD_STRIDE  == G_MD_STRIDE,   "matrix stride mirror drifted");
+static_assert(FD_G_MD(31, FD_G_MD_AMT) == G_MD(31, G_MD_AMT), "matrix index mirror drifted");
+static_assert(FD_MD_SLOTS     == FM1_MD_SLOTS,  "matrix slot count mirror drifted");
+static_assert(FD_MT_VBASE     == MT_VBASE,      "target map mirror drifted");
+static_assert(FD_MT_ABASE     == MT_ABASE,      "target map mirror drifted");
+static_assert(FD_MT_FBASE     == MT_FBASE,      "target map mirror drifted");
+static_assert(FD_MT_MBASE     == MT_MBASE,      "target map mirror drifted");
+static_assert(FD_MT_GBASE     == MT_GBASE,      "target map mirror drifted");
+static_assert(FD_MT_NTARGET   == MT_NTARGET,    "target map mirror drifted");
+static_assert(FD_MC_NCURVE    == MC_NCURVE,     "matrix curve mirror drifted");
+static_assert(FD_MC_ABS       == MC_ABS,        "matrix curve mirror drifted");
 
 /* The engine's state is about 87 KB -- four MacroOscillators at 17 KB each
  * plus the combs. The device's .data/.bss region is 96 KiB and the platform
@@ -151,6 +167,7 @@ uint8_t fm1_drone_get_global(uint8_t p)                     { return g_drone.Get
 void fm1_drone_snap_params(void)                            { g_drone.SnapParams(); }
 uint8_t fm1_drone_env_stage(uint8_t v)                      { return g_drone.EnvStage(v); }
 int16_t fm1_drone_lfo_value(uint8_t n)                      { return g_drone.LfoValue(n); }
+int16_t fm1_drone_mod_value(uint8_t s)                      { return g_drone.ModValue(s); }
 
 uint8_t fm1_drone_meter(uint8_t v)    { return g_drone.Meter(v); }
 uint8_t fm1_drone_clipping(uint8_t v) { return g_drone.Clipping(v) ? 1u : 0u; }

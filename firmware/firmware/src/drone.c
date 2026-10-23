@@ -318,9 +318,18 @@ static void apply_gates(void)
  * The globals are in here now. Without them the FX patchbay -- which is where
  * much of a patch's character lives -- came back empty after a power cycle
  * while every voice parameter survived, which would read as a bug long before
- * anyone thought to blame the save format. 4 x 42 + 25 + 9 = 202 bytes, and
- * the settings sector is 256, so it fits with room to spare. One sector is
- * still one patch (docs/UX_DESIGN.md section 10.4). */
+ * anyone thought to blame the save format.
+ *
+ * 1 + 3 + 3 + 3 x 60 + 255 + 3 x 60 = 622 bytes. SETTINGS_MAX is 2048 and
+ * the sector's hard ceiling is 4084, so there is room for this to keep
+ * growing and for more than one patch later. One sector is still one patch
+ * (docs/UX_DESIGN.md section 10.4).
+ *
+ * The matrix is a third of that 622 on its own -- a hundred and twenty-eight
+ * of the global bytes -- and it is saved in full, including the thirty-one
+ * empty slots a typical patch leaves. Compressing it would save about a
+ * hundred bytes of a budget with fourteen hundred spare, at the cost of a
+ * format that cannot be read with a struct overlay. */
 typedef struct {
     uint8_t magic;
     uint8_t note[NV];
@@ -364,7 +373,14 @@ typedef struct {
  * step from the second voice onwards -- the loudest possible version of
  * the failure this byte exists to prevent. The envelope and LFO trigger
  * lists lost V4 with it, so a stored trigger of 4 now means nothing. */
-#define PATCH_MAGIC 0xDC
+/* DC -> DD: THE MODULATION MATRIX WENT GLOBAL. The eighteen per-voice
+ * modulation bytes are gone, so everything above them in the voice block
+ * shifted down by eighteen -- the two filter slopes, both insert slots and
+ * the envelope mode. And the global block grew by a hundred and twenty-eight
+ * at its tail. A DC patch loaded into this layout would put a slot TYPE
+ * where a modulation depth was: an instrument that comes back as a different
+ * instrument, which is the loudest version of what this byte prevents. */
+#define PATCH_MAGIC 0xDD
 
 static void patch_store(patch_t *q)
 {

@@ -66,6 +66,17 @@
 #ifndef COMB_MIX
 #define COMB_MIX 64
 #endif
+/* HOW MANY MATRIX SLOTS ARE ROUTED. Zero by default, which is what a new
+ * patch is and what every earlier figure was measured at -- the per-voice
+ * block this replaced cost nothing when unrouted either.
+ *
+ * It matters that both ends can be priced. An empty matrix should be very
+ * nearly free (two compares a slot) and a full one is the worst case anybody
+ * can build, so the pair of numbers is the whole answer and a single row
+ * would be a claim about a typical patch nobody has. */
+#ifndef MOD_SLOTS_ON
+#define MOD_SLOTS_ON 0
+#endif
 /* What is actually in a voice, so the 41,000 cycles that are NOT Braids can
  * be taken apart. SLOT1 off and F1_MODE off together leave the bare
  * oscillator plus drift, envelope, pan and mix. */
@@ -192,6 +203,31 @@ extern "C" int main(void)
         drone.SetParam(v, P_PAN,         (uint8_t)(20 + v * 29));
         drone.NoteOn(v, (uint8_t)(29 + v * 7));
     }
+
+    /* Fill the matrix. Spread across the sources and the targets rather
+     * than thirty-two copies of one row: the evaluator branches on the
+     * target's CATEGORY, and a run of identical rows would measure one
+     * branch taken perfectly instead of the mix a real patch presents.
+     *
+     * The LFOs have to be running, or every row reads a source that is
+     * sitting at zero -- which costs the same here (the amount is checked
+     * before the source) but would make the per-sample consequences, the
+     * filter and effect setters the matrix pushes, never fire. */
+#if MOD_SLOTS_ON
+    for (uint8_t n = 0; n < FM1_LFOS; n++) {
+        drone.SetGlobal(G_LFO(n, G_LFO_RATE), (uint8_t)(40 + n * 15));
+        drone.SetGlobal(G_LFO(n, G_LFO_AMT),  127);
+    }
+    for (uint8_t s = 0; s < MOD_SLOTS_ON && s < FM1_MD_SLOTS; s++) {
+        drone.SetGlobal(G_MD(s, G_MD_SRC),
+                        (uint8_t)(MD_SRC_LFO1 + (s % (MD_SRC_COUNT - 1))));
+        drone.SetGlobal(G_MD(s, G_MD_TGT),
+                        (uint8_t)(1 + (s * 7u) % (MT_NTARGET - 1)));
+        drone.SetGlobal(G_MD(s, G_MD_CRV), (uint8_t)(s % MC_NCURVE));
+        drone.SetGlobal(G_MD(s, G_MD_AMT), (uint8_t)(100 + (s & 7u)));
+    }
+#endif
+    drone.SnapParams();
 
     int32_t acc = 0;
     for (int b = 0; b < BLOCKS; b++) {

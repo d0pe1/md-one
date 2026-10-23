@@ -85,6 +85,32 @@ FX 1..4   ──┘                           └──────────�
 waves SINE·TRI·SAW·RAMP·SQR·S&H·SMOOTH) and **4 modulation envelopes** (AHDSR +
 per-segment curves + trigger + loop), all available as matrix sources.
 
+**The modulation matrix** — **32 global slots**, each `SOURCE / TARGET /
+CURVE / AMOUNT`, one per knob on one page (MOD → MATRIX), ALGORITHM walking
+the rows in a seven-row window with a live bar per row.
+
+- Sources: `---`, LFO1-4, DRIFT, VCA, EN1-4 (`MD_SRC_*`).
+- Targets: a flat byte, **59 of them**, grouped so SHIFT + the target knob
+  jumps a category — 3 voices × 9 destinations, an **ALL VOICES** run of 9,
+  4 FX channels × (P1, P2, MIX), 4 mix buses × (LEVEL, PAN), MASTER and
+  SPREAD. `fm1_modtgt_decode()` owns the layout; nothing else may.
+- **PUSH, not pull.** `ModBlock()` runs once a block, before any voice, and
+  sums every slot into `DroneVoice::mod[]` and `Drone::gmod_`. A use site
+  reads one array entry. Pulling — which is what the per-voice block it
+  replaced did — would mean scanning all 32 slots per destination.
+- `ALL` re-reads its source per voice, so `DRIFT → ALL PITCH` is three
+  independent wanders and `LFO1 → ALL PITCH` is one shared movement. That
+  distinction is the reason drift is a source at all.
+- Global targets split two ways: FX P1/P2/MIX and SPREAD are **pushed**
+  through their setters every block (and once more when a row is unplugged —
+  `gmod_live_`, or the parameter freezes where the source left it); mix
+  levels, pan and master are **read through `ModGlobal()`** where they are
+  used.
+
+**It replaced the per-voice block**, which was nine fixed destinations with
+the source hidden under SHIFT and no reach outside a voice. Removing it
+renumbered 18 per-voice parameters — `PATCH_MAGIC` is `0xDD`.
+
 **Effects** — `FX_NTYPES` is `NONE, CHORUS, FOLD, WIDTH, LP, HP, CRUSH,
 DELAY, VERB, PLATE, SHIMR` — the last three are one reverb in three rooms,
 shown as HALL / PLATE / SHIMMER and selected on ALGORITHM like any other
@@ -136,6 +162,23 @@ so these include everything that preempts the audio ISR:
 So the worst case anyone can build fits, with four points to spare, and the
 four effect channels cost 21 of it. Nothing played by accident is that
 heavy on every axis at once.
+
+**The matrix costs about 0.7 of a point on top of that**, measured rather
+than assumed — `probe_drone.cc` takes `-DMOD_SLOTS_ON=n` and the heavy
+config above was run at 0 and at 32:
+
+| 3 voices, heavy config | emu cycles/block |
+|---|---|
+| matrix empty (a new patch) | 756,817 |
+| all 32 slots routed, mixed targets and curves | 761,677 |
+
+4,860 cycles, 0.35% of the emulator's budget and ~0.7% of the device's. An
+EMPTY matrix is 2,368 cycles **cheaper** than the per-voice block it
+replaced: that one called `ModOf` twice at several sites to decide whether
+it wanted the answer, and each call was a table lookup.
+
+So the real ceiling is about **96.7%** and the margin is three points, not
+four.
 
 Device against emulator here is 75 / 39.5 = **1.90×**, which is the
 cycles-per-instruction story and not a mystery — see the clock section
@@ -352,29 +395,31 @@ the edge, and that was WITHOUT every voice slot filled. Worth attacking in
 this order: the per-channel plumbing (~13,200 cycles each, paid whatever
 the effect is), then the reverb, then the per-voice cost.
 
-### 2. The 32-slot global modulation matrix
+### 2. The global parameter table is FULL
 
-The agreed design, not yet built. Everything it needs now exists.
+`NGPARAM` is **255**, and a global parameter index is a `uint8_t` — in
+`fm1_drone_c.h`'s two prototypes, the CC map's `i + 1`, and the patch loops
+in `drone.c`. The matrix took the last of the slack.
 
-- **32 global slots**, each `SOURCE / TARGET / CURVE / AMOUNT`.
-- Sources: `---`, LFO1-4, DRIFT, VCA, EN1-4 (`MD_SRC_*`, already defined).
-- Targets must reach **any voice, FX channel or mixer channel parameter** — a
-  flat enum of ~60 entries, navigated with SHIFT-jump by category the way shapes
-  already are. Include an **ALL-VOICES** target so the common gesture is one slot.
-- The existing per-voice `P_MD*` destination block (9 fixed destinations with a
-  hidden SHIFT source layer) is what this **replaces**. The user called that menu
-  "a mess" and was right: the source is invisible until you hold a modifier.
-- The `rows` mechanism (`fm1_page_t.rows` / `rstride` / `rowknobs`) exists for
-  exactly this — but **it only works when rows sit at a uniform parameter
-  stride**. That fits 32 identical slots. It did *not* fit the 9 envelope
-  controls, which is why those are two pages.
+`fm1_global_index_fits_a_byte` in `fm1_params.h` is a negative-array-size
+guard that turns the next addition into a compile error instead of a
+silent wrap to `G_MASTER`. When it fires, **widen the index to `uint16_t`**
+— do not shrink the matrix to make room. The three places are named in the
+comment above the guard.
+
+Already fixed on the way in: `fm1_ccmap_build`'s `next` counter was a
+`uint8_t`, so with this many globals it ran past 255, wrapped, and began
+assigning CC 0 upward to matrix slots. Bank Select would have edited a
+modulation source. It is an `int` now.
 
 ### 3. Smaller, known
 
 - **FM and MOD are hardwired matrix rows.** They are drift→pitch and
-  drift→timbre attenuverters inherited from Braids' CV panel. Once the matrix
-  exists they are duplicates that silently sum with equivalent rows. Agreed to
-  fold them in and give BRAIDS two knobs back — **not yet done.**
+  drift→timbre attenuverters inherited from Braids' CV panel. Now that the
+  matrix exists they are duplicates that silently sum with equivalent rows.
+  Agreed to fold them in and give BRAIDS two knobs back — **not yet done.**
+  They are deliberately untouched by the matrix work: folding them in is a
+  second patch-format break and was not part of what was asked for.
 - **The ADSR body draws straight segments**, so it shows timing but not the
   A/R curvature.
 - **LFO sync** would mean syncing to incoming USB MIDI clock (bytes reach
@@ -453,6 +498,20 @@ These have each bitten **more than once**. Check for them by reflex.
     sound like nothing at all — removed 4.2 dB of broadband energy *per
     pass*, 24 times a second, and turned a 20-second tail into a 4-second
     one. Its "off" position has to be a literal coefficient of 1.0.
+12. **A `max` or a bound written as a literal beside a growing name table.**
+    The per-voice matrix declared `max 5` for its SOURCE while
+    `MD_SRC_COUNT` was 11, so VCA and all four modulation envelopes were
+    implemented, named, documented as sources — and unselectable on every
+    page, for as long as they existed. The same literal 5 was in `ui_fmt`,
+    so even a slot set over MIDI displayed as `---`. Three copies, none
+    wrong when written. **Nobody ever looks at a maximum**, so bound it by
+    the count (`MD_SRC_COUNT - 1`) and assert it: `test_matrix` in
+    `test_pages.c` is what that looks like.
+13. **A counter that runs off the end of its type instead of its array.**
+    `fm1_ccmap_build` guarded `cc < 128` on the WRITE and let its `next`
+    counter keep incrementing — correct while there were 127 globals, and a
+    wrap to 0 at 255. The bounds check was on the right variable in the
+    wrong place. Prefer `int` for anything that counts past an array.
 
 ## Things that are true and easy to doubt
 

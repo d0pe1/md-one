@@ -668,6 +668,109 @@ static void test_bipolar(void)
 }
 
 
+/* --- the modulation matrix -----------------------------------------------
+ *
+ * Four things, and every one of them is a mistake this file has already
+ * caught a version of.
+ */
+static void test_matrix(void)
+{
+    int t, cat_seen[MTC_NCAT], i, maxed = 0;
+
+    /* 1. THE SOURCE MAXIMUM. The per-voice block this replaced declared max
+     *    5 for its SOURCE while MD_SRC_COUNT was 11, so VCA and the four
+     *    modulation envelopes were implemented, named, and unselectable on
+     *    every page for as long as they existed. A maximum is not something
+     *    anybody looks at, so it is checked here instead. */
+    for (i = 0; i < FM1_MD_SLOTS; i++) {
+        if (FM1_GDEF[G_MD(i, G_MD_SRC)].max != MD_SRC_COUNT - 1) continue;
+        if (FM1_GDEF[G_MD(i, G_MD_TGT)].max != MT_NTARGET - 1)   continue;
+        if (FM1_GDEF[G_MD(i, G_MD_CRV)].max != MC_NCURVE - 1)    continue;
+        maxed++;
+    }
+    printf("    %d of %d slots can select every source, target and curve\n",
+           maxed, FM1_MD_SLOTS);
+    check(maxed == FM1_MD_SLOTS,
+          "every matrix slot can reach every source, target and curve",
+          "a maximum is short of its name table -- the tail is unselectable");
+
+    /* 2. EVERY TARGET DECODES, and to the category the map says it is in.
+     *    The bases are arithmetic on MD_NDEST and the voice count, so a
+     *    destination added to a voice silently moves everything above it. */
+    {
+        int holes = 0, wild = 0;
+        for (i = 0; i < MTC_NCAT; i++) cat_seen[i] = 0;
+        for (t = 1; t < MT_NTARGET; t++) {
+            fm1_modtgt_t d = fm1_modtgt_decode((uint8_t)t);
+            if (d.cat == MTC_NONE) { holes++; continue; }
+            cat_seen[d.cat]++;
+            if (d.cat == MTC_VOICE &&
+                (d.inst >= FM1_MD_VOICES || d.sub >= MD_NDEST)) wild++;
+            if (d.cat == MTC_FX &&
+                (d.inst >= FM1_FX_CHANS || d.sub >= MT_FX_N))   wild++;
+            if (d.cat == MTC_MIX &&
+                (d.inst >= FM1_MIX_CHANS || d.sub >= MT_MIX_N)) wild++;
+        }
+        check(holes == 0, "every target in range decodes to a category",
+              "the target map has a hole in it");
+        check(wild == 0, "no target names a voice, channel or bus that is not there",
+              "a decoded instance would index past its array");
+    }
+    printf("    targets: %d voice, %d all, %d fx, %d mix, %d global\n",
+           cat_seen[MTC_VOICE], cat_seen[MTC_ALL], cat_seen[MTC_FX],
+           cat_seen[MTC_MIX], cat_seen[MTC_GLOBAL]);
+    check(cat_seen[MTC_VOICE] == FM1_MD_VOICES * MD_NDEST &&
+          cat_seen[MTC_ALL]   == MD_NDEST &&
+          cat_seen[MTC_FX]    == FM1_FX_CHANS * MT_FX_N &&
+          cat_seen[MTC_MIX]   == FM1_MIX_CHANS * MT_MIX_N &&
+          cat_seen[MTC_GLOBAL] == MT_GLO_N,
+          "each category holds exactly what the map allots it", 0);
+
+    /* 3. THE CATEGORY JUMP LANDS ON A REAL TARGET. SHIFT + the target knob
+     *    sets FM1_MTCAT_BASE[c] directly, so a base that is off by one puts
+     *    the knob on the last target of the previous category -- which still
+     *    reads as a target and routes to the wrong thing. */
+    {
+        int off = 0;
+        for (i = 1; i < MTC_NCAT; i++) {
+            fm1_modtgt_t d = fm1_modtgt_decode(FM1_MTCAT_BASE[i]);
+            if (d.cat != (uint8_t)i || d.inst != 0 || d.sub != 0) off++;
+        }
+        check(off == 0,
+              "a category jump lands on the first target of that category",
+              "SHIFT on the target knob would select the wrong category");
+    }
+
+    /* 4. THE PAGE GEOMETRY MATCHES THE PARAMETER BLOCK. The page walks rows
+     *    at `rstride`; if that is not the parameter stride the second row
+     *    edits half of slot 1 and half of slot 2. */
+    {
+        const fm1_page_t *p = 0;
+        for (i = 0; i < (int)FM1_MENU[M_MOD].npages; i++)
+            if (FM1_MENU[M_MOD].pages[i].body == PB_MTX)
+                p = &FM1_MENU[M_MOD].pages[i];
+        check(p != 0, "the MOD menu has a matrix page", 0);
+        if (p) {
+            check(p->rows == FM1_MD_SLOTS && p->rstride == G_MD_STRIDE,
+                  "the matrix page walks one slot per row", 0);
+            check(p->rowknobs == FM1_KNOBS,
+                  "all four knobs follow the row", 0);
+            check(p->gscope != 0,
+                  "the matrix page reads the GLOBAL table, not the voice one",
+                  "the MOD menu is per-voice scope, so this must override it");
+            check(p->k[0] == G_MD(0, G_MD_SRC) && p->k[1] == G_MD(0, G_MD_TGT)
+                  && p->k[2] == G_MD(0, G_MD_CRV)
+                  && p->k[3] == G_MD(0, G_MD_AMT),
+                  "the four knobs are source, target, curve, amount", 0);
+            check(p->ks[0] == PG_NONE && p->ks[1] == PG_NONE &&
+                  p->ks[2] == PG_NONE && p->ks[3] == PG_NONE,
+                  "nothing is hidden under SHIFT on the matrix page",
+                  "the page this replaced hid the source there");
+        }
+    }
+}
+
+
 /* --- a label belongs to its own table ------------------------------------
  *
  * ui_label() relabels a slot's P1 and P2 by the slot's TYPE, because "P1" on
@@ -709,6 +812,7 @@ int main(void)
     test_navigation();
     test_select();
     test_stride();
+    test_matrix();
 
     printf("\n%d failure%s\n", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

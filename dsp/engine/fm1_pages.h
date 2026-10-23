@@ -115,7 +115,7 @@ typedef struct {
 } fm1_page_t;
 
 /* Page bodies that are not inferable from the parameters on the page. */
-enum { PB_AUTO = 0, PB_CHAN, PB_SUM, PB_MODS, PB_ENV, PB_BENCH };
+enum { PB_AUTO = 0, PB_CHAN, PB_SUM, PB_MODS, PB_ENV, PB_BENCH, PB_MTX };
 
 /* The built-in load tests, selected on ALGORITHM on the BENCH page.
  *
@@ -295,31 +295,43 @@ static const fm1_page_t FM1_PG_LFO[] = {
 };
 
 
-/* --- MOD: where the LFOs reach ------------------------------------------
+/* --- MOD: the modulation matrix ------------------------------------------
  *
- * A knob sets the DEPTH into a destination, bipolar. SHIFT + the same knob
- * picks the SOURCE. So each page shows four of the nine modulatable inputs
- * with their depth and source together -- the routing IS the page, rather
- * than a matrix to navigate to.
+ * ONE page, thirty-two rows, four knobs: SOURCE, TARGET, CURVE, AMOUNT.
+ * ALGORITHM walks the rows and the whole table is on screen while you do it.
  *
- * Nine destinations rather than twelve because folding the comb into the
- * filter did it: COMB TUNE / FB / MIX were three of their own, and are now
- * the filter's CUT and RES, which had to be modulatable anyway.
+ * This replaced three pages of nine fixed destinations, where a knob set a
+ * DEPTH and the SOURCE lived under SHIFT. Two things were wrong with that
+ * and only one of them was the shape:
+ *
+ *   - the single most important fact about a routing -- what is driving it
+ *     -- was invisible until you held a modifier. A page of four depths with
+ *     no sources on it says nothing at all.
+ *   - the destinations were fixed and per-voice, so nothing could reach an
+ *     effect, a mix bus or the master. Half the instrument was unmodulatable
+ *     and there was no page on which to notice.
+ *
+ * SHIFT is now genuinely unused here, which is the invariant doing its job:
+ * four knobs, four controls, nothing borrowed.
+ *
+ * No SUBJECT. A slot names its own target, so SELECT has nothing to choose
+ * -- and a matrix that scrolled with the selected voice would be three
+ * matrices you had to remember you were in.
  */
 static const fm1_page_t FM1_PG_MOD[] = {
-    { "MOD A",  { P_MD(MD_PITCH, P_MD_DEPTH), P_MD(MD_TIMBRE, P_MD_DEPTH),
-                  P_MD(MD_COLOR, P_MD_DEPTH), P_MD(MD_LEVEL,  P_MD_DEPTH) },
-                { P_MD(MD_PITCH, P_MD_SRC),   P_MD(MD_TIMBRE, P_MD_SRC),
-                  P_MD(MD_COLOR, P_MD_SRC),   P_MD(MD_LEVEL,  P_MD_SRC)   },
-      PG_NONE, SUBJ_VOICE, 0 },
-    { "MOD B",  { P_MD(MD_F1CUT, P_MD_DEPTH), P_MD(MD_F2CUT, P_MD_DEPTH),
-                  P_MD(MD_SL1,   P_MD_DEPTH), P_MD(MD_SL2,   P_MD_DEPTH) },
-                { P_MD(MD_F1CUT, P_MD_SRC),   P_MD(MD_F2CUT, P_MD_SRC),
-                  P_MD(MD_SL1,   P_MD_SRC),   P_MD(MD_SL2,   P_MD_SRC)   },
-      PG_NONE, SUBJ_VOICE, 0 },
-    { "MOD C",  { P_MD(MD_PAN, P_MD_DEPTH), PG_NONE, PG_NONE, PG_NONE },
-                { P_MD(MD_PAN, P_MD_SRC),   PG_NONE, PG_NONE, PG_NONE },
-      PG_NONE, SUBJ_VOICE, 0 },
+    { "MATRIX", { G_MD(0, G_MD_SRC), G_MD(0, G_MD_TGT),
+                  G_MD(0, G_MD_CRV), G_MD(0, G_MD_AMT) },
+                { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
+      PG_NONE, SUBJ_NONE, 0,
+      /* gscope: the matrix is GLOBAL while the MOD menu is per-voice. */
+      1,
+      /* rows, rstride, rowknobs: thirty-two slots four bytes apart, and all
+       * four knobs follow the row -- there is nothing on this page that
+       * belongs to the table as a whole. */
+      FM1_MD_SLOTS, G_MD_STRIDE, 4,
+      /* Its own body, not the generic table one: thirty-two rows need a
+       * window, and a routing needs a live bar to be worth reading. */
+      PB_MTX },
 };
 
 /* --- MIX: one page, all four channels visible ----------------------------

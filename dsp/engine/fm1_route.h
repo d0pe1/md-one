@@ -117,8 +117,10 @@ static const char *const FM1_DESTNAME[DEST_NDEST] = {
     "CH1", "CH2", "CH3", "CH4", "SUM"
 };
 
-#define FM1_FX_CHANS   4
-#define FM1_MIX_CHANS  4
+/* FM1_FX_CHANS / FM1_MIX_CHANS moved UP into fm1_params.h (which this file
+ * already includes). The modulation target map needs them to size its FX and
+ * MIX runs, and fm1_params.h cannot include this file back without a cycle.
+ * They are still the same two numbers in one place. */
 
 /* --- the per-channel sample line -------------------------------------------
  *

@@ -61,8 +61,25 @@ static_assert(G_LFO(FM1_LFOS - 1, G_LFO_STRIDE - 1) + 1 == G_EN_BASE,
               "the LFO and modulation envelope blocks are no longer adjacent");
 static_assert(G_EN(FM1_MOD_ENVS - 1, G_EN_LOOP) + 1 == G_MIX_BASE,
               "the modulation envelope and mix bus blocks are no longer adjacent");
-static_assert(G_MIX(FM1_MIX_CHANS - 1, G_MIX_PAN) == NGPARAM - 1,
-              "the mix bus parameters are not the tail of the global table");
+static_assert(G_MIX(FM1_MIX_CHANS - 1, G_MIX_PAN) + 1 == G_MD_BASE,
+              "the mix bus and matrix blocks are no longer adjacent");
+static_assert(G_MD(FM1_MD_SLOTS - 1, G_MD_AMT) == NGPARAM - 1,
+              "the matrix is not the tail of the global table");
+/* ApplyGlobal dispatches by testing lower bounds from the top down, so the
+ * matrix has to BE the top -- and it is deliberately the one block with
+ * nothing to push: a slot is read by ModBlock, not applied to a device. */
+static_assert(G_MD_BASE > G_MIX_BASE,
+              "ApplyGlobal's chain needs the matrix above the mix buses");
+/* The per-voice half of the target map has one entry per voice per
+ * destination, and the ALL run is one more set of destinations. If MD_NDEST
+ * or FM1_MD_VOICES moves without the map moving with it, the FX run starts
+ * inside the voice run and every target past it shifts. */
+static_assert(MT_ABASE + MD_NDEST == MT_FBASE,
+              "the ALL run is not exactly one set of voice destinations");
+static_assert(FM1_MD_VOICES == FM1_VOICES,
+              "fm1_params.h's voice count no longer matches the engine's");
+static_assert(FM1_GMOD_N == MT_NTARGET - MT_FBASE,
+              "the global modulation accumulator does not span its targets");
 static_assert(LFO_NMODES - 1 == 6,
               "LFO mode count changed -- update G_LFO*_MODE max in fm1_params.h");
 
@@ -261,8 +278,16 @@ void Drone::ApplyPitch(uint8_t v)
                                   : -(((-n) + (1 << 14)) >> 15));
     }
 
-    /* SPREAD fans the voices apart, voice 0 lowest */
-    int32_t spread = (int32_t)g_[G_SPREAD];
+    /* SPREAD fans the voices apart, voice 0 lowest.
+     *
+     * Through the matrix, which is what makes it an interesting target: a
+     * slow LFO on SPREAD is the ensemble breathing in and out of unison,
+     * and there is no other control here that does that.
+     *
+     * ApplyPitch is called from the matrix's own push path when SPREAD is
+     * routed -- see ModPushGlobals -- because a pitch is not re-derived
+     * every block the way a mix level is. */
+    int32_t spread = ModGlobal(MT_GBASE + MT_GLO_SPREAD, G_SPREAD);
     if (spread) {
         /* Doubled, so the fan is SYMMETRIC about the note.
          *
@@ -788,22 +813,25 @@ void Drone::SlewBlock()
     }
 }
 
-int32_t Drone::ModOf(const DroneVoice &d, uint8_t n) const
+/* --- the modulation matrix ------------------------------------------------
+ *
+ * One source, read at FULL depth and in Q15. The AMOUNT knob and the CURVE
+ * are applied by the caller, because a slot's curve has to shape the source
+ * before the depth scales it -- curve-then-scale and scale-then-curve are
+ * different functions for everything except LIN.
+ *
+ * `vi` picks whose DRIFT and whose VCA envelope. Those are the only two
+ * per-voice sources; everything else ignores it. */
+int32_t Drone::ModSrc(uint8_t src, uint8_t vi) const
 {
-    uint8_t src = d.p[P_MD(n, P_MD_SRC)];
-    int32_t depth;
-
-    /* Unrouted, or routed with the depth at its centre detent: the same
-     * silence reached two ways, and both cost one compare. */
     if (src == MD_SRC_NONE || src >= MD_SRC_COUNT) return 0;
-    depth = (int32_t)d.p[P_MD(n, P_MD_DEPTH)] - 64;
-    if (depth == 0) return 0;
 
-    /* The voice's own drift, which is why this is not simply an LFO index:
-     * every voice has a different one, so routing DRIFT to four voices gives
-     * four unrelated wanders where an LFO gives one shared movement. */
+    /* The voice's own drift, which is why this takes a voice index at all:
+     * every voice has a different one, so one slot aimed at ALL VOICES gives
+     * three unrelated wanders where an LFO through the same slot gives one
+     * shared movement. */
     if (src == MD_SRC_DRIFT)
-        return (d.drift_now * depth) >> 6;
+        return v_[vi].drift_now;
 
     /* The voice's own envelope, read where the LFOs are read: once per block.
      * Per-sample would be the obvious thing and is wrong here -- these
@@ -811,28 +839,257 @@ int32_t Drone::ModOf(const DroneVoice &d, uint8_t n) const
      * pan gain), so sampling the envelope faster than the thing it drives
      * would only cost cycles.
      *
-     * Q24 down to Q15, then the same >> 6 every other source uses, so depth
-     * means the same amount of movement whatever is plugged in. UNIPOLAR:
-     * 0..32767 rather than +-32767, because an envelope has no negative half
-     * -- a positive depth opens, a negative one closes. */
+     * Q24 down to Q15. UNIPOLAR: 0..32767 rather than +-32767, because an
+     * envelope has no negative half -- a positive amount opens, a negative
+     * one closes. */
     if (src == MD_SRC_ENV) {
-        int32_t lv = d.env.level >> (FM1_ENV_BITS - 15);   /* 0..32768 */
-        if (lv > 32767) lv = 32767;
-        return (lv * depth) >> 6;
+        int32_t lv = v_[vi].env.level >> (FM1_ENV_BITS - 15);   /* 0..32768 */
+        return lv > 32767 ? 32767 : lv;
     }
 
     /* One of the four modulation envelopes. Global, so every voice sees the
-     * same shape -- which is the point: an envelope that opens all four
-     * filters together is a gesture, where four independent ones are four
+     * same shape -- which is the point: an envelope that opens all three
+     * filters together is a gesture, where three independent ones are three
      * voices doing their own thing (that is what DRIFT is for). */
     if (src >= MD_SRC_EN1 && src < MD_SRC_EN1 + FM1_MOD_ENVS)
-        return ((int32_t)menv_out_[src - MD_SRC_EN1] * depth) >> 6;
+        return menv_out_[src - MD_SRC_EN1];
 
-    /* lfo_out_ is +-32767 and depth is -64..+63, so >> 6 lands back in Q15.
-     * Bipolar depth is what makes an inverted modulation possible without a
-     * second control: two voices on one LFO with opposite depths breathe
-     * against each other. */
-    return ((int32_t)lfo_out_[src - 1] * depth) >> 6;
+    return lfo_out_[src - 1];
+}
+
+/* Shape a Q15 bipolar source. See the MC_* comment in fm1_params.h for why
+ * these six and not others.
+ *
+ * Everything here is a 32-bit multiply and a shift: no division, no table.
+ * At thirty-two slots a block that is the whole cost of the curve feature,
+ * and it is why a curve is per-slot rather than a global setting. */
+static inline int32_t fm1_mod_curve(uint8_t crv, int32_t x)
+{
+    int32_t a;
+
+    switch (crv) {
+    case MC_LIN:
+    default:
+        return x;
+
+    /* x|x| in Q15. Keeps the sign, squares the magnitude: half travel gives
+     * a quarter of the swing, so the centre of the knob is fine and the ends
+     * are steep. */
+    case MC_EXP:
+        a = x < 0 ? -x : x;
+        a = (int32_t)(((int64_t)a * a) >> 15);
+        return x < 0 ? -a : a;
+
+    /* The mirror of EXP: 1-(1-|x|)^2, which rises fast off zero and flattens
+     * at the top. Not a logarithm; the name is what synths have always
+     * called this side of the pair. */
+    case MC_LOG:
+        a = x < 0 ? -x : x;
+        a = 32767 - a;
+        a = 32767 - (int32_t)(((int64_t)a * a) >> 15);
+        return x < 0 ? -a : a;
+
+    /* Smoothstep on the magnitude: 3a^2 - 2a^3. Zero slope at both ends, so
+     * a triangle arrives with rounded corners and a square with a ramp. */
+    case MC_S: {
+        int32_t s;
+        a = x < 0 ? -x : x;
+        s = (int32_t)(((int64_t)a * a) >> 15);            /* a^2   */
+        s = 3 * s - (int32_t)(((int64_t)s * a) >> 14);    /* 3a^2 - 2a^3 */
+        if (s > 32767) s = 32767;
+        if (s < 0)     s = 0;
+        return x < 0 ? -s : s;
+    }
+
+    /* Fold a bipolar source into 0..+1. The one thing an AMOUNT knob cannot
+     * do: it scales the swing and cannot move its centre, so without this an
+     * LFO always closes a filter as much as it opens one. */
+    case MC_UNI:
+        return (x + 32767) >> 1;
+
+    /* Rectify. The source arrives at twice its rate with its own shape --
+     * also unreachable with an amount alone. */
+    case MC_ABS:
+        return x < 0 ? -x : x;
+    }
+}
+
+/* Evaluate every slot into the accumulators. Once per block, before any
+ * voice renders.
+ *
+ * The whole matrix is here, which is the point: thirty-two rows of
+ * arithmetic in one place, instead of a routing decision at every use site.
+ * A slot that is unrouted costs two compares and nothing else, so an empty
+ * matrix -- which is what a new patch is -- is very nearly free. */
+void Drone::ModBlock()
+{
+    uint8_t s, v, k;
+
+    for (v = 0; v < FM1_VOICES; v++)
+        for (k = 0; k < MD_NDEST; k++) v_[v].mod[k] = 0;
+    for (k = 0; k < FM1_GMOD_N; k++) gmod_[k] = 0;
+
+    for (s = 0; s < FM1_MD_SLOTS; s++) {
+        const uint8_t base = (uint8_t)G_MD(s, 0);
+        uint8_t src = g_[base + G_MD_SRC];
+        uint8_t tgt = g_[base + G_MD_TGT];
+        uint8_t crv;
+        int32_t amt;
+        fm1_modtgt_t t;
+
+        /* The two ways a row is silent, both one compare. A row with no
+         * source and a row with no target are equally dead, and a new patch
+         * is thirty-two of them. */
+        if (src == MD_SRC_NONE || tgt == MT_NONE) continue;
+
+        /* AMOUNT is bipolar about 64 and SLEWED, so it is read from gacc_
+         * (Q8) rather than from the byte: turning the knob on a routed slot
+         * must not step the destination. >> 8 puts it back in knob units.
+         *
+         * The third way a row is silent -- plugged in at the centre detent.
+         * Costs one more compare and saves the whole slot. */
+        amt = ((int32_t)gacc_[base + G_MD_AMT] >> 8) - 64;
+        if (amt == 0) continue;
+
+        crv = g_[base + G_MD_CRV];
+        t   = fm1_modtgt_decode(tgt);
+
+        if (t.cat == MTC_VOICE || t.cat == MTC_ALL) {
+            /* ALL is not a fourth voice: it runs the SAME row once per
+             * voice, re-reading the source each time. That is what keeps
+             * DRIFT -> ALL PITCH three independent wanders instead of three
+             * copies of voice 1's. */
+            uint8_t v0 = t.cat == MTC_ALL ? 0 : t.inst;
+            uint8_t v1 = t.cat == MTC_ALL ? FM1_VOICES : (uint8_t)(t.inst + 1);
+            if (v0 >= FM1_VOICES) continue;
+            for (v = v0; v < v1; v++) {
+                int32_t x = fm1_mod_curve(crv, ModSrc(src, v));
+                /* x is Q15 and amt is -64..+63, so >> 6 lands back in Q15 --
+                 * the same scaling every destination has always assumed.
+                 * Summed, not assigned: two slots aimed at one destination
+                 * add, which is what makes a matrix a matrix. */
+                int32_t a = (int32_t)v_[v].mod[t.sub] + ((x * amt) >> 6);
+                if (a >  32767) a =  32767;
+                if (a < -32767) a = -32767;
+                v_[v].mod[t.sub] = (int16_t)a;
+            }
+        } else {
+            /* A global target. DRIFT and VCA have no voice to belong to
+             * here, so they read voice 1's -- stated rather than forbidden,
+             * because "the first voice's envelope opens the reverb" is a
+             * patch somebody will want and refusing it buys nothing. */
+            int32_t x = fm1_mod_curve(crv, ModSrc(src, 0));
+            int32_t a = (int32_t)gmod_[tgt - FM1_GMOD_BASE] + ((x * amt) >> 6);
+            if (a >  32767) a =  32767;
+            if (a < -32767) a = -32767;
+            gmod_[tgt - FM1_GMOD_BASE] = (int16_t)a;
+        }
+    }
+
+    ModPushGlobals();
+}
+
+/* A global destination does not sit in a variable the renderer reads. An
+ * effect parameter reaches the DSP through a setter that recomputes a
+ * coefficient, a delay length or a reverb's decay -- so the matrix has to
+ * call that setter, every block, with base + modulation.
+ *
+ * Which is why the voice half and the global half are not one loop. */
+void Drone::ModPushGlobals()
+{
+    uint8_t i;
+
+    for (i = 0; i < FM1_GMOD_N; i++) {
+        uint8_t t = (uint8_t)(FM1_GMOD_BASE + i);
+        fm1_modtgt_t d;
+        int32_t m = gmod_[i];
+
+        /* Nothing routed here and nothing routed here LAST block either.
+         * The second half is what puts a destination back: a slot that is
+         * unplugged mid-sweep stops being pushed, and without this the
+         * parameter stays frozen at whatever the source was passing through
+         * -- a reverb stuck at a decay nobody chose, which reads as the
+         * patch having been corrupted rather than as a row being removed. */
+        if (m == 0 && !gmod_live_[i]) continue;
+        gmod_live_[i] = m != 0;
+
+        d = fm1_modtgt_decode(t);
+        if (d.cat == MTC_FX) {
+            /* Q8 throughout, from gacc_ rather than the byte, so a modulated
+             * effect keeps the fine value it was tuned to instead of being
+             * rounded to the nearest knob step every block. +-64 knob steps
+             * of modulation is +-(64 << 8) here. */
+            uint8_t  p  = (uint8_t)G_FX(d.inst, G_FX_P1 + d.sub);
+            int32_t  x  = (int32_t)gacc_[p] + ((m * (64 << 8)) >> 15);
+            fx_chan_t *c = &rack_.ch[d.inst];
+            if (x < 0)         x = 0;
+            if (x > (127<<8))  x = 127 << 8;
+            switch (d.sub) {
+            case MT_FX_P1:  fx_chan_set_p1_q8(c, (int16_t)x); break;
+            case MT_FX_P2:  fx_chan_set_p2_q8(c, (int16_t)x); break;
+            default:        c->mix = (uint8_t)(x >> 8);       break;
+            }
+        } else if (d.cat == MTC_GLOBAL && d.sub == MT_GLO_SPREAD) {
+            /* SPREAD is the one global target that is neither pushed through
+             * a setter nor re-read every block: a voice's pitch is derived
+             * once, when something changes it. So the matrix has to say that
+             * something changed -- every block, for as long as the row is
+             * live, and once more when it stops. */
+            for (uint8_t v = 0; v < FM1_VOICES; v++) ApplyPitch(v);
+        } else {
+            /* MIX level / pan and MASTER are read out of g_ at the point
+             * they are used, once a block, so there is nothing to push:
+             * those call sites read ModGlobal() instead of g_ directly. */
+        }
+    }
+}
+
+/* What one slot is delivering, for the screen. Deliberately the SAME three
+ * steps ModBlock runs -- source, curve, amount -- rather than a second
+ * expression that computes what the first one ought to be. The page this
+ * replaced reconstructed its bar from the LFO value and the depth, so it
+ * drew a flat line for every drift and envelope source it was given. */
+q15_t Drone::ModValue(uint8_t slot) const
+{
+    uint8_t base, src;
+    int32_t amt, x;
+
+    if (slot >= FM1_MD_SLOTS) return 0;
+    base = (uint8_t)G_MD(slot, 0);
+    src  = g_[base + G_MD_SRC];
+    if (src == MD_SRC_NONE || g_[base + G_MD_TGT] == MT_NONE) return 0;
+
+    amt = ((int32_t)gacc_[base + G_MD_AMT] >> 8) - 64;
+    if (amt == 0) return 0;
+
+    x = (fm1_mod_curve(g_[base + G_MD_CRV], ModSrc(src, 0)) * amt) >> 6;
+    if (x >  32767) x =  32767;
+    if (x < -32767) x = -32767;
+    return (q15_t)x;
+}
+
+/* The modulated value of a global parameter, in its own 0..127 units.
+ *
+ * For the targets with no setter -- the mix buses, master, spread -- this is
+ * where the modulation is applied, at the point the value is used. Returns
+ * the plain parameter when nothing is routed, which is the common case and
+ * costs one compare.
+ *
+ * `t` is a target, not a parameter id: the caller knows which of the two it
+ * is holding, and conflating them is how a matrix ends up writing to the
+ * wrong half of a stride. */
+uint8_t Drone::ModGlobal(uint8_t t, uint8_t param) const
+{
+    int32_t m, x;
+
+    if (t < FM1_GMOD_BASE || t >= MT_NTARGET) return g_[param];
+    m = gmod_[t - FM1_GMOD_BASE];
+    if (m == 0) return g_[param];
+
+    x = (int32_t)g_[param] + ((m * 64) >> 15);
+    if (x < 0)   x = 0;
+    if (x > 127) x = 127;
+    return (uint8_t)x;
 }
 
 uint8_t Drone::EffParam(const DroneVoice &d, uint8_t param, uint8_t dest) const
@@ -936,6 +1193,29 @@ void Drone::Render(int16_t *out, uint32_t n)
             }
         }
 
+        /* Every voice's DRIFT, stepped here rather than in the voice loop.
+         *
+         * It has to be: ModBlock runs below, before any voice renders, and a
+         * matrix slot can route drift at anything. Stepping it where it used
+         * to be stepped -- inside the voice loop, after the matrix had
+         * already read it -- would deliver last block's wander.
+         *
+         * For EVERY voice, including idle ones, which the old placement did
+         * not do: it sat below an `if (env_idle) continue`. That was fine
+         * while drift only reached its own voice's pitch. It is not fine now
+         * that voice 1's drift can open a reverb, which it would have done
+         * by freezing the moment voice 1 stopped sounding.
+         *
+         * A drift step is a multiply, an add and a table read. Three of them
+         * is beneath measurement. */
+        for (uint8_t v = 0; v < FM1_VOICES; v++)
+            v_[v].drift_now =
+                fm1_drift_block(&v_[v].drift, v_[v].acc[P_DRIFT_RATE], 127);
+
+        /* THE MATRIX. After every source has this block's value and before
+         * anything reads a destination. */
+        ModBlock();
+
         for (uint32_t i = 0; i < chunk * 2u; i++) bus_[i] = 0;
 
         /* Is anything actually patched in? Asked once per block, because the
@@ -989,18 +1269,18 @@ void Drone::Render(int16_t *out, uint32_t n)
             if (fm1_env_idle(&d.env)) continue;
 
             /* --- block-rate control -------------------------------------
-             * Drift, timbre and pitch move once per block. At 5.8 ms that is
-             * far finer than anything audible here, and 256x cheaper than
-             * doing it per sample. */
-            /* One drift source, two attenuverters -- Braids' FM and
-             * MODULATION, which on the module scale CV inputs. Run the drift
-             * at full depth and scale per destination, so the two knobs are
-             * independent and either can be closed. */
-            int32_t dr = fm1_drift_block(&d.drift, d.acc[P_DRIFT_RATE], 127);
-            /* Published before ModOf is called, because the matrix can now
-             * route it anywhere. FM and MOD below are unchanged: they are
-             * Braids' own attenuverters and keep their hardwired reach. */
-            d.drift_now = dr;
+             * Timbre and pitch move once per block. At 5.8 ms that is far
+             * finer than anything audible here, and 256x cheaper than doing
+             * it per sample.
+             *
+             * The DRIFT was stepped here until the matrix went global. It
+             * has to run before ModBlock now -- a slot can route drift, and
+             * ModBlock runs before any voice does -- so it moved up to the
+             * prologue with the LFOs and the modulation envelopes, where the
+             * other shared modulators already were. */
+            int32_t dr = d.drift_now;
+            /* FM and MOD are unchanged: Braids' own attenuverters, with
+             * their hardwired reach into pitch and timbre. */
             int32_t fm_amt  = (int32_t)d.p[P_FM]  - 64;     /* -64..+63 */
             int32_t mod_amt = (int32_t)d.p[P_MOD] - 64;
 
@@ -1473,8 +1753,13 @@ void Drone::Render(int16_t *out, uint32_t n)
             int32_t lvl, pan, gl, gr, pk = 0;
             if (!mix_live[mb]) { if (mixmeter_[mb]) mixmeter_[mb]--; continue; }
 
-            lvl = g_[G_MIX(mb, G_MIX_LEVEL)];
-            pan = g_[G_MIX(mb, G_MIX_PAN)];
+            /* Through the matrix. A bus level and a bus pan have no setter
+             * to push a modulated value into -- they are read right here,
+             * once a block -- so this is where the modulation lands. */
+            lvl = ModGlobal((uint8_t)(MT_MBASE + mb * MT_MIX_N + MT_MIX_LVL),
+                            (uint8_t)G_MIX(mb, G_MIX_LEVEL));
+            pan = ModGlobal((uint8_t)(MT_MBASE + mb * MT_MIX_N + MT_MIX_PAN),
+                            (uint8_t)G_MIX(mb, G_MIX_PAN));
             gl  = pan <= 64 ? Q12_ONE : ((127 - pan) * Q12_ONE) / 63;
             gr  = pan >= 64 ? Q12_ONE : ( pan        * Q12_ONE) / 64;
 
@@ -1496,7 +1781,7 @@ void Drone::Render(int16_t *out, uint32_t n)
             }
         }
 
-        int32_t m = g_[G_MASTER];
+        int32_t m = ModGlobal(MT_GBASE + MT_GLO_MASTER, G_MASTER);
         int32_t sumpk = 0, slice = 0;
         uint32_t sl = 0;
         for (uint32_t i = 0; i < chunk * 2u; i++) {

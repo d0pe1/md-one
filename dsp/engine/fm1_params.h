@@ -70,25 +70,23 @@ enum {
     P_OUT2_DEST,  P_OUT2_GAIN,
     P_OUT3_DEST,  P_OUT3_GAIN,
     P_OUT4_DEST,  P_OUT4_GAIN,
-    /* The modulation matrix: nine destinations, each a DEPTH and a SOURCE.
+    /* The per-voice modulation block -- nine destinations, each a DEPTH and
+     * a SOURCE -- USED TO LIVE HERE. It is gone: the thirty-two slot global
+     * matrix in the GLOBAL table below replaces it.
      *
-     * Nine rather than twelve because folding the comb into the filter did
-     * it -- COMB TUNE / FB / MIX were three destinations of their own and
-     * are now the filter's CUT, RES and MIX, which had to be modulatable
-     * anyway. The routing IS the page: four destinations per page with their
-     * depth and source visible together, rather than a matrix to navigate.
+     * It was replaced rather than kept beside the new one because the two
+     * would have summed silently into the same destinations, which is the
+     * worst kind of duplicate: a routing you cannot see from the page you
+     * are editing. And the old shape -- a DEPTH on the knob with the SOURCE
+     * hidden under SHIFT -- made the single most important fact about a row
+     * invisible until you held a modifier.
      *
-     * DEPTH is bipolar with 64 as none, so a destination with no source and
-     * a destination at zero depth are the same silence reached two ways. */
-    P_MD0_DEPTH, P_MD0_SRC,     /* pitch   */
-    P_MD1_DEPTH, P_MD1_SRC,     /* timbre  */
-    P_MD2_DEPTH, P_MD2_SRC,     /* colour  */
-    P_MD3_DEPTH, P_MD3_SRC,     /* level   */
-    P_MD4_DEPTH, P_MD4_SRC,     /* F1 cut   */
-    P_MD5_DEPTH, P_MD5_SRC,     /* F2 cut   */
-    P_MD6_DEPTH, P_MD6_SRC,     /* slot 1 P1 */
-    P_MD7_DEPTH, P_MD7_SRC,     /* slot 2 P1 */
-    P_MD8_DEPTH, P_MD8_SRC,     /* pan     */
+     * What it cost to remove: every index below shifted down by eighteen,
+     * and fm1_drone_c.h mirrors them as literals. The static_asserts in
+     * fm1_drone_c.cc are what caught that, and are why they exist.
+     *
+     * MD_* (the nine destinations) survives: it is now the per-voice half of
+     * the target map, and the accumulator the matrix writes into. */
 
     /* Appended rather than slotted in beside the filters where they belong
      * logically, because every index below is mirrored as a literal in
@@ -138,15 +136,8 @@ enum {
 #define P_SL_MIX     3
 #define FM1_SLOTS    2
 
-/* Destination n (0-based), control j. Same shape as P_EQ() and G_FX(). */
-#define P_MD_BASE    P_MD0_DEPTH
-#define P_MD_STRIDE  2
-#define P_MD(n, j)   (P_MD_BASE + (n) * P_MD_STRIDE + (j))
-#define P_MD_DEPTH   0
-#define P_MD_SRC     1
-
-/* What each destination reaches. The order is the order the MOD pages walk
- * them, so a page is a contiguous run of four. */
+/* What a voice exposes to the matrix: nine inputs, and the index of the
+ * per-voice accumulator the matrix sums into. */
 /* The two filter RESONANCE destinations became the two SLOT destinations
  * when the comb and the resonator moved out of the filter. They had to: the
  * thing worth modulating on a comb is its TUNE, and after the move that
@@ -196,6 +187,151 @@ enum {
 static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
     "---", "LFO1", "LFO2", "LFO3", "LFO4", "DRIFT", "VCA",
     "EN1", "EN2", "EN3", "EN4"
+};
+
+/* --- what a modulation slot can reach ------------------------------------
+ *
+ * ONE flat byte. A slot stores a target the way it stores a source, so the
+ * two halves of a row are the same kind of thing and the row is four bytes
+ * wide with no special cases.
+ *
+ * Flat, but GROUPED: the categories below are contiguous runs, which is what
+ * lets SHIFT jump the encoder a whole category at a time the way it already
+ * jumps the shape list. Fifty-nine entries is too many to scroll one step at
+ * a time and exactly right to scroll six groups at a time.
+ *
+ * There is no name TABLE. A target's name is composed -- "V2 F1CUT",
+ * "ALL PITCH", "FX3 P1" -- because fifty-nine strings that are all a prefix
+ * plus one of four suffix lists is a table that exists to be got out of step
+ * with the enum beside it. fm1_modtgt_decode() below is the single place
+ * that knows the layout; the UI formats what it returns.
+ *
+ * ALL is here because it is the COMMON case and a matrix that makes the
+ * common case cost three slots is a matrix nobody fills in. One row,
+ * LFO1 -> ALL PITCH, is a vibrato across the whole instrument. Done per
+ * voice that is three rows of the thirty-two gone on one gesture.
+ *
+ * ALL is not a fourth voice: it sums into every voice's accumulator, so a
+ * per-voice SOURCE stays per-voice through it. DRIFT -> ALL PITCH gives
+ * three voices wandering independently, which is the whole reason drift is
+ * a source. An LFO through the same row gives three voices moving together.
+ * Those are different patches and both are one row. */
+#define FM1_MD_VOICES 3     /* == FM1_VOICES; test_pages.c asserts it */
+#define FM1_MD_SLOTS  32
+
+/* How many effect channels and mix buses there are. These belong with
+ * fm1_route.h's routing model and used to live there -- but that file
+ * includes this one, and the target map below has to size its FX and MIX
+ * runs from them, so they moved up rather than becoming a second copy. */
+#define FM1_FX_CHANS   4
+#define FM1_MIX_CHANS  4
+
+/* The three sub-lists the composed name draws its suffix from. */
+#define MT_FX_P1   0
+#define MT_FX_P2   1
+#define MT_FX_MIX  2
+#define MT_FX_N    3
+#define MT_MIX_LVL 0
+#define MT_MIX_PAN 1
+#define MT_MIX_N   2
+#define MT_GLO_MASTER 0
+#define MT_GLO_SPREAD 1
+#define MT_GLO_N      2
+
+enum {
+    MT_NONE  = 0,
+    MT_VBASE = 1,                                        /* V1..V3, 9 each */
+    MT_ABASE = MT_VBASE + FM1_MD_VOICES * MD_NDEST,      /* ALL,     9     */
+    MT_FBASE = MT_ABASE + MD_NDEST,                      /* FX1..4,  3each */
+    MT_MBASE = MT_FBASE + FM1_FX_CHANS * MT_FX_N,        /* MIX1..4, 2each */
+    MT_GBASE = MT_MBASE + FM1_MIX_CHANS * MT_MIX_N,      /* MASTER, SPREAD */
+    MT_NTARGET = MT_GBASE + MT_GLO_N
+};
+
+/* The GLOBAL targets -- everything from FX1 P1 up -- are one contiguous run
+ * at the top, so the engine's global accumulator indexes straight off it.
+ * The per-voice ones are not in here: they go to a voice's own array. */
+#define FM1_GMOD_BASE  MT_FBASE
+#define FM1_GMOD_N     (MT_NTARGET - MT_FBASE)
+
+/* The categories, in enum order. SHIFT + ALGORITHM lands on each base. */
+enum { MTC_NONE, MTC_VOICE, MTC_ALL, MTC_FX, MTC_MIX, MTC_GLOBAL, MTC_NCAT };
+static const char *const FM1_MTCAT_NAME[MTC_NCAT] = {
+    "---", "VOICE", "ALL", "FX", "MIX", "GLOBAL"
+};
+static const uint8_t FM1_MTCAT_BASE[MTC_NCAT] = {
+    MT_NONE, MT_VBASE, MT_ABASE, MT_FBASE, MT_MBASE, MT_GBASE
+};
+
+/* The per-voice destinations, named. Used for V1..V3 and for ALL. */
+static const char *const FM1_MDEST_NAME[MD_NDEST] = {
+    "PITCH", "TIMBRE", "COLOR", "LEVEL", "F1CUT", "F2CUT", "SL1", "SL2", "PAN"
+};
+static const char *const FM1_MTFX_NAME[MT_FX_N]   = { "P1", "P2", "MIX" };
+static const char *const FM1_MTMIX_NAME[MT_MIX_N] = { "LVL", "PAN" };
+static const char *const FM1_MTGLO_NAME[MT_GLO_N] = { "MASTER", "SPREAD" };
+
+/* Split a target byte into category, instance and sub-index.
+ *
+ * `inst` is the voice / channel / bus, 0-based, and is 0 for the categories
+ * that have only one instance. `sub` indexes the suffix list for that
+ * category. Out of range lands on MTC_NONE rather than reading past a table:
+ * a stored patch from a future layout must go quiet, not scribble. */
+typedef struct { uint8_t cat, inst, sub; } fm1_modtgt_t;
+
+static inline fm1_modtgt_t fm1_modtgt_decode(uint8_t t)
+{
+    fm1_modtgt_t r;
+    r.cat = MTC_NONE; r.inst = 0; r.sub = 0;
+    if (t == MT_NONE || t >= MT_NTARGET) return r;
+
+    if (t >= MT_GBASE) {
+        r.cat = MTC_GLOBAL; r.sub = (uint8_t)(t - MT_GBASE);
+    } else if (t >= MT_MBASE) {
+        r.cat = MTC_MIX;
+        r.inst = (uint8_t)((t - MT_MBASE) / MT_MIX_N);
+        r.sub  = (uint8_t)((t - MT_MBASE) % MT_MIX_N);
+    } else if (t >= MT_FBASE) {
+        r.cat = MTC_FX;
+        r.inst = (uint8_t)((t - MT_FBASE) / MT_FX_N);
+        r.sub  = (uint8_t)((t - MT_FBASE) % MT_FX_N);
+    } else if (t >= MT_ABASE) {
+        r.cat = MTC_ALL;  r.sub = (uint8_t)(t - MT_ABASE);
+    } else {
+        r.cat = MTC_VOICE;
+        r.inst = (uint8_t)((t - MT_VBASE) / MD_NDEST);
+        r.sub  = (uint8_t)((t - MT_VBASE) % MD_NDEST);
+    }
+    return r;
+}
+
+/* --- the curve on a slot --------------------------------------------------
+ *
+ * Applied ONCE PER BLOCK, in the matrix evaluator, not per sample: every
+ * destination here is block-rate by construction, so a curve costs thirty-two
+ * evaluations a block however many samples the block holds.
+ *
+ * The six are the ones that are not expressible any other way:
+ *
+ *   LIN   the identity.
+ *   EXP   x|x|, so the middle of the knob is gentle and the ends are steep.
+ *         What a pitch or a cutoff sweep wants -- linear modulation of an
+ *         exponential parameter spends most of its travel at the top.
+ *   LOG   the mirror: fast off zero, flat at the extremes. A tremolo that
+ *         stays near full and only dips.
+ *   S     smoothstep. Rounds the turnarounds of a triangle and the corner of
+ *         a square, which is the difference between a sweep and a lurch.
+ *   UNI   fold a bipolar source into 0..+1. An LFO that only ever opens a
+ *         filter, never closes it -- unreachable with a depth alone, because
+ *         depth scales the swing and cannot move its centre.
+ *   ABS   rectify. Full-wave, so the source arrives at twice its rate with
+ *         its own shape. Also unreachable with a depth alone.
+ *
+ * UNI and ABS are the two that earn their place: the other four are taste,
+ * these two are routings you could not build otherwise. */
+enum { MC_LIN = 0, MC_EXP, MC_LOG, MC_S, MC_UNI, MC_ABS, MC_NCURVE };
+static const char *const FM1_MODCRV_NAME[MC_NCURVE] = {
+    "LIN", "EXP", "LOG", "S", "UNI", "ABS"
 };
 
 /* EQ band b (0..2), control j. Same shape as the patchbay's G_FX(). */
@@ -306,8 +442,89 @@ enum {
     G_MIX2_LEVEL, G_MIX2_PAN,
     G_MIX3_LEVEL, G_MIX3_PAN,
     G_MIX4_LEVEL, G_MIX4_PAN,
+
+    /* THE MODULATION MATRIX. Thirty-two slots, four bytes each, LAST in the
+     * table so that growing it renumbers nothing.
+     *
+     * Global rather than per-voice, which is the whole change: the old block
+     * gave each voice nine fixed destinations and no way to reach an effect
+     * or a bus at all. A slot here names its target, so one row can open
+     * voice 2's filter, the next can sweep the reverb's decay, and a third
+     * can do both voices at once through ALL.
+     *
+     * Thirty-two because the table is navigated rather than paged -- the
+     * cost of a slot is one row on one page, not a page of its own, so the
+     * number is set by how much routing an instrument this size can use
+     * rather than by how much screen there is.
+     *
+     * Four bytes is the row: SOURCE, TARGET, CURVE, AMOUNT, one per knob,
+     * which is exactly the four-knob rule with nothing borrowed and nothing
+     * hidden under SHIFT. The old block put the source under a modifier and
+     * that is precisely what made it unreadable.
+     *
+     * AMOUNT is bipolar about 64, like every other attenuverter here, so an
+     * unrouted slot and a slot at centre are the same silence twice. */
+    G_MD1_SRC,  G_MD1_TGT,  G_MD1_CRV,  G_MD1_AMT,
+    G_MD2_SRC,  G_MD2_TGT,  G_MD2_CRV,  G_MD2_AMT,
+    G_MD3_SRC,  G_MD3_TGT,  G_MD3_CRV,  G_MD3_AMT,
+    G_MD4_SRC,  G_MD4_TGT,  G_MD4_CRV,  G_MD4_AMT,
+    G_MD5_SRC,  G_MD5_TGT,  G_MD5_CRV,  G_MD5_AMT,
+    G_MD6_SRC,  G_MD6_TGT,  G_MD6_CRV,  G_MD6_AMT,
+    G_MD7_SRC,  G_MD7_TGT,  G_MD7_CRV,  G_MD7_AMT,
+    G_MD8_SRC,  G_MD8_TGT,  G_MD8_CRV,  G_MD8_AMT,
+    G_MD9_SRC,  G_MD9_TGT,  G_MD9_CRV,  G_MD9_AMT,
+    G_MD10_SRC, G_MD10_TGT, G_MD10_CRV, G_MD10_AMT,
+    G_MD11_SRC, G_MD11_TGT, G_MD11_CRV, G_MD11_AMT,
+    G_MD12_SRC, G_MD12_TGT, G_MD12_CRV, G_MD12_AMT,
+    G_MD13_SRC, G_MD13_TGT, G_MD13_CRV, G_MD13_AMT,
+    G_MD14_SRC, G_MD14_TGT, G_MD14_CRV, G_MD14_AMT,
+    G_MD15_SRC, G_MD15_TGT, G_MD15_CRV, G_MD15_AMT,
+    G_MD16_SRC, G_MD16_TGT, G_MD16_CRV, G_MD16_AMT,
+    G_MD17_SRC, G_MD17_TGT, G_MD17_CRV, G_MD17_AMT,
+    G_MD18_SRC, G_MD18_TGT, G_MD18_CRV, G_MD18_AMT,
+    G_MD19_SRC, G_MD19_TGT, G_MD19_CRV, G_MD19_AMT,
+    G_MD20_SRC, G_MD20_TGT, G_MD20_CRV, G_MD20_AMT,
+    G_MD21_SRC, G_MD21_TGT, G_MD21_CRV, G_MD21_AMT,
+    G_MD22_SRC, G_MD22_TGT, G_MD22_CRV, G_MD22_AMT,
+    G_MD23_SRC, G_MD23_TGT, G_MD23_CRV, G_MD23_AMT,
+    G_MD24_SRC, G_MD24_TGT, G_MD24_CRV, G_MD24_AMT,
+    G_MD25_SRC, G_MD25_TGT, G_MD25_CRV, G_MD25_AMT,
+    G_MD26_SRC, G_MD26_TGT, G_MD26_CRV, G_MD26_AMT,
+    G_MD27_SRC, G_MD27_TGT, G_MD27_CRV, G_MD27_AMT,
+    G_MD28_SRC, G_MD28_TGT, G_MD28_CRV, G_MD28_AMT,
+    G_MD29_SRC, G_MD29_TGT, G_MD29_CRV, G_MD29_AMT,
+    G_MD30_SRC, G_MD30_TGT, G_MD30_CRV, G_MD30_AMT,
+    G_MD31_SRC, G_MD31_TGT, G_MD31_CRV, G_MD31_AMT,
+    G_MD32_SRC, G_MD32_TGT, G_MD32_CRV, G_MD32_AMT,
     NGPARAM
 };
+
+/* Matrix slot n (0-based), control j. Same shape as G_FX() and P_EQ(). */
+#define G_MD_BASE    G_MD1_SRC
+#define G_MD_STRIDE  4
+#define G_MD(n, j)   (G_MD_BASE + (n) * G_MD_STRIDE + (j))
+#define G_MD_SRC     0
+#define G_MD_TGT     1
+#define G_MD_CRV     2
+#define G_MD_AMT     3
+
+/* A GLOBAL PARAMETER INDEX IS A uint8_t, AND THE MATRIX TOOK THE SLACK.
+ *
+ * fm1_drone_set_global / get_global, the C mirror in fm1_drone_c.h, the MIDI
+ * map's `i + 1` and the firmware's patch loops all carry the index in a
+ * byte. 127 globals left plenty of room for that; 255 leaves exactly none.
+ *
+ * The next global parameter added to this table takes NGPARAM to 256, and
+ * every one of those bytes wraps -- quietly, because 256 truncates to 0 and
+ * the engine happily writes G_MASTER. So this is a compile error instead.
+ *
+ * To fix it when it fires: widen the index to uint16_t in fm1_drone_c.h's
+ * two prototypes, fm1_drone.cc's definitions, and the loops in ui.c and
+ * drone.c that walk FD_NGPARAM. Do NOT shrink the matrix to make room.
+ *
+ * A negative array size rather than static_assert, because this header is
+ * plain C89 as well as C++ and is included from both. */
+typedef char fm1_global_index_fits_a_byte[NGPARAM <= 255 ? 1 : -1];
 
 /* LFO n (0-based), control j. Same shape as G_FX(). */
 #define G_LFO_BASE   G_LFO1_RATE
@@ -397,7 +614,9 @@ enum {
     K_LFOPOL,   /* an LFO's polarity, FM1_LFOPOL_NAME */
     K_SRATE,    /* a CRUSH sample rate, fm1_crush_hz in fm1_crush_table.h */
     K_BITS,     /* a CRUSH word length, 2..16 bits */
-    K_DMS       /* a DELAY time, fm1_fx_delay_q8 in fm1_route.h */
+    K_DMS,      /* a DELAY time, fm1_fx_delay_q8 in fm1_route.h */
+    K_MODTGT,   /* a matrix target: composed by fm1_modtgt_decode above */
+    K_MODCRV    /* a matrix curve, FM1_MODCRV_NAME above */
 };
 
 typedef struct {
@@ -515,27 +734,15 @@ static const fm1_pdef_t FM1_PDEF[NPARAM] = {
     [P_OUT4_DEST]  = {"OUT4 TO",  9,   0, K_DEST,    0},
     [P_OUT4_GAIN]  = {"OUT4 SEND",127, 127, K_PCT,     0},
 
-    /* Everything off: a new patch modulates nothing until asked. DEPTH is
-     * bipolar so 64 is the centre detent, exactly as FM and MOD are on the
-     * BRAIDS page -- the same gesture means the same thing. */
-    [P_MD0_DEPTH] = {"PITCH",  127,  64, K_BIP,     0},
-    [P_MD0_SRC]   = {"PITCH SRC",   5,   0, K_MODSRC,  0},
-    [P_MD1_DEPTH] = {"TIMBRE", 127,  64, K_BIP,     0},
-    [P_MD1_SRC]   = {"TIMBRE SRC",   5,   0, K_MODSRC,  0},
-    [P_MD2_DEPTH] = {"COLOR",  127,  64, K_BIP,     0},
-    [P_MD2_SRC]   = {"COLOR SRC",   5,   0, K_MODSRC,  0},
-    [P_MD3_DEPTH] = {"LEVEL",  127,  64, K_BIP,     0},
-    [P_MD3_SRC]   = {"LEVEL SRC",   5,   0, K_MODSRC,  0},
-    [P_MD4_DEPTH] = {"F1CUT",  127,  64, K_BIP,     0},
-    [P_MD4_SRC]   = {"F1CUT SRC",   5,   0, K_MODSRC,  0},
-    [P_MD5_DEPTH] = {"F2CUT",  127,  64, K_BIP,     0},
-    [P_MD5_SRC]   = {"F2CUT SRC",   5,   0, K_MODSRC,  0},
-    [P_MD6_DEPTH] = {"SLOT1",  127,  64, K_BIP,     0},
-    [P_MD6_SRC]   = {"SLOT1 SRC",   5,   0, K_MODSRC,  0},
-    [P_MD7_DEPTH] = {"SLOT2",  127,  64, K_BIP,     0},
-    [P_MD7_SRC]   = {"SLOT2 SRC",   5,   0, K_MODSRC,  0},
-    [P_MD8_DEPTH] = {"PAN",    127,  64, K_BIP,     0},
-    [P_MD8_SRC]   = {"PAN SRC",   5,   0, K_MODSRC,  0},
+    /* The per-voice modulation block used to sit here. It is in the GLOBAL
+     * table now, as thirty-two addressable slots -- see G_MD1_SRC.
+     *
+     * Worth recording what was wrong with it beyond the shape: every SRC
+     * entry here declared max 5, which was right when the sources ended at
+     * DRIFT and silently wrong from the moment VCA and the four modulation
+     * envelopes were added. Five of the eleven sources existed, were named,
+     * were implemented in ModOf -- and could not be selected on any page.
+     * Nobody noticed because a maximum is not a thing you look at. */
 
     /* 12 dB is the default because it is what the filter was before the
      * knob existed -- no patch changes character by gaining a control. */
@@ -715,6 +922,42 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_MIX3_PAN]   = {"MIX3 PAN",127,  64, K_BIP,     0},
     [G_MIX4_LEVEL] = {"MIX4 LVL",127, 100, K_NUM,     0},
     [G_MIX4_PAN]   = {"MIX4 PAN",127,  64, K_BIP,     0},
+
+    /* The matrix: thirty-two identical rows, written once as a macro.
+     *
+     * Hand-writing a hundred and twenty-eight lines that differ only by an
+     * index is exactly the drift this table exists to prevent -- the bug
+     * above, five unreachable sources, is what a stale literal in a table
+     * looks like. The macro cannot disagree with itself.
+     *
+     * The NAME is the field, not the slot: every row shows "SOURCE",
+     * "TARGET", "CURVE", "AMOUNT", and WHICH row you are on is the ALGORITHM
+     * encoder's job and is already on screen in the table beside it. A name
+     * of "SLOT 17 SOURCE" would spend eight characters restating the cursor.
+     *
+     * No CC on any of them. The global auto-assignment ran out of CC space
+     * at about a hundred and ten parameters long before this block existed,
+     * so these take no numbers from anything -- and a matrix ROUTING is not
+     * a thing a controller automates anyway. The AMOUNT would be worth a CC;
+     * if that is ever wanted it is a pinned number, not thirty-two of them. */
+#define FM1_MDROW(n)                                                   \
+    [G_MD(n, G_MD_SRC)] = {"SOURCE", MD_SRC_COUNT - 1, MD_SRC_NONE,    \
+                           K_MODSRC, 0},                               \
+    [G_MD(n, G_MD_TGT)] = {"TARGET", MT_NTARGET - 1,   MT_NONE,        \
+                           K_MODTGT, 0},                               \
+    [G_MD(n, G_MD_CRV)] = {"CURVE",  MC_NCURVE - 1,    MC_LIN,         \
+                           K_MODCRV, 0},                               \
+    [G_MD(n, G_MD_AMT)] = {"AMOUNT", 127,              64, K_BIP, 0},
+
+    FM1_MDROW(0)  FM1_MDROW(1)  FM1_MDROW(2)  FM1_MDROW(3)
+    FM1_MDROW(4)  FM1_MDROW(5)  FM1_MDROW(6)  FM1_MDROW(7)
+    FM1_MDROW(8)  FM1_MDROW(9)  FM1_MDROW(10) FM1_MDROW(11)
+    FM1_MDROW(12) FM1_MDROW(13) FM1_MDROW(14) FM1_MDROW(15)
+    FM1_MDROW(16) FM1_MDROW(17) FM1_MDROW(18) FM1_MDROW(19)
+    FM1_MDROW(20) FM1_MDROW(21) FM1_MDROW(22) FM1_MDROW(23)
+    FM1_MDROW(24) FM1_MDROW(25) FM1_MDROW(26) FM1_MDROW(27)
+    FM1_MDROW(28) FM1_MDROW(29) FM1_MDROW(30) FM1_MDROW(31)
+#undef FM1_MDROW
 };
 
 /* --- which parameters are slewed -----------------------------------------
@@ -778,6 +1021,12 @@ static inline int fm1_gparam_is_smoothed(uint8_t p)
     switch (FM1_GDEF[p].kind) {
     case K_SHAPE: case K_ONOFF: case K_FTYPE:
     case K_FXTYPE: case K_DEST: case K_EQMODE: case K_LFOMODE:
+    /* A matrix SOURCE, TARGET or CURVE is an enum, and slewing one would
+     * WALK IT. Moving a slot from LFO1 to EN3 would spend 45 ms routed to
+     * LFO2, LFO3, LFO4, DRIFT, VCA, EN1 and EN2 in turn -- every one of them
+     * audible, on a destination you are listening to while you edit. The
+     * AMOUNT is a gain and is slewed like any other. */
+    case K_MODSRC: case K_MODTGT: case K_MODCRV:
         return 0;
     default:
         return 1;
@@ -808,14 +1057,26 @@ typedef struct {
     uint8_t global[128];    /* channel 16 */
 } fm1_ccmap_t;
 
+/* `next` and `i` are int, NOT uint8_t.
+ *
+ * There are more global parameters than there are CC numbers -- the matrix
+ * alone is a hundred and twenty-eight of them -- so the auto-assigner runs
+ * off the end of the CC space and keeps counting. As a uint8_t it WRAPPED:
+ * past 255 it came back to 0 and started handing low CCs to matrix slots,
+ * so Bank Select would have edited a modulation source. The overflow is
+ * silent and the symptom (a controller's pitch bend range control retunes
+ * the instrument) looks nothing like its cause.
+ *
+ * Running off the end is fine and expected -- `cc < 128` drops those. Only
+ * the wrap was ever the bug. */
 static inline void fm1_ccmap_build(fm1_ccmap_t *m)
 {
-    uint8_t i, next = CC_AUTO_BASE;
+    int i, next = CC_AUTO_BASE;
 
     for (i = 0; i < 128; i++) { m->voice[i] = 0; m->global[i] = 0; }
 
     for (i = 0; i < NPARAM; i++) {
-        uint8_t cc = FM1_PDEF[i].cc;
+        int cc = FM1_PDEF[i].cc;
         if (cc == 0) {
             /* skip any CC already pinned by another parameter */
             while (next < 128 && m->voice[next]) next++;
@@ -826,7 +1087,7 @@ static inline void fm1_ccmap_build(fm1_ccmap_t *m)
 
     next = CC_AUTO_BASE;
     for (i = 0; i < NGPARAM; i++) {
-        uint8_t cc = FM1_GDEF[i].cc;
+        int cc = FM1_GDEF[i].cc;
         if (cc == 0) {
             while (next < 128 && m->global[next]) next++;
             cc = next++;

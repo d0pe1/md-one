@@ -257,6 +257,59 @@ static void ui_dms(uint8_t knob, char *s)
     ui_ms_val((samples * 1000u) / 44100u, s);
 }
 
+/* A MATRIX TARGET -- "V2 F1CUT", "ALL PITCH", "FX3 P1", "MIX2 LVL",
+ * "MASTER".
+ *
+ * Composed from fm1_modtgt_decode rather than read out of a table of
+ * fifty-nine strings, because that table would be fifty-nine chances to get
+ * out of step with the enum beside it. The engine owns the layout; this only
+ * knows how to spell what the decoder returns.
+ *
+ * Short on purpose. It shares a knob column with three other values and a
+ * row of a thirty-two line table, and "VOICE 2 FILTER 1 CUTOFF" fits
+ * neither. The category letter plus a number is how a patchbay has always
+ * labelled its jacks. */
+static void ui_modtgt(uint8_t t, char *s)
+{
+    fm1_modtgt_t d = fm1_modtgt_decode(t);
+    uint32_t i = 0;
+
+    switch (d.cat) {
+    case MTC_VOICE:
+        s[i++] = 'V';
+        s[i++] = (char)('1' + d.inst);
+        s[i++] = ' ';
+        ui_str(s, &i, FM1_MDEST_NAME[d.sub]);
+        break;
+    /* ALL spelled out, not "V*". It is the one target that does something
+     * no other row can, and a row that reaches the whole instrument should
+     * not look like a typo for a voice number. */
+    case MTC_ALL:
+        ui_str(s, &i, "ALL ");
+        ui_str(s, &i, FM1_MDEST_NAME[d.sub]);
+        break;
+    case MTC_FX:
+        ui_str(s, &i, "FX");
+        s[i++] = (char)('1' + d.inst);
+        s[i++] = ' ';
+        ui_str(s, &i, FM1_MTFX_NAME[d.sub]);
+        break;
+    case MTC_MIX:
+        ui_str(s, &i, "MIX");
+        s[i++] = (char)('1' + d.inst);
+        s[i++] = ' ';
+        ui_str(s, &i, FM1_MTMIX_NAME[d.sub]);
+        break;
+    case MTC_GLOBAL:
+        ui_str(s, &i, FM1_MTGLO_NAME[d.sub]);
+        break;
+    default:
+        ui_str(s, &i, "---");
+        break;
+    }
+    s[i] = 0;
+}
+
 /* A CRUSH sample rate, read from the table the downsampler itself counts
  * with so the screen cannot claim a rate the effect does not run at. */
 static void ui_srate(uint8_t knob, char *s)
@@ -506,8 +559,20 @@ static void ui_fmt(int id, char *out)
         ui_str(out, &i, FM1_SLOT_NAME[v % SL_NTYPES]);
         out[i] = 0;
         break;
+    /* MD_SRC_COUNT, not 5. The literal 5 was right when the sources ended at
+     * DRIFT and has been wrong since VCA and the four modulation envelopes
+     * were added: those five printed as "---" wherever they appeared, which
+     * made a correctly routed slot read as an empty one. The same 5 was in
+     * the parameter maxima, so they could not be selected either. */
     case K_MODSRC:
-        ui_str(out, &i, FM1_MODSRC_NAME[v < 5u ? v : 0]);
+        ui_str(out, &i, FM1_MODSRC_NAME[v < MD_SRC_COUNT ? v : 0]);
+        out[i] = 0;
+        break;
+    case K_MODTGT:
+        ui_modtgt(v, out);
+        break;
+    case K_MODCRV:
+        ui_str(out, &i, FM1_MODCRV_NAME[v < MC_NCURVE ? v : 0]);
         out[i] = 0;
         break;
     case K_EQMODE:
@@ -1419,61 +1484,82 @@ static void ui_body_lfo(void)
 
 /* --- the modulation matrix ------------------------------------------------
  *
- * Four rows, one per knob on this page, each showing the whole cable:
- * destination, source, and how far the modulation is actually swinging right
- * now. The routing IS the page -- there is no matrix to navigate to, and
- * nothing is hidden behind the modifier except the one control the modifier
- * edits.
+ * Thirty-two rows in a window of seven, scrolled by ALGORITHM, each showing
+ * the whole connection: SOURCE, TARGET, CURVE, and how far the modulation is
+ * actually swinging right now.
  *
- * The live bar is the part that makes this usable. Depth and source are two
- * numbers that tell you a connection exists; the bar tells you whether it is
- * doing anything, which on a 100-second LFO is a different question.
+ * The bar is the part that makes a table this long usable. A source and an
+ * amount say a connection EXISTS; only the bar says whether it is doing
+ * anything, which on a hundred-second LFO is a different question you would
+ * otherwise answer by waiting.
+ *
+ * This replaced three pages of four fixed destinations where the SOURCE was
+ * hidden under SHIFT. Nothing is hidden here -- four knobs, four controls --
+ * so SHIFT on this page is free, and ALGORITHM uses it to jump a whole
+ * target category at a time.
+ *
+ * WINDOWED rather than paged. Thirty-two rows do not fit and a page break
+ * every seven would mean remembering which page slot 19 is on; a window that
+ * follows the cursor means the cursor is always the thing you are looking
+ * at. It scrolls only when the cursor would leave, so stepping through the
+ * middle of the table holds the view still.
  */
-static void ui_body_mod(void)
+#define UI_MTX_ROWS 7           /* 7 x 16 px fits Y_BODY..Y_KEYS */
+
+static void ui_body_matrix(void)
 {
     const fm1_page_t *p = fm1_nav_page(&ui_nav);
-    uint8_t k;
+    uint8_t act = fm1_nav_row_of(&ui_nav);
+    uint8_t top, r;
 
-    for (k = 0; k < FM1_KNOBS; k++) {
-        int dep = fm1_page_knob(&ui_nav, k);
-        int src = fm1_page_shift_knob(&ui_nav, k);
-        int32_t y = Y_BODY + 4 + (int32_t)k * 26;
-        const fm1_pdef_t *dd;
-        uint8_t sv;
-        char line[24];
+    /* Keep the cursor inside the window, and the window inside the table.
+     * `top` is recomputed from the cursor every draw rather than stored:
+     * a remembered scroll offset is one more piece of state to get out of
+     * step with a row that moved. */
+    top = act < UI_MTX_ROWS / 2u ? 0u : (uint8_t)(act - UI_MTX_ROWS / 2u);
+    if (top + UI_MTX_ROWS > p->rows)
+        top = p->rows > UI_MTX_ROWS ? (uint8_t)(p->rows - UI_MTX_ROWS) : 0u;
+
+    for (r = 0; r < UI_MTX_ROWS; r++) {
+        uint8_t  slot = (uint8_t)(top + r);
+        int      off  = (int)p->rstride * (int)slot;
+        int32_t  y    = Y_BODY + 2 + (int32_t)r * 16;
+        char     line[40], val[20];
         uint32_t i = 0;
+        uint8_t  sv;
+        uint16_t col;
 
-        if (dep == PG_NONE || src == PG_NONE) continue;
-        dd = fm1_page_def(&ui_nav, dep);
-        sv = fm1_drone_get_param(ui_voice(), (uint8_t)src);
+        if (slot >= p->rows) break;
+        sv  = ui_get(p->k[0] + off);
+        col = slot == act ? C_ACC : (sv == MD_SRC_NONE ? C_TRACK : C_ON);
 
-        /* destination  <-  source */
-        ui_str(line, &i, dd ? fm1_label_fit(dd->name) : "?");
-        while (i < 7u) line[i++] = ' ';
-        ui_str(line, &i, FM1_MODSRC_NAME[sv < 5u ? sv : 0]);
-        line[i] = 0;
-        draw_text_box(6, y, 110, &FONT_S, line,
-                      sv == MD_SRC_NONE ? C_TRACK : C_ON, 0);
+        /* Two digits, right-aligned, because slot 7 and slot 17 lining up
+         * is what lets you find a row by counting rather than by reading. */
+        line[i++] = slot < 9u ? ' ' : (char)('0' + (slot + 1u) / 10u);
+        line[i++] = (char)('0' + (slot + 1u) % 10u);
+        ui_str(line, &i, slot == act ? ">" : " ");
 
-        /* What it is delivering this instant: the source's output scaled by
-         * the depth, which is the only honest answer to "is this doing
-         * anything". Unrouted or centred, it sits still at zero. */
-        {
-            int32_t depth = (int32_t)fm1_drone_get_param(ui_voice(),
-                                                         (uint8_t)dep) - 64;
-            int32_t v = (sv == MD_SRC_NONE) ? 0
-                      : ((int32_t)fm1_drone_lfo_value((uint8_t)(sv - 1))
-                         * depth) >> 6;
-            ui_bipolar_bar(124, y + 4, 112, 9, v, C_ACC);
+        ui_fmt(p->k[0] + off, val);
+        ui_str(line, &i, val);
+
+        /* The target and the curve are not worth showing on a row with no
+         * source: they say nothing, and they make a dead row read as live.
+         * Exactly the rule the cable table already uses. */
+        if (sv != MD_SRC_NONE) {
+            while (i < 10u) line[i++] = ' ';
+            ui_fmt(p->k[1] + off, val);
+            ui_str(line, &i, val);
+            while (i < 21u) line[i++] = ' ';
+            ui_fmt(p->k[2] + off, val);
+            ui_str(line, &i, val);
         }
-    }
+        line[i] = 0;
 
-    /* SHIFT is what reaches the sources, and that is not discoverable by
-     * looking at four knobs. One line, on the page where it is true. */
-    draw_text_box(6, Y_BODY + 108, 228, &FONT_S,
-                  ui_shift ? "SHIFT: PICKING SOURCE" : "SHIFT + KNOB = SOURCE",
-                  ui_shift ? C_ACC : C_TRACK, 0);
-    (void)p;
+        draw_text_cached((uint8_t)(16 + r), 4, y, 168, &FONT_S, line, col, 0);
+        ui_bipolar_bar(176, y + 4, 60, 9,
+                       fm1_drone_mod_value(slot),
+                       slot == act ? C_ACC : C_ON);
+    }
 }
 
 /* --- what the engine actually costs --------------------------------------
@@ -1890,12 +1976,14 @@ static void ui_draw_body(int clear)
     if (p->body == PB_CHAN)    { ui_body_chan(); return; }
     if (p->body == PB_SUM)     { ui_body_sum();  return; }
     if (p->body == PB_MODS)    { ui_body_mods(); return; }
+    if (p->body == PB_MTX)     { ui_body_matrix(); return; }
     if (p->body == PB_ENV)     { ui_body_menv(); return; }
     if (p->rows)               { ui_body_rows();  return; }
     if (ui_nav.menu == M_HOME) { ui_body_home();  return; }
     if (ui_nav.menu == M_ENV)  { ui_body_env();   return; }
     if (ui_nav.menu == M_LFO)  { ui_body_lfo();   return; }
-    if (ui_nav.menu == M_MOD)  { ui_body_mod();   return; }
+    /* M_MOD has no menu-level body any more: its one page is the matrix,
+     * dispatched by PB_MTX above. */
 
     /* The EQ page, asked of the table rather than hardcoded by page number:
      * its first knob is a band frequency. */
@@ -2129,6 +2217,31 @@ static int ui_encoders(void)
 
             if (id == PG_NONE) {
                 id = fm1_page_knob(&ui_nav, k);
+
+                /* SHIFT JUMPS A WHOLE TARGET CATEGORY, the same gesture
+                 * that makes 48 shapes navigable: five detents to cross
+                 * fifty-nine targets instead of fifty-nine.
+                 *
+                 * Here rather than on ALGORITHM because ALGORITHM is moving
+                 * the ROW on this page, and the thing with categories is the
+                 * target under knob 2. SHIFT is still only ever SHIFT --
+                 * a coarser version of the same control, not a second one.
+                 *
+                 * Handled before the fine-edit branch below so that a target
+                 * never offers precision mode: it is an enum, and a 1/256
+                 * step of one is a knob that moves nothing. */
+                if (ui_shift && id != PG_NONE) {
+                    const fm1_pdef_t *td = fm1_page_def(&ui_nav, id);
+                    if (td && td->kind == K_MODTGT) {
+                        fm1_modtgt_t cur = fm1_modtgt_decode(ui_get(id));
+                        int32_t c = (int32_t)cur.cat + (e > 0 ? 1 : -1);
+                        if (c < 0) c = 0;
+                        if (c >= MTC_NCAT) c = MTC_NCAT - 1;
+                        ui_set(id, FM1_MTCAT_BASE[c]);
+                        changed |= UI_CH_DRAW | UI_CH_PATCH;
+                        continue;
+                    }
+                }
                 /* PRECISION MODE: SHIFT on a page with no shift layer.
                  *
                  * These are encoders, so the 128 steps a coarse turn offers

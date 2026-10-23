@@ -29,6 +29,10 @@ W="$ROOT/dsp/build/probe_drone"
 CXX="$TC/pi32v2/bin/clang++"
 SHAPE="${1:-TRIPLE_SAW}"
 RACK="${2:-FX_NONE}"
+# Extra -D flags for the probe, e.g. FM1_PROBE_FLAGS="-DMOD_SLOTS_ON=32".
+# Echoed with the table below, because a figure taken under a flag nobody can
+# see is the same trap the defaults block further down exists to close.
+EXTRA="${FM1_PROBE_FLAGS:-}"
 
 [ -x "$CXX" ] || { echo "no pi32v2 toolchain at $TC"; exit 2; }
 [ -x "$EMU" ] || { echo "no emulator at $EMU"; exit 2; }
@@ -56,7 +60,7 @@ done
 
 run() {   # run <blocks> <voices> -> instructions
     local blocks=$1 voices=$2 tag="v${2}_b${1}_$RACK"
-    "$CXX" $FLAGS -DBLOCKS="$blocks" -DVOICES_ON="$voices" \
+    "$CXX" $FLAGS $EXTRA -DBLOCKS="$blocks" -DVOICES_ON="$voices" \
            -DSHAPE="braids::MACRO_OSC_SHAPE_$SHAPE" -DRACK1="$RACK" \
            -c "$ROOT/dsp/target/probe_drone.cc" -o "$W/probe_$tag.o" \
            2>"$W/err_$tag.txt" || {
@@ -104,8 +108,9 @@ echo
 # up. Printing the configuration means no table can be quoted without the
 # conditions it was taken under.
 echo "probe defaults:"
-sed -n 's/^#define \(BLOCKS\|VOICES_ON\|F2_MODE\|SLOT1\|F1_MODE\|EQ_BANDS_ON\|DRIVE_ON\|COMB_MIX\|RACK[1-4]\|FX_PARALLEL\) /  \1 = /p' \
+sed -n 's/^#define \(BLOCKS\|VOICES_ON\|F2_MODE\|SLOT1\|F1_MODE\|EQ_BANDS_ON\|DRIVE_ON\|COMB_MIX\|MOD_SLOTS_ON\|RACK[1-4]\|FX_PARALLEL\) /  \1 = /p' \
     "$ROOT/dsp/target/probe_drone.cc" | sed 's/$//'
+[ -n "$EXTRA" ] && echo "  OVERRIDDEN BY: $EXTRA"
 echo
 echo "Drone engine on pi32v2, shape $SHAPE, comb + drift + stereo mix, rack $RACK"
 echo "Budget: 256 frames at 44.1 kHz = 5.805 ms = $BUDGET cycles"

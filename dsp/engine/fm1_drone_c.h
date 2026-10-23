@@ -82,19 +82,14 @@ extern "C" {
 
 #define FD_P_DEST        41     /* FD_DEST_* -- this voice's one cable out */
 
-/* The modulation matrix: nine destinations, each a DEPTH (bipolar, 64 = none)
- * and a SOURCE (FD_MD_SRC_NONE, or 1..4 for the LFOs).
- * FD_P_MD(n, j) addresses destination n, control j. */
-#define FD_P_MD_BASE     49
-#define FD_P_MD_STRIDE    2
-#define FD_P_MD(n, j)    (FD_P_MD_BASE + (n) * FD_P_MD_STRIDE + (j))
-#define FD_P_MD_DEPTH     0
-#define FD_P_MD_SRC       1
+/* The per-voice modulation block used to be the eighteen parameters from 49
+ * upward. It is gone -- the matrix is thirty-two GLOBAL slots now, at
+ * FD_G_MD_BASE below -- and everything from 49 up moved down by eighteen. */
 
 /* Two insert slots per voice, between the filters: TYPE, P1, P2, MIX.
  * FD_P_SL(n, j) addresses slot n (0..1), control j. This is where the comb
  * and the resonator went when they stopped being filter modes. */
-#define FD_P_SL_BASE     69
+#define FD_P_SL_BASE     51
 #define FD_P_SL_STRIDE    4
 #define FD_P_SL(n, j)    (FD_P_SL_BASE + (n) * FD_P_SL_STRIDE + (j))
 #define FD_P_SL_TYPE      0
@@ -112,15 +107,19 @@ extern "C" {
 #define FD_SL_NTYPES      5
 
 /* SLOPE, one per filter: 0 = 6 dB, 1 = 12 dB, 2 = 24 dB per octave. */
-#define FD_P_F1_POLE     67
-#define FD_P_F2_POLE     68
+#define FD_P_F1_POLE     49
+#define FD_P_F2_POLE     50
 #define FD_FP_6           0
 #define FD_FP_12          1
 #define FD_FP_24          2
 #define FD_MD_SRC_NONE    0
 #define FD_MD_SRC_DRIFT   5
+#define FD_MD_SRC_ENV     6
+#define FD_MD_SRC_EN1     7
+#define FD_MD_SRC_COUNT  11
 
-/* What each destination reaches, in the order the MOD pages walk them. */
+/* What a matrix slot can reach inside ONE voice. Nine of these, and the
+ * target map below addresses them per voice and all at once. */
 #define FD_MD_PITCH       0
 #define FD_MD_TIMBRE      1
 #define FD_MD_COLOR       2
@@ -133,9 +132,9 @@ extern "C" {
 #define FD_MD_NDEST       9
 
 /* Appended at the end of the enum on purpose -- see fm1_params.h. */
-#define FD_P_ENV_MODE    77
+#define FD_P_ENV_MODE    59
 
-#define FD_NPARAM        78
+#define FD_NPARAM        60
 
 /* Envelope modes, mirroring the ENV_M_* enum in fm1_env.h. DRONE ignores a
  * key release; the other two hand it back to the player. */
@@ -191,7 +190,47 @@ extern "C" {
 #define FD_G_MIX_LEVEL    0
 #define FD_G_MIX_PAN      1
 
-#define FD_NGPARAM       127
+/* THE MODULATION MATRIX: thirty-two slots of SOURCE, TARGET, CURVE, AMOUNT,
+ * the tail of the global table. FD_G_MD(n, j) addresses slot n, control j.
+ *
+ * Global rather than per-voice, which is why the eighteen per-voice
+ * parameters above vanished: a slot NAMES its target, so one of these can
+ * reach a voice, an effect channel, a mix bus or the master. */
+#define FD_G_MD_BASE     127
+#define FD_G_MD_STRIDE     4
+#define FD_G_MD(n, j)    (FD_G_MD_BASE + (n) * FD_G_MD_STRIDE + (j))
+#define FD_G_MD_SRC        0
+#define FD_G_MD_TGT        1
+#define FD_G_MD_CRV        2
+#define FD_G_MD_AMT        3
+#define FD_MD_SLOTS       32
+
+/* The target map, mirroring MT_* in fm1_params.h. A target is ONE byte:
+ * zero is unrouted, then three voices of nine destinations, then one ALL
+ * run of nine, then four effect channels of three, four mix buses of two,
+ * and master and spread. */
+#define FD_MT_NONE         0
+#define FD_MT_VBASE        1
+#define FD_MT_ABASE       28
+#define FD_MT_FBASE       37
+#define FD_MT_MBASE       49
+#define FD_MT_GBASE       57
+#define FD_MT_NTARGET     59
+
+/* Curves, mirroring MC_* in fm1_params.h. */
+#define FD_MC_LIN          0
+#define FD_MC_EXP          1
+#define FD_MC_LOG          2
+#define FD_MC_S            3
+#define FD_MC_UNI          4
+#define FD_MC_ABS          5
+#define FD_MC_NCURVE       6
+
+/* A GLOBAL PARAMETER INDEX IS A uint8_t AND THERE IS NO ROOM LEFT. The
+ * prototypes below take one; 255 is the last index that fits. See the
+ * fm1_global_index_fits_a_byte guard in fm1_params.h before adding to this
+ * table -- the overflow is silent. */
+#define FD_NGPARAM       255
 
 /* LFO shapes, mirroring the LFO_* enum in fm1_lfo.h. */
 #define FD_LFO_TRI        0
@@ -293,6 +332,19 @@ uint8_t fm1_drone_env_stage(uint8_t voice);
  * page draws it moving: a modulator you cannot see is one you have to guess
  * at, and at 0.1 Hz guessing takes ten seconds a go. */
 int16_t fm1_drone_lfo_value(uint8_t n);
+
+/* WHAT MATRIX SLOT n IS DELIVERING RIGHT NOW, -32768..32767: its source,
+ * through its curve, scaled by its amount. Zero for an unrouted slot.
+ *
+ * The same expression the engine modulates with, not a reconstruction of it
+ * -- the MOD page's old bar rebuilt the arithmetic from the LFO value and
+ * the depth, so it drew nothing at all for a drift or an envelope source and
+ * drew the wrong thing once curves existed.
+ *
+ * This is the control that makes a thirty-two row table usable: a source and
+ * an amount say a connection EXISTS, and on a hundred-second LFO only the
+ * bar says whether it is doing anything. */
+int16_t fm1_drone_mod_value(uint8_t slot);
 
 /* Mirrors of the ENV_* enum in fm1_env.h, in the order the curve draws. */
 #define FD_ENV_IDLE     0

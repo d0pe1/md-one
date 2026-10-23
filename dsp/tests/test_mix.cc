@@ -1599,6 +1599,24 @@ static int count_crossings(const int16_t *buf, uint32_t frames)
     return n;
 }
 
+/* Fill one matrix slot. The tests that used to write a per-voice DEPTH and
+ * SOURCE pair now write a global row, which is the same routing said once
+ * instead of per voice.
+ *
+ * `amt` is bipolar about 64 like the knob, so 127 is full positive and 64
+ * is the centre detent -- unchanged from the DEPTH it replaces. */
+static void mod_slot(fm1::Drone &d, int slot, int src, int tgt,
+                     int crv, int amt)
+{
+    d.SetGlobal((uint8_t)G_MD(slot, G_MD_SRC), (uint8_t)src);
+    d.SetGlobal((uint8_t)G_MD(slot, G_MD_TGT), (uint8_t)tgt);
+    d.SetGlobal((uint8_t)G_MD(slot, G_MD_CRV), (uint8_t)crv);
+    d.SetGlobal((uint8_t)G_MD(slot, G_MD_AMT), (uint8_t)amt);
+}
+
+/* The target byte for voice `v`'s destination `dest`. */
+static int mt_voice(int v, int dest) { return MT_VBASE + v * MD_NDEST + dest; }
+
 static void crossing_range(fm1::Drone &d, int blocks, int *lo, int *hi)
 {
     static int16_t buf[FM1_BLOCK * 2];
@@ -1646,8 +1664,7 @@ static void test_mod_matrix(void)
     d.SetGlobal(G_LFO(0, G_LFO_MODE), LFO_TRI);
     d.SetGlobal(G_LFO(0, G_LFO_RATE), 90);
     d.SetGlobal(G_LFO(0, G_LFO_AMT), 127);
-    d.SetParam(0, P_MD(MD_PITCH, P_MD_SRC), 1);
-    d.SetParam(0, P_MD(MD_PITCH, P_MD_DEPTH), 127);
+    mod_slot(d, 0, 1, mt_voice(0, MD_PITCH), MC_LIN, 127);
     d.SnapParams();
 
     crossing_range(d, 200, &lo, &hi);
@@ -1658,7 +1675,7 @@ static void test_mod_matrix(void)
 
     /* And pulling the cable stops it, rather than leaving the voice stuck
      * wherever the LFO happened to be when the source was cleared. */
-    d.SetParam(0, P_MD(MD_PITCH, P_MD_SRC), MD_SRC_NONE);
+    mod_slot(d, 0, MD_SRC_NONE, mt_voice(0, MD_PITCH), MC_LIN, 127);
     d.SnapParams();
     crossing_range(d, 8, &lo, &hi);             /* settle */
     crossing_range(d, 60, &lo, &hi);
@@ -1707,8 +1724,7 @@ static void test_mod_matrix(void)
         d.SetGlobal(G_LFO(1, G_LFO_MODE), LFO_TRI);
         d.SetGlobal(G_LFO(1, G_LFO_RATE), 70);
         d.SetGlobal(G_LFO(1, G_LFO_AMT), 127);
-        d.SetParam(0, P_MD(MD_SL1, P_MD_SRC), 2);       /* LFO2 */
-        d.SetParam(0, P_MD(MD_SL1, P_MD_DEPTH), 127);
+        mod_slot(d, 1, 2 /* LFO2 */, mt_voice(0, MD_SL1), MC_LIN, 127);
         d.SnapParams();
 
         plo = 1 << 30; phi = 0;
@@ -1724,6 +1740,197 @@ static void test_mod_matrix(void)
         ok(phi - plo > (base_hi - base_lo) * 2,
            "a modulated comb tune changes the sound",
            "the filter destinations are not wired through their setters");
+    }
+}
+
+/* WHAT THE GLOBAL MATRIX CAN REACH THAT THE PER-VOICE ONE COULD NOT.
+ *
+ * Every assertion here is a routing that was unbuildable before: a master
+ * level, a mix bus, every voice from one row, two rows summing into one
+ * destination, and a curve that moves a source's CENTRE rather than its
+ * swing. The old block had nine fixed per-voice destinations and nothing
+ * else existed as far as it was concerned.
+ *
+ * Measured through the AUDIO, not by reading the accumulator back. An
+ * accumulator that holds the right number and reaches nothing is exactly the
+ * failure a matrix has -- the old one shipped with five sources that could
+ * not be selected, and a test of its internals would have passed.
+ */
+static void test_matrix_reach(void)
+{
+    printf("\nwhat the global matrix reaches\n");
+
+    static fm1::Drone d;
+    static int16_t buf[FM1_BLOCK * 2];
+
+    /* A plain tone on every voice, no filters, nothing else moving: any
+     * change measured below has one cause. */
+    auto plain = [&](void) {
+        d.Init();
+        d.SetGlobal(G_SPREAD, 0);
+        for (uint8_t v = 0; v < FM1_VOICES; v++) {
+            d.SetParam(v, P_SHAPE, 3);
+            d.SetParam(v, P_F1_TYPE, F_OFF);
+            d.SetParam(v, P_F2_TYPE, F_OFF);
+            d.SetParam(v, P_FM, 64);
+            d.SetParam(v, P_MOD, 64);
+            d.SetGate(v, v == 0);
+        }
+        d.NoteOn(0, 45);
+        /* LFO1: a slow triangle at full amount, the source for everything
+         * below. Slow enough that a 200-block run sees a whole cycle. */
+        d.SetGlobal(G_LFO(0, G_LFO_MODE), LFO_TRI);
+        d.SetGlobal(G_LFO(0, G_LFO_RATE), 90);
+        d.SetGlobal(G_LFO(0, G_LFO_AMT), 127);
+        d.SnapParams();
+    };
+
+    /* Peak-to-peak of the per-block peak, which is what an amplitude
+     * modulation looks like from outside: a level that is being moved has a
+     * wide spread, one that is not is flat. */
+    auto peak_spread = [&](int blocks) {
+        int32_t lo = 1 << 30, hi = 0;
+        for (int b = 0; b < blocks; b++) {
+            int32_t p;
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+            p = peak_of(buf, FM1_BLOCK);
+            if (p < lo) lo = p;
+            if (p > hi) hi = p;
+        }
+        return hi - lo;
+    };
+
+    /* --- MASTER, which no per-voice destination could ever be ------------ */
+    {
+        int32_t flat, swung;
+        plain();
+        flat = peak_spread(200);
+        mod_slot(d, 0, MD_SRC_LFO1, MT_GBASE + MT_GLO_MASTER, MC_LIN, 127);
+        d.SnapParams();
+        swung = peak_spread(200);
+        printf("    master:   unrouted %d, LFO1 -> MASTER %d\n", flat, swung);
+        ok(swung > flat * 4 && swung > 2000,
+           "the matrix reaches the master level",
+           "a global target is summed but never applied");
+    }
+
+    /* --- A MIX BUS. Same shape, one level further up the signal path.
+     *     The voice has to be routed INTO the bus for this to mean
+     *     anything, which is itself the thing being tested: a bus nobody
+     *     feeds would read as a dead modulation. */
+    {
+        int32_t flat, swung;
+        plain();
+        d.SetParam(0, P_OUT(0, P_OUT_DEST), DEST_MIX1);
+        d.SetParam(0, P_OUT(0, P_OUT_GAIN), 127);
+        d.SnapParams();
+        flat = peak_spread(200);
+        mod_slot(d, 0, MD_SRC_LFO1,
+                 MT_MBASE + 0 * MT_MIX_N + MT_MIX_LVL, MC_LIN, 127);
+        d.SnapParams();
+        swung = peak_spread(200);
+        printf("    mix bus:  unrouted %d, LFO1 -> MIX1 LVL %d\n", flat, swung);
+        ok(swung > flat * 4 && swung > 2000,
+           "the matrix reaches a mix bus level",
+           "the bus reads g_ directly instead of through ModGlobal");
+    }
+
+    /* --- ALL VOICES from ONE row ----------------------------------------
+     *
+     * The gesture the slot count was chosen around. Three voices sounding,
+     * one row, and every one of them has to move -- including voice 3,
+     * which is the one a bug that writes only t.inst would miss. */
+    {
+        int lo, hi, steady, swung;
+
+        /* VOICE 3 ALONE, both times. Comparing one voice against three
+         * mixed would compare two different signals and call the difference
+         * modulation -- the first version of this test did exactly that and
+         * read 9 against 17 for a routing that works. */
+        plain();
+        for (uint8_t v = 0; v < FM1_VOICES; v++) d.SetGate(v, 0);
+        d.SetGate(FM1_VOICES - 1, 1);
+        d.NoteOn(FM1_VOICES - 1, 45);
+        d.SnapParams();
+        crossing_range(d, 8, &lo, &hi);
+        crossing_range(d, 60, &lo, &hi);
+        steady = hi - lo;
+
+        /* The row names ALL, and only the last voice is sounding. If the
+         * loop stopped at voice 1 this hears nothing at all. */
+        mod_slot(d, 0, MD_SRC_LFO1, MT_ABASE + MD_PITCH, MC_LIN, 127);
+        d.SnapParams();
+        crossing_range(d, 8, &lo, &hi);
+        crossing_range(d, 200, &lo, &hi);
+        swung = hi - lo;
+        printf("    all:      voice %d steady %d, via ALL %d\n",
+               FM1_VOICES, steady, swung);
+        ok(swung > steady * 3 && swung > 6,
+           "one ALL row moves the LAST voice too",
+           "the ALL loop stops at the first voice");
+    }
+
+    /* --- TWO ROWS INTO ONE DESTINATION SUM ------------------------------
+     *
+     * The property that makes this a matrix rather than a list of cables.
+     * Two rows at opposite amounts into the same place must CANCEL -- which
+     * also proves the accumulator is cleared each block rather than
+     * accumulating forever. */
+    {
+        int lo, hi, one, both;
+        plain();
+        mod_slot(d, 0, MD_SRC_LFO1, mt_voice(0, MD_PITCH), MC_LIN, 127);
+        d.SnapParams();
+        crossing_range(d, 8, &lo, &hi);
+        crossing_range(d, 200, &lo, &hi);
+        one = hi - lo;
+
+        /* 1 is as far below the centre of 64 as 127 is above it. */
+        mod_slot(d, 1, MD_SRC_LFO1, mt_voice(0, MD_PITCH), MC_LIN, 1);
+        d.SnapParams();
+        crossing_range(d, 8, &lo, &hi);
+        crossing_range(d, 200, &lo, &hi);
+        both = hi - lo;
+        printf("    sum:      one row %d, plus its inverse %d\n", one, both);
+        ok(both < one / 2,
+           "two rows into one destination sum, and opposites cancel",
+           "rows overwrite instead of adding, or the accumulator never clears");
+    }
+
+    /* --- UNI, the curve that moves a source's CENTRE ---------------------
+     *
+     * An amount knob scales a swing; it cannot shift one. So a bipolar LFO
+     * always closes a filter as far as it opens it, and "an LFO that only
+     * ever opens this" was unbuildable. UNI is that, and the test is that
+     * the AVERAGE moves while LIN's does not. */
+    {
+        int32_t lin = 0, uni = 0;
+        auto mean_peak = [&](int blocks) {
+            int64_t s = 0;
+            for (int b = 0; b < blocks; b++) {
+                for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+                d.Render(buf, FM1_BLOCK);
+                s += peak_of(buf, FM1_BLOCK);
+            }
+            return (int32_t)(s / blocks);
+        };
+
+        plain();
+        d.SetParam(0, P_LEVEL, 64);        /* room to move both ways */
+        mod_slot(d, 0, MD_SRC_LFO1, mt_voice(0, MD_LEVEL), MC_LIN, 127);
+        d.SnapParams();
+        (void)mean_peak(8);
+        lin = mean_peak(200);
+
+        d.SetGlobal((uint8_t)G_MD(0, G_MD_CRV), MC_UNI);
+        d.SnapParams();
+        (void)mean_peak(8);
+        uni = mean_peak(200);
+        printf("    curve:    LIN mean %d, UNI mean %d\n", lin, uni);
+        ok(uni > lin + lin / 8,
+           "UNI lifts a bipolar source so it only ever opens",
+           "the curve is applied after the amount, or not at all");
     }
 }
 
@@ -1910,8 +2117,7 @@ static void test_late_additions(void)
         d.SetParam(0, P_FM, 64);                /* the attenuverters closed: */
         d.SetParam(0, P_MOD, 64);               /* only the matrix is active */
         d.SetParam(0, P_DRIFT_RATE, 120);       /* fast, so the test is short */
-        d.SetParam(0, P_MD(MD_PAN, P_MD_SRC), MD_SRC_DRIFT);
-        d.SetParam(0, P_MD(MD_PAN, P_MD_DEPTH), 127);
+        mod_slot(d, 0, MD_SRC_DRIFT, mt_voice(0, MD_PAN), MC_LIN, 127);
         d.NoteOn(0, 45);
         d.SnapParams();
 
@@ -2556,8 +2762,7 @@ static void test_mod_envs(void)
         f.SetGlobal(G_EN(2, G_EN_ATK),  50);
         f.SetParam(0, P_F1_TYPE, F_LP);
         f.SetParam(0, P_F1_CUT,  30);
-        f.SetParam(0, P_MD(MD_F1CUT, P_MD_SRC),   MD_SRC_EN1 + 2);
-        f.SetParam(0, P_MD(MD_F1CUT, P_MD_DEPTH), 127);
+        mod_slot(f, 0, MD_SRC_EN1 + 2, mt_voice(0, MD_F1CUT), MC_LIN, 127);
         f.NoteOn(0, 45);
         f.SnapParams();
         for (int b = 0; b < 80; b++) {
@@ -2587,6 +2792,7 @@ int main(void)
     test_slew();
     test_lfo();
     test_mod_matrix();
+    test_matrix_reach();
     test_late_additions();
     test_fine();
     test_fine_moves_something();
