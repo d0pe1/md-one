@@ -399,19 +399,19 @@ enum {
     G_FX1_TYPE, G_FX1_P1, G_FX1_P2, G_FX1_MIX,
     G_FX1_DEST, G_FX1_O1GAIN, G_FX1_O2DEST, G_FX1_O2GAIN,
     G_FX1_O3DEST, G_FX1_O3GAIN, G_FX1_O4DEST, G_FX1_O4GAIN,
-    G_FX1_P3,
+    G_FX1_P3, G_FX1_P4, G_FX1_P5, G_FX1_P6, G_FX1_P7,
     G_FX2_TYPE, G_FX2_P1, G_FX2_P2, G_FX2_MIX,
     G_FX2_DEST, G_FX2_O1GAIN, G_FX2_O2DEST, G_FX2_O2GAIN,
     G_FX2_O3DEST, G_FX2_O3GAIN, G_FX2_O4DEST, G_FX2_O4GAIN,
-    G_FX2_P3,
+    G_FX2_P3, G_FX2_P4, G_FX2_P5, G_FX2_P6, G_FX2_P7,
     G_FX3_TYPE, G_FX3_P1, G_FX3_P2, G_FX3_MIX,
     G_FX3_DEST, G_FX3_O1GAIN, G_FX3_O2DEST, G_FX3_O2GAIN,
     G_FX3_O3DEST, G_FX3_O3GAIN, G_FX3_O4DEST, G_FX3_O4GAIN,
-    G_FX3_P3,
+    G_FX3_P3, G_FX3_P4, G_FX3_P5, G_FX3_P6, G_FX3_P7,
     G_FX4_TYPE, G_FX4_P1, G_FX4_P2, G_FX4_MIX,
     G_FX4_DEST, G_FX4_O1GAIN, G_FX4_O2DEST, G_FX4_O2GAIN,
     G_FX4_O3DEST, G_FX4_O3GAIN, G_FX4_O4DEST, G_FX4_O4GAIN,
-    G_FX4_P3,
+    G_FX4_P3, G_FX4_P4, G_FX4_P5, G_FX4_P6, G_FX4_P7,
     /* Four LFOs, four controls each -- exactly one Page. Global rather than
      * per-voice on purpose: per-voice independence is already what the drift
      * gives, and what these add is the opposite, all four voices moving
@@ -574,7 +574,7 @@ static const char *const FM1_LFOPOL_NAME[LFP_NPOL] = { "BI", "POS", "NEG" };
 /* Channel n (0-based) parameter j. The five-per-channel stride is relied on
  * by the engine's SetGlobal and by any UI that walks the patchbay. */
 #define G_FX_BASE    G_FX1_TYPE
-#define G_FX_STRIDE  13
+#define G_FX_STRIDE  17
 #define G_FX(n, j)   (G_FX_BASE + (n) * G_FX_STRIDE + (j))
 #define G_FX_TYPE    0
 #define G_FX_P1      1
@@ -594,6 +594,10 @@ static const char *const FM1_LFOPOL_NAME[LFP_NPOL] = { "BI", "POS", "NEG" };
  * parameter costs four globals, one per channel, and the table was full at
  * 255 until the index widened. */
 #define G_FX_P3      12
+#define G_FX_P4      13
+#define G_FX_P5      14
+#define G_FX_P6      15
+#define G_FX_P7      16
 /* Cable c (0..3) of effect channel n: DEST then GAIN, four times, starting
  * where the single DEST used to be. An effect fans out exactly the way a
  * voice does -- same four cables, same `---` for unplugged -- which is the
@@ -837,6 +841,10 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX1_O4DEST] = {"FX1 O4 TO",  9,   0, K_DEST,    0},
     [G_FX1_O4GAIN] = {"FX1 O4 SEND",127, 127, K_PCT,     0},
     [G_FX1_P3]     = {"FX1 P3", 127,  64, K_NUM,     0},
+    [G_FX1_P4]     = {"FX1 P4", 127,   0, K_NUM,     0},
+    [G_FX1_P5]     = {"FX1 P5", 127,   0, K_NUM,     0},
+    [G_FX1_P6]     = {"FX1 P6", 127,   0, K_NUM,     0},
+    [G_FX1_P7]     = {"FX1 P7", 127,   0, K_NUM,     0},
     [G_FX2_TYPE]   = {"FX2 TYPE", 10,   0, K_FXTYPE,  0},
     [G_FX2_P1]     = {"FX2 P1", 127,  64, K_NUM,     0},
     [G_FX2_P2]     = {"FX2 P2", 127,  64, K_NUM,     0},
@@ -850,6 +858,10 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX2_O4DEST] = {"FX2 O4 TO",  9,   0, K_DEST,    0},
     [G_FX2_O4GAIN] = {"FX2 O4 SEND",127, 127, K_PCT,     0},
     [G_FX2_P3]     = {"FX2 P3", 127,  64, K_NUM,     0},
+    [G_FX2_P4]     = {"FX2 P4", 127,   0, K_NUM,     0},
+    [G_FX2_P5]     = {"FX2 P5", 127,   0, K_NUM,     0},
+    [G_FX2_P6]     = {"FX2 P6", 127,   0, K_NUM,     0},
+    [G_FX2_P7]     = {"FX2 P7", 127,   0, K_NUM,     0},
     [G_FX3_TYPE]   = {"FX3 TYPE", 10,   0, K_FXTYPE,  0},
     [G_FX3_P1]     = {"FX3 P1", 127,  64, K_NUM,     0},
     [G_FX3_P2]     = {"FX3 P2", 127,  64, K_NUM,     0},
@@ -863,6 +875,10 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX3_O4DEST] = {"FX3 O4 TO",  9,   0, K_DEST,    0},
     [G_FX3_O4GAIN] = {"FX3 O4 SEND",127, 127, K_PCT,     0},
     [G_FX3_P3]     = {"FX3 P3", 127,  64, K_NUM,     0},
+    [G_FX3_P4]     = {"FX3 P4", 127,   0, K_NUM,     0},
+    [G_FX3_P5]     = {"FX3 P5", 127,   0, K_NUM,     0},
+    [G_FX3_P6]     = {"FX3 P6", 127,   0, K_NUM,     0},
+    [G_FX3_P7]     = {"FX3 P7", 127,   0, K_NUM,     0},
     [G_FX4_TYPE]   = {"FX4 TYPE", 10,   0, K_FXTYPE,  0},
     [G_FX4_P1]     = {"FX4 P1", 127,  64, K_NUM,     0},
     [G_FX4_P2]     = {"FX4 P2", 127,  64, K_NUM,     0},
@@ -876,6 +892,10 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX4_O4DEST] = {"FX4 O4 TO",  9,   0, K_DEST,    0},
     [G_FX4_O4GAIN] = {"FX4 O4 SEND",127, 127, K_PCT,     0},
     [G_FX4_P3]     = {"FX4 P3", 127,  64, K_NUM,     0},
+    [G_FX4_P4]     = {"FX4 P4", 127,   0, K_NUM,     0},
+    [G_FX4_P5]     = {"FX4 P5", 127,   0, K_NUM,     0},
+    [G_FX4_P6]     = {"FX4 P6", 127,   0, K_NUM,     0},
+    [G_FX4_P7]     = {"FX4 P7", 127,   0, K_NUM,     0},
 
     /* AMOUNT defaults to 0: an LFO that is running but reaching nothing is
      * the right state to switch on in. RATE defaults slow -- 24 of 127 on an

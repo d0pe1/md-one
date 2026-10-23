@@ -124,6 +124,39 @@ static const uint8_t FM1_FX_P3_KIND[FX_NTYPES] = {
  * FM1_FPOLE_NAME directly because their parameter's max IS 2, and reusing
  * it here would have shown the three names cycling over and over across the
  * knob. */
+static const char *const FM1_FX_P4[FX_NTYPES] = {
+    "----", "----", "----", "----", "----", "----", "----", "----",
+    "----", "----", "----"
+};
+static const char *const FM1_FX_P5[FX_NTYPES] = {
+    "----", "----", "----", "----", "----", "----", "----", "----",
+    "----", "----", "----"
+};
+static const char *const FM1_FX_P6[FX_NTYPES] = {
+    "----", "----", "----", "----", "----", "----", "----", "----",
+    "----", "----", "----"
+};
+static const char *const FM1_FX_P7[FX_NTYPES] = {
+    "----", "----", "----", "----", "----", "----", "----", "----",
+    "----", "----", "----"
+};
+static const uint8_t FM1_FX_P4_KIND[FX_NTYPES] = {
+    K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM,
+    K_NUM, K_NUM, K_NUM
+};
+static const uint8_t FM1_FX_P5_KIND[FX_NTYPES] = {
+    K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM,
+    K_NUM, K_NUM, K_NUM
+};
+static const uint8_t FM1_FX_P6_KIND[FX_NTYPES] = {
+    K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM,
+    K_NUM, K_NUM, K_NUM
+};
+static const uint8_t FM1_FX_P7_KIND[FX_NTYPES] = {
+    K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM, K_NUM,
+    K_NUM, K_NUM, K_NUM
+};
+
 static inline uint8_t fm1_fx_poles(uint8_t p3)
 {
     uint32_t n = ((uint32_t)p3 * (uint32_t)FP_NPOLES) / 128u;

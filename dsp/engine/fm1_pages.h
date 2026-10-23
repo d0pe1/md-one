@@ -48,16 +48,21 @@ enum { SCOPE_VOICE, SCOPE_GLOBAL };
  * because both counters survive the page change.
  */
 enum { SUBJ_NONE, SUBJ_VOICE, SUBJ_FX, SUBJ_BAND, SUBJ_LFO,
-       SUBJ_SLOT, SUBJ_ENV, SUBJ_NKIND };
+       SUBJ_SLOT, SUBJ_ENV, SUBJ_MDSLOT, SUBJ_NKIND };
 
 /* VOICE is 3, and that is FM1_VOICES rather than a coincidence: SELECT
  * walks this count, so a stale 4 here is a Subject you can choose, edit and
  * never hear. It is a literal because this header is MIT and plain C while
  * FM1_VOICES lives in the C++ engine header -- test_pages.c asserts the two
  * agree, which is the only thing keeping them honest. */
-static const uint8_t FM1_SUBJ_COUNT[SUBJ_NKIND] = { 1, 3, 4, 3, 4, 2, 4 };
+/* MDSLOT is the matrix's 32 slots. SELECT picks which one, the way it
+ * picks a voice or an EQ band -- "which of these am I editing" is what
+ * that encoder means everywhere, and a matrix slot is no different. It
+ * moved here from ALGORITHM, which is now always the page's mode. */
+static const uint8_t FM1_SUBJ_COUNT[SUBJ_NKIND] = { 1, 3, 4, 3, 4, 2, 4,
+                                                    FM1_MD_SLOTS };
 static const char *const FM1_SUBJ_NAME[SUBJ_NKIND] = {
-    "", "VOICE", "FX", "BAND", "LFO", "SLOT", "ENV"
+    "", "VOICE", "FX", "BAND", "LFO", "SLOT", "ENV", "SLOT"
 };
 
 #define FM1_KNOBS  4
@@ -89,24 +94,32 @@ typedef struct {
      * and scope used to be a property of the menu alone. Trailing, so every
      * page literal that does not care keeps its zero. */
     uint8_t     gscope;
-    /* ROWS. A page with rows shows a short table and lets ALGORITHM pick
-     * which line the knobs are editing, instead of spending a whole page on
-     * each line. Four cables of routing, or thirty-two modulation slots, do
-     * not fit any other way -- and a page per cable would bury the one thing
-     * worth seeing, which is the whole table at once.
+    /* BANKS. A page with more than four controls carries them in banks of
+     * four, and SHIFT + PRESETS moves between them -- four cables of
+     * routing, or an effect with eight parameters, do not fit any other
+     * way, and a page per bank would bury the thing worth seeing.
      *
-     * ALGORITHM moves the row rather than editing a parameter, so a page
-     * with rows has no `alg`. rstride is what a row costs in the parameter
-     * table; it stacks with `stride`, which is what the SUBJECT costs, so
-     * the ROUTE page can be per-voice AND per-cable at the same time. */
-    uint8_t     rows;
-    uint8_t     rstride;
+     * bstride is what a bank costs in the parameter table; it stacks with
+     * `stride`, which is what the SUBJECT costs, so the ROUTE page can be
+     * per-voice AND per-bank at once.
+     *
+     * This used to be ROWS moved by ALGORITHM. That made ALGORITHM mean two
+     * things -- a stored enum on most pages, a cursor on five -- so a page
+     * with banks is free to keep its `alg`, and the FX page can have a TYPE
+     * selector and more than four controls at the same time. */
+    /* How many BANKS of four knobs this page has, and what a bank costs in
+     * the parameter table. One (or zero) is an ordinary page. */
+    uint8_t     banks;
+    uint8_t     bstride;
     /* How many knobs follow the row. The rest stay with the PAGE, so a
      * table can carry the two or three controls that belong to the whole
      * subject rather than to one line of it -- a voice's own level and pan
      * sit beside its cable table instead of being somewhere else entirely.
-     * Only meaningful when rows is set. */
-    uint8_t     rowknobs;
+     * Only meaningful when banks is set. */
+    /* How many knobs the BANK moves. The rest stay with the page, so a
+     * table can carry controls belonging to the whole subject rather than
+     * to one line of it. Only meaningful when banks is set. */
+    uint8_t     bankknobs;
     /* Which body draws this page, named rather than inferred. ui_draw_body
      * used to test `menu == M_MIX`, which was true of BOTH mix pages -- so
      * the bus page drew the voice mixer and showed four voice strips where
@@ -245,8 +258,29 @@ static const fm1_page_t FM1_PG_FX[] = {
      * P4 exists in the table and is not on this page yet. When something
      * needs it, this page becomes a `rows` page like MATRIX -- two rows of
      * four -- rather than growing a fifth knob it does not have. */
+    /* TWO BANKS OF FOUR, turned by SHIFT + PRESETS, with ALGORITHM still on
+     * TYPE -- which is the whole point of banks having moved off that
+     * encoder. An effect can have as many controls as it needs now without
+     * giving up its type selector.
+     *
+     * Bank 1 is the four every effect wants: its two main parameters, the
+     * third, and MIX. Bank 2 is P4..P7, which only the big effects use --
+     * a reverb has a Valhalla-shaped set of them (diffusion, pre-delay, the
+     * two EQ corners) and a CHORUS shows `----` four times.
+     *
+     * MIX stays in bank 1 deliberately: it is the control you reach for
+     * while listening, and burying it one bank deep would be the kind of
+     * saving that costs more than it saves.
+     *
+     * bankknobs is 4 and bstride 4 -- the whole knob row moves, and P4 sits
+     * four parameters past P3. */
     { "EFFECT", { G_FX(0, G_FX_P1), G_FX(0, G_FX_P2),
                   G_FX(0, G_FX_MIX), G_FX(0, G_FX_P3) },
+      { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
+      G_FX(0, G_FX_TYPE), SUBJ_FX, G_FX_STRIDE, 0,
+      0, 0, 0 },
+    { "EFFECT+", { G_FX(0, G_FX_P4), G_FX(0, G_FX_P5),
+                   G_FX(0, G_FX_P6), G_FX(0, G_FX_P7) },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       G_FX(0, G_FX_TYPE), SUBJ_FX, G_FX_STRIDE },
     /* The same four-cable table a voice has, so an effect fans out the same
@@ -334,13 +368,17 @@ static const fm1_page_t FM1_PG_MOD[] = {
     { "MATRIX", { G_MD(0, G_MD_SRC), G_MD(0, G_MD_TGT),
                   G_MD(0, G_MD_CRV), G_MD(0, G_MD_AMT) },
                 { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
-      PG_NONE, SUBJ_NONE, 0,
+      /* SELECT picks the slot -- it is an instance, like a voice or a
+       * band, and that is what SELECT means on every other page. The 32
+       * slots were on ALGORITHM, which now only ever edits a mode. */
+      PG_NONE, SUBJ_MDSLOT, G_MD_STRIDE,
       /* gscope: the matrix is GLOBAL while the MOD menu is per-voice. */
       1,
       /* rows, rstride, rowknobs: thirty-two slots four bytes apart, and all
        * four knobs follow the row -- there is nothing on this page that
        * belongs to the table as a whole. */
-      FM1_MD_SLOTS, G_MD_STRIDE, 4,
+      /* One bank: the slot's four controls are exactly four knobs. */
+      0, 0, 0,
       /* Its own body, not the generic table one: thirty-two rows need a
        * window, and a routing needs a live bar to be worth reading. */
       PB_MTX },
@@ -442,10 +480,22 @@ typedef struct {
     uint8_t menu;
     uint8_t page;
     uint8_t sel[SUBJ_NKIND];
-    /* Which line of a table page ALGORITHM is pointing at. One value, not
-     * one per page: it is where you are standing now, and a page without
-     * rows ignores it. */
-    uint8_t row;
+    /* WHICH BANK OF FOUR KNOBS, for a page that carries more than four
+     * controls. SHIFT + PRESETS moves it.
+     *
+     * It used to be a table LINE moved by ALGORITHM, and that was the one
+     * inconsistency in this surface: ALGORITHM edits a stored enum on
+     * thirty-five pages -- SHAPE, FX TYPE, FILTER MODE -- and moved a
+     * cursor on five. One encoder, and whether it changed the patch
+     * depended on which page you were looking at.
+     *
+     * PRESETS already turns pages, so SHIFT + PRESETS turning banks is the
+     * SAME gesture at a finer grain rather than a second function of its
+     * own -- which is what invariant 4 asks of SHIFT.
+     *
+     * One value, not one per page: it is where you are standing now, and a
+     * page with one bank ignores it. */
+    uint8_t bank;
 } fm1_nav_t;
 
 static inline void fm1_nav_init(fm1_nav_t *n)
@@ -453,7 +503,7 @@ static inline void fm1_nav_init(fm1_nav_t *n)
     uint8_t i;
     n->menu = M_HOME;
     n->page = 0;
-    n->row  = 0;
+    n->bank  = 0;
     for (i = 0; i < SUBJ_NKIND; i++) n->sel[i] = 0;
 }
 
@@ -524,28 +574,28 @@ static inline void fm1_nav_select(fm1_nav_t *n, int delta)
 
 /* The parameter id under a knob, or PG_NONE. Index it into FM1_PDEF when the
  * menu's scope is SCOPE_VOICE, FM1_GDEF when it is SCOPE_GLOBAL. */
-/* The row this page is on, clamped -- `row` is shared across pages, so a
- * page with fewer rows than the last one must not read past its own table. */
-static inline uint8_t fm1_nav_row_of(const fm1_nav_t *n)
+/* The bank this page is on, clamped -- `bank` is shared across pages, so a
+ * page with fewer banks than the last one must not read past its own table. */
+static inline uint8_t fm1_nav_bank_of(const fm1_nav_t *n)
 {
     const fm1_page_t *p = fm1_nav_page(n);
-    if (!p->rows) return 0;
-    return n->row < p->rows ? n->row : (uint8_t)(p->rows - 1);
+    if (!p->banks) return 0;
+    return n->bank < p->banks ? n->bank : (uint8_t)(p->banks - 1);
 }
 
-/* ALGORITHM, on a page that has rows. Clamps rather than wraps: a table has
- * a top and a bottom you can feel, and wrapping from cable 4 to cable 1
- * while looking for cable 5 reads as the control having slipped. */
-static inline void fm1_nav_row_move(fm1_nav_t *n, int delta)
+/* SHIFT + PRESETS, on a page that has banks. Clamps rather than wraps: a
+ * set of banks has a first and a last you can feel, and wrapping from the
+ * last back to the first reads as the control having slipped. */
+static inline void fm1_nav_bank_move(fm1_nav_t *n, int delta)
 {
     const fm1_page_t *p = fm1_nav_page(n);
     int v;
 
-    if (!p->rows) return;
-    v = (int)fm1_nav_row_of(n) + delta;
+    if (!p->banks) return;
+    v = (int)fm1_nav_bank_of(n) + delta;
     if (v < 0) v = 0;
-    if (v >= (int)p->rows) v = p->rows - 1;
-    n->row = (uint8_t)v;
+    if (v >= (int)p->banks) v = p->banks - 1;
+    n->bank = (uint8_t)v;
 }
 
 /* Which table a page's parameters live in. */
@@ -564,8 +614,8 @@ static inline int fm1_page_knob(const fm1_nav_t *n, uint8_t knob)
     id = p->k[knob];
     if (id == PG_NONE) return PG_NONE;
     return id + (int)p->stride * (int)n->sel[p->subject]
-              + (knob < p->rowknobs
-                 ? (int)p->rstride * (int)fm1_nav_row_of(n) : 0);
+              + (knob < p->bankknobs
+                 ? (int)p->bstride * (int)fm1_nav_bank_of(n) : 0);
 }
 
 /* What SHIFT + this knob edits, or PG_NONE. Same stride arithmetic as the
@@ -579,8 +629,8 @@ static inline int fm1_page_shift_knob(const fm1_nav_t *n, uint8_t knob)
     id = p->ks[knob];
     if (id == PG_NONE) return PG_NONE;
     return id + (int)p->stride * (int)n->sel[p->subject]
-              + (knob < p->rowknobs
-                 ? (int)p->rstride * (int)fm1_nav_row_of(n) : 0);
+              + (knob < p->bankknobs
+                 ? (int)p->bstride * (int)fm1_nav_bank_of(n) : 0);
 }
 
 /* The parameter id on the ALGORITHM encoder, or PG_NONE. */

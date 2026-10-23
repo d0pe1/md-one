@@ -161,7 +161,7 @@ extern "C" {
 /* The FX patchbay: four effect channels, five controls each (TYPE, P1, P2,
  * MIX, DEST). FD_G_FX(n, j) addresses channel n, control j. */
 #define FD_G_FX_BASE      3
-#define FD_G_FX_STRIDE   13
+#define FD_G_FX_STRIDE   17
 #define FD_G_FX(n, j)     (FD_G_FX_BASE + (n) * FD_G_FX_STRIDE + (j))
 #define FD_G_FX_TYPE      0
 #define FD_G_FX_P1        1
@@ -169,11 +169,15 @@ extern "C" {
 #define FD_G_FX_MIX       3
 #define FD_G_FX_DEST      4
 #define FD_G_FX_P3       12
+#define FD_G_FX_P4       13
+#define FD_G_FX_P5       14
+#define FD_G_FX_P6       15
+#define FD_G_FX_P7       16
 /* Cable c of effect channel n: DEST then GAIN, four times, from G_FX_DEST. */
 #define FD_G_FX_OUT(n, c, j) (FD_G_FX(n, FD_G_FX_DEST) + (c) * 2 + (j))
 
 /* Four LFOs, four controls each. FD_G_LFO(n, j) addresses LFO n, control j. */
-#define FD_G_LFO_BASE    55
+#define FD_G_LFO_BASE    71
 #define FD_G_LFO_STRIDE   8
 #define FD_G_LFO(n, j)   (FD_G_LFO_BASE + (n) * FD_G_LFO_STRIDE + (j))
 #define FD_G_LFO_RATE     0
@@ -184,12 +188,12 @@ extern "C" {
 /* +8 for the four mix buses (LEVEL, PAN), appended after the LFOs. */
 /* Four modulation envelopes, nine controls each, between the LFOs and
  * the mix buses. */
-#define FD_G_EN_BASE     87
+#define FD_G_EN_BASE     103
 #define FD_G_EN_STRIDE    9
 #define FD_G_EN(n, j)    (FD_G_EN_BASE + (n) * FD_G_EN_STRIDE + (j))
 #define FD_MOD_ENVS       4
 
-#define FD_G_MIX_BASE    123
+#define FD_G_MIX_BASE    139
 #define FD_G_MIX_STRIDE   2
 #define FD_G_MIX(n, j)   (FD_G_MIX_BASE + (n) * FD_G_MIX_STRIDE + (j))
 #define FD_G_MIX_LEVEL    0
@@ -201,7 +205,7 @@ extern "C" {
  * Global rather than per-voice, which is why the eighteen per-voice
  * parameters above vanished: a slot NAMES its target, so one of these can
  * reach a voice, an effect channel, a mix bus or the master. */
-#define FD_G_MD_BASE     131
+#define FD_G_MD_BASE     147
 #define FD_G_MD_STRIDE     4
 #define FD_G_MD(n, j)    (FD_G_MD_BASE + (n) * FD_G_MD_STRIDE + (j))
 #define FD_G_MD_SRC        0
@@ -242,7 +246,7 @@ extern "C" {
  * parameter, the reverb's room selector and a tempo division for the delay.
  * A uint8_t left anywhere on the path truncates silently: 256 becomes 0 and
  * the engine writes G_MASTER. The VALUE stays a byte. */
-#define FD_NGPARAM       259
+#define FD_NGPARAM       275
 
 /* LFO shapes, mirroring the LFO_* enum in fm1_lfo.h. */
 #define FD_LFO_TRI        0

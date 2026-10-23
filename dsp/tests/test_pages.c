@@ -48,17 +48,17 @@ static void sweep(uint8_t *voice_seen, uint8_t *global_seen)
         for (pg = 0; pg < FM1_MENU[m].npages; pg++) {
             uint8_t kind = FM1_MENU[m].pages[pg].subject;
             uint8_t nsub = FM1_SUBJ_COUNT[kind];
-            /* A table page reaches a different line of the parameter table
-             * on every ROW, and ALGORITHM is how a human gets to them --
-             * so the sweep has to walk rows as well, or every row but the
-             * first reads as unreachable. */
-            uint8_t nrow = FM1_MENU[m].pages[pg].rows;
+            /* A page with BANKS reaches different parameters in each, and
+              * SHIFT + PRESETS is how a human gets to them -- so the sweep
+              * has to walk banks as well, or every bank but the first reads
+              * as unreachable. */
+            uint8_t nbank = FM1_MENU[m].pages[pg].banks;
             uint8_t rw;
 
-            if (!nrow) nrow = 1;
+            if (!nbank) nbank = 1;
 
             for (s = 0; s < nsub; s++)
-            for (rw = 0; rw < nrow; rw++) {
+            for (rw = 0; rw < nbank; rw++) {
                 /* Knobs, SHIFT + knobs, and the ALGORITHM encoder. The
                  * shift layer is part of the sweep because it is part of
                  * what a human can reach: the MOD pages put a destination's
@@ -72,7 +72,7 @@ static void sweep(uint8_t *voice_seen, uint8_t *global_seen)
                 n.menu = m;
                 n.page = pg;
                 n.sel[kind] = s;
-                n.row = rw;
+                n.bank = rw;
 
                 for (k = 0; k < FM1_KNOBS; k++) {
                     ids[k] = fm1_page_knob(&n, k);
@@ -290,8 +290,17 @@ static void test_stride(void)
     n.sel[SUBJ_FX] = 2;                             /* FX 3 */
     fx3_p1 = (fm1_page_knob(&n, 0) == G_FX3_P1);
 
-    fm1_nav_press(&n, M_FX, 0);                     /* ROUTE page */
-    fx3_dest = (fm1_page_knob(&n, 0) == G_FX3_DEST);
+    /* The ROUTE page is FOUND rather than counted to. It used to be the
+     * second press; adding EFFECT+ made it the third, and a test that
+     * counts presses breaks every time a page is inserted ahead of it. */
+    {
+        uint8_t pg;
+        fx3_dest = 0;
+        for (pg = 0; pg < FM1_MENU[M_FX].npages; pg++) {
+            n.page = pg;
+            if (fm1_page_knob(&n, 0) == G_FX3_DEST) { fx3_dest = 1; break; }
+        }
+    }
 
     check(band2_freq, "EQ band 2 selects EQ2 FRQ", 0);
     check(fx3_p1, "FX channel 3 selects FX3 P1", 0);
@@ -751,10 +760,14 @@ static void test_matrix(void)
                 p = &FM1_MENU[M_MOD].pages[i];
         check(p != 0, "the MOD menu has a matrix page", 0);
         if (p) {
-            check(p->rows == FM1_MD_SLOTS && p->rstride == G_MD_STRIDE,
-                  "the matrix page walks one slot per row", 0);
-            check(p->rowknobs == FM1_KNOBS,
-                  "all four knobs follow the row", 0);
+            check(p->subject == SUBJ_MDSLOT && p->stride == G_MD_STRIDE,
+                  "SELECT walks the matrix one slot at a time",
+                  "the slot moved off ALGORITHM so that encoder only ever "
+                  "edits a stored mode");
+            check(p->banks == 0,
+                  "and a slot is exactly one bank of four knobs", 0);
+            check(p->alg == PG_NONE,
+                  "the matrix page has no mode of its own", 0);
             check(p->gscope != 0,
                   "the matrix page reads the GLOBAL table, not the voice one",
                   "the MOD menu is per-voice scope, so this must override it");

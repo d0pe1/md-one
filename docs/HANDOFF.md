@@ -61,10 +61,43 @@ wsl -d archlinux -- bash scripts/check-all.sh          # 12 checks; must be gree
 python references\dinghy\tools\fm1_install.py firmware\build\dinghy.fwsc --yes
 ```
 
-**The flasher needs exclusive access to the MIDI port.** If it reports
-`disconnected after 0 requests; nothing was written`, Ableton (or anything
-holding `Felucca`) is the cause — nothing was written, the device is safe, close
-the DAW and retry. This cost several cycles; check it first.
+### When a flash goes wrong, read this before theorising
+
+It has now cost several hours across two sessions, and every time the device
+was fine.
+
+**Stream the installer's output. Never pipe it.** `python -u …` with no
+`| Select-Object -Last N` — that pipeline buffers everything, so an
+installer that is working and one that is wedged look **identical**: no
+output at all. Reading that silence as a hang is what turned a stuck pipe
+into a real problem.
+
+**Do not kill a transfer.** Killing one mid-frame leaves the loader and the
+installer out of step, and the next attempt then blocks with flat CPU. If
+it looks stuck, check the process's CPU is actually flat before touching
+it, and power-cycle in preference to killing.
+
+**A killed transfer is still safe.** The OTA commits only at the very end,
+so the app slot keeps the previous build and the device boots back into it.
+`Felucca Update` enumerating with a DARK SCREEN is the update loader
+working correctly — it has no LCD driver.
+
+**If the MIDI port vanishes entirely**, in both the app and rescue mode,
+the problem is this PC and not the firmware:
+
+- `Get-PnpDevice … -match 'Felucca'` still showing the device means it is
+  alive; only the MIDI endpoint is missing.
+- It may be a **USB enumeration hang across a whole hub**, not just this
+  device. `MidiSrv` will then refuse to stop — it is blocked on something
+  that is not answering — and restarting it does nothing until **the
+  offending hub is unplugged**. That is what actually fixed it, not the
+  service restart it appeared to fix.
+- A DAW or anything else holding `Felucca` exclusively is the *other*
+  cause, and reports `disconnected after 0 requests; nothing was written`.
+
+**Below the app there are three layers and you are unlikely to need any:**
+the bootguard (two failed boots → recovery), OCT− held at power-on (the USB
+rescue), and the chip ROM, which the web installer can always reach.
 
 Useful measurement targets:
 

@@ -461,6 +461,10 @@ static uint8_t ui_kind(int id, const fm1_pdef_t *d)
             if (id == G_FX(n, G_FX_P1)) return FM1_FX_P1_KIND[t];
             if (id == G_FX(n, G_FX_P2)) return FM1_FX_P2_KIND[t];
             if (id == G_FX(n, G_FX_P3)) return FM1_FX_P3_KIND[t];
+            if (id == G_FX(n, G_FX_P4)) return FM1_FX_P4_KIND[t];
+            if (id == G_FX(n, G_FX_P5)) return FM1_FX_P5_KIND[t];
+            if (id == G_FX(n, G_FX_P6)) return FM1_FX_P6_KIND[t];
+            if (id == G_FX(n, G_FX_P7)) return FM1_FX_P7_KIND[t];
         }
     }
     return d->kind;
@@ -641,6 +645,10 @@ static const char *ui_label(int id)
             if (id == G_FX(fn, G_FX_P1)) return FM1_FX_P1[t];
             if (id == G_FX(fn, G_FX_P2)) return FM1_FX_P2[t];
             if (id == G_FX(fn, G_FX_P3)) return FM1_FX_P3[t];
+            if (id == G_FX(fn, G_FX_P4)) return FM1_FX_P4[t];
+            if (id == G_FX(fn, G_FX_P5)) return FM1_FX_P5[t];
+            if (id == G_FX(fn, G_FX_P6)) return FM1_FX_P6[t];
+            if (id == G_FX(fn, G_FX_P7)) return FM1_FX_P7[t];
         }
     }
 
@@ -1515,7 +1523,7 @@ static void ui_body_lfo(void)
 
 /* --- the modulation matrix ------------------------------------------------
  *
- * Thirty-two rows in a window of seven, scrolled by ALGORITHM, each showing
+ * Thirty-two rows in a window of seven, scrolled by SELECT, each showing
  * the whole connection: SOURCE, TARGET, CURVE, and how far the modulation is
  * actually swinging right now.
  *
@@ -1540,7 +1548,7 @@ static void ui_body_lfo(void)
 static void ui_body_matrix(void)
 {
     const fm1_page_t *p = fm1_nav_page(&ui_nav);
-    uint8_t act = fm1_nav_row_of(&ui_nav);
+    uint8_t act = ui_nav.sel[SUBJ_MDSLOT];
     uint8_t top, r;
 
     /* Keep the cursor inside the window, and the window inside the table.
@@ -1548,19 +1556,20 @@ static void ui_body_matrix(void)
      * a remembered scroll offset is one more piece of state to get out of
      * step with a row that moved. */
     top = act < UI_MTX_ROWS / 2u ? 0u : (uint8_t)(act - UI_MTX_ROWS / 2u);
-    if (top + UI_MTX_ROWS > p->rows)
-        top = p->rows > UI_MTX_ROWS ? (uint8_t)(p->rows - UI_MTX_ROWS) : 0u;
+    if (top + UI_MTX_ROWS > FM1_MD_SLOTS)
+        top = FM1_MD_SLOTS > UI_MTX_ROWS
+            ? (uint8_t)(FM1_MD_SLOTS - UI_MTX_ROWS) : 0u;
 
     for (r = 0; r < UI_MTX_ROWS; r++) {
         uint8_t  slot = (uint8_t)(top + r);
-        int      off  = (int)p->rstride * (int)slot;
+        int      off  = (int)p->stride * (int)slot;
         int32_t  y    = Y_BODY + 2 + (int32_t)r * 16;
         char     line[40], val[20];
         uint32_t i = 0;
         uint8_t  sv;
         uint16_t col;
 
-        if (slot >= p->rows) break;
+        if (slot >= FM1_MD_SLOTS) break;
         sv  = ui_get(p->k[0] + off);
         col = slot == act ? C_ACC : (sv == MD_SRC_NONE ? C_TRACK : C_ON);
 
@@ -1796,14 +1805,14 @@ static void ui_body_home(void)
 static void ui_body_rows(void)
 {
     const fm1_page_t *p = fm1_nav_page(&ui_nav);
-    uint8_t act = fm1_nav_row_of(&ui_nav);
+    uint8_t act = fm1_nav_bank_of(&ui_nav);
     uint8_t r;
 
-    for (r = 0; r < p->rows && r < 10u; r++) {
+    for (r = 0; r < p->banks && r < 10u; r++) {
         char line[40], val[20];
         uint32_t i = 0;
         int off = (int)p->stride * (int)ui_nav.sel[p->subject]
-                + (int)p->rstride * (int)r;
+                + (int)p->bstride * (int)r;
         int id0 = p->k[0] == PG_NONE ? PG_NONE : p->k[0] + off;
         int id1 = p->k[1] == PG_NONE ? PG_NONE : p->k[1] + off;
 
@@ -1840,7 +1849,7 @@ static void ui_body_rows(void)
  */
 static void ui_body_chan(void)
 {
-    uint8_t act = fm1_nav_row_of(&ui_nav);
+    uint8_t act = fm1_nav_bank_of(&ui_nav);
     uint8_t ch;
 
     for (ch = 0; ch < FD_MIX_CHANS; ch++) {
@@ -2009,7 +2018,7 @@ static void ui_draw_body(int clear)
     if (p->body == PB_MODS)    { ui_body_mods(); return; }
     if (p->body == PB_MTX)     { ui_body_matrix(); return; }
     if (p->body == PB_ENV)     { ui_body_menv(); return; }
-    if (p->rows)               { ui_body_rows();  return; }
+    if (p->banks)               { ui_body_rows();  return; }
     if (ui_nav.menu == M_HOME) { ui_body_home();  return; }
     if (ui_nav.menu == M_ENV)  { ui_body_env();   return; }
     if (ui_nav.menu == M_LFO)  { ui_body_lfo();   return; }
@@ -2073,7 +2082,7 @@ static uint32_t ui_body_sig(void)
                  | ((uint32_t)(ui_shift ? 1u : 0u) << 8);
 
     if (p && p->subject != SUBJ_NONE) sig |= (uint32_t)ui_nav.sel[p->subject];
-    if (p && p->rows)                 sig ^= (uint32_t)fm1_nav_row_of(&ui_nav) << 13;
+    if (p && p->banks)                 sig ^= (uint32_t)fm1_nav_bank_of(&ui_nav) << 13;
     if (alg != PG_NONE)               sig ^= (uint32_t)ui_get(alg) << 9;
 
     /* A routing page's body is a list of who points where, so its ROW COUNT
@@ -2195,16 +2204,24 @@ static int ui_encoders(void)
      * every pass, which is a control that does nothing on an instrument whose
      * other answer is pressing a menu button four times. */
     if ((e = fm1_enc_take(ENC_PRESETS)) != 0) {
-        fm1_nav_page_turn(&ui_nav, e);
+        /* PRESETS turns the PAGE; SHIFT + PRESETS turns the BANK of four
+         * knobs within it. The same gesture at a finer grain, which is what
+         * SHIFT is for here -- not a second function of its own.
+         *
+         * This is where a table's line moved to. ALGORITHM used to do it,
+         * and that made one encoder mean a stored enum on most pages and a
+         * cursor on five. It is always the page's mode now. */
+        if (ui_shift) fm1_nav_bank_move(&ui_nav, e);
+        else          fm1_nav_page_turn(&ui_nav, e);
         changed |= UI_CH_DRAW;
     }
 
     if ((e = fm1_enc_take(ENC_ALGORITHM)) != 0) {
         int alg = fm1_page_alg(&ui_nav);
 
-        /* On a table page ALGORITHM chooses the LINE rather than editing a
-         * value. Nothing is stored by moving it -- it is where you are
-         * standing, like SELECT -- so it repaints and nothing more. */
+        /* ALGORITHM is ALWAYS the page's stored mode now. It used to move a
+         * table's line on five pages, which made one encoder mean a patch
+         * value here and a cursor there; SHIFT + PRESETS moves banks. */
         if (fm1_nav_page(&ui_nav)->body == PB_BENCH) {
             /* Only UI_CH_DRAW, never UI_CH_PATCH: a load test overwrites
              * the live patch and must not be able to reach the stored one.
@@ -2214,9 +2231,6 @@ static int ui_encoders(void)
             if (l < 0) l = 0;
             if (l >= BM_NLEVELS) l = BM_NLEVELS - 1;
             drone_bench_apply((uint8_t)l);
-            changed |= UI_CH_DRAW;
-        } else if (fm1_nav_page(&ui_nav)->rows) {
-            fm1_nav_row_move(&ui_nav, e);
             changed |= UI_CH_DRAW;
         } else if (alg != PG_NONE) {
             /* SHIFT jumps whole categories, which is what makes 48 shapes
