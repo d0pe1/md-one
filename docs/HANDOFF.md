@@ -166,8 +166,15 @@ switching one rack channel on:
 | `FX_NONE` | 117,082 | — | — |
 | `FX_WIDTH` | 131,854 | 1.06% | 2.1% |
 | `FX_CRUSH` | 132,009 | 1.07% | 2.1% |
-| `FX_DELAY` | 154,703 | 2.70% | 5.3% |
+| `FX_DELAY` | 159,231 | 3.31% | **6.6%** |
 | the three reverbs, at half rate | ~51,100 | ~3.7% | **~7.3%** |
+
+DELAY was 5.3% and is 6.6% since it learned to stage its rate: at the full
+rate it pays the phase counter and the output interpolation for nothing,
+because there every input sample is already a line step. Recovering it means
+hoisting the delay's state into locals for the block path, the way `FX_LP`
+already does — a duplicate of the effect's hottest loop, for 1.3 points,
+against the 21 the second core just freed. Left alone deliberately.
 
 The reverbs were 22–25% of the device before the network went to half rate.
 They are priced from the four-parallel table below rather than one at a

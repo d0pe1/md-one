@@ -493,7 +493,12 @@ static void test_rack(void)
  */
 #define DT_FRAMES 4096
 
+/* The long stages need to see past 1.4 seconds, so the tap search gets its
+ * own buffer rather than growing the one every other case uses. */
+#define DT_LONG 70000u
+
 static int32_t dt_out[DT_FRAMES * 2];
+static int32_t dt_long[DT_LONG * 2];
 
 /* Drive one channel for `frames` samples through the PER-SAMPLE path.
  * `amp` is the impulse at frame 0; everything after it is silence. */
@@ -510,6 +515,87 @@ static void delay_impulse(fm1::fx_rack_t *r, int32_t amp, uint32_t frames)
         fx_rack_sample(r, r->cursor, act, nact, in_l, in_r,
                        &dt_out[2 * i], &dt_out[2 * i + 1]);
         r->cursor = (r->cursor + 1u) & FM1_FX_LMASK;
+    }
+}
+
+/* As delay_impulse, into the long buffer. */
+static void delay_impulse_long(fm1::fx_rack_t *r, int32_t amp, uint32_t frames)
+{
+    int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+    for (uint32_t n = 0; n < FM1_FX_CHANS; n++) in_l[n] = in_r[n] = 0;
+
+    for (uint32_t i = 0; i < frames; i++) {
+        dt_long[2 * i] = dt_long[2 * i + 1] = 0;
+        if (i == 0) { in_l[0] += amp; in_r[0] += amp; }
+        uint8_t act[FM1_FX_CHANS];
+        uint32_t nact = fx_rack_active(r, act);
+        fx_rack_sample(r, r->cursor, act, nact, in_l, in_r,
+                       &dt_long[2 * i], &dt_long[2 * i + 1]);
+        r->cursor = (r->cursor + 1u) & FM1_FX_LMASK;
+    }
+}
+
+static uint32_t dt_long_peak(uint32_t from, uint32_t to)
+{
+    uint32_t best = from;
+    int32_t  mag = -1;
+    for (uint32_t i = from; i < to; i++) {
+        int32_t v = dt_long[2 * i];
+        if (v < 0) v = -v;
+        if (v > mag) { mag = v; best = i; }
+    }
+    return best;
+}
+
+/* THE LONG TIMES, AND THE RATES THAT REACH THEM.
+ *
+ * 371 ms was the whole range until the line learned to run slower for
+ * longer times (fm1_route.h FM1_FX_DSPAN). What has to hold now is that the
+ * tap still lands where the knob CLAIMS across all three rates -- a stage
+ * that reads at the wrong scale is a delay whose time is silently wrong by
+ * a factor of two or four, which sounds plausible and is not.
+ *
+ * Tolerance is a few samples at the full rate and a few line steps at the
+ * slower ones: a quarter-rate line can only place a tap to within four
+ * input samples, which is 0.09 ms and far below anything audible. */
+static void test_delay_long(void)
+{
+    static fm1::fx_rack_t r;
+    const uint8_t KNOB[] = { 0, 40, 80, 100, 115, 127 };
+    uint32_t i;
+
+    printf("\ndelay: the long times\n");
+
+    for (i = 0; i < sizeof KNOB / sizeof KNOB[0]; i++) {
+        uint32_t want = (uint32_t)(fm1_fx_delay_q8((int32_t)KNOB[i] << 8) >> 8);
+        uint32_t got, tol;
+        uint32_t sh = fm1_fx_delay_stage((int32_t)want, 0u);
+
+        fx_rack_init(&r);
+        fx_chan_set_p1(&r.ch[0], KNOB[i]);
+        fx_chan_set_p2(&r.ch[0], 0);         /* one echo, no tail */
+        fx_chan_set_type(&r.ch[0], FX_DELAY);
+        fx_chan_set_dest(&r.ch[0], DEST_OUT);
+        delay_impulse_long(&r, 20000, want + 2000u < DT_LONG ? want + 2000u
+                                                             : DT_LONG);
+        got = dt_long_peak(1, want + 1500u < DT_LONG ? want + 1500u : DT_LONG);
+        tol = (1u << sh) * 3u + 2u;
+
+        printf("    knob %3u: want %6u got %6u (rate FS>>%u, tol %u)\n",
+               KNOB[i], want, got, sh, tol);
+        ok(got + tol >= want && got <= want + tol,
+           "the tap lands on the time the knob claims",
+           "a rate stage is reading at the wrong scale");
+    }
+
+    /* And the top of the knob has to be past a quarter note at 120 BPM --
+     * 500 ms -- which is the whole reason any of this changed. */
+    {
+        uint32_t top = (uint32_t)(fm1_fx_delay_q8(127 << 8) >> 8);
+        printf("    longest: %u samples (%u ms)\n", top, top * 1000u / 44100u);
+        ok(top * 1000u / 44100u >= 1400u,
+           "the longest delay is past 1.4 s",
+           "a quarter note at 120 BPM is 500 ms and this used to stop at 371");
     }
 }
 
@@ -2875,6 +2961,7 @@ int main(void)
     test_mod_matrix();
     test_matrix_reach();
     test_voice_independence();
+    test_delay_long();
     test_late_additions();
     test_fine();
     test_fine_moves_something();

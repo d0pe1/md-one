@@ -22,6 +22,7 @@
  * kind and being able to print it are the same include -- fm1_lfo.h does the
  * same with fm1_lfo_table.h for K_RATE. */
 #include "../shared/fm1_crush_table.h"
+#include "../shared/fm1_delay_table.h"
 
 /* New types go on the END of this list. The byte is stored in a patch and
  * mirrored as a literal in fm1_drone_c.h; inserting in the middle renumbers
@@ -161,21 +162,80 @@ static const char *const FM1_DESTNAME[DEST_NDEST] = {
 #define FM1_FX_CMASK  (FM1_FX_CWIN - 1u)
 #define FM1_FX_CSIDE  (FM1_FX_LINE / 2u)        /* where the right side starts */
 
-/* DELAY time, in samples. Linear in TIME rather than exponential, unlike
- * every other rate in the instrument: an LFO is set by feel and a delay is
- * set against a tempo, so even steps of 2.9 ms are what the knob wants.
- * Two samples short of the line so the interpolator's second tap cannot
- * reach past the write pointer. */
+/* --- DELAY time, and the three rates that reach it ------------------------
+ *
+ * 371 ms was a slapback unit and nothing else. At 120 BPM a quarter note is
+ * 500 ms, so there was no tempo at or below 161 BPM where a quarter-note
+ * repeat could be dialled at all.
+ *
+ * The line cannot simply grow. Felucca, SLOOP and hortator all reach 1.49 s
+ * by spending a 65536-sample line -- 128 KiB -- on ONE mono delay; ours is
+ * 16384 and is shared with the chorus and the reverb, four times over, and
+ * .pool has nothing like 128 KiB spare.
+ *
+ * SO THE LINE RUNS SLOWER FOR LONGER TIMES, which is JIANT's answer
+ * (references/JIANT, fx.c dly_stage, GPL-3.0 -- read for the idea, not
+ * copied). The same 16384 samples cover:
+ *
+ *     full rate   FS        0.37 s     full bandwidth
+ *     half        FS >> 1   0.74 s     ~11 kHz
+ *     quarter     FS >> 2   1.49 s     ~5.5 kHz
+ *
+ * Which is better than running at one lower rate throughout: a short
+ * slapback keeps all its top, and only the long settings go dark -- which
+ * is the direction a long delay wants anyway, since distant repeats should
+ * sit behind the dry signal rather than fight it.
+ *
+ * THE EDGE MARGIN IS NOT TWO. It was, which is right for a linear
+ * interpolator reading at the full rate and nothing else. JIANT records
+ * what the shortfall costs at the longest time: the read wraps past the
+ * oldest sample onto the newest, "the input leaked into the wet", measured
+ * at -32 dB. Eight samples leaves room for the interpolator, the rate
+ * stage's own rounding, and anything that later modulates the tap. */
 #define FM1_FX_DMIN   441                       /* 10.0 ms */
-#define FM1_FX_DMAX   ((int32_t)FM1_FX_LINE - 2)/* 371.4 ms */
+#define FM1_FX_DEDGE  8u
+#define FM1_FX_DMAXSH 2u                        /* the lowest rate: FS >> 2 */
+/* The longest read at FS >> sh, in FULL-RATE samples. */
+#define FM1_FX_DSPAN(sh) ((int32_t)((FM1_FX_LINE - FM1_FX_DEDGE) << (sh)))
+#define FM1_FX_DMAX   FM1_FX_DSPAN(FM1_FX_DMAXSH)   /* 65504 = 1.485 s */
 
-/* Q8 samples for a Q8 knob position. The multiply peaks at 15941 * 32512,
- * which is 518 million -- inside int32 with a factor of four to spare. */
+/* Q8 samples for a Q8 knob position, EXPONENTIAL -- about 4% a step.
+ *
+ * It was linear, over a range four times shorter, with the argument that a
+ * delay is set against a tempo and wants even steps. Across 1.49 s that
+ * same argument gives 11.6 ms a step and no way to dial a 20 ms slapback,
+ * so it no longer holds. See scripts/gen_delay_table.py.
+ *
+ * Interpolated between table entries so the knob's fine layer (SHIFT, 1/256
+ * of a step) still moves the tap -- a table read alone would quantise it
+ * back to 128 positions and the fine edit would do nothing. */
 static inline int32_t fm1_fx_delay_q8(int32_t q8)
 {
+    int32_t k, f, a, b;
     if (q8 < 0) q8 = 0;
     if (q8 > 127 << 8) q8 = 127 << 8;
-    return (FM1_FX_DMIN << 8) + ((FM1_FX_DMAX - FM1_FX_DMIN) * q8) / 127;
+    k = q8 >> 8;
+    f = q8 & 255;
+    a = (int32_t)fm1_fx_delay_tab[k];
+    b = (int32_t)fm1_fx_delay_tab[k < 127 ? k + 1 : 127];
+    return (a << 8) + (b - a) * f;
+}
+
+/* Which rate a time needs: the highest one that reaches it.
+ *
+ * `cur` is the stage in use, and the hysteresis is JIANT's -- move back to
+ * a faster rate only once the time is 1/32 inside its reach. Without it a
+ * tap sitting on a boundary re-stages every time it wobbles, and each
+ * change resamples the line. */
+static inline uint32_t fm1_fx_delay_stage(int32_t samples, uint32_t cur)
+{
+    uint32_t s = samples <= FM1_FX_DSPAN(0) ? 0u
+               : samples <= FM1_FX_DSPAN(1) ? 1u : 2u;
+    if (s == 0u && cur > 0u && samples > FM1_FX_DSPAN(0) - (FM1_FX_DSPAN(0) >> 5))
+        s = 1u;
+    if (s == 1u && cur > 1u && samples > FM1_FX_DSPAN(1) - (FM1_FX_DSPAN(1) >> 5))
+        s = 2u;
+    return s;
 }
 
 /* Asked by predicate, never by arithmetic on the enum.

@@ -297,8 +297,28 @@ struct fx_chan_t {
      * at a suddenly different point is a discontinuity, and there is no
      * crossfade cheap enough to hide one at this sample rate. The slew rate
      * is a pitch bend of about two semitones while the knob moves. */
-    int32_t  d_q8;          /* current read offset, Q8 samples */
+    int32_t  d_q8;          /* current read offset, Q8 FULL-RATE samples */
     int32_t  d_tgt;         /* where TIME says it should be */
+    /* THE LINE RUNS AT FS >> d_sh. See FM1_FX_DSPAN in fm1_route.h: 16384
+     * samples reach 0.37 s at the full rate and 1.49 s at a quarter, and
+     * a short delay has no use for the length while a long one has little
+     * use for the bandwidth.
+     *
+     * d_w is the delay's OWN cursor, advancing once per line sample rather
+     * than once per input sample -- which is why it could no longer borrow
+     * the rack's shared one. d_ph counts input samples within a line step;
+     * d_in accumulates them so the write is their average rather than
+     * whichever one happened to land on the step (that would be a plain
+     * decimation, and it aliases). */
+    uint32_t d_w;
+    uint8_t  d_sh;
+    uint8_t  d_ph;
+    int32_t  d_in;
+    /* The last two taps, so the output can be interpolated between line
+     * steps instead of held. A zero-order hold at a quarter rate is an
+     * 11 kHz staircase on the wet path, which is a different and much
+     * worse artefact than the bandwidth limit the rate implies. */
+    int32_t  d_pl, d_cl, d_pr, d_cr;
     int32_t  fb;            /* feedback, Q7, 0 .. 122 (0.95) */
     fm1_tpt1_t damp;        /* one pole in the feedback path: repeats darken */
 
@@ -599,6 +619,11 @@ static inline void fx_chan_init(fx_chan_t *c)
         c->gain[o] = 127;
     }
     c->phase = 0;
+    c->d_w = 0;
+    c->d_sh = 0;
+    c->d_ph = 0;
+    c->d_in = 0;
+    c->d_pl = c->d_cl = c->d_pr = c->d_cr = 0;
     c->acc[0] = c->acc[1] = 0;
     fm1_tpt_init(&c->tpt[0]);
     fm1_tpt_init(&c->tpt[1]);
@@ -683,6 +708,13 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
          * The line was just cleared, so a glide would only be audible as
          * the delay taking three seconds to find its time. */
         c->d_tgt = c->d_q8 = fm1_fx_delay_q8(c->p1_q8);
+        /* The rate this time needs, from a clean slate -- `0` as the
+         * current stage, so the hysteresis has nothing to hold on to. */
+        c->d_sh = (uint8_t)fm1_fx_delay_stage(c->d_q8 >> 8, 0u);
+        c->d_w = 0;
+        c->d_ph = 0;
+        c->d_in = 0;
+        c->d_pl = c->d_cl = c->d_pr = c->d_cr = 0;
         c->fb    = ((int32_t)c->p2 * 122) / 127;
     }
     if (FX_IS_VERB(t)) {
@@ -769,8 +801,21 @@ static inline void fx_chan_set_p1_q8(fx_chan_t *c, int32_t q8)
             fm1_tpt_set_pitch(&c->tpt[s], q8 >> 1);
     else if (c->type == FX_CRUSH)
         c->cr_inc = fm1_crush_inc_q8(q8);
-    else if (c->type == FX_DELAY)
+    else if (c->type == FX_DELAY) {
         c->d_tgt = fm1_fx_delay_q8(q8);     /* d_q8 chases it, in fx_delay1 */
+        /* THE RATE FOLLOWS THE TARGET, not the slewed value. Either is
+         * defensible and this one is quieter: the tap is read as
+         * `d_q8 >> d_sh`, so taking the new stage at once means the slew
+         * runs entirely at the rate it is heading for instead of changing
+         * scale somewhere in the middle of the sweep.
+         *
+         * Crossing a boundary IS audible either way -- the samples already
+         * in the line stand for a different duration at the new rate, so
+         * the repeats shift once. That is what the hysteresis in
+         * fm1_fx_delay_stage is for: a tap sitting on a boundary must not
+         * do it over and over. */
+        c->d_sh = (uint8_t)fm1_fx_delay_stage(c->d_tgt >> 8, c->d_sh);
+    }
     else if (FX_IS_VERB(c->type))
         c->rv_krt = fm1_rv_krt(c->p1);
 }
@@ -887,12 +932,13 @@ static inline void fx_delay1(fx_chan_t *c, uint32_t w,
                              int32_t il, int32_t ir,
                              int32_t *wl, int32_t *wr)
 {
-    uint32_t lw = w & FM1_FX_LMASK;
-    int32_t  tl, tr, fbk;
+    const uint32_t sh = c->d_sh;
+    int32_t ph;
 
-    /* Chase TIME. Done before the read so a knob movement is heard on the
-     * sample it happens, and clamped onto the target rather than
-     * oscillating around it. */
+    (void)w;        /* the delay keeps its own cursor now: d_w */
+
+    /* Chase TIME. Before the read so a knob movement is heard on the sample
+     * it happens, and clamped onto the target rather than oscillating. */
     if (c->d_q8 < c->d_tgt) {
         c->d_q8 += FM1_FX_DSLEW;
         if (c->d_q8 > c->d_tgt) c->d_q8 = c->d_tgt;
@@ -901,17 +947,42 @@ static inline void fx_delay1(fx_chan_t *c, uint32_t w,
         if (c->d_q8 < c->d_tgt) c->d_q8 = c->d_tgt;
     }
 
-    tl = fx_line_read(c->line.s16, lw, c->d_q8);
-    tr = fx_line_read(c->line.s16, lw, c->d_q8 >> 1);
+    /* Mono in, accumulated across the step so the line is written the
+     * AVERAGE of the samples it stands for. */
+    c->d_in += (il + ir) >> 1;
 
-    fbk = fm1_tpt1_lp(&c->damp, (tl * c->fb) >> 7);
-    /* Mono in. The >> 1 floors on negatives for half a bus unit, which is
-     * one part in 65536 and does NOT accumulate -- it is outside the loop,
-     * the feedback path's rounding is in fx_line_pack. */
-    c->line.s16[lw] = fx_line_pack(((il + ir) >> 1) + fbk);
+    if (++c->d_ph >= (1u << sh)) {
+        int32_t tl, tr, fbk, x;
 
-    *wl = tl;
-    *wr = tr;
+        c->d_ph = 0;
+        /* The tap, in LINE samples: the time is in full-rate samples and
+         * each line sample covers 1 << sh of them. */
+        tl = fx_line_read(c->line.s16, c->d_w, c->d_q8 >> sh);
+        tr = fx_line_read(c->line.s16, c->d_w, (c->d_q8 >> sh) >> 1);
+
+        fbk = fm1_tpt1_lp(&c->damp, (tl * c->fb) >> 7);
+        x = sh ? (c->d_in >> sh) : c->d_in;
+        c->line.s16[c->d_w] = fx_line_pack(x + fbk);
+
+        c->d_w = (c->d_w + 1u) & FM1_FX_LMASK;
+        c->d_in = 0;
+        c->d_pl = c->d_cl; c->d_cl = tl;
+        c->d_pr = c->d_cr; c->d_cr = tr;
+    }
+
+    /* Between line steps, interpolate rather than hold.
+     *
+     * The fraction is (d_ph + 1) / (1 << sh), NOT d_ph / (1 << sh): it has
+     * to REACH the new tap at the end of the step, not start there. With
+     * d_ph alone, stage 0 -- where every sample is a step and d_ph is
+     * always 0 here -- emitted the PREVIOUS tap and put a sample of delay
+     * into an effect whose whole job is being exactly where it claims.
+     *
+     * As written, stage 0 gives the fraction 1/1 every sample and is
+     * bit-for-bit what the delay always was. */
+    ph = (int32_t)c->d_ph + 1;
+    *wl = c->d_pl + (((c->d_cl - c->d_pl) * ph) >> sh);
+    *wr = c->d_pr + (((c->d_cr - c->d_pr) * ph) >> sh);
 }
 
 /* THE ACCUMULATOR RUNS FOUR BITS BELOW THE LINE.
