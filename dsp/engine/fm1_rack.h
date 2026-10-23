@@ -50,6 +50,7 @@
 #define FM1_RACK_H
 
 #include "../shared/fm1_fixed.h"
+#include "../shared/fm1_crush_table.h"
 #include "fm1_tpt.h"
 
 /* The effect types and the routing targets, with their names. They live in
@@ -106,6 +107,20 @@ struct fx_chan_t {
      * Two of them, one per channel side, because the rack is stereo. */
     fm1_tpt_t   tpt[2];
 
+    /* CRUSH. The downsampler is a phase accumulator exactly like an
+     * oscillator -- add cr_inc every sample, latch whenever it crosses 1.0
+     * -- which is what lets the rate be FRACTIONAL. A "hold for N samples"
+     * counter would have given eight usable settings across the knob and
+     * then eight more that all read 1, which is the collapse DRIFT and
+     * GLIDE were both caught doing (docs/HANDOFF.md, bug family 3).
+     *
+     * cr_inc and cr_step are derived when a knob moves, not per sample:
+     * cr_step needs a divide to get from the knob to a bit count. */
+    uint32_t cr_acc;        /* Q16, wraps at 1.0 */
+    uint32_t cr_inc;        /* Q16, from fm1_crush_inc[] */
+    int32_t  cr_step;       /* quantiser step in bus units; 1 is transparent */
+    int32_t  cr_hold[2];    /* the held sample, already quantised */
+
     /* Input accumulator. Persists ACROSS samples, which is what gives a
      * backward cable its one-sample delay for free. */
     int32_t  acc[2];
@@ -132,12 +147,53 @@ struct fx_rack_t {
     int32_t   mix_l[FM1_MIX_CHANS], mix_r[FM1_MIX_CHANS];
 };
 
+/* The sample-and-hold increment for a Q8 knob position, interpolated inside
+ * the step so SHIFT actually moves the rate rather than the byte. Same shape
+ * and same argument as fm1_lfo_inc_q8. */
+static inline uint32_t fm1_crush_inc_q8(int32_t q8)
+{
+    int32_t i, f;
+    uint32_t a, b;
+
+    if (q8 < 0) q8 = 0;
+    if (q8 > (FM1_CRUSH_RATES - 1) << 8) q8 = (FM1_CRUSH_RATES - 1) << 8;
+    i = q8 >> 8;
+    f = q8 & 255;
+    if (i >= FM1_CRUSH_RATES - 1 || !f) return fm1_crush_inc[i];
+    a = fm1_crush_inc[i];
+    b = fm1_crush_inc[i + 1];
+    return a + (uint32_t)((((uint64_t)(b - a)) * (uint32_t)f) >> 8);
+}
+
+/* BITS -> quantiser step, in bus units.
+ *
+ * 2 bits at the bottom, 16 at the top, and 16 means a step of 1, which is
+ * the bus's own resolution -- so BITS at 127 is exactly transparent rather
+ * than nearly so. The reference is Q15, not the bus ceiling: a hot bus gets
+ * MORE levels out of the same word length, which is what a real converter
+ * does too (it clips, it does not rescale).
+ *
+ * The divide is 32-bit and runs when the knob moves, not per sample. */
+static inline int32_t fm1_crush_step(uint8_t p2)
+{
+    int32_t bits = 2 + ((int32_t)(p2 & 127u) * 14) / 127;
+    return (int32_t)1 << (16 - bits);
+}
+
 static inline void fx_chan_init(fx_chan_t *c)
 {
     c->type = FX_NONE;
     c->taps = 0;
     c->p1 = 64; c->p1_q8 = 64 << 8; c->p2 = 64;
     c->mix = 127;
+    /* Primed so the FIRST sample latches. Starting at zero would hold the
+     * initial cr_hold -- silence -- for up to 220 samples at the slowest
+     * rate, which reads as the effect being broken for 5 ms every time it
+     * is switched on. */
+    c->cr_acc  = 0xFFFFu;
+    c->cr_inc  = fm1_crush_inc[64];
+    c->cr_step = fm1_crush_step(64);
+    c->cr_hold[0] = c->cr_hold[1] = 0;
     for (uint32_t o = 0; o < FM1_NODE_OUTS; o++) {
         c->dest[o] = DEST_OFF;
         c->gain[o] = 127;
@@ -161,16 +217,31 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
 {
     if (t >= FX_NTYPES || t == c->type) return;
     uint8_t p1 = c->p1, p2 = c->p2, mix = c->mix;
+    /* The FRACTION of P1 survives too. It did not: fx_chan_init reset
+     * p1_q8 to the default 64 << 8 while p1 was restored to whatever the
+     * player had set, so after a type change the byte and the Q8 value the
+     * engine actually reads disagreed. On the filters that went unnoticed
+     * because set_type retunes from the byte and the next knob movement
+     * overwrites p1_q8 from the slew accumulator anyway -- but it is the
+     * fine-editing fault from bug family 2 sitting in wait. */
+    int32_t p1_q8 = c->p1_q8;
     uint8_t dst[FM1_NODE_OUTS], gn[FM1_NODE_OUTS];
     uint32_t o;
     for (o = 0; o < FM1_NODE_OUTS; o++) { dst[o] = c->dest[o]; gn[o] = c->gain[o]; }
     fx_chan_init(c);            /* state across a type change is meaningless */
     c->type = t;
     c->taps = (uint8_t)(t == FX_CHORUS);
-    c->p1 = p1; c->p2 = p2; c->mix = mix;
+    c->p1 = p1; c->p1_q8 = p1_q8; c->p2 = p2; c->mix = mix;
     /* The cables survive a type change: where a channel goes is a patch
      * decision, not a property of what it happens to contain. */
     for (o = 0; o < FM1_NODE_OUTS; o++) { c->dest[o] = dst[o]; c->gain[o] = gn[o]; }
+    if (t == FX_CRUSH) {
+        /* Derived state follows the knobs across a type change, the same way
+         * the filter's coefficients do below. fx_chan_init above reset them
+         * to the DEFAULT 64, not to whatever p1/p2 were restored to. */
+        c->cr_inc  = fm1_crush_inc_q8(c->p1_q8);
+        c->cr_step = fm1_crush_step(c->p2);
+    }
     if (t == FX_LP || t == FX_HP) {
         for (int s = 0; s < 2; s++) {
             /* No mode to set: a trapezoidal SVF produces all three
@@ -196,6 +267,8 @@ static inline void fx_chan_set_p1_q8(fx_chan_t *c, int32_t q8)
     if (c->type == FX_LP || c->type == FX_HP)
         for (int s = 0; s < 2; s++)
             fm1_tpt_set_pitch(&c->tpt[s], q8 >> 1);
+    else if (c->type == FX_CRUSH)
+        c->cr_inc = fm1_crush_inc_q8(q8);
 }
 static inline void fx_chan_set_p1(fx_chan_t *c, uint8_t v)
 { fx_chan_set_p1_q8(c, (int32_t)v << 8); }
@@ -208,6 +281,8 @@ static inline void fx_chan_set_p2_q8(fx_chan_t *c, int32_t q8)
     if (c->type == FX_LP || c->type == FX_HP)
         for (int s = 0; s < 2; s++)
             fm1_tpt_set_res(&c->tpt[s], c->p2);
+    else if (c->type == FX_CRUSH)
+        c->cr_step = fm1_crush_step(c->p2);
 }
 static inline void fx_chan_set_p2(fx_chan_t *c, uint8_t v)
 { fx_chan_set_p2_q8(c, (int32_t)v << 8); }
@@ -248,6 +323,41 @@ static inline int32_t fx_fold1(int32_t x, int32_t drive_q12, int32_t bias)
     else                 y = (int32_t)u - 131072;
 
     return y > Q15_ONE ? Q15_ONE : y;   /* the single peak code at +32768 */
+}
+
+/* Round to the nearest multiple of `step`, mid-tread.
+ *
+ * The half-step offset is not decoration. A plain floor-to-multiple is a
+ * quantiser whose output is on average half a step BELOW its input, which at
+ * 2 bits is a DC offset of a quarter of full scale -- a thump on every note
+ * and a push into the limiter on one side only. Adding step/2 first centres
+ * the ladder on zero, which costs one add.
+ *
+ * Done in unsigned so the mask is defined on negatives; the bit pattern is
+ * the same floor-to-multiple either way, and the add above has already made
+ * it a round. (fx_fold1 above masks the same way for the same reason.) */
+static inline int32_t fx_quant(int32_t x, int32_t step)
+{
+    if (step <= 1) return x;        /* 16 bits: the bus's own resolution */
+    return (int32_t)(((uint32_t)(x + (step >> 1))) & ~(uint32_t)(step - 1));
+}
+
+/* CRUSH, one sample. ONE worker, called by both the per-sample path and the
+ * block path, so the two cannot drift apart -- which is the standing hazard
+ * every time an effect is added here, and the reason dsp/host/fx_equiv.cc
+ * exists at all. The chorus duplicates its loop in both paths and had to be
+ * proved equivalent afterwards; this does not need proving. */
+static inline void fx_crush1(fx_chan_t *c, int32_t il, int32_t ir,
+                             int32_t *wl, int32_t *wr)
+{
+    c->cr_acc += c->cr_inc;
+    if (c->cr_acc >= (1u << 16)) {
+        c->cr_acc &= 0xFFFFu;       /* keep the remainder: the rate is fractional */
+        c->cr_hold[0] = fx_quant(il, c->cr_step);
+        c->cr_hold[1] = fx_quant(ir, c->cr_step);
+    }
+    *wl = c->cr_hold[0];
+    *wr = c->cr_hold[1];
 }
 
 static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,
@@ -335,6 +445,9 @@ static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,
             wl = (c->type == FX_LP) ? a.lp : a.hp;
             wr = (c->type == FX_LP) ? b.lp : b.hp;
         }
+        break;
+    case FX_CRUSH:
+        fx_crush1(c, il, ir, &wl, &wr);
         break;
     default:
         break;      /* FX_NONE: the channel is a wire, wet is dry */
@@ -496,6 +609,13 @@ static inline void fx_chan_block(fx_chan_t *c, uint32_t w0,
         FX_BLK({ wl = fx_fold1(il, drive, bias); wr = fx_fold1(ir, drive, bias); })
         break;
     }
+    /* No local copies of the accumulator and the held sample: the state is
+     * four words and the loop is an add, a compare and two masks, so there
+     * is nothing here for a register copy to save -- and sharing fx_crush1
+     * with the per-sample path is worth more than the saving would be. */
+    case FX_CRUSH:
+        FX_BLK({ fx_crush1(c, il, ir, &wl, &wr); })
+        break;
     case FX_LP: case FX_HP: {
         fm1_tpt_t s0 = c->tpt[0], s1 = c->tpt[1];
         const int lp = (c->type == FX_LP);

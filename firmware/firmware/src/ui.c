@@ -243,6 +243,23 @@ static void ui_rate(uint8_t knob, char *s)
     }
 }
 
+/* A CRUSH sample rate, read from the table the downsampler itself counts
+ * with so the screen cannot claim a rate the effect does not run at. */
+static void ui_srate(uint8_t knob, char *s)
+{
+    uint32_t hz = fm1_crush_hz[knob & 127u];
+    if (hz >= 1000u) ui_dec1(hz / 1000u, (hz / 100u) % 10u, "k", s);
+    else             ui_int_unit(hz, "Hz", s);
+}
+
+/* A CRUSH word length. The same expression the engine quantises with --
+ * fm1_crush_step() turns this count into the step -- rather than a second
+ * copy of the arithmetic that could drift from it. */
+static void ui_bits(uint8_t knob, char *s)
+{
+    ui_int_unit((uint32_t)(2 + ((uint32_t)(knob & 127u) * 14u) / 127u), "b", s);
+}
+
 static const char *const UI_NOTE[12] = {
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
 };
@@ -370,10 +387,12 @@ static uint8_t ui_kind(int id, const fm1_pdef_t *d)
         for (n = 0; n < FM1_FX_CHANS; n++) {
             uint8_t t = fm1_drone_get_global(
                             (uint8_t)FD_G_FX(n, FD_G_FX_TYPE)) % FX_NTYPES;
-            if (id == G_FX(n, G_FX_P1))
-                return FM1_FX_P1_BIP[t] ? (uint8_t)K_BIP : d->kind;
-            if (id == G_FX(n, G_FX_P2))
-                return FM1_FX_P2_BIP[t] ? (uint8_t)K_BIP : d->kind;
+            /* The whole kind, not just "is it bipolar". An effect's CUTOFF
+             * is a MIDI note like every other cutoff in the instrument and
+             * is now printed in hertz; CRUSH's two knobs are a sample rate
+             * and a word length and are printed as those. */
+            if (id == G_FX(n, G_FX_P1)) return FM1_FX_P1_KIND[t];
+            if (id == G_FX(n, G_FX_P2)) return FM1_FX_P2_KIND[t];
         }
     }
     return d->kind;
@@ -418,6 +437,12 @@ static void ui_fmt(int id, char *out)
         break;
     case K_RATE:
         ui_rate(v, out);
+        break;
+    case K_SRATE:
+        ui_srate(v, out);
+        break;
+    case K_BITS:
+        ui_bits(v, out);
         break;
     case K_ONOFF:
         ui_str(out, &i, v ? "ON" : "OFF");

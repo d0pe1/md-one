@@ -391,7 +391,9 @@ enum {
     K_POLES,    /* a filter slope, FM1_FPOLE_NAME in fm1_filter.h */
     K_ENVMODE,  /* an envelope mode, FM1_ENVMODE_NAME in fm1_env.h */
     K_ENTRIG,   /* what starts an envelope or an LFO, FM1_ENTRIG_NAME */
-    K_LFOPOL    /* an LFO's polarity, FM1_LFOPOL_NAME */
+    K_LFOPOL,   /* an LFO's polarity, FM1_LFOPOL_NAME */
+    K_SRATE,    /* a CRUSH sample rate, fm1_crush_hz in fm1_crush_table.h */
+    K_BITS      /* a CRUSH word length, 2..16 bits */
 };
 
 typedef struct {
@@ -570,7 +572,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
      * fm1_rack.h; fm1_drone.cc static_asserts both. Every channel starts
      * unplugged (DEST OFF), so a patch opts into the FX rather than having
      * to switch them off. */
-    [G_FX1_TYPE]   = {"FX1 TYPE",  5,   0, K_FXTYPE,  0},
+    [G_FX1_TYPE]   = {"FX1 TYPE",  6,   0, K_FXTYPE,  0},
     [G_FX1_P1]     = {"FX1 P1", 127,  64, K_NUM,     0},
     [G_FX1_P2]     = {"FX1 P2", 127,  64, K_NUM,     0},
     [G_FX1_MIX]    = {"FX1 MIX",127, 127, K_PCT,     0},
@@ -582,7 +584,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX1_O3GAIN] = {"FX1 O3 SEND",127, 127, K_PCT,     0},
     [G_FX1_O4DEST] = {"FX1 O4 TO",  9,   0, K_DEST,    0},
     [G_FX1_O4GAIN] = {"FX1 O4 SEND",127, 127, K_PCT,     0},
-    [G_FX2_TYPE]   = {"FX2 TYPE",  5,   0, K_FXTYPE,  0},
+    [G_FX2_TYPE]   = {"FX2 TYPE",  6,   0, K_FXTYPE,  0},
     [G_FX2_P1]     = {"FX2 P1", 127,  64, K_NUM,     0},
     [G_FX2_P2]     = {"FX2 P2", 127,  64, K_NUM,     0},
     [G_FX2_MIX]    = {"FX2 MIX",127, 127, K_PCT,     0},
@@ -594,7 +596,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX2_O3GAIN] = {"FX2 O3 SEND",127, 127, K_PCT,     0},
     [G_FX2_O4DEST] = {"FX2 O4 TO",  9,   0, K_DEST,    0},
     [G_FX2_O4GAIN] = {"FX2 O4 SEND",127, 127, K_PCT,     0},
-    [G_FX3_TYPE]   = {"FX3 TYPE",  5,   0, K_FXTYPE,  0},
+    [G_FX3_TYPE]   = {"FX3 TYPE",  6,   0, K_FXTYPE,  0},
     [G_FX3_P1]     = {"FX3 P1", 127,  64, K_NUM,     0},
     [G_FX3_P2]     = {"FX3 P2", 127,  64, K_NUM,     0},
     [G_FX3_MIX]    = {"FX3 MIX",127, 127, K_PCT,     0},
@@ -606,7 +608,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX3_O3GAIN] = {"FX3 O3 SEND",127, 127, K_PCT,     0},
     [G_FX3_O4DEST] = {"FX3 O4 TO",  9,   0, K_DEST,    0},
     [G_FX3_O4GAIN] = {"FX3 O4 SEND",127, 127, K_PCT,     0},
-    [G_FX4_TYPE]   = {"FX4 TYPE",  5,   0, K_FXTYPE,  0},
+    [G_FX4_TYPE]   = {"FX4 TYPE",  6,   0, K_FXTYPE,  0},
     [G_FX4_P1]     = {"FX4 P1", 127,  64, K_NUM,     0},
     [G_FX4_P2]     = {"FX4 P2", 127,  64, K_NUM,     0},
     [G_FX4_MIX]    = {"FX4 MIX",127, 127, K_PCT,     0},

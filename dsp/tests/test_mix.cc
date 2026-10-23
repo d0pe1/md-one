@@ -391,6 +391,98 @@ static void test_rack(void)
         if (y > Q15_ONE || y < -Q15_ONE) { folded_ok = 0; break; }
     }
     ok(folded_ok, "FOLD stays in range across +-4.0 at 3x drive", "folder escaped Q15");
+
+    /* --- CRUSH ----------------------------------------------------------
+     *
+     * The top of both knobs must be EXACTLY a wire. A degrader whose "off"
+     * position still drops a sample here and there is the kind of fault
+     * that gets blamed on the oscillator six months later, and it is one
+     * rounded table entry away at all times. */
+    fx_rack_init(&r);
+    fx_chan_set_type(&r.ch[0], FX_CRUSH);
+    fx_chan_set_p1(&r.ch[0], 127);
+    fx_chan_set_p2(&r.ch[0], 127);
+    fx_chan_set_dest(&r.ch[0], DEST_OUT);
+    rack_run(&r, src, out, FM1_BLOCK, DEST_FX1);
+    int crush_clean = 1;
+    for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++)
+        if (out[i] != src[i]) { crush_clean = 0; break; }
+    ok(crush_clean, "CRUSH at 127/127 is bit-exact", "the transparent setting is not");
+
+    /* The sample-and-hold has to actually hold. At rate 0 the period is
+     * about 220 samples, so a block of 256 can contain at most three
+     * distinct values -- and the count is what distinguishes "holding" from
+     * "quantising", which the next case covers separately. */
+    fx_rack_init(&r);
+    fx_chan_set_type(&r.ch[0], FX_CRUSH);
+    fx_chan_set_p1(&r.ch[0], 0);
+    fx_chan_set_p2(&r.ch[0], 127);      /* 16 bits: rate only */
+    fx_chan_set_dest(&r.ch[0], DEST_OUT);
+    rack_run(&r, src, out, FM1_BLOCK, DEST_FX1);
+    {
+        uint32_t changes = 0;
+        for (uint32_t i = 1; i < FM1_BLOCK; i++)
+            if (out[2 * i] != out[2 * (i - 1)]) changes++;
+        ok(changes >= 1 && changes <= 3,
+           "CRUSH at rate 0 holds for ~220 samples", "the hold period is wrong");
+    }
+
+    /* And the mask has to actually mask. At 2 bits the step is 16384, so
+     * every sample out must be a multiple of it -- including the negative
+     * ones, which is where a floor-to-multiple written with >> would have
+     * put a quarter of full scale of DC on the output. */
+    fx_rack_init(&r);
+    fx_chan_set_type(&r.ch[0], FX_CRUSH);
+    fx_chan_set_p1(&r.ch[0], 127);      /* full rate: quantiser only */
+    fx_chan_set_p2(&r.ch[0], 0);
+    fx_chan_set_dest(&r.ch[0], DEST_OUT);
+    rack_run(&r, src, out, FM1_BLOCK, DEST_FX1);
+    {
+        int quantised = 1;
+        int32_t sum_in = 0, sum_out = 0;
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) {
+            if (out[i] % 16384) { quantised = 0; break; }
+            sum_in  += src[i];
+            sum_out += out[i];
+        }
+        ok(quantised, "CRUSH at 2 bits lands on multiples of the step",
+           "the mask is not a mask");
+        /* Mid-tread: the quantiser must not shift the signal's mean. The
+         * source swings +-6000 about zero, well inside one step, so a
+         * floored quantiser would park the whole block on -8192. */
+        {
+            int32_t err = (sum_out - sum_in) / (int32_t)(FM1_BLOCK * 2u);
+            ok(err > -2048 && err < 2048,
+               "CRUSH adds no DC -- the quantiser is mid-tread",
+               "half a step of DC offset, which is a thump on every note");
+        }
+    }
+
+    /* The block path and the per-sample path must agree SAMPLE FOR SAMPLE.
+     * They share fx_crush1, so this is a check that the sharing survived --
+     * the chorus, which duplicates its loop, needed a whole host tool. */
+    {
+        fm1::fx_rack_t ra, rb;
+        int32_t a[FM1_BLOCK * 2], b[FM1_BLOCK * 2];
+        int same = 1;
+        fx_rack_init(&ra); fx_rack_init(&rb);
+        fx_chan_set_type(&ra.ch[0], FX_CRUSH);
+        fx_chan_set_type(&rb.ch[0], FX_CRUSH);
+        fx_chan_set_p1(&ra.ch[0], 40); fx_chan_set_p1(&rb.ch[0], 40);
+        fx_chan_set_p2(&ra.ch[0], 70); fx_chan_set_p2(&rb.ch[0], 70);
+        fx_chan_set_dest(&ra.ch[0], DEST_OUT);
+        fx_chan_set_dest(&rb.ch[0], DEST_OUT);
+
+        rack_run(&ra, src, a, FM1_BLOCK, DEST_FX1);     /* per sample */
+
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) b[i] = src[i];
+        fx_chan_block(&rb.ch[0], rb.cursor, b, FM1_BLOCK);
+
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++)
+            if (a[i] != b[i]) { same = 0; break; }
+        ok(same, "CRUSH: the block path and the per-sample path agree",
+           "fx_chan_block and fx_chan_tick have drifted apart");
+    }
 }
 
 /* --- the mixer meters ----------------------------------------------------- */

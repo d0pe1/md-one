@@ -13,9 +13,19 @@
 #ifndef FM1_ROUTE_H
 #define FM1_ROUTE_H
 
-/* Deliberately no reverb and no delay. The output goes to a DAW over USB
- * audio where both are free and better; the RAM buys tuned resonance and a
- * patchbay instead. */
+/* For the K_* display kinds. fm1_params.h includes nothing but <stdint.h>
+ * and writes its own maxima as literals precisely so it does not depend on
+ * this header, so the edge only runs one way and there is no cycle. */
+#include "fm1_params.h"
+/* K_SRATE promises a number in hertz, and this is where that number comes
+ * from. Carried here rather than left to each caller so that declaring the
+ * kind and being able to print it are the same include -- fm1_lfo.h does the
+ * same with fm1_lfo_table.h for K_RATE. */
+#include "../shared/fm1_crush_table.h"
+
+/* New types go on the END of this list. The byte is stored in a patch and
+ * mirrored as a literal in fm1_drone_c.h; inserting in the middle renumbers
+ * every effect after it and silently reinterprets saved patches. */
 enum {
     FX_NONE = 0,
     FX_CHORUS,      /* modulated short delay, stereo by construction */
@@ -23,27 +33,39 @@ enum {
     FX_WIDTH,       /* mid/side width */
     FX_LP,          /* state-variable low pass, stereo */
     FX_HP,
+    FX_CRUSH,       /* sample-and-hold downsampler plus a bit mask */
     FX_NTYPES
 };
 
 static const char *const FM1_FXNAME[FX_NTYPES] = {
-    "OFF", "CHORUS", "FOLD", "WIDTH", "LOWPASS", "HIGHPASS"
+    "OFF", "CHORUS", "FOLD", "WIDTH", "LOWPASS", "HIGHPASS", "CRUSH"
 };
 
-/* What P1 and P2 mean per effect, and whether they are bipolar.
+/* What P1 and P2 mean per effect, and how each is SHOWN.
  *
  * Same argument as the slots: "FX1 P1" on a screen is a knob nobody trusts.
  * WIDTH's P1 is centred -- 64 is the image unchanged, below it narrows
  * toward mono and above it widens -- and FOLD's P2 pushes the fold either
- * side of zero. Both read as "half" rather than "none" on a plain scale. */
+ * side of zero. Both read as "half" rather than "none" on a plain scale.
+ *
+ * These were two uint8 "is it bipolar" flags. They carry the whole K_* kind
+ * now, because bipolarity was not the only thing the screen was getting
+ * wrong: an effect channel's CUTOFF is a MIDI note -- fx_chan_set_p1_q8
+ * hands it to fm1_tpt_set_pitch exactly as the voice filter does -- and the
+ * voice filter has printed it in hertz since K_HZ existed while the rack
+ * printed the raw byte. One table, one answer. */
 static const char *const FM1_FX_P1[FX_NTYPES] = {
-    "----", "RATE", "DRIVE", "WIDTH", "CUTOFF", "CUTOFF"
+    "----", "RATE", "DRIVE", "WIDTH", "CUTOFF", "CUTOFF", "RATE"
 };
 static const char *const FM1_FX_P2[FX_NTYPES] = {
-    "----", "DEPTH", "BIAS", "----", "RES", "RES"
+    "----", "DEPTH", "BIAS", "----", "RES", "RES", "BITS"
 };
-static const uint8_t FM1_FX_P1_BIP[FX_NTYPES] = { 0, 0, 0, 1, 0, 0 };
-static const uint8_t FM1_FX_P2_BIP[FX_NTYPES] = { 0, 0, 1, 0, 0, 0 };
+static const uint8_t FM1_FX_P1_KIND[FX_NTYPES] = {
+    K_NUM, K_NUM, K_NUM, K_BIP, K_HZ, K_HZ, K_SRATE
+};
+static const uint8_t FM1_FX_P2_KIND[FX_NTYPES] = {
+    K_NUM, K_NUM, K_BIP, K_NUM, K_NUM, K_NUM, K_BITS
+};
 
 /* Where a node's output goes. One value, one cable. Shared by voices and
  * effect channels -- a voice routes exactly the way an effect does, which is

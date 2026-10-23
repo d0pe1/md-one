@@ -223,7 +223,8 @@ extern "C" {
 #define FD_FX_WIDTH       3
 #define FD_FX_LP          4
 #define FD_FX_HP          5
-#define FD_FX_NTYPES      6
+#define FD_FX_CRUSH       6
+#define FD_FX_NTYPES      7
 
 #define FD_VOICES         4
 

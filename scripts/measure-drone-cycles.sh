@@ -3,7 +3,12 @@
 #
 # What does the WHOLE drone engine cost on the FM-1's pi32v2?
 #
-#   scripts/measure-drone-cycles.sh [SHAPE]        default TRIPLE_SAW
+#   scripts/measure-drone-cycles.sh [SHAPE] [FX]   default TRIPLE_SAW, no FX
+#
+# FX is an effect type name from fm1_route.h -- FX_CRUSH, FX_LP and so on --
+# loaded into rack channel 1 and routed to OUT. Without it the rack is empty,
+# which is what every published row for this engine was measured at, so the
+# cost of a block is the difference between two runs of this script.
 #
 # Sweeps 1..4 voices so the fixed overhead and the per-voice cost separate,
 # and reports against the 256-frame audio budget. Unlike
@@ -23,6 +28,7 @@ ENG="$ROOT/dsp/engine"
 W="$ROOT/dsp/build/probe_drone"
 CXX="$TC/pi32v2/bin/clang++"
 SHAPE="${1:-TRIPLE_SAW}"
+RACK="${2:-FX_NONE}"
 
 [ -x "$CXX" ] || { echo "no pi32v2 toolchain at $TC"; exit 2; }
 [ -x "$EMU" ] || { echo "no emulator at $EMU"; exit 2; }
@@ -49,9 +55,9 @@ for s in $SRC; do
 done
 
 run() {   # run <blocks> <voices> -> instructions
-    local blocks=$1 voices=$2 tag="v${2}_b${1}"
+    local blocks=$1 voices=$2 tag="v${2}_b${1}_$RACK"
     "$CXX" $FLAGS -DBLOCKS="$blocks" -DVOICES_ON="$voices" \
-           -DSHAPE="braids::MACRO_OSC_SHAPE_$SHAPE" \
+           -DSHAPE="braids::MACRO_OSC_SHAPE_$SHAPE" -DRACK1="$RACK" \
            -c "$ROOT/dsp/target/probe_drone.cc" -o "$W/probe_$tag.o" \
            2>"$W/err_$tag.txt" || {
         echo "COMPILE FAIL probe" >&2; head -8 "$W/err_$tag.txt" >&2; return 1; }
@@ -89,7 +95,7 @@ N=32
 BUDGET=$(( 240000000 / 44100 * 256 ))
 
 echo
-echo "Drone engine on pi32v2, shape $SHAPE, comb + drift + stereo mix"
+echo "Drone engine on pi32v2, shape $SHAPE, comb + drift + stereo mix, rack $RACK"
 echo "Budget: 256 frames at 44.1 kHz = 5.805 ms = $BUDGET cycles"
 echo
 printf '  %-8s %13s %9s %9s %12s\n' VOICES CYCLES/BLOCK us/BLOCK '%BUDGET' PER-VOICE

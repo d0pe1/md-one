@@ -635,8 +635,17 @@ static void test_bipolar(void)
           "comb FEEDBACK and the two BIAS controls are too", 0);
     check(!FM1_SLOT_P2_BIP[SL_RESO] && !FM1_SLOT_P1_BIP[SL_DRIVE],
           "and the ones that run from zero are not", 0);
-    check(FM1_FX_P1_BIP[FX_WIDTH] && FM1_FX_P2_BIP[FX_FOLD],
+    check(FM1_FX_P1_KIND[FX_WIDTH] == K_BIP && FM1_FX_P2_KIND[FX_FOLD] == K_BIP,
           "the effect rack agrees about its own two", 0);
+    /* The rack's cutoff is a MIDI note handed straight to fm1_tpt_set_pitch,
+     * exactly like the voice filter's, and used to print as a raw byte while
+     * the voice filter printed hertz. */
+    check(FM1_FX_P1_KIND[FX_LP] == K_HZ && FM1_FX_P1_KIND[FX_HP] == K_HZ &&
+          FM1_PDEF[P_F1_CUT].kind == K_HZ,
+          "an effect cutoff is shown in hertz like every other cutoff", 0);
+    check(FM1_FX_P1_KIND[FX_CRUSH] == K_SRATE &&
+          FM1_FX_P2_KIND[FX_CRUSH] == K_BITS,
+          "CRUSH shows a sample rate and a word length, not two bytes", 0);
 }
 
 
