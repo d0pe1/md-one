@@ -33,6 +33,7 @@ enum { ENC_SELECT = 0, ENC_ALGORITHM = 1, ENC_KNOB1 = 2, ENC_KNOB2 = 3, ENC_KNOB
 #include "fm1_irq.h"
 #include "fm1_guard.h"
 #include "fm1_cpu1.h"                           /* the second core (hal/) */
+#include "../../../dsp/shared/fm1_par.h"   /* the engine's worker seam (MIT) */
 #include "fm1_input.h"
 #include "fm1_timer.h"
 #include "fm1_lcd_hw.h"
@@ -315,6 +316,25 @@ static void fm1_fault(const fm1_crash_t *c)
     fm1_reboot();
 }
 
+/* --- the engine's worker seam, bound to the second core -------------------
+ *
+ * dsp/ is MIT and may not include hal/fm1_cpu1.h, which is GPL-3.0. It calls
+ * through three function pointers instead (dsp/shared/fm1_par.h) and this is
+ * where the two meet: GPL on this side, MIT on the other, nothing derived
+ * across the line.
+ *
+ * Thin on purpose. Every decision that matters -- the 20 ms start timeout,
+ * the 4 ms job timeout, the check word for units whose core 1 answers wrong,
+ * holding it for good after one bad answer -- already lives in the HAL. */
+static int par_on(void)   { return fm1_cpu1_state() == 1u; }
+static int par_run(void (*fn)(uint32_t), uint32_t arg)
+{
+    return fm1_cpu1_run(fn, arg);
+}
+static int par_wait(void) { return fm1_cpu1_wait(); }
+
+static const fm1_par_ops_t fm1_par_cpu1 = { par_on, par_run, par_wait };
+
 /* FX held at power-on: bring the second core up this boot.
  *
  * Deliberately a held KEY and not a stored setting. A stored one would have
@@ -425,6 +445,11 @@ void fm1_cstart(void)
         fm1_guard_pc_open();
         fm1_cpu1_start();
         fm1_guard_enable(FM1_GUARD_PC);
+        /* Bind the HAL to the engine's seam, and only if the core actually
+         * answered. An engine handed a worker that is not there would wait
+         * out the timeout on every block -- slower than never splitting. */
+        if (fm1_cpu1_state() == 1u)
+            fm1_par_bind(&fm1_par_cpu1);
     }
 
     fm1_audio_init(abuf, HALF_WORDS, isr_alnk0, 3);   /* (abuf is zero: .bss) */

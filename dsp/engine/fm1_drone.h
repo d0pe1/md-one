@@ -148,6 +148,14 @@ class Drone {
      * return it as it was, not re-bow it. */
     void SetGate(uint8_t voice, uint8_t on);
 
+    /* How many voices this core renders itself; the rest go to the worker.
+     * FM1_VOICES (the default) hands nothing over. Takes effect on the next
+     * block -- it is read once per block and changing it mid-render would
+     * split one block two ways. */
+    void SetSplit(uint8_t voices_here)
+    { split_ = voices_here <= FM1_VOICES ? voices_here : FM1_VOICES; }
+    uint8_t Split() const { return split_; }
+
     /* Re-excite without changing pitch -- a re-bow rather than a new note. */
     void Strike(uint8_t voice);
 
@@ -309,6 +317,36 @@ class Drone {
     /* One slew step for everything in flight. Called once per block. */
     void SlewBlock();
 
+    /* Render voices [lo, hi) into accumulator set `set`, clearing what it
+     * fills. The job the second core is handed; see fm1_par.h's contract. */
+    void RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi, uint8_t set,
+                          const uint8_t *fx_act, uint32_t fx_n,
+                          const uint8_t *mix_live);
+
+    /* Fold set 1 into set 0 at the join. */
+    void JoinVoiceSets(uint32_t chunk, const uint8_t *fx_act, uint32_t fx_n,
+                       const uint8_t *mix_live);
+
+    /* The hand-over. A worker takes a plain C function pointer, so the job
+     * is a static and the block's details are parked in these across it --
+     * safe because one Drone renders at a time and nothing may touch them
+     * between run() and wait(). */
+    static void ParVoiceJob(uint32_t from);
+    static Drone         *par_self_;
+    static uint32_t       par_chunk_;
+    static const uint8_t *par_fx_act_;
+    static uint32_t       par_fx_n_;
+    static const uint8_t *par_mix_live_;
+
+    /* HOW MANY VOICES STAY ON THIS CORE. FM1_VOICES hands nothing over and
+     * is the default, so a build that never calls SetSplit behaves exactly
+     * as it did before the second core existed.
+     *
+     * Two is the measured balance for three voices: ~46 points of the 96
+     * here against ~23 there, with the rack's ~27 landing on this core
+     * until that moves across as well. */
+    uint8_t    split_;
+
     /* Walk all thirty-two matrix slots and rewrite the accumulators. Once
      * per block, before any voice renders -- the use sites read what this
      * leaves behind, so running it late would deliver last block's
@@ -428,6 +466,27 @@ class Drone {
     int32_t    vout_[FM1_BLOCK * 2];
 
     int32_t    mixin_[FM1_MIX_CHANS][FM1_BLOCK * 2];
+
+    /* THE SECOND ACCUMULATOR SET: core 1's copy of everything a voice adds
+     * into. 20 KiB, in .pool, which had 75 KiB spare.
+     *
+     * Two cores cannot accumulate into one buffer -- `sink[i] += ...` from
+     * both is a race on every sample of every block, and the kind that
+     * corrupts quietly rather than crashing. So each core fills its own set
+     * and JoinVoiceSets folds this one into the other once, after the
+     * worker has answered.
+     *
+     * The join is cheap next to what it buys: one add per live sample,
+     * against half a block of voices rendered somewhere else. (SLOOP calls
+     * the same thing `acc[0] += acc[1]`.)
+     *
+     * Only the VOICE phase needs two sets. Everything after the join -- the
+     * rack, the buses, master -- runs on set 0 alone, on core 0, so none of
+     * it had to change. */
+    int32_t    xbus_[FM1_BLOCK * 2];
+    int32_t    xfxin_[FM1_FX_CHANS][FM1_BLOCK * 2];
+    int32_t    xmixin_[FM1_MIX_CHANS][FM1_BLOCK * 2];
+    int32_t    xvout_[FM1_BLOCK * 2];
     uint8_t    mixmeter_[FM1_MIX_CHANS];
 
     /* The SUM: one meter, and a rolling trace of what left the instrument.

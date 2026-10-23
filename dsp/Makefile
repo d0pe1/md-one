@@ -89,11 +89,21 @@ $(BUILD)/test_par: tests/test_par.cc tests/par_double.cc shared/fm1_par.h $(ENG_
 $(BUILD)/test_par_tsan: tests/test_par.cc tests/par_double.cc shared/fm1_par.h $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
 	$(CXX) -O1 -g -fsanitize=thread -fno-exceptions -fno-rtti $(MI_INC) -pthread 	    -o $@ tests/test_par.cc $(ENG_SRC) $(MI_SRC)
 
-.PHONY: test-race
-test-race: $(BUILD)/test_par_tsan
-	./$(BUILD)/test_par_tsan
+# The render split: the same scene, every worker mode, byte-identical or it
+# is wrong. This is the test the split is allowed to ship on.
+$(BUILD)/test_split: tests/test_split.cc tests/par_double.cc shared/fm1_par.h $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -pthread -o $@ tests/test_split.cc $(ENG_SRC) $(MI_SRC)
 
-test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_mix $(BUILD)/test_pages $(BUILD)/test_par
+$(BUILD)/test_split_tsan: tests/test_split.cc tests/par_double.cc shared/fm1_par.h $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) -O1 -g -fsanitize=thread -fno-exceptions -fno-rtti $(MI_INC) -pthread -o $@ tests/test_split.cc $(ENG_SRC) $(MI_SRC)
+
+.PHONY: test-race
+test-race: $(BUILD)/test_par_tsan $(BUILD)/test_split_tsan
+	./$(BUILD)/test_par_tsan
+	@echo
+	./$(BUILD)/test_split_tsan
+
+test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_mix $(BUILD)/test_pages $(BUILD)/test_par $(BUILD)/test_split
 	./$(BUILD)/test_osc
 	@echo
 	./$(BUILD)/test_comb
@@ -103,6 +113,8 @@ test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_mix $(BUILD)/test_pages
 	./$(BUILD)/test_pages
 	@echo
 	./$(BUILD)/test_par
+	@echo
+	./$(BUILD)/test_split
 
 bench: $(BUILD)/bench
 	./$(BUILD)/bench

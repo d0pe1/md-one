@@ -44,7 +44,18 @@ static inline uint32_t fm1_core_id(void)
     return v < FM1_NCORES ? v : 0u;
 }
 #else
-static inline uint32_t fm1_core_id(void) { return 0u; }
+/* ON A HOST there is no cnum, and returning a constant 0 was WRONG ONCE the
+ * test double existed: it runs the worker as a thread in the same process,
+ * so both "cores" indexed the same per-core state and every race this
+ * header exists to prevent was still live in exactly the place meant to
+ * prove it was not. test_split caught it -- two of its modes differed from
+ * the single-core render, at a different block each run.
+ *
+ * So the host carries a thread-local id, which the double sets to 1 in its
+ * worker. Anything that never sets it reads 0, so ordinary single-threaded
+ * host builds are unchanged. */
+extern __thread uint32_t fm1_host_core_id;
+static inline uint32_t fm1_core_id(void) { return fm1_host_core_id; }
 #endif
 
 #endif /* FM1_CORE_H */

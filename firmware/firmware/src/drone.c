@@ -548,6 +548,13 @@ static void app_main(void)
     uint8_t v;
 
     fm1_drone_init();
+    /* TWO VOICES HERE, THE REST ON THE WORKER -- but only if one came up.
+     * fm1_par_bind happens in platform.c and only when core 1 answered, so
+     * with no worker this asks for a split that is declined every block and
+     * costs one compare. Measured balance for three voices: ~46 points of
+     * the 96 on this core against ~23 on the other, with the rack's ~27
+     * still landing here until that moves across too. */
+    fm1_drone_set_split(NV > 1u ? (uint8_t)(NV - 1u) : NV);
     fm1_nav_init(&ui_nav);
 
     /* Measure the core's rate HERE, before a note is latched and before

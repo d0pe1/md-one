@@ -169,6 +169,12 @@ uint8_t fm1_drone_env_stage(uint8_t v)                      { return g_drone.Env
 int16_t fm1_drone_lfo_value(uint8_t n)                      { return g_drone.LfoValue(n); }
 int16_t fm1_drone_mod_value(uint8_t s)                      { return g_drone.ModValue(s); }
 
+/* HOW MANY VOICES STAY ON THE MAIN CORE. The rest go to whatever
+ * fm1_par_bind() was given; with nothing bound they come straight back and
+ * this is a no-op, which is why it is safe to call unconditionally. */
+void fm1_drone_set_split(uint8_t voices_here) { g_drone.SetSplit(voices_here); }
+uint8_t fm1_drone_split(void)                 { return g_drone.Split(); }
+
 uint8_t fm1_drone_meter(uint8_t v)    { return g_drone.Meter(v); }
 uint8_t fm1_drone_clipping(uint8_t v) { return g_drone.Clipping(v) ? 1u : 0u; }
 

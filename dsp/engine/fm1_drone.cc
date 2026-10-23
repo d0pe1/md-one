@@ -179,6 +179,11 @@ static const uint8_t kClipHoldBlocks = 86;
 
 void Drone::Init(uint32_t seed)
 {
+    /* Everything stays on this core until something asks otherwise, so an
+     * engine that never calls SetSplit behaves exactly as it did before the
+     * second core existed. That is the default on purpose: some units
+     * cannot run their core 1 at all. */
+    split_ = FM1_VOICES;
     for (uint8_t i = 0; i < NPARAM; i++) {
         /* defaults from the table, so the engine and the UI agree.
          * In force, targeted and settled all at once -- booting is not a
@@ -1126,147 +1131,67 @@ int32_t Drone::EffCutP(const DroneVoice &d, uint8_t param, uint8_t dest) const
     return x;
 }
 
-void Drone::Render(int16_t *out, uint32_t n)
+/* The job the worker is handed: a plain C function pointer, so it cannot be
+ * a member. The Drone and the block's details are parked in statics across
+ * the hand-over -- safe because exactly one Drone renders at a time and
+ * nothing may touch them between run() and wait(), which is the other half
+ * of fm1_par.h's contract.
+ *
+ * `arg` is where the tail starts. */
+Drone          *Drone::par_self_;
+uint32_t        Drone::par_chunk_;
+const uint8_t  *Drone::par_fx_act_;
+uint32_t        Drone::par_fx_n_;
+const uint8_t  *Drone::par_mix_live_;
+
+void Drone::ParVoiceJob(uint32_t from)
 {
-    while (n) {
-        uint32_t chunk = (n > FM1_BLOCK) ? FM1_BLOCK : n;
+    Drone *d = par_self_;
+    if (!d) return;
+    d->RenderVoiceRange(d->par_chunk_, (uint8_t)from, FM1_VOICES, 1,
+                        d->par_fx_act_, d->par_fx_n_, d->par_mix_live_);
+}
 
-        /* Walk every parameter one step toward where it was put. Block rate,
-         * because a 172 Hz staircase on a gain is inaudible while a 128-step
-         * jump is a click -- and because deciding this per sample would cost
-         * 256 times as much for nothing. */
-        SlewBlock();
+/* --- the voice half of a block, as a JOB ----------------------------------
+ *
+ * Pulled out of Render so that a RANGE of voices can be handed to the second
+ * core while this one takes the rest. It was a 370-line loop in the middle of
+ * Render and is otherwise unchanged -- the extraction was verified to leave
+ * the rendered output byte-identical before a single voice was handed
+ * anywhere, because a refactor and a concurrency change landing together
+ * cannot be told apart when something breaks.
+ *
+ * `set` picks which accumulator set the voices add into. Core 0 fills set 0
+ * and core 1 fills set 1, and set 1 is summed into set 0 at the join -- two
+ * cores accumulating into one buffer would be a race on every sample.
+ *
+ * IT CLEARS WHAT IT FILLS, which is the contract in fm1_par.h: the worker can
+ * be stopped part-way and the job re-run on this core, so it has to land in
+ * the same place the second time. Accumulating into a buffer somebody else
+ * cleared would not.
+ *
+ * It touches no state belonging to a voice outside [lo, hi) -- that is what
+ * makes it safe to run two of these at once, and what the per-voice RNG work
+ * in the previous commit was for. */
+void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
+                             uint8_t set, const uint8_t *fx_act, uint32_t fx_n,
+                             const uint8_t *mix_live)
+{
+    int32_t  *a_bus   = set ? xbus_   : bus_;
+    int32_t (*a_fxin)[FM1_BLOCK * 2]  = set ? xfxin_  : fxin_;
+    int32_t (*a_mixin)[FM1_BLOCK * 2] = set ? xmixin_ : mixin_;
+    int32_t  *a_vout  = set ? xvout_  : vout_;
 
-        /* The modulators, once a block, before anything reads them. Four of
-         * them is a few dozen cycles: they are shared, so unlike almost
-         * everything else here the cost is paid once rather than per voice. */
-        for (uint8_t n = 0; n < FM1_LFOS; n++) {
-            /* An LFO bound to a voice restarts when that voice opens. On
-             * the edge only: re-zeroing the phase every block would hold it
-             * at the start of its cycle for as long as the note sounded. */
-            if (lfo_trig_[n] != ENT_FREE) {
-                uint8_t g = v_[lfo_trig_[n] - ENT_V1].gate;
-                if (g && !lfo_gate_[n]) fm1_lfo_retrig(&lfo_[n]);
-                lfo_gate_[n] = g;
-            }
-            lfo_out_[n] = fm1_lfo_block(&lfo_[n]);
-        }
+    /* Only what this set is about to be read for. The live/plugged tests are
+     * the caller's -- it already asked them once for the block. */
+    for (uint32_t i = 0; i < chunk * 2u; i++) a_bus[i] = 0;
+    for (uint32_t m = 0; m < FM1_MIX_CHANS; m++)
+        if (mix_live[m])
+            for (uint32_t i = 0; i < chunk * 2u; i++) a_mixin[m][i] = 0;
+    for (uint32_t k = 0; k < fx_n; k++)
+        for (uint32_t i = 0; i < chunk * 2u; i++) a_fxin[fx_act[k]][i] = 0;
 
-        /* The four modulation envelopes.
-         *
-         * Advanced by a whole block, one tick per frame, because an envelope
-         * is defined per sample and running it once per block would make
-         * every time constant 256x too long. 256 ticks x 4 is about 10,000
-         * cycles, 0.7% of the budget, and only for the ones that are awake.
-         *
-         * What they FEED is still block rate -- modulation is applied once
-         * per block -- so their effective resolution is 5.8 ms however
-         * finely they run. That is the honest limit of a modulation
-         * envelope here, and the reason the VCA envelope stays per-voice and
-         * per-sample: a half-millisecond click is its job, not theirs. */
-        for (uint8_t n = 0; n < FM1_MOD_ENVS; n++) {
-            fm1_env_t *e = &menv_[n];
-            uint8_t want;
-
-            /* FREE means it runs on its own: gated once and then left to
-             * LOOP, or held at the end if it is not looping. */
-            want = menv_trig_[n] == ENT_FREE
-                 ? 1u
-                 : v_[menv_trig_[n] - ENT_V1].gate;
-            if (want != e->gate) fm1_env_gate(e, want);
-
-            /* LOOP restarts it when it arrives, which is what turns an
-             * envelope into a shape generator rather than a one-shot. A
-             * sustaining envelope never arrives, so a looped one with
-             * SUSTAIN up holds -- correct, and the way to stop a loop
-             * without switching it off. */
-            if (menv_loop_[n] && e->stage == ENV_IDLE) {
-                fm1_env_gate(e, 0);
-                fm1_env_gate(e, 1);
-            }
-
-            if (fm1_env_idle(e) && !menv_loop_[n]) { menv_out_[n] = 0; continue; }
-            {
-                int32_t lv = 0;
-                for (uint32_t i = 0; i < chunk; i++) lv = fm1_env_tick(e);
-                /* CLAMPED. A full envelope is exactly FM1_ENV_ONE, and
-                 * FM1_ENV_ONE >> 9 is 32768 -- one past Q15, which lands on
-                 * -32768 in an int16 and inverts the modulation at the top
-                 * of the stroke. The test read -32768 for a full envelope
-                 * on its first run. */
-                lv >>= (FM1_ENV_BITS - 15);
-                menv_out_[n] = (q15_t)(lv > 32767 ? 32767 : lv);
-            }
-        }
-
-        /* Every voice's DRIFT, stepped here rather than in the voice loop.
-         *
-         * It has to be: ModBlock runs below, before any voice renders, and a
-         * matrix slot can route drift at anything. Stepping it where it used
-         * to be stepped -- inside the voice loop, after the matrix had
-         * already read it -- would deliver last block's wander.
-         *
-         * For EVERY voice, including idle ones, which the old placement did
-         * not do: it sat below an `if (env_idle) continue`. That was fine
-         * while drift only reached its own voice's pitch. It is not fine now
-         * that voice 1's drift can open a reverb, which it would have done
-         * by freezing the moment voice 1 stopped sounding.
-         *
-         * A drift step is a multiply, an add and a table read. Three of them
-         * is beneath measurement. */
-        for (uint8_t v = 0; v < FM1_VOICES; v++)
-            v_[v].drift_now =
-                fm1_drift_block(&v_[v].drift, v_[v].acc[P_DRIFT_RATE], 127);
-
-        /* THE MATRIX. After every source has this block's value and before
-         * anything reads a destination. */
-        ModBlock();
-
-        for (uint32_t i = 0; i < chunk * 2u; i++) bus_[i] = 0;
-
-        /* Is anything actually patched in? Asked once per block, because the
-         * answer only changes at knob rate.
-         *
-         * Without this an idle patchbay cost 58,439 cycles a block -- 4.2% of
-         * the audio budget to clear 8 KiB of input buffers and walk four
-         * unplugged channels 256 times. An instrument that is not using its
-         * FX must not pay for them. */
-        /* Meters fall here, once per block, so a voice that is gated off or
-         * unplugged decays to zero instead of freezing at its last reading --
-         * a stuck meter is worse than no meter. The voice loop below raises
-         * them again. */
-        for (uint8_t v = 0; v < FM1_VOICES; v++) {
-            if (meter_[v]) meter_[v]--;
-            if (clip_[v])  clip_[v]--;
-        }
-
-        uint8_t  fx_act[FM1_FX_CHANS];
-        uint32_t fx_n = fx_rack_active(&rack_, fx_act);
-
-        /* A mix bus is live if anything points at it. Asked once per block,
-         * because clearing 2 KiB for a bus nobody feeds is exactly the kind
-         * of idle cost the patchbay already learned about. */
-        uint8_t mix_live[FM1_MIX_CHANS] = { 0, 0, 0, 0 };
-        for (uint8_t v = 0; v < FM1_VOICES; v++)
-            for (uint8_t c = 0; c < FM1_NODE_OUTS; c++) {
-                uint8_t d = v_[v].p[P_OUT(c, P_OUT_DEST)];
-                if (DEST_IS_MIX(d)) mix_live[DEST_MIX_IDX(d)] = 1;
-            }
-        for (uint32_t k = 0; k < fx_n; k++)
-            for (uint32_t o = 0; o < FM1_NODE_OUTS; o++) {
-                uint8_t d = rack_.ch[fx_act[k]].dest[o];
-                if (DEST_IS_MIX(d)) mix_live[DEST_MIX_IDX(d)] = 1;
-            }
-        for (uint32_t m = 0; m < FM1_MIX_CHANS; m++)
-            if (mix_live[m])
-                for (uint32_t i = 0; i < chunk * 2u; i++) mixin_[m][i] = 0;
-
-        /* Only the plugged channels' input buffers need clearing; the rest
-         * are never read. */
-        for (uint32_t k = 0; k < fx_n; k++)
-            for (uint32_t i = 0; i < chunk * 2u; i++) fxin_[fx_act[k]][i] = 0;
-
-        for (uint8_t vi = 0; vi < FM1_VOICES; vi++) {
+        for (uint8_t vi = lo; vi < hi; vi++) {
             DroneVoice &d = v_[vi];
             /* NOT `if (!gate) continue`. That stopped a voice mid-waveform
              * -- a step straight to zero, which is a click on every mute.
@@ -1591,8 +1516,8 @@ void Drone::Render(int16_t *out, uint32_t n)
 
                 /* No saturation here. The bus has room; limiting once at the
                  * end is the whole point. */
-                vout_[2 * i]     = (s * gl_q12) >> Q12_BITS;
-                vout_[2 * i + 1] = (s * gr_q12) >> Q12_BITS;
+                a_vout[2 * i]     = (s * gl_q12) >> Q12_BITS;
+                a_vout[2 * i + 1] = (s * gr_q12) >> Q12_BITS;
             }
 
             /* --- the cables -----------------------------------------
@@ -1608,16 +1533,16 @@ void Drone::Render(int16_t *out, uint32_t n)
                 int32_t *sink;
 
                 if (dst == DEST_OFF || g == 0) continue;
-                sink = bus_;
-                if      (DEST_IS_FX(dst))  sink = fxin_[DEST_FX_IDX(dst)];
-                else if (DEST_IS_MIX(dst)) sink = mixin_[DEST_MIX_IDX(dst)];
+                sink = a_bus;
+                if      (DEST_IS_FX(dst))  sink = a_fxin[DEST_FX_IDX(dst)];
+                else if (DEST_IS_MIX(dst)) sink = a_mixin[DEST_MIX_IDX(dst)];
 
                 if (g >= 127)
                     for (uint32_t i = 0; i < chunk * 2u; i++)
-                        sink[i] += vout_[i];
+                        sink[i] += a_vout[i];
                 else
                     for (uint32_t i = 0; i < chunk * 2u; i++)
-                        sink[i] += (vout_[i] * g) >> 7;
+                        sink[i] += (a_vout[i] * g) >> 7;
             }
 
             /* Raise the meter; the fall already happened above. */
@@ -1632,6 +1557,219 @@ void Drone::Render(int16_t *out, uint32_t n)
                  * own left, whether or not the mix bus still does. Held so a
                  * 5.8 ms overload is still visible half a second later. */
                 if (pk >= Q15_ONE) clip_[vi] = kClipHoldBlocks;
+            }
+        }
+}
+
+/* Fold core 1's accumulator set into core 0's, at the join. Only the buffers
+ * that were cleared and filled -- walking all of them would cost more than
+ * the voices did. */
+void Drone::JoinVoiceSets(uint32_t chunk, const uint8_t *fx_act, uint32_t fx_n,
+                          const uint8_t *mix_live)
+{
+    for (uint32_t i = 0; i < chunk * 2u; i++) bus_[i] += xbus_[i];
+    for (uint32_t m = 0; m < FM1_MIX_CHANS; m++)
+        if (mix_live[m])
+            for (uint32_t i = 0; i < chunk * 2u; i++)
+                mixin_[m][i] += xmixin_[m][i];
+    for (uint32_t k = 0; k < fx_n; k++) {
+        uint32_t n = fx_act[k];
+        for (uint32_t i = 0; i < chunk * 2u; i++) fxin_[n][i] += xfxin_[n][i];
+    }
+}
+
+void Drone::Render(int16_t *out, uint32_t n)
+{
+    while (n) {
+        uint32_t chunk = (n > FM1_BLOCK) ? FM1_BLOCK : n;
+
+        /* Walk every parameter one step toward where it was put. Block rate,
+         * because a 172 Hz staircase on a gain is inaudible while a 128-step
+         * jump is a click -- and because deciding this per sample would cost
+         * 256 times as much for nothing. */
+        SlewBlock();
+
+        /* The modulators, once a block, before anything reads them. Four of
+         * them is a few dozen cycles: they are shared, so unlike almost
+         * everything else here the cost is paid once rather than per voice. */
+        for (uint8_t n = 0; n < FM1_LFOS; n++) {
+            /* An LFO bound to a voice restarts when that voice opens. On
+             * the edge only: re-zeroing the phase every block would hold it
+             * at the start of its cycle for as long as the note sounded. */
+            if (lfo_trig_[n] != ENT_FREE) {
+                uint8_t g = v_[lfo_trig_[n] - ENT_V1].gate;
+                if (g && !lfo_gate_[n]) fm1_lfo_retrig(&lfo_[n]);
+                lfo_gate_[n] = g;
+            }
+            lfo_out_[n] = fm1_lfo_block(&lfo_[n]);
+        }
+
+        /* The four modulation envelopes.
+         *
+         * Advanced by a whole block, one tick per frame, because an envelope
+         * is defined per sample and running it once per block would make
+         * every time constant 256x too long. 256 ticks x 4 is about 10,000
+         * cycles, 0.7% of the budget, and only for the ones that are awake.
+         *
+         * What they FEED is still block rate -- modulation is applied once
+         * per block -- so their effective resolution is 5.8 ms however
+         * finely they run. That is the honest limit of a modulation
+         * envelope here, and the reason the VCA envelope stays per-voice and
+         * per-sample: a half-millisecond click is its job, not theirs. */
+        for (uint8_t n = 0; n < FM1_MOD_ENVS; n++) {
+            fm1_env_t *e = &menv_[n];
+            uint8_t want;
+
+            /* FREE means it runs on its own: gated once and then left to
+             * LOOP, or held at the end if it is not looping. */
+            want = menv_trig_[n] == ENT_FREE
+                 ? 1u
+                 : v_[menv_trig_[n] - ENT_V1].gate;
+            if (want != e->gate) fm1_env_gate(e, want);
+
+            /* LOOP restarts it when it arrives, which is what turns an
+             * envelope into a shape generator rather than a one-shot. A
+             * sustaining envelope never arrives, so a looped one with
+             * SUSTAIN up holds -- correct, and the way to stop a loop
+             * without switching it off. */
+            if (menv_loop_[n] && e->stage == ENV_IDLE) {
+                fm1_env_gate(e, 0);
+                fm1_env_gate(e, 1);
+            }
+
+            if (fm1_env_idle(e) && !menv_loop_[n]) { menv_out_[n] = 0; continue; }
+            {
+                int32_t lv = 0;
+                for (uint32_t i = 0; i < chunk; i++) lv = fm1_env_tick(e);
+                /* CLAMPED. A full envelope is exactly FM1_ENV_ONE, and
+                 * FM1_ENV_ONE >> 9 is 32768 -- one past Q15, which lands on
+                 * -32768 in an int16 and inverts the modulation at the top
+                 * of the stroke. The test read -32768 for a full envelope
+                 * on its first run. */
+                lv >>= (FM1_ENV_BITS - 15);
+                menv_out_[n] = (q15_t)(lv > 32767 ? 32767 : lv);
+            }
+        }
+
+        /* Every voice's DRIFT, stepped here rather than in the voice loop.
+         *
+         * It has to be: ModBlock runs below, before any voice renders, and a
+         * matrix slot can route drift at anything. Stepping it where it used
+         * to be stepped -- inside the voice loop, after the matrix had
+         * already read it -- would deliver last block's wander.
+         *
+         * For EVERY voice, including idle ones, which the old placement did
+         * not do: it sat below an `if (env_idle) continue`. That was fine
+         * while drift only reached its own voice's pitch. It is not fine now
+         * that voice 1's drift can open a reverb, which it would have done
+         * by freezing the moment voice 1 stopped sounding.
+         *
+         * A drift step is a multiply, an add and a table read. Three of them
+         * is beneath measurement. */
+        for (uint8_t v = 0; v < FM1_VOICES; v++)
+            v_[v].drift_now =
+                fm1_drift_block(&v_[v].drift, v_[v].acc[P_DRIFT_RATE], 127);
+
+        /* THE MATRIX. After every source has this block's value and before
+         * anything reads a destination. */
+        ModBlock();
+
+
+        /* Is anything actually patched in? Asked once per block, because the
+         * answer only changes at knob rate.
+         *
+         * Without this an idle patchbay cost 58,439 cycles a block -- 4.2% of
+         * the audio budget to clear 8 KiB of input buffers and walk four
+         * unplugged channels 256 times. An instrument that is not using its
+         * FX must not pay for them. */
+        /* Meters fall here, once per block, so a voice that is gated off or
+         * unplugged decays to zero instead of freezing at its last reading --
+         * a stuck meter is worse than no meter. The voice loop below raises
+         * them again. */
+        for (uint8_t v = 0; v < FM1_VOICES; v++) {
+            if (meter_[v]) meter_[v]--;
+            if (clip_[v])  clip_[v]--;
+        }
+
+        uint8_t  fx_act[FM1_FX_CHANS];
+        uint32_t fx_n = fx_rack_active(&rack_, fx_act);
+
+        /* A mix bus is live if anything points at it. Asked once per block,
+         * because clearing 2 KiB for a bus nobody feeds is exactly the kind
+         * of idle cost the patchbay already learned about. */
+        uint8_t mix_live[FM1_MIX_CHANS] = { 0, 0, 0, 0 };
+        for (uint8_t v = 0; v < FM1_VOICES; v++)
+            for (uint8_t c = 0; c < FM1_NODE_OUTS; c++) {
+                uint8_t d = v_[v].p[P_OUT(c, P_OUT_DEST)];
+                if (DEST_IS_MIX(d)) mix_live[DEST_MIX_IDX(d)] = 1;
+            }
+        for (uint32_t k = 0; k < fx_n; k++)
+            for (uint32_t o = 0; o < FM1_NODE_OUTS; o++) {
+                uint8_t d = rack_.ch[fx_act[k]].dest[o];
+                if (DEST_IS_MIX(d)) mix_live[DEST_MIX_IDX(d)] = 1;
+            }
+
+        /* Only the plugged channels' input buffers need clearing; the rest
+         * are never read. */
+
+        /* --- THE VOICES, ACROSS BOTH CORES --------------------------------
+         *
+         * The second core takes the TAIL of the voice list and this one
+         * takes the head, each into its own accumulator set, and the sets
+         * are folded together at the join.
+         *
+         * WHY THE TAIL AND NOT HALF. With three voices there is no even
+         * split, and the work after the join -- the rack, the buses, the
+         * master -- all runs here. So this core takes the larger share of
+         * the voices and the whole of the tail; measured, two voices here
+         * against one voice there leaves this core with ~46 points of the
+         * 96 and the other with ~23, and the rack's ~27 lands on top of
+         * this one's share. Balanced, once the rack moves across too --
+         * which is the next change, not this one.
+         *
+         * `split_` is how many voices stay here. Zero would mean handing
+         * everything over and waiting, which is slower than not splitting
+         * at all; FM1_VOICES means handing nothing over.
+         *
+         * THE FALLBACK IS NOT OPTIONAL. run() may decline (no worker, or a
+         * unit whose core 1 cannot be trusted) and wait() may report a job
+         * that never finished. Both end here, doing the work ourselves, one
+         * block late at worst. Silence is not an acceptable failure for an
+         * audio path and a held core is merely a slower one. */
+        {
+            uint8_t head = split_ < FM1_VOICES ? split_ : FM1_VOICES;
+            int handed = 0;
+
+            if (head < FM1_VOICES && fm1_par->on()) {
+                par_chunk_ = chunk;
+                par_fx_act_ = fx_act;
+                par_fx_n_ = fx_n;
+                par_mix_live_ = mix_live;
+                par_self_ = this;
+                handed = fm1_par->run(&Drone::ParVoiceJob, head);
+            }
+
+            RenderVoiceRange(chunk, 0, head, 0, fx_act, fx_n, mix_live);
+
+            if (head < FM1_VOICES) {
+                if (handed && fm1_par->wait() == 0) {
+                    /* It ran there: fold its set in. */
+                    JoinVoiceSets(chunk, fx_act, fx_n, mix_live);
+                } else {
+                    /* Declined, or taken and lost. Either way the tail is
+                     * ours -- rendered into SET 1 and joined, exactly as
+                     * the worker would have left it.
+                     *
+                     * Not into set 0: RenderVoiceRange clears what it fills
+                     * (fm1_par.h's contract, so a lost job is safe to re-run)
+                     * and a second pass over set 0 would wipe the head
+                     * voices this core had just put there. Going through
+                     * set 1 also means a half-finished job's leftovers are
+                     * cleared rather than added. */
+                    RenderVoiceRange(chunk, head, FM1_VOICES, 1,
+                                     fx_act, fx_n, mix_live);
+                    JoinVoiceSets(chunk, fx_act, fx_n, mix_live);
+                }
             }
         }
 
@@ -1855,6 +1993,16 @@ void Drone::Render(int16_t *out, uint32_t n)
  * extern "C", because the firmware binding is C and the whole point of the
  * seam is that the GPL-3.0 HAL on the other side of it never meets a C++
  * symbol from this MIT tree. */
+#if !defined(__PI32V2__) && !defined(FM1_TARGET_PI32V2)
+/* The host's stand-in for the cnum register (dsp/shared/fm1_core.h). Zero
+ * everywhere until a test double's worker thread sets it.
+ *
+ * OUTSIDE the extern "C" below, because fm1_core.h declares it with ordinary
+ * C++ linkage -- that header is included by stmlib's random.h, which is C++,
+ * and giving the definition C linkage here is a conflicting declaration. */
+__thread uint32_t fm1_host_core_id;
+#endif
+
 extern "C" {
 
 static int fm1__par_off_on(void) { return 0; }
@@ -1871,7 +2019,16 @@ const fm1_par_ops_t fm1_par_single = {
 
 const fm1_par_ops_t *fm1_par = &fm1_par_single;
 
-void fm1_par_bind(const fm1_par_ops_t *ops)
+/* IN FLASH, NOT RAM. app.ld puts every byte of this object into RAMTEXT --
+ * it is the audio path -- but this one is called once, at boot, from
+ * fm1_cstart, which runs from XIP. That is a 4 MB jump and the direct call
+ * does not reach: "relocation truncated to fit R_PI32V2_LONG_JUMP_23M2".
+ *
+ * Boot-only code has no business in RAMTEXT anyway, so it is marked into a
+ * section app.ld keeps in flash. The OPS THEMSELVES stay in RAM: they are
+ * called every block, and the firmware's own are reached through a pointer,
+ * which needs no relocation at all. */
+void __attribute__((section(".text.fm1par"))) fm1_par_bind(const fm1_par_ops_t *ops)
 {
     fm1_par = ops ? ops : &fm1_par_single;
 }

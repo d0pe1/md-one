@@ -1,0 +1,161 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * THE TEST THE RENDER SPLIT LIVES OR DIES BY.
+ *
+ * The same scene is rendered with every voice on one core, and then with the
+ * tail handed to a worker that behaves in each of the ways the FM-1's core 1
+ * is allowed to behave -- promptly, on a thread, erratically, and by taking a
+ * job and never finishing it. Every one of those must come back BYTE
+ * IDENTICAL to the single-core render.
+ *
+ * It has to be byte-identical, and that is not fussiness. "Sounds the same"
+ * cannot be tested, and the failure modes here are not loud: two cores
+ * accumulating into one buffer loses occasional samples, a voice reading
+ * another's state drifts slowly, a lost job half-renders. All three sound
+ * fine on a short listen and wrong on a long one.
+ *
+ * The scene uses NOISY shapes on purpose. An analog oscillator is a pure
+ * function of its own state and would pass this test even with the shared
+ * generator the previous commit replaced; the digital ones draw from it, so
+ * this is where a shared generator shows up.
+ *
+ * Run under ThreadSanitizer too (`make test-race`): "the output matches" and
+ * "there is no data race" are different questions, and a race that happens
+ * to produce the same bytes today will not tomorrow.
+ */
+#include "../engine/fm1_drone.h"
+#include "../shared/fm1_par.h"
+#include "par_double.cc"
+
+#include <stdio.h>
+#include <string.h>
+
+using namespace fm1par;
+
+static int failures;
+
+static void ok(int cond, const char *what, const char *detail)
+{
+    printf("  [%s] %s%s%s\n", cond ? "ok" : "FAIL", what,
+           !cond && detail ? " -- " : "", !cond && detail ? detail : "");
+    if (!cond) failures++;
+}
+
+#define BLOCKS 48
+static int16_t ref[BLOCKS][FM1_BLOCK * 2];
+static int16_t got[BLOCKS][FM1_BLOCK * 2];
+
+/* Everything on at once: three noisy voices, both filters, both insert
+ * slots, EQ, drive, and a rack with a reverb in it -- so the join is
+ * exercised on every kind of buffer a voice can reach (direct to SUM, into
+ * an FX channel, and into a mix bus). A split that only ever summed one of
+ * those would pass a simpler scene. */
+static void scene(fm1::Drone &d, uint8_t split)
+{
+    d.Init();
+    d.SetGlobal(G_SPREAD, 40);
+    d.SetGlobal(G_FX(0, G_FX_TYPE), FX_VERB);
+    d.SetGlobal(G_FX(0, G_FX_DEST), DEST_MIX1);
+    for (uint8_t v = 0; v < FM1_VOICES; v++) {
+        d.SetParam(v, P_SHAPE, (uint8_t)(41 + v));   /* noise-drawing shapes */
+        d.SetParam(v, P_F1_TYPE, F_LP);
+        d.SetParam(v, P_F2_TYPE, F_HP);
+        d.SetParam(v, P_SL(0, P_SL_TYPE), SL_COMB);
+        d.SetParam(v, P_SL(1, P_SL_TYPE), SL_RESO);
+        d.SetParam(v, P_DRIVE, 70);
+        d.SetParam(v, P_EQ(1, P_EQ_GAIN), 90);
+        /* Three different sinks, one per voice: SUM, an FX channel, a bus. */
+        d.SetParam(v, P_OUT(0, P_OUT_DEST),
+                   v == 0 ? DEST_OUT : (v == 1 ? DEST_FX1 : DEST_MIX2));
+        d.SetParam(v, P_OUT(0, P_OUT_GAIN), 110);
+        /* and a second cable, so a voice reaches two sets of buffers */
+        d.SetParam(v, P_OUT(1, P_OUT_DEST), DEST_MIX3);
+        d.SetParam(v, P_OUT(1, P_OUT_GAIN), 80);
+        d.SetGate(v, 1);
+        d.NoteOn(v, (uint8_t)(40 + v * 7));
+    }
+    /* An LFO moving a filter, so the matrix runs every block too. */
+    d.SetGlobal(G_LFO(0, G_LFO_RATE), 80);
+    d.SetGlobal(G_LFO(0, G_LFO_AMT), 127);
+    d.SetGlobal(G_MD(0, G_MD_SRC), MD_SRC_LFO1);
+    d.SetGlobal(G_MD(0, G_MD_TGT), MT_ABASE + MD_F1CUT);
+    d.SetGlobal(G_MD(0, G_MD_AMT), 110);
+    d.SnapParams();
+    d.SetSplit(split);
+}
+
+static void render_into(fm1::Drone &d, int16_t (*dst)[FM1_BLOCK * 2])
+{
+    for (int b = 0; b < BLOCKS; b++) {
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) dst[b][i] = 0;
+        d.Render(dst[b], FM1_BLOCK);
+    }
+}
+
+static int first_diff(void)
+{
+    for (int b = 0; b < BLOCKS; b++)
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++)
+            if (ref[b][i] != got[b][i]) return b;
+    return -1;
+}
+
+int main(void)
+{
+    static fm1::Drone d;
+    const Mode modes[] = { PAR_REFUSE, PAR_INLINE, PAR_THREAD, PAR_CHAOS };
+    int m;
+
+    setvbuf(stdout, 0, _IONBF, 0);
+    printf("the render split\n");
+
+    /* The reference: no worker, everything here. */
+    fm1_par_bind(0);
+    scene(d, FM1_VOICES);
+    render_into(d, ref);
+
+    /* Splitting with no worker bound must change nothing either -- the
+     * hand-over is declined and this core renders the tail itself. */
+    scene(d, (uint8_t)(FM1_VOICES - 1));
+    render_into(d, got);
+    ok(first_diff() < 0, "split requested, no worker: unchanged",
+       "the fallback path does not reproduce the single-core render");
+
+    for (m = 0; m < (int)(sizeof modes / sizeof modes[0]); m++) {
+        int bad;
+        begin(modes[m], -1, 0xBEEFu + (uint32_t)m);
+        scene(d, (uint8_t)(FM1_VOICES - 1));
+        render_into(d, got);
+        bad = first_diff();
+        printf("    %-7s jobs %3ld ran-by-worker %3ld\n",
+               name(modes[m]), jobs(), ran());
+        if (bad >= 0)
+            printf("      first differing block: %d\n", bad);
+        ok(bad < 0, "identical to the single-core render",
+           "the split changes the audio");
+        end();
+    }
+
+    /* A LOST JOB mid-render. One block is rendered by this core instead,
+     * the worker is held, and every block after it is single-core -- and
+     * the whole run still has to match, because the fallback does the same
+     * work. This is the path a unit with an unreliable core 1 takes. */
+    {
+        int bad;
+        begin(PAR_LOSE, 7);
+        scene(d, (uint8_t)(FM1_VOICES - 1));
+        render_into(d, got);
+        bad = first_diff();
+        printf("    %-7s jobs %3ld ran-by-worker %3ld lost %ld held %d\n",
+               name(PAR_LOSE), jobs(), ran(), lost(), held());
+        if (bad >= 0)
+            printf("      first differing block: %d\n", bad);
+        ok(lost() == 1, "one job was lost, as asked", 0);
+        ok(bad < 0, "a lost job still renders identically",
+           "the fallback does not reproduce what the worker would have done");
+        end();
+    }
+
+    printf("\n%d failure%s\n", failures, failures == 1 ? "" : "s");
+    return failures ? 1 : 0;
+}

@@ -62,6 +62,11 @@ SECTIONS
      */
     .text : {
         KEEP(*(.text.crt0))
+        /* Boot-only code from the engine object, kept in flash although
+         * everything else in that object runs from RAM: it is called from
+         * fm1_cstart, which is here, and a direct jump from XIP down to
+         * RAMTEXT is 4 MB -- past what the relocation can encode. */
+        *fm1_drone.o(.text.fm1par*)
         *(EXCLUDE_FILE(*fm1_drone.o *fm1_drone_c.o *fm1_braids.o
                        *macro_oscillator.o *analog_oscillator.o) .text*)
         *(EXCLUDE_FILE(*fm1_drone.o *fm1_drone_c.o *fm1_braids.o

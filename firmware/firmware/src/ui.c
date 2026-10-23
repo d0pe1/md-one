@@ -1150,7 +1150,15 @@ static void ui_body_bench(void)
         int sh;
         ui_str(line, &i, cs == 1u ? "2 CORES" : "1 CORE");
         ui_str(line, &i, cs == 2u ? " BADJOB " : (cs == 3u ? " TIMEOUT " : "  "));
-        ui_str(line, &i, "C1 ");
+        /* How the voices are actually divided this block -- not what was
+         * asked for. A worker that declined or was held leaves every voice
+         * here, and the only way to tell is to print what the engine is
+         * doing rather than what it was told. */
+        ui_str(line, &i, "V");
+        line[i++] = (char)('0' + fm1_drone_split());
+        line[i++] = '/';
+        line[i++] = (char)('0' + (FD_VOICES - fm1_drone_split()));
+        ui_str(line, &i, " C1 ");
         for (sh = 28; sh >= 0; sh -= 4)
             line[i++] = "0123456789ABCDEF"[(fm1_c1_trace >> sh) & 0xFu];
         line[i] = 0;

@@ -32,6 +32,7 @@
  * Neither subsumes the other.
  */
 #include "../shared/fm1_par.h"
+#include "../shared/fm1_core.h"
 
 #include <pthread.h>
 #include <stdint.h>
@@ -81,6 +82,13 @@ void chaos_pause(void)
 
 void *worker(void *)
 {
+    /* THIS THREAD IS CORE 1. Without this the double shares the main
+     * thread's per-core state -- the very thing fm1_core.h exists to keep
+     * apart -- and the harness quietly stops modelling two cores at all.
+     * test_split found it: two modes diverged from the single-core render,
+     * at a different block each run. */
+    fm1_host_core_id = 1u;
+
     for (;;) {
         void (*fn)(uint32_t);
         uint32_t arg;

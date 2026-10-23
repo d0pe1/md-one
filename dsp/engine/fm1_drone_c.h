@@ -346,6 +346,17 @@ int16_t fm1_drone_lfo_value(uint8_t n);
  * bar says whether it is doing anything. */
 int16_t fm1_drone_mod_value(uint8_t slot);
 
+/* THE RENDER SPLIT. `voices_here` is how many voices the calling core
+ * renders itself; the rest are handed to whatever was bound through
+ * fm1_par_bind (dsp/shared/fm1_par.h). FD_VOICES hands nothing over and is
+ * the default, so an engine nobody tells otherwise behaves exactly as it did
+ * before a second core existed -- which must stay true, because some FM-1s
+ * cannot run theirs.
+ *
+ * Takes effect on the next block. */
+void    fm1_drone_set_split(uint8_t voices_here);
+uint8_t fm1_drone_split(void);
+
 /* Mirrors of the ENV_* enum in fm1_env.h, in the order the curve draws. */
 #define FD_ENV_IDLE     0
 #define FD_ENV_ATTACK   1
