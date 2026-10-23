@@ -51,6 +51,9 @@
 
 #include "../shared/fm1_fixed.h"
 #include "../shared/fm1_crush_table.h"
+/* The reverb's two modulation LFOs. Half a hertz, and the same table the
+ * oscillator and the LFOs read, so there is one sine in the firmware. */
+#include "../shared/fm1_sine_table.h"
 #include "fm1_tpt.h"
 
 /* The effect types and the routing targets, with their names. They live in
@@ -76,79 +79,64 @@
 
 namespace fm1 {
 
-/* A one-pole low pass with a 32-BIT multiply, specified by its COEFFICIENT
- * rather than by a corner frequency.
- *
- * fm1_tpt1_t is the house one-pole and the delay uses it, correctly: one
- * per channel, a 64-bit multiply, an exact corner. This is not that, twice
- * over, and both departures were forced by measurement.
- *
- * The 32-bit multiply, because the reverb needs four of these per sample
- * and a 64-bit multiply is the most expensive thing on this ISA -- a
- * damping control alone would have cost about 1.5% of the audio budget.
- *
- * The coefficient, because a reverb's damper is not a tone control. It runs
- * INSIDE the loop, so the player hears its per-pass attenuation, not its
- * corner: at a = 0.554 -- which is a corner of 12.5 kHz, as high as the
- * instrument's tuning table goes, and sounds like no filtering at all --
- * broadband energy drops 4.2 dB on every pass, and the network passes
- * twenty-four times a second. The twenty-second setting measured four.
- * So a == 1.0 has to be reachable and has to mean a plain wire.
- *
- * Q12, not Q15: the signal here reaches 4.0, so a Q15 coefficient would
- * put the product at 2^33 and wrap. Q12 peaks at 2^30. And it ROUNDS,
- * because this sits inside the feedback loop -- a floored one-pole settles
- * half a step below its input for ever, and the loop multiplies that bias
- * by 1/(1-g).
- */
-typedef struct { int32_t a; int32_t s; } fx_lp1_t;
-
 /* --- the reverb's memory map ---------------------------------------------
  *
- * Carved out of the same per-channel line the delay uses, because only one
- * effect is ever loaded at a time. Four diffusion allpasses in series feed
- * a four-line feedback delay network:
+ * The GRIESINGER topology, as described in Dattorro's plate-reverb paper:
+ * four allpass diffusers on the input, then a figure-of-eight loop of two
+ * halves, each being a long delay, a damping low pass and TWO MORE
+ * ALLPASSES, with the halves feeding each other.
  *
- *     in -> AP0 -> AP1 -> AP2 -> AP3 -+-> [line 0..3] -> damp -> Hadamard -+
- *                                     ^                                    |
- *                                     +------------------------------------+
+ * The first version of this was a four-line feedback delay network with a
+ * Hadamard matrix. It measured correctly on every axis I thought to
+ * measure -- it decayed at the gain it was told to, it stayed bounded, its
+ * two sides decorrelated -- and it sounded, in the owner's words, like "a
+ * broken chirpy resonator mess". It was right about that. Four bare delay
+ * lines in a loop are four echo trains; what turns echo trains into a tail
+ * is allpasses INSIDE the loop, and the FDN had none. Modal density is the
+ * number nobody measures and everybody hears.
  *
- * Chosen over the Schroeder/Freeverb bank of eight parallel combs plus four
- * allpasses, which is the shape most small reverbs take. An FDN gets a
- * denser tail from half the lines, because every line feeds every other one
- * rather than running beside it -- and its mixing matrix costs NO
- * MULTIPLIES. A 4x4 Hadamard is two butterfly stages, eight adds, and it is
- * orthonormal: the network neither gains nor loses energy on its own, so
- * the decay is whatever the feedback gain says it is and nothing else.
+ *     in -> AP -> AP -> AP -> AP -> apout
+ *                                     |
+ *            +------------------------+------------------------+
+ *            v                                                 v
+ *       +-> del2 -> LP -> AP -> AP -> del1 -> LP -> AP -> AP ->+
+ *       |                        |                        |
+ *       +------------------------+                      wet L/R
  *
- * Every length is prime, so the modes of one line never line up with
- * another's and the tail does not ring at a pitch. The longest is 2411
- * samples, 55 ms.
+ * Structure, delay lengths and coefficients follow Mutable Instruments'
+ * Clouds (references/eurorack/clouds/dsp/fx/reverb.h, MIT, Emilie Gillet),
+ * which is the same licence as this file and the same source Braids comes
+ * from. This is an integer reimplementation, not a copy: Clouds is float
+ * and runs at 32 kHz. See docs/LICENSE_REGISTER.md.
  *
- * These lengths are in INT32 WORDS, not int16 samples: the reverb reads the
- * channel's 32 KiB as 8192 words rather than 16384 half-words, for the
- * reason set out above fx_line_pack. So it has half the slots the delay
- * does -- 8094 of 8192 -- and twice the resolution in each.
+ * The lengths are kept at Clouds' values rather than scaled to 44.1 kHz,
+ * because scaled they would need 22,551 samples and the channel line holds
+ * 16,384. So the room is about three quarters the size -- which is a plate,
+ * which is what this is.
+ *
+ * TWO MODULATION LFOs, and they are not decoration. A fixed allpass network
+ * rings at its own mode frequencies; moving a read point by a few samples
+ * at half a hertz smears those modes and is the difference between a tail
+ * and a tuned pipe. LFO1 smears inside AP1, LFO2 moves the del2 tap.
  */
-#define FM1_RV_LINES 4
-static const uint16_t FX_RV_APB[FM1_RV_LINES] = {    0,  113,  280,  521 };
-static const uint16_t FX_RV_APL[FM1_RV_LINES] = {  113,  167,  241,  347 };
-static const uint16_t FX_RV_B[FM1_RV_LINES]   = {  868, 2127, 3710, 5683 };
-static const uint16_t FX_RV_L[FM1_RV_LINES]   = { 1259, 1583, 1973, 2411 };
+#define FM1_RV_NLINE 10
+enum { RV_AP1, RV_AP2, RV_AP3, RV_AP4,
+       RV_D1A, RV_D1B, RV_DEL1, RV_D2A, RV_D2B, RV_DEL2 };
 
-static inline void fx_lp1_set(fx_lp1_t *f, int32_t a_q12)
-{
-    if (a_q12 < 1) a_q12 = 1;           /* zero would freeze the line */
-    if (a_q12 > 4096) a_q12 = 4096;     /* 1.0: a wire */
-    f->a = a_q12;
-}
+static const uint16_t FX_RV_B[FM1_RV_NLINE] = {
+    0, 113, 275, 516, 915, 2568, 4606, 8017, 9930, 11593
+};
+static const uint16_t FX_RV_L[FM1_RV_NLINE] = {
+    113, 162, 241, 399, 1653, 2038, 3411, 1913, 1663, 4782
+};
 
-static inline int32_t fx_lp1_tick(fx_lp1_t *f, int32_t x)
-{
-    int32_t d = (x - f->s) * f->a;
-    f->s += d >= 0 ? (d + 2048) >> 12 : -((-d + 2048) >> 12);
-    return f->s;
-}
+#define FM1_RV_KAP   2560       /* diffusion, 0.625 in Q12 */
+#define FM1_RV_GAIN   819       /* input gain, 0.2 in Q12 */
+#define FM1_RV_TAP2  4680       /* where del2 is read, of its 4782 */
+/* 0.5 Hz and 0.3 Hz at 44.1 kHz, as a 32-bit phase increment. Mutually
+ * irrational enough that the two never settle into a pattern. */
+#define FM1_RV_INC1 48695u
+#define FM1_RV_INC2 29217u
 
 struct fx_chan_t {
     uint8_t  type;
@@ -208,14 +196,15 @@ struct fx_chan_t {
     int32_t  fb;            /* feedback, Q7, 0 .. 122 (0.95) */
     fm1_tpt1_t damp;        /* one pole in the feedback path: repeats darken */
 
-    /* REVERB. Cursors rather than one shared write pointer, because the
-     * four lines are different prime lengths and that is the whole point
-     * of them -- a shared pointer would need a modulo per line per sample. */
-    uint16_t rv_api[FM1_RV_LINES];      /* diffusion allpass cursors */
-    uint16_t rv_i[FM1_RV_LINES];        /* delay network cursors */
-    fx_lp1_t rv_damp[FM1_RV_LINES];     /* one pole in each line */
-    int32_t  rv_g;                      /* decay, Q12, with the matrix's
-                                         * 1/2 already folded in */
+    /* REVERB. One cursor per line rather than a shared write pointer:
+     * Clouds masks a single pointer against a power-of-two buffer, which
+     * costs nothing there and would cost a modulo here, since these ten
+     * lengths are not powers of two. An increment and a compare is less. */
+    uint16_t rv_c[FM1_RV_NLINE];
+    int32_t  rv_lp[2];                  /* the two damping states */
+    uint32_t rv_ph[2];                  /* the two modulation LFOs */
+    int32_t  rv_krt;                    /* DECAY, Q12 */
+    int32_t  rv_klp;                    /* DAMP, Q12: 4096 is a wire */
 
     /* Input accumulator. Persists ACROSS samples, which is what gives a
      * backward cable its one-sample delay for free. */
@@ -399,28 +388,33 @@ static inline int32_t fm1_crush_step(uint8_t p2)
     return (int32_t)1 << (16 - bits);
 }
 
-/* DECAY -> the feedback gain, Q12, with the Hadamard's 1/2 ALREADY FOLDED
- * IN -- so the matrix's two butterfly stages can be plain adds and the one
- * multiply per line does both jobs. The knob runs 0.30 to 0.98, which with
- * a mean line of 64 ms is a 0.4 s room at the bottom and a 22 s one at the
- * top. Above 0.98 the tail outlives any patch and the line's soft clip
- * becomes audible as the thing holding it back, which is not a reverb. */
-static inline int32_t fm1_rv_gain(uint8_t p1)
+/* DECAY -> the loop gain, Q12, 0.33 to 0.98.
+ *
+ * Clouds and Rings map this linearly (`0.35f + 0.63f * amount`) and here
+ * that put the whole useful range in the top of the knob: the loop is
+ * traversed twice per round trip, so the decay goes as krt^2, and a
+ * linear krt is a decay time that barely moves until 100 and then runs
+ * away. Measured on the linear map, 0..64 covered one second to one and a
+ * half, and 64..127 covered one and a half to six.
+ *
+ * So 1-krt falls as a SQUARE instead, which spreads the decay times
+ * evenly across the travel for one multiply at knob rate. (127-p)^2 peaks
+ * at 16129 and the product at 4.3e7, both comfortable in int32. */
+static inline int32_t fm1_rv_krt(uint8_t p1)
 {
-    int32_t g_q12 = 1229 + ((int32_t)(p1 & 127u) * 2785) / 127;  /* .30 .. .98 */
-    return g_q12 >> 1;
+    int32_t d = 127 - (int32_t)(p1 & 127u);
+    return 4096 - 82 - (2662 * d * d) / (127 * 127);     /* 0.33 .. 0.98 */
 }
 
-/* DAMP -> the one-pole coefficient in each line, Q12.
+/* DAMP -> the low pass in each half of the loop, Q12.
  *
- * 0 is 1.0 and is EXACTLY a wire, which is the whole point: this filter is
- * inside the feedback loop and anything less than unity is an attenuation
- * the player pays on every pass, twenty-four times a second. 127 is 0.2,
- * roughly a 1.4 kHz corner, which costs about 7 dB a pass -- a room full of
- * curtains, and the short end of the DECAY range whatever DECAY says. */
-static inline int32_t fm1_rv_damp_a(uint8_t p2)
+ * 0 is 4096, which is literally a wire. That is not a nicety: the filter is
+ * inside the loop, so what the player hears is its per-pass attenuation,
+ * and a damper that cannot be switched off is a second decay control wired
+ * in parallel with the one they actually turned. */
+static inline int32_t fm1_rv_klp(uint8_t p2)
 {
-    return 4096 - ((int32_t)(p2 & 127u) * 3277) / 127;   /* 1.0 .. 0.2 */
+    return 4096 - ((int32_t)(p2 & 127u) * 2867) / 127;   /* 1.0 .. 0.3 */
 }
 
 static inline void fx_chan_init(fx_chan_t *c)
@@ -460,13 +454,14 @@ static inline void fx_chan_init(fx_chan_t *c)
      * at a second one in HIGHPASS. */
     fm1_tpt1_set_pitch(&c->damp, 108 * 128);
 
-    for (uint32_t i = 0; i < FM1_RV_LINES; i++) {
-        c->rv_api[i] = 0;
-        c->rv_i[i]   = 0;
-        c->rv_damp[i].s = 0;
-        fx_lp1_set(&c->rv_damp[i], fm1_rv_damp_a(64));
-    }
-    c->rv_g = fm1_rv_gain(64);
+    for (uint32_t i = 0; i < FM1_RV_NLINE; i++) c->rv_c[i] = 0;
+    c->rv_lp[0] = c->rv_lp[1] = 0;
+    /* Not both zero, or the two LFOs start in phase and the first second of
+     * every reverb is one modulation rather than two. */
+    c->rv_ph[0] = 0;
+    c->rv_ph[1] = 0x40000000u;
+    c->rv_krt = fm1_rv_krt(64);
+    c->rv_klp = fm1_rv_klp(64);
 
     /* 32 KiB a channel, cleared on every type change. State across a type
      * change is meaningless and a delay that switched on into whatever a
@@ -518,9 +513,8 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
         c->fb    = ((int32_t)c->p2 * 122) / 127;
     }
     if (t == FX_VERB) {
-        c->rv_g = fm1_rv_gain(c->p1);
-        for (uint32_t i = 0; i < FM1_RV_LINES; i++)
-            fx_lp1_set(&c->rv_damp[i], fm1_rv_damp_a(c->p2));
+        c->rv_krt = fm1_rv_krt(c->p1);
+        c->rv_klp = fm1_rv_klp(c->p2);
     }
     if (t == FX_LP || t == FX_HP) {
         for (int s = 0; s < 2; s++) {
@@ -552,7 +546,7 @@ static inline void fx_chan_set_p1_q8(fx_chan_t *c, int32_t q8)
     else if (c->type == FX_DELAY)
         c->d_tgt = fm1_fx_delay_q8(q8);     /* d_q8 chases it, in fx_delay1 */
     else if (c->type == FX_VERB)
-        c->rv_g = fm1_rv_gain(c->p1);
+        c->rv_krt = fm1_rv_krt(c->p1);
 }
 static inline void fx_chan_set_p1(fx_chan_t *c, uint8_t v)
 { fx_chan_set_p1_q8(c, (int32_t)v << 8); }
@@ -570,8 +564,7 @@ static inline void fx_chan_set_p2_q8(fx_chan_t *c, int32_t q8)
     else if (c->type == FX_DELAY)
         c->fb = ((int32_t)c->p2 * 122) / 127;
     else if (c->type == FX_VERB)
-        for (uint32_t i = 0; i < FM1_RV_LINES; i++)
-            fx_lp1_set(&c->rv_damp[i], fm1_rv_damp_a(c->p2));
+        c->rv_klp = fm1_rv_klp(c->p2);
 }
 static inline void fx_chan_set_p2(fx_chan_t *c, uint8_t v)
 { fx_chan_set_p2_q8(c, (int32_t)v << 8); }
@@ -693,93 +686,220 @@ static inline void fx_delay1(fx_chan_t *c, uint32_t w,
     *wr = tr;
 }
 
-/* The reverb's own ceiling. There is no packing in its loop, so nothing
- * else bounds it: this is what stops a runaway from wrapping int32 and
- * turning a scream into white noise. 4.0, matching what fx_line_pack
- * delivers for the delay, so the two effects clip at the same place --
- * and hard rather than soft, because reaching it at all means the patch
- * has already gone wrong. */
-#define FM1_RV_CEIL  (4 * 32768)
+/* THE ACCUMULATOR RUNS FOUR BITS BELOW THE LINE.
+ *
+ * The line stores int16 at Q15, which is the same resolution Clouds gives
+ * this topology and plenty. What is NOT plenty is quantising to that
+ * resolution at every arithmetic step: there are twelve coefficient
+ * multiplies in one trip round the loop, and a multiply that truncates its
+ * result to a whole line unit throws away up to one unit each time. At a
+ * tail level of twenty-five units that is half the signal per pass, and it
+ * measured exactly that way -- the decay was clean for fourteen decibels
+ * and then fell off a cliff.
+ *
+ * Clouds does not have this problem because its arithmetic is float and
+ * only its line writes quantise. Four fractional bits buy the same
+ * property: the multiplies lose a sixteenth of a unit instead of a whole
+ * one, and the only quantiser left is the line write, six per pass, which
+ * is what Clouds has too.
+ *
+ * So every value in fx_rv1 below is Q4 -- sixteen times the line's scale --
+ * and FX_RV_ONE is what "full scale" means in it.
+ *
+ * The cost is overflow headroom: x * g has to stay inside int32, and
+ * 524272 * 4096 is 2,147,397,632, which clears INT32_MAX by eighty-six
+ * thousand. So every multiply's input must be inside FX_RV_ONE -- but only
+ * ONE of the twelve call sites can fail that on its own. A line read is
+ * bounded by the line, an allpass's v is saturated before it is stored,
+ * and the input is bounded by the bus clamp. The exception is the damping
+ * filter, whose argument is a DIFFERENCE of two full-scale values and can
+ * be twice either of them; that one uses fx_rv_muls. Saturating at all
+ * twelve cost about a point of the audio budget to defend one.
+ */
+#define FX_RV_Q    4
+#define FX_RV_ONE  (32767 << FX_RV_Q)
 
-static inline int32_t fx_rv_clamp(int32_t v)
+static inline int32_t fx_rv_sat(int32_t v)
 {
-    if (v >  FM1_RV_CEIL) return  FM1_RV_CEIL;
-    if (v < -FM1_RV_CEIL) return -FM1_RV_CEIL;
+    if (v >  FX_RV_ONE) return  FX_RV_ONE;
+    if (v < -FX_RV_ONE) return -FX_RV_ONE;
     return v;
 }
 
-/* One Schroeder allpass of the diffusion chain. g is 1/2, so both
- * multiplies are fx_half and the whole stage is two adds and two memory
- * accesses. Single cursor: the read and the write are the same slot, which
- * is what makes the delay exactly L.
+/* Q12 coefficient multiply, TRUNCATED toward zero.
  *
- *     v = x + g*d        d = line[i]
- *     y = d - g*v        line[i] = v
- *
- * Y/X = (z^-L - g) / (1 - g z^-L): unity magnitude at every frequency, so
- * the chain smears the input in time without colouring it. That is the
- * difference between a reverb that starts with a cloud and one that starts
- * with an audible slap.
- */
-static inline int32_t fx_rv_ap(fx_chan_t *c, uint32_t n, int32_t x)
+ * Toward zero rather than to nearest, and that is settled by measurement
+ * twice over: round-to-nearest can hand back more than it was given, and
+ * in a feedback loop that is a limit cycle. In the delay network it made an
+ * impulse grow from 30 to 73; here it made DECAY 60 settle at a constant
+ * 2.0 and DECAY 127 drift UP to 21 and stay there. Toward zero is
+ * symmetric, so no DC, and strictly contracting, so nothing circulates for
+ * ever. `g` may be negative -- the allpass chain alternates its sign. */
+static inline int32_t fx_rv_mul(int32_t x, int32_t g)
 {
-    uint32_t p = (uint32_t)FX_RV_APB[n] + c->rv_api[n];
-    int32_t  d = c->line.s32[p];
-    int32_t  v = x + fx_half(d);
-
-    c->line.s32[p] = fx_rv_clamp(v);
-    if (++c->rv_api[n] >= FX_RV_APL[n]) c->rv_api[n] = 0;
-    return d - fx_half(v);
+    int32_t p = x * g;
+    return p >= 0 ? p >> 12 : -((-p) >> 12);
 }
 
-/* Feedback gain. Q12 and rounded symmetrically, for the reason fx_half
- * gives: this runs once per line per sample inside the loop. */
-static inline int32_t fx_rv_scale(int32_t h, int32_t g_q12)
+/* The same, for the one argument that is not already bounded. */
+static inline int32_t fx_rv_muls(int32_t x, int32_t g)
 {
-    int32_t p = h * g_q12;
-    return p >= 0 ? (p + 2048) >> 12 : -((-p + 2048) >> 12);
+    return fx_rv_mul(fx_rv_sat(x), g);
+}
+
+/* Q4 down to the line. The only quantiser in the loop. */
+static inline int16_t fx_rv_pack(int32_t v)
+{
+    v = fx_rv_sat(v);
+    return (int16_t)(v >= 0 ? v >> FX_RV_Q : -((-v) >> FX_RV_Q));
+}
+
+/* Where line `n` keeps the sample written `o` samples ago (1 <= o <= len).
+ * The cursor is the slot about to be written, so it currently holds the
+ * OLDEST sample -- delay exactly len, which is what every TAIL read wants
+ * and why those do not come through here. */
+static inline uint32_t fx_rv_at(const fx_chan_t *c, uint32_t n, uint32_t o)
+{
+    uint32_t len = FX_RV_L[n];
+    uint32_t i = (uint32_t)c->rv_c[n] + len - o;
+    if (i >= len) i -= len;
+    return (uint32_t)FX_RV_B[n] + i;
+}
+
+/* The oldest sample of line n, lifted into the accumulator's Q4. */
+#define FX_RV_TAIL(c, n) \
+    (((int32_t)(c)->line.s16[FX_RV_B[n] + (c)->rv_c[n]]) << FX_RV_Q)
+
+/* One allpass stage, reading its tail and writing its head:
+ *
+ *     v = x + g*tail        line[head] = v
+ *     y = tail - g*v
+ *
+ * Y/X = (z^-L - g)/(1 - g z^-L): unity magnitude at every frequency, so it
+ * smears the input in time without colouring it. Four of these on the input
+ * turn a click into a cloud; the four INSIDE the loop are what turn the
+ * loop's echoes into a tail, and leaving those out is the whole reason the
+ * first attempt rang. */
+static inline int32_t fx_rv_ap(fx_chan_t *c, uint32_t n, int32_t x, int32_t g)
+{
+    uint32_t p = (uint32_t)FX_RV_B[n] + c->rv_c[n];
+    int32_t  r = ((int32_t)c->line.s16[p]) << FX_RV_Q;
+    int32_t  v = fx_rv_sat(x + fx_rv_mul(r, g));
+
+    c->line.s16[p] = fx_rv_pack(v);
+    return r - fx_rv_mul(v, g);
+}
+
+/* A unipolar LFO, 0..32767. Unipolar because every tap it moves is an
+ * offset that must stay positive -- del2 is read at 4680 of 4782, and a
+ * bipolar swing of 100 would reach past the write head. */
+static inline int32_t fx_rv_lfo(uint32_t ph)
+{
+    uint32_t p16 = ph >> 16;
+    uint32_t ti = p16 >> 6, tf = p16 & 63u;
+    int32_t  a = fm1_sine_table[ti], b = fm1_sine_table[ti + 1];
+    return ((a + (((b - a) * (int32_t)tf) >> 6)) + 32768) >> 1;
+}
+
+/* Read line `n` at a fractional offset, Q8 samples; returns Q4.
+ *
+ * The interpolation is done IN Q4 rather than at line scale and lifted
+ * afterwards -- `(b - a) * f >> 4` is the same expression shifted, and it
+ * keeps the four bits that are the whole point of the accumulator. Lifting
+ * a rounded line-scale result would have thrown them straight back away. */
+static inline int32_t fx_rv_frac(const fx_chan_t *c, uint32_t n, int32_t o_q8)
+{
+    uint32_t o = (uint32_t)(o_q8 >> 8), f = (uint32_t)(o_q8 & 255);
+    int32_t  a, b;
+
+    if (o < 1u) o = 1u;
+    if (o > (uint32_t)FX_RV_L[n] - 1u) o = (uint32_t)FX_RV_L[n] - 1u;
+    a = (int32_t)c->line.s16[fx_rv_at(c, n, o)];
+    b = (int32_t)c->line.s16[fx_rv_at(c, n, o + 1u)];
+    return (a << FX_RV_Q) + (((b - a) * (int32_t)f) >> (8 - FX_RV_Q));
 }
 
 /* REVERB, one sample. Shared by both paths, like fx_crush1 and fx_delay1. */
 static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
                           int32_t *wl, int32_t *wr)
 {
-    int32_t d[FM1_RV_LINES];
-    int32_t a, b, e, f, in;
+    const int32_t kap = FM1_RV_KAP, krt = c->rv_krt, klp = c->rv_klp;
+    int32_t acc, apout, t1, t2;
     uint32_t n;
 
-    /* Mono in, diffused, then quartered. The quarter is a LEVEL decision
-     * and not arbitrary: four lines fed the same signal through an
-     * orthonormal matrix settle at about in/sqrt(1-g^2) each, and the
-     * stereo output is the difference of two of them -- so at a mid decay
-     * the wet would come out three times louder than what went in. A
-     * reverb whose wet is hotter than its dry is a reverb nobody can set
-     * with the MIX knob. */
-    in = fx_half(il + ir);
-    for (n = 0; n < FM1_RV_LINES; n++) in = fx_rv_ap(c, n, in);
-    in = fx_half(fx_half(in));
+    c->rv_ph[0] += FM1_RV_INC1;
+    c->rv_ph[1] += FM1_RV_INC2;
 
-    for (n = 0; n < FM1_RV_LINES; n++)
-        d[n] = fx_lp1_tick(&c->rv_damp[n],
-                           c->line.s32[FX_RV_B[n] + c->rv_i[n]]);
+    /* BOTH long delays are read before EITHER is written.
+     *
+     * The cursor is the slot about to be written and also the slot holding
+     * the oldest sample, so a read after a write on the same line returns
+     * this sample rather than the one from 3411 ago. The left half writes
+     * del1 and the right half reads it, so taking both taps up front is
+     * what keeps the figure of eight a loop instead of a wire. Clouds does
+     * not need this -- its write pointer decrements, so its head and its
+     * tail are different slots. */
+    t2 = fx_rv_frac(c, RV_DEL2,
+                    (FM1_RV_TAP2 << 8) + ((fx_rv_lfo(c->rv_ph[1]) * 100) >> 7));
+    t1 = FX_RV_TAIL(c, RV_DEL1);
 
-    /* The 4x4 Hadamard as two butterfly stages. No multiplies, and the 1/2
-     * it needs to be orthonormal is already inside rv_g -- which is why
-     * fm1_rv_gain ends in a shift. */
-    a = d[0] + d[1]; b = d[0] - d[1];
-    e = d[2] + d[3]; f = d[2] - d[3];
+    /* The smear inside AP1: a modulated tap of its own buffer, written back
+     * 100 samples down. It costs one read and one write and it is the
+     * cheapest decorrelation in the whole structure. */
+    {
+        int32_t o = (10 << 8) + ((fx_rv_lfo(c->rv_ph[0]) * 60) >> 7);
+        int32_t v = fx_rv_frac(c, RV_AP1, o);
+        c->line.s16[fx_rv_at(c, RV_AP1, 100)] = fx_rv_pack(v);
+    }
 
-    c->line.s32[FX_RV_B[0] + c->rv_i[0]] = fx_rv_clamp(fx_rv_scale(a + e, c->rv_g) + in);
-    c->line.s32[FX_RV_B[1] + c->rv_i[1]] = fx_rv_clamp(fx_rv_scale(b + f, c->rv_g) + in);
-    c->line.s32[FX_RV_B[2] + c->rv_i[2]] = fx_rv_clamp(fx_rv_scale(a - e, c->rv_g) + in);
-    c->line.s32[FX_RV_B[3] + c->rv_i[3]] = fx_rv_clamp(fx_rv_scale(b - f, c->rv_g) + in);
+    /* In, summed to mono and scaled to the level this network is tuned for.
+     * 0.2 is Clouds' and Rings' input gain for the same topology, and the
+     * loop's own gain structure brings the wet back out near the dry -- so
+     * there is no output trim to get wrong.
+     *
+     * Scaled at BUS resolution and then lifted into Q4: the other order
+     * would put (il + ir) << 4 into the multiply, which at a 4.0 bus is
+     * 6.9e9 and wraps. This is the input, once, outside the loop -- the
+     * fraction it drops is not the fraction that mattered. */
+    acc = fx_rv_mul(il + ir, FM1_RV_GAIN) << FX_RV_Q;
 
-    for (n = 0; n < FM1_RV_LINES; n++)
-        if (++c->rv_i[n] >= FX_RV_L[n]) c->rv_i[n] = 0;
+    /* Diffuse. The sign of the coefficient alternates, which is what stops
+     * the four stages from reinforcing each other into a single longer
+     * allpass. */
+    acc = fx_rv_ap(c, RV_AP1, acc,  kap);
+    acc = fx_rv_ap(c, RV_AP2, acc,  kap);
+    acc = fx_rv_ap(c, RV_AP3, acc,  kap);
+    acc = fx_rv_ap(c, RV_AP4, acc,  kap);
+    apout = fx_rv_sat(acc);
 
-    /* Crossed pairs, so the two sides share no line and decorrelate. */
-    *wl = d[0] - d[3];
-    *wr = d[1] - d[2];
+    /* Left half of the figure of eight: apout plus the OTHER half's long
+     * delay, damped, diffused twice, into this half's long delay. */
+    acc = fx_rv_sat(apout + fx_rv_mul(t2, krt));
+    /* fx_rv_mul saturates its own argument, which is what keeps the
+     * difference of two full-scale Q4 values inside int32 here. */
+    c->rv_lp[0] += fx_rv_muls(acc - c->rv_lp[0], klp);
+    acc = c->rv_lp[0];
+    acc = fx_rv_ap(c, RV_D1A, acc, -kap);
+    acc = fx_rv_ap(c, RV_D1B, acc,  kap);
+    acc = fx_rv_sat(acc);
+    c->line.s16[FX_RV_B[RV_DEL1] + c->rv_c[RV_DEL1]] = fx_rv_pack(acc);
+    /* x2, as Clouds writes it, then back down out of Q4. */
+    *wl = acc >> (FX_RV_Q - 1);
+
+    /* Right half, the mirror of it, on del1's tap. */
+    acc = fx_rv_sat(apout + fx_rv_mul(t1, krt));
+    c->rv_lp[1] += fx_rv_muls(acc - c->rv_lp[1], klp);
+    acc = c->rv_lp[1];
+    acc = fx_rv_ap(c, RV_D2A, acc,  kap);
+    acc = fx_rv_ap(c, RV_D2B, acc, -kap);
+    acc = fx_rv_sat(acc);
+    c->line.s16[FX_RV_B[RV_DEL2] + c->rv_c[RV_DEL2]] = fx_rv_pack(acc);
+    *wr = acc >> (FX_RV_Q - 1);
+
+    /* Every line advances together. They are read before they are written,
+     * so this is the only place a cursor moves. */
+    for (n = 0; n < FM1_RV_NLINE; n++)
+        if (++c->rv_c[n] >= FX_RV_L[n]) c->rv_c[n] = 0;
 }
 
 static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,

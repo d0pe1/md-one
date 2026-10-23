@@ -112,6 +112,25 @@ modules are GPL-3.0. Check which family a module belongs to before porting it.
 live in `dsp/` and keep the engine reusable. Had we taken it from VCV's `src/`
 or from hortator, it would have been GPL-3.0 and confined to `firmware/`.
 
+### `FX_VERB` — the reverb's topology
+
+`dsp/engine/fm1_rack.h`'s reverb follows **Clouds**
+(`references/eurorack/clouds/dsp/fx/reverb.h`, MIT, © Emilie Gillet): the
+Griesinger topology from Dattorro's plate paper, and Clouds' ten delay
+lengths and coefficients.
+
+The same provenance rule as Braids applies and is satisfied — it comes from
+`pichenettes/eurorack` directly, which is MIT, not via hortator or VCV. What
+is taken is the **structure and the constants**, not the code: Clouds is
+float and runs at 32 kHz, and this is an integer reimplementation at 44.1 kHz
+with its own fixed-point scheme. No MI source is copied into `dsp/`, so there
+is no header to retain here; the attribution is in the file's own comment and
+in this entry.
+
+Rule 2 below is why this was worth checking twice: a fixed-point port of an
+MI algorithm is the valuable part, and hortator's are GPL-3.0-only. Ours is
+written here, from the MIT original.
+
 ## Unresolved questions
 
 1. **Mutable Instruments provenance.** MI code is MIT under Emilie Gillet's

@@ -21,16 +21,16 @@ static_assert(F_OFF == 0,
 static_assert(FX_NTYPES - 1 == 8,
               "effect count changed -- update G_FX*_TYPE max in fm1_params.h");
 /* The reverb's lines are carved from the same buffer the delay uses, at
- * literal offsets, and read as int32 -- so the ceiling is HALF the line.
+ * literal offsets, and int16 again: the Griesinger topology needs ten lines and Q15 is enough for a loop that recirculates three times a second.
  * Shrinking FM1_FX_LINE to buy pool back would otherwise let the top line
  * write past the end of it, silently, into whatever follows this channel
  * in .pool.
  *
- * 5683 + 2411, written out for the same reason the maxima above are
+ * 11593 + 4782, written out for the same reason the maxima above are
  * literals: FX_RV_B is `static const`, not constexpr, and C++ will not read
  * an array element in a constant expression. test_mix checks the arrays
  * still add up to it. */
-static_assert(8094 <= FM1_FX_LINE / 2,
+static_assert(16375 <= FM1_FX_LINE,
               "the reverb's delay network no longer fits the channel line");
 static_assert(DEST_NDEST - 1 == 9,
               "destination count changed -- update P_DEST and G_FX*_DEST max");

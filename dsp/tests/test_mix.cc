@@ -737,14 +737,14 @@ static void test_verb(void)
     rv_stat a, b;
     printf("\nreverb\n");
 
-    /* The network is carved out of the shared line at literal offsets --
-     * as INT32 WORDS, so the ceiling is half the line -- and fm1_drone.cc
-     * static_asserts the total as a literal, because C++ will not read a
-     * `static const` array in a constant expression. This is the other half
-     * of that assertion: that the literal is still the truth. */
-    ok(fm1::FX_RV_B[FM1_RV_LINES - 1] + fm1::FX_RV_L[FM1_RV_LINES - 1] == 8094 &&
-       8094 <= (int)FM1_FX_LINE / 2,
-       "the reverb's lines fit half the channel line, at the asserted total",
+    /* The ten lines are carved out of the shared line at literal offsets,
+     * and fm1_drone.cc static_asserts the total as a literal because C++
+     * will not read a `static const` array in a constant expression. This
+     * is the other half of that assertion: that the literal is still the
+     * truth. 16375 of 16384 -- there is no room to be careless. */
+    ok(fm1::FX_RV_B[FM1_RV_NLINE - 1] + fm1::FX_RV_L[FM1_RV_NLINE - 1] == 16375 &&
+       16375 <= (int)FM1_FX_LINE,
+       "the reverb's ten lines fit the channel line, at the asserted total",
        "FX_RV_B/FX_RV_L moved -- update the literal in fm1_drone.cc");
 
     /* A short room and a long one, from the same impulse. The TAIL figure
@@ -807,8 +807,56 @@ static void test_verb(void)
     ok(a.peak < 5 * 32768, "REVERB at full decay saturates instead of wrapping",
        "the network escaped the line");
 
+    /* --- DENSITY ---------------------------------------------------------
+     *
+     * The test this suite did not have, and the only one that would have
+     * caught what was actually wrong.
+     *
+     * The first reverb here was a four-line feedback delay network. Every
+     * assertion above passed on it -- it made a tail, DECAY changed the
+     * decay, DAMP darkened it, the sides decorrelated, it stayed bounded,
+     * both paths agreed -- and it sounded like "a broken chirpy resonator
+     * mess", because four bare delay lines in a loop are four echo trains
+     * and nothing here measured whether the echoes had merged.
+     *
+     * CREST FACTOR does measure it. Peak over RMS in a 10 ms window: a
+     * diffuse tail is noise and scores about 3.5, the Gaussian figure; a
+     * handful of separate echoes against near-silence scores 8, 15, 20.
+     * Two hundred milliseconds in, a reverb has had every chance to
+     * diffuse, and anything still spiky there will be heard as metal.
+     */
+    {
+        int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+        const long at = 200 * 44100 / 1000;     /* 200 ms */
+        const long win = 441;                   /*  10 ms */
+        double sq = 0.0, crest;
+        int32_t peak = 0;
+
+        rv_patch(&r, 100, 0);
+        for (uint32_t n = 0; n < FM1_FX_CHANS; n++) in_l[n] = in_r[n] = 0;
+        for (long i = 0; i < at + win; i++) {
+            int32_t ol = 0, orr = 0, a;
+            uint8_t act[FM1_FX_CHANS];
+            uint32_t nact;
+            if (i == 0) { in_l[0] += 20000; in_r[0] += 20000; }
+            nact = fx_rack_active(&r, act);
+            fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
+            r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
+            if (i < at) continue;
+            a = ol < 0 ? -ol : ol;
+            if (a > peak) peak = a;
+            sq += (double)ol * (double)ol;
+        }
+        crest = peak / sqrt(sq / (double)win);
+        printf("    crest factor 200 ms in: %.2f (noise is ~3.5)\n", crest);
+        ok(crest < 5.0,
+           "REVERB's tail is diffuse, not a train of echoes",
+           "crest is high -- the echoes have not merged, and this is what "
+           "'chirpy resonator' sounds like");
+    }
+
     /* Both paths, as for every other effect. The reverb carries its own
-     * eight cursors and ignores w0 entirely, so this is checking the state
+     * cursors and ignores w0 entirely, so this is checking the state
      * rather than the cursor arithmetic -- but it is the same promise. */
     {
         static fm1::fx_rack_t ra, rb;

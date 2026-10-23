@@ -48,6 +48,7 @@ Useful measurement targets:
 | `make -C dsp gain` | where output level goes, per gain stage |
 | `make -C dsp fresp` | filter: real −3 dB corner vs what the knob claims |
 | `make -C dsp envshape` | envelope curves, time at each tenth |
+| `make -C dsp verb` | reverb: echo DENSITY, decay envelope, wet level |
 | ASan build of `test_mix` | catches uninitialised/out-of-bounds (found two real bugs) |
 
 Cycle measurement on real `pi32v2` goes through the emulator harness —
@@ -83,10 +84,15 @@ per-segment curves + trigger + loop), all available as matrix sources.
 **Effects** — `FX_NTYPES` is `NONE, CHORUS, FOLD, WIDTH, LP, HP, CRUSH,
 DELAY, VERB`. Each channel owns one **32 KiB line**, handed to whichever
 effect is loaded: the chorus keeps a 1024-sample window at each end, the
-delay takes the whole thing as int16 (371 ms), the reverb reads the same
-bytes as 8192 **int32** words. That last one is not an optimisation, it is
-the only thing that made the tail decay — see the commit message on
-`32de9aa`.
+delay takes the whole thing as int16 (371 ms), and the reverb carves it
+into ten lines totalling 16,375 of the 16,384.
+
+The reverb is the **Griesinger/Dattorro** topology — four input diffusers
+into a figure-of-eight loop of two halves, each a long delay, a damping low
+pass and two more allpasses — following Clouds
+(`references/eurorack/clouds/dsp/fx/reverb.h`, MIT, same source as Braids),
+reimplemented in integer. Its first version was a Hadamard FDN that passed
+every test and sounded like a chirpy resonator; see bug family 9.
 
 **CPU**, measured one voice / triple saw / same build, as the cost of
 switching one rack channel on:
@@ -97,11 +103,12 @@ switching one rack channel on:
 | `FX_WIDTH` | 131,854 | 1.06% | 2.1% |
 | `FX_CRUSH` | 132,009 | 1.07% | 2.1% |
 | `FX_DELAY` | 154,703 | 2.70% | 5.3% |
-| `FX_VERB` | 210,531 | 6.71% | 13.1% |
+| `FX_VERB` | 255,745 | 9.95% | 19.5% |
 
 About 13,200 of every row is channel plumbing each effect pays regardless.
 Four voices with a full chain ≈ **29.5% emulator ≈ 58% device**, so a reverb
-on top of that lands near 71%.
+on top of that lands near 78%. It is the one block worth being deliberate
+about, and it is one channel rather than four.
 
 `.pool` is 336 KiB, **294,644 B used, ~48 KiB free** — the FX lines took
 128 KiB of it. `FM1_FX_LINE` in `fm1_route.h` is the single number to change
@@ -189,7 +196,18 @@ These have each bitten **more than once**. Check for them by reflex.
    block early). Check the harness before believing a failure. The delay's
    headroom case was the same: it asserted a figure I had never computed,
    and the engine was doing exactly what the design said.
-9. **Anything inside a feedback loop pays its rounding error once per pass.**
+9. **A full suite of passing tests can miss the only property that
+   matters.** The first reverb made a tail, honoured DECAY and DAMP,
+   decorrelated its sides, stayed bounded and agreed across both code
+   paths — seven assertions, all green — and sounded like "a broken chirpy
+   resonator mess". Nothing measured ECHO DENSITY. When an effect is
+   reported as sounding wrong while the tests are green, the tests are
+   measuring the wrong axis; find the axis before touching the code.
+   `make -C dsp verb` and the crest-factor case in `test_verb` are that
+   axis for the reverb. **Before writing a DSP block, go and read how the
+   references do it** — `references/eurorack/` is MIT and is the same
+   source Braids comes from.
+10. **Anything inside a feedback loop pays its rounding error once per pass.**
    Outside a loop a half-LSB is a half-LSB. Inside one it is multiplied by
    `1/(1-g)`, and every choice is wrong in a different direction: a floor is
    DC, round-to-nearest **amplifies** sub-LSB values into a limit cycle
@@ -197,7 +215,7 @@ These have each bitten **more than once**. Check for them by reflex.
    is an energy sink that eats the tail. The reverb went through all three
    before the answer turned out to be "stop quantising" — read the `32de9aa`
    commit before re-deriving it.
-10. **A filter inside a feedback loop is not a tone control.** The player
+11. **A filter inside a feedback loop is not a tone control.** The player
     hears its per-pass attenuation, not its corner. The reverb's damper at a
     12.5 kHz corner — the top of the instrument's tuning table, which should
     sound like nothing at all — removed 4.2 dB of broadband energy *per

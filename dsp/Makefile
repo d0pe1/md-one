@@ -39,7 +39,7 @@ ENG_DIR := engine
 ENG_SRC := $(ENG_DIR)/fm1_drone.cc
 ENG_HDR := $(wildcard $(ENG_DIR)/*.h) $(wildcard shared/*.h)
 
-.PHONY: all test bench demo target clean table braids braids-all braids-bench braids-ram drone drone-all gain fresp envshape
+.PHONY: all test bench demo target clean table braids braids-all braids-bench braids-ram drone drone-all gain fresp envshape verb
 all: $(BUILD)/render $(BUILD)/bench $(BUILD)/test_osc $(BUILD)/render_braids
 
 $(BUILD):
@@ -170,3 +170,12 @@ $(BUILD)/env_shape: host/env_shape.cc $(ENG_HDR) | $(BUILD)
 
 envshape: $(BUILD)/env_shape
 	./$(BUILD)/env_shape
+
+# Echo density, decay envelope and wet level for the reverb. The first
+# reverb here passed every test in the suite and still sounded like a
+# chirpy resonator, because nothing measured how DENSE the tail was.
+$(BUILD)/verb_probe: host/verb_probe.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ host/verb_probe.cc $(ENG_SRC) $(MI_SRC) -lm
+
+verb: $(BUILD)/verb_probe
+	./$(BUILD)/verb_probe
