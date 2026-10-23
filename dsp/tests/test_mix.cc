@@ -679,6 +679,163 @@ static void test_delay(void)
     }
 }
 
+/* --- the reverb -----------------------------------------------------------
+ *
+ * Streaming measurements rather than a captured buffer: at DECAY 127 the
+ * tail runs for twenty seconds, which is 880,000 frames and not something
+ * to hold in a test's .bss.
+ */
+struct rv_stat {
+    int32_t  peak;          /* biggest sample anywhere */
+    int64_t  energy;        /* sum of |L| over the whole run */
+    int64_t  tail;          /* sum of |L| over the LAST tenth of it */
+    int64_t  slope;         /* sum of |L[n] - L[n-1]|: how bright it is */
+    uint32_t diff;          /* frames where L and R disagree */
+};
+
+/* Impulse at frame 0 (amp), then `frames` of silence through the per-sample
+ * path. `hold` drives a constant instead, for the runaway check. */
+static void rv_run(fm1::fx_rack_t *r, int32_t amp, uint32_t frames,
+                   int hold, rv_stat *st)
+{
+    int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+    int32_t prev = 0;
+
+    for (uint32_t n = 0; n < FM1_FX_CHANS; n++) in_l[n] = in_r[n] = 0;
+    st->peak = 0; st->energy = 0; st->tail = 0; st->slope = 0; st->diff = 0;
+
+    for (uint32_t i = 0; i < frames; i++) {
+        int32_t ol = 0, orr = 0, m;
+        if (hold || i == 0) { in_l[0] += amp; in_r[0] += amp; }
+        uint8_t act[FM1_FX_CHANS];
+        uint32_t nact = fx_rack_active(r, act);
+        fx_rack_sample(r, r->cursor, act, nact, in_l, in_r, &ol, &orr);
+        r->cursor = (r->cursor + 1u) & FM1_FX_LMASK;
+
+        if (ol != orr) st->diff++;
+        m = ol < 0 ? -ol : ol;
+        if (m > st->peak) st->peak = m;
+        st->energy += m;
+        if (i >= frames - frames / 10) st->tail += m;
+        st->slope += (ol - prev) < 0 ? -(int64_t)(ol - prev) : (ol - prev);
+        prev = ol;
+    }
+}
+
+static void rv_patch(fm1::fx_rack_t *r, uint8_t decay, uint8_t damp)
+{
+    fx_rack_init(r);
+    fx_chan_set_p1(&r->ch[0], decay);
+    fx_chan_set_p2(&r->ch[0], damp);
+    fx_chan_set_type(&r->ch[0], FX_VERB);
+    fx_chan_set_dest(&r->ch[0], DEST_OUT);
+}
+
+static void test_verb(void)
+{
+    static fm1::fx_rack_t r;
+    rv_stat a, b;
+    printf("\nreverb\n");
+
+    /* The network is carved out of the shared line at literal offsets --
+     * as INT32 WORDS, so the ceiling is half the line -- and fm1_drone.cc
+     * static_asserts the total as a literal, because C++ will not read a
+     * `static const` array in a constant expression. This is the other half
+     * of that assertion: that the literal is still the truth. */
+    ok(fm1::FX_RV_B[FM1_RV_LINES - 1] + fm1::FX_RV_L[FM1_RV_LINES - 1] == 8094 &&
+       8094 <= (int)FM1_FX_LINE / 2,
+       "the reverb's lines fit half the channel line, at the asserted total",
+       "FX_RV_B/FX_RV_L moved -- update the literal in fm1_drone.cc");
+
+    /* A short room and a long one, from the same impulse. The TAIL figure
+     * is the last tenth of the run, so a decay that has already finished
+     * scores near zero and one that is still going does not. */
+    rv_patch(&r, 10, 0);
+    rv_run(&r, 20000, 44100, 0, &a);
+    rv_patch(&r, 120, 0);
+    rv_run(&r, 20000, 44100, 0, &b);
+    printf("    DECAY 10: energy %lld, last 100 ms %lld\n",
+           (long long)a.energy, (long long)a.tail);
+    printf("    DECAY 120: energy %lld, last 100 ms %lld\n",
+           (long long)b.energy, (long long)b.tail);
+    ok(a.energy > 0 && b.energy > 0, "REVERB makes a tail at all",
+       "the network is silent -- check the injection and the cursors");
+    ok(b.tail > a.tail * 8,
+       "and DECAY 120 is still sounding a second in where DECAY 10 is not",
+       "the decay knob does not change the decay");
+
+    /* Bright against damped, measured as the average step between samples:
+     * a dark signal moves slowly. Same decay, so the only difference is the
+     * one pole in each line. */
+    rv_patch(&r, 100, 0);
+    rv_run(&r, 20000, 44100, 0, &a);
+    rv_patch(&r, 100, 120);
+    rv_run(&r, 20000, 44100, 0, &b);
+    {
+        /* Normalised by the energy, or this would just be measuring that
+         * the damped version is quieter -- which it also is. */
+        int ra = a.energy ? (int)(a.slope * 100 / a.energy) : 0;
+        int rb = b.energy ? (int)(b.slope * 100 / b.energy) : 0;
+        printf("    brightness: DAMP 0 -> %d, DAMP 120 -> %d\n", ra, rb);
+        ok(rb < ra, "DAMP darkens the tail", "the damping knob does nothing");
+    }
+
+    /* Stereo. The two sides are built from different pairs of lines, so a
+     * reverb that came out mono would mean the output taps collapsed. */
+    rv_patch(&r, 100, 40);
+    rv_run(&r, 20000, 8192, 0, &a);
+    ok(a.diff > 4096, "REVERB's two sides are decorrelated",
+       "the output taps are producing the same signal");
+
+    /* The level. A reverb whose wet is louder than its dry cannot be set
+     * with the MIX knob, which is the whole reason fx_rv1 quarters its
+     * input. Driven with a constant 1.0, the wet must stay in the same
+     * neighbourhood rather than integrating. */
+    rv_patch(&r, 100, 40);
+    rv_run(&r, 32768, 200000, 1, &a);
+    printf("    continuous 1.0 at DECAY 100: peak %d (%d%% of input)\n",
+           a.peak, (int)((int64_t)a.peak * 100 / 32768));
+    ok(a.peak > 32768 / 8 && a.peak < 3 * 32768,
+       "REVERB's wet level is in the same neighbourhood as its dry",
+       "the network is integrating, or the injection is too quiet to hear");
+
+    /* And it must stay bounded at the longest decay, driven for ever. The
+     * lines are int16 and anything escaping them wraps into noise. */
+    rv_patch(&r, 127, 0);
+    rv_run(&r, 32768, 200000, 1, &a);
+    printf("    continuous 1.0 at DECAY 127: peak %d\n", a.peak);
+    ok(a.peak < 5 * 32768, "REVERB at full decay saturates instead of wrapping",
+       "the network escaped the line");
+
+    /* Both paths, as for every other effect. The reverb carries its own
+     * eight cursors and ignores w0 entirely, so this is checking the state
+     * rather than the cursor arithmetic -- but it is the same promise. */
+    {
+        static fm1::fx_rack_t ra, rb;
+        static int32_t pa[DT_FRAMES * 2], pb[DT_FRAMES * 2];
+        int same = 1;
+        uint32_t bad = 0;
+
+        rv_patch(&ra, 80, 50);
+        rv_patch(&rb, 80, 50);
+        delay_impulse(&ra, 20000, DT_FRAMES);       /* per sample */
+        for (uint32_t i = 0; i < DT_FRAMES * 2u; i++) pa[i] = dt_out[i];
+
+        for (uint32_t i = 0; i < DT_FRAMES * 2u; i++) pb[i] = 0;
+        pb[0] = pb[1] = 20000;
+        for (uint32_t off = 0; off < DT_FRAMES; off += FM1_BLOCK) {
+            fx_chan_block(&rb.ch[0], rb.cursor, &pb[2 * off], FM1_BLOCK);
+            rb.cursor = (rb.cursor + FM1_BLOCK) & FM1_FX_LMASK;
+        }
+        for (uint32_t i = 0; i < DT_FRAMES * 2u; i++)
+            if (pa[i] != pb[i]) { same = 0; bad = i; break; }
+        if (!same) printf("    first difference at sample %u: %d vs %d\n",
+                          bad, pa[bad], pb[bad]);
+        ok(same, "REVERB: the block path and the per-sample path agree",
+           "fx_chan_block and fx_chan_tick have drifted apart");
+    }
+}
+
 /* --- the mixer meters ----------------------------------------------------- */
 
 static void test_meters(void)
@@ -2259,6 +2416,7 @@ int main(void)
     test_mod_envs();
     test_rack();
     test_delay();
+    test_verb();
     test_meters();
     test_eq();
     test_saturator();

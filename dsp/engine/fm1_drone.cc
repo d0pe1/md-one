@@ -18,8 +18,20 @@ static_assert(SL_NTYPES - 1 == 4,
               "slot type count changed -- update P_SL*_TYPE max in fm1_params.h");
 static_assert(F_OFF == 0,
               "F_OFF moved -- update P_F1_TYPE/P_F2_TYPE def in fm1_params.h");
-static_assert(FX_NTYPES - 1 == 7,
+static_assert(FX_NTYPES - 1 == 8,
               "effect count changed -- update G_FX*_TYPE max in fm1_params.h");
+/* The reverb's lines are carved from the same buffer the delay uses, at
+ * literal offsets, and read as int32 -- so the ceiling is HALF the line.
+ * Shrinking FM1_FX_LINE to buy pool back would otherwise let the top line
+ * write past the end of it, silently, into whatever follows this channel
+ * in .pool.
+ *
+ * 5683 + 2411, written out for the same reason the maxima above are
+ * literals: FX_RV_B is `static const`, not constexpr, and C++ will not read
+ * an array element in a constant expression. test_mix checks the arrays
+ * still add up to it. */
+static_assert(8094 <= FM1_FX_LINE / 2,
+              "the reverb's delay network no longer fits the channel line");
 static_assert(DEST_NDEST - 1 == 9,
               "destination count changed -- update P_DEST and G_FX*_DEST max");
 /* The two blocks have to stay contiguous and in this order, because the

@@ -35,11 +35,13 @@ enum {
     FX_HP,
     FX_CRUSH,       /* sample-and-hold downsampler plus a bit mask */
     FX_DELAY,       /* ping-pong, one mono line, damped feedback */
+    FX_VERB,        /* 4x4 feedback delay network, Hadamard mixing */
     FX_NTYPES
 };
 
 static const char *const FM1_FXNAME[FX_NTYPES] = {
-    "OFF", "CHORUS", "FOLD", "WIDTH", "LOWPASS", "HIGHPASS", "CRUSH", "DELAY"
+    "OFF", "CHORUS", "FOLD", "WIDTH", "LOWPASS", "HIGHPASS", "CRUSH",
+    "DELAY", "REVERB"
 };
 
 /* What P1 and P2 mean per effect, and how each is SHOWN.
@@ -56,16 +58,18 @@ static const char *const FM1_FXNAME[FX_NTYPES] = {
  * voice filter has printed it in hertz since K_HZ existed while the rack
  * printed the raw byte. One table, one answer. */
 static const char *const FM1_FX_P1[FX_NTYPES] = {
-    "----", "RATE", "DRIVE", "WIDTH", "CUTOFF", "CUTOFF", "RATE", "TIME"
+    "----", "RATE", "DRIVE", "WIDTH", "CUTOFF", "CUTOFF", "RATE", "TIME",
+    "DECAY"
 };
 static const char *const FM1_FX_P2[FX_NTYPES] = {
-    "----", "DEPTH", "BIAS", "----", "RES", "RES", "BITS", "FEEDBK"
+    "----", "DEPTH", "BIAS", "----", "RES", "RES", "BITS", "FEEDBK",
+    "DAMP"
 };
 static const uint8_t FM1_FX_P1_KIND[FX_NTYPES] = {
-    K_NUM, K_NUM, K_NUM, K_BIP, K_HZ, K_HZ, K_SRATE, K_DMS
+    K_NUM, K_NUM, K_NUM, K_BIP, K_HZ, K_HZ, K_SRATE, K_DMS, K_PCT
 };
 static const uint8_t FM1_FX_P2_KIND[FX_NTYPES] = {
-    K_NUM, K_NUM, K_BIP, K_NUM, K_NUM, K_NUM, K_BITS, K_PCT
+    K_NUM, K_NUM, K_BIP, K_NUM, K_NUM, K_NUM, K_BITS, K_PCT, K_PCT
 };
 
 /* Where a node's output goes. One value, one cable. Shared by voices and

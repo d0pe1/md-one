@@ -225,7 +225,8 @@ extern "C" {
 #define FD_FX_HP          5
 #define FD_FX_CRUSH       6
 #define FD_FX_DELAY       7
-#define FD_FX_NTYPES      8
+#define FD_FX_VERB        8
+#define FD_FX_NTYPES      9
 
 #define FD_VOICES         4
 
