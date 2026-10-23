@@ -183,6 +183,7 @@ so these include everything that preempts the audio ISR:
 |---|---|
 | `3V +CHAIN` (both filters @24 dB, both slots, 3 EQ, drive) | **75%** |
 | `3V +4FX` (the above + reverb, delay, chorus, lowpass) | **96%** |
+| `3V +4FX`, **two cores**, voices split 2/1 | **~75%** |
 
 So the worst case anyone can build fits, with four points to spare, and the
 four effect channels cost 21 of it. Nothing played by accident is that
@@ -383,6 +384,28 @@ SLOOP had to invent a `.lowram` section to find room. **We are not short.**
 Current build: RAM `.data+.bss` 16,240 of 81,920; RAMTEXT 43,580 of 49,152;
 pool 268,908 of 344,064. Core 1 needs ~3 KB of stacks and `.c1_text` is 60
 bytes.
+
+#### IT WORKS: 96% -> 75% ON THE DEVICE
+
+`2 CORES  V2/1  C1 C1000002`, and **`3V +4FX` reads ~75% where it read 96%**.
+Two voices on core 0, one on core 1, the rack and everything after the join
+still on core 0.
+
+| `3V +4FX`, device peak | |
+|---|---|
+| single core | 96% |
+| voice split, 2/1 | **~75%** |
+
+**The overhead is about 2 points, not 3.** One voice is ~23 points and 21
+of them came back, so the join and the contention together cost ~2 --
+cheaper than the idle-spin figure below, and for a reason worth keeping:
+a core spinning on the mailbox issues a `csync` per iteration against a
+shared cache, while a core doing real work issues useful memory traffic.
+**Budget ~2 points per hand-over, not 3**, when modelling the next one.
+
+The remaining step is 4b: pipeline the FX rack onto core 1 as well, which
+takes core 0 down to its two voices. Projected ~50%, and the arithmetic
+behind it is in "the order to take it" below.
 
 #### MEASURED ON THE DEVICE: an idle core 1 costs 3 points
 
