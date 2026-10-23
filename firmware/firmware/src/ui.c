@@ -1064,16 +1064,24 @@ static void ui_body_bench(void)
     line[i] = 0;
     draw_text_box(8, Y_BODY + 58, 232, &FONT_S, line, C_ON, 0);
 
-    /* Read out of the PLL block, not assumed. Nothing here writes it. */
+    /* The PLL register, RAW, and nothing derived from it. It reads 0 on
+     * this device; deriving a frequency from that produced a convincing
+     * "24 MHz" that was pure arithmetic on an absent register. The ALU
+     * figure above answers the clock question without it. */
     i = 0; line[0] = 0;
-    ui_str(line, &i, "PLL ");
-    ui_int_unit(fm1_clk_vco_mhz(), "M", line + i);
-    while (line[i]) i++;
-    ui_str(line, &i, "  REF ");
-    ui_int_unit(fm1_clk_ref_mhz(), "M", line + i);
-    while (line[i]) i++;
+    ui_str(line, &i, "PLL REG ");
+    {
+        uint32_t r = fm1_clk_pll_raw();
+        if (!r) {
+            ui_str(line, &i, "0 (unreadable)");
+        } else {
+            int sh;
+            for (sh = 28; sh >= 0; sh -= 4)
+                line[i++] = "0123456789ABCDEF"[(r >> sh) & 0xFu];
+        }
+    }
     line[i] = 0;
-    draw_text_box(8, Y_BODY + 76, 232, &FONT_S, line, C_ACC, 0);
+    draw_text_box(8, Y_BODY + 76, 232, &FONT_S, line, C_GREY, 0);
 
     draw_text_box(8, Y_BODY + 98, 232, &FONT_S,
                   "ALGORITHM picks. SHIFT+HOME=PEAK", C_GREY, 0);

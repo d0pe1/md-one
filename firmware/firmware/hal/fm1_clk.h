@@ -43,17 +43,24 @@ static inline uint32_t fm1_clk_ref_mhz(void)
     return (FM1_CLK_STRAP & 0x0C000000u) != 0x08000000u ? 24u : 40u;
 }
 
-/* The PLL output before the bus divisors: (fb + 2) * ref / (refdiv + 2).
- * On the stock firmware this comes to 480 MHz and the system clock is a
- * division of it, which is why this is reported as VCO and not as the core
- * rate. A zero here means the PLL is not running at all. */
-static inline uint32_t fm1_clk_vco_mhz(void)
-{
-    uint32_t r = FM1_PLL_CON0;
-    uint32_t refdiv = ((r >> 12) & 0x3Fu) + 2u;
-    uint32_t fb     = ((r >> 18) & 0x3FFu) + 2u;
-
-    return fb * fm1_clk_ref_mhz() / refdiv;
-}
-
+/* THE DERIVED FIGURE IS GONE, because it produced a number that looked
+ * like a measurement and was not.
+ *
+ * On the device PLL_CON0 reads 0. Fed through (fb + 2) * ref / (refdiv + 2)
+ * that gives 2 * 24 / 2 = exactly 24, and the panel said "PLL 24M" -- a
+ * plausible-looking figure manufactured entirely out of a register that is
+ * not answering. The reference strap reads 0 too, and `(0 & 0x0C000000) !=
+ * 0x08000000` is true, so "REF 24M" was the same artefact wearing the
+ * right answer by luck.
+ *
+ * TIMER4 at 0x10804 reads fine and the load meter depends on it, so SFR
+ * space is reachable in general; this block specifically is not, and the
+ * stock sequence does its PLL work around two ROM calls, so there is
+ * probably an unlock involved. Whoever picks that up: show the RAW value
+ * and derive nothing until it is non-zero.
+ *
+ * None of which matters for the question that prompted this. The BENCH
+ * page's register-only loop measured 199 MIPS, which at ~1.2 cycles an
+ * instruction puts the core at about 240 MHz on its own. The clock was
+ * never the problem. */
 static inline uint32_t fm1_clk_pll_raw(void) { return FM1_PLL_CON0; }
