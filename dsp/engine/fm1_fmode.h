@@ -23,8 +23,11 @@
  * They live in the voice's insert slots now (fm1_slot.h), where they can be
  * stacked and driven into each other.
  *
- * NOTCH takes the vacated space and is nearly free: the Chamberlin SVF
- * already computes it as (in - bp). */
+ * NOTCH takes the vacated space and is nearly free: a state-variable filter
+ * already has every term it needs, so the notch is (in - bp) and costs one
+ * subtract. (This said "the Chamberlin SVF" long after the Chamberlin was
+ * replaced by the trapezoidal form in fm1_tpt.h, and the Chamberlin's files
+ * are now deleted. The property is true of both; the name was not.) */
 enum {
     F_OFF = 0,      /* true bypass: costs nothing, not even a multiply */
     F_LP,           /* state-variable low pass */

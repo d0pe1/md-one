@@ -12,7 +12,7 @@
  * steady-state amplitude out. Then sweeps the test tone to find where the
  * response has fallen 3 dB, which is the cutoff the filter is REALLY at.
  */
-#include "../engine/fm1_drone.h"      /* pulls fm1_svf.h, which fm1_filter.h needs */
+#include "../engine/fm1_drone.h"      /* pulls fm1_filter.h, and fm1_tpt.h under it */
 
 #include <stdio.h>
 #include <math.h>

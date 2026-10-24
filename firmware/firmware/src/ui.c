@@ -2476,9 +2476,10 @@ static int ui_encoders(void)
                  * coarse knob can only visit 16 of its 4096 positions.
                  *
                  * Only where those bits arrive somewhere (Drone::HasFine).
-                 * A filter cutoff indexes fm1_svf_f[] by MIDI note, so seven
-                 * bits IS that table's resolution and a fine click would be a
-                 * control that moves nothing.
+                 * The filter cutoffs were once excluded here, because the
+                 * tuning table was indexed by whole MIDI notes and a fine
+                 * click moved nothing; fm1_tpt_g interpolates within the
+                 * semitone now, so they are offered.
                  *
                  * It cannot be offered on the MOD pages at all: SHIFT is
                  * spoken for there, picking the modulation source, and a

@@ -200,8 +200,8 @@ work stands. What the library actually buys:
 
 * it removes a class of build fragility — a stray `0.5` currently fails the
   link with an unhelpful message about a missing symbol;
-* it allows `exp()` and `sin()` at **setup** rate, which is exactly what
-  `gen_svf_table.py` and `gen_env_table.py` exist to work around (generating
+* it allows `exp()` and `sin()` at **setup** rate, which is exactly what the
+  `scripts/gen_*_table.py` generators exist to work around (generating
   tables offline remains better practice, but it stops being forced);
 * it makes porting float DSP **possible to attempt**. See below.
 

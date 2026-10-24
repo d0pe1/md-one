@@ -405,6 +405,12 @@ struct fx_chan_t {
     fm1_tpt_t   tpt2[2];    /* the second pair, for 24 dB */
     fm1_tpt1_t  tpt1[2];    /* one pole, for 6 dB */
     uint8_t     poles;      /* FP_* */
+    /* The cascade's tuning multiplier on g, Q24, cached exactly as the voice
+     * filter caches it (fm1_filter_t::casc_g). Derived when RESONANCE or
+     * SLOPE moves -- five integer square roots and two reciprocals -- so a
+     * CUTOFF that moves every block only pays for one 64-bit multiply.
+     * 1 << 24 (a no-op) at every slope that is not a cascade. */
+    int32_t     casc_g;
 
     /* CRUSH. The downsampler is a phase accumulator exactly like an
      * oscillator -- add cr_inc every sample, latch whenever it crosses 1.0
@@ -837,6 +843,7 @@ static inline void fx_chan_init(fx_chan_t *c)
     c->d_pl = c->d_cl = c->d_pr = c->d_cr = 0;
     c->acc[0] = c->acc[1] = 0;
     c->poles = fm1_fx_poles(64);        /* 12 dB, as the rack always was */
+    c->casc_g = 1 << 24;                /* no correction until SLOPE is 24 */
     fm1_tpt_init(&c->tpt[0]);
     fm1_tpt_init(&c->tpt2[0]);
     fm1_tpt_init(&c->tpt2[1]);
@@ -904,6 +911,83 @@ static inline void fx_rack_init(fx_rack_t *r)
 /* Defined below, beside the setters it dispatches to: this replays a
  * reverb's slots through it when the type changes. */
 static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8);
+
+/* CUTOFF into all three stages of both sides, from P1.
+ *
+ * The same shape as fm1_filter_apply_cut, because it has to be: the rack's
+ * LOWPASS and the voice's are asserted sample-identical (test_mix,
+ * test_rack_filter) and a tuning that is derived differently is a tuning
+ * that eventually differs. A 24 dB cascade is tuned ABOVE the stated corner
+ * by an exact multiplier ON g -- not by a pitch offset, which cannot express
+ * it, since the same correction is 3.85 semitones at knob 60 and 3.36 at
+ * 108 -- and clamped where the table runs out. */
+static inline void fx_lphp_apply_cut(fx_chan_t *c)
+{
+    int32_t pitch = c->p1_q8 >> 1;      /* P1 is 0..127 in Q8; g wants 1/128 st */
+    int32_t g;
+
+    if (pitch < 0)         pitch = 0;
+    if (pitch > 127 * 128) pitch = 127 * 128;
+    g = fm1_tpt_g(pitch);
+
+    if (c->poles == FP_24) {
+        int32_t gc = (int32_t)(((int64_t)g * c->casc_g) >> 24);
+        if (gc > FM1_TPT_G_MAX) gc = FM1_TPT_G_MAX;
+        for (int s = 0; s < 2; s++) {
+            fm1_tpt_set_g(&c->tpt[s],  gc);
+            fm1_tpt_set_g(&c->tpt2[s], gc);
+        }
+    } else {
+        for (int s = 0; s < 2; s++) {
+            fm1_tpt_set_g(&c->tpt[s],  g);
+            fm1_tpt_set_g(&c->tpt2[s], g);
+        }
+    }
+    /* ALL THREE STAGES. Tuning only the SVF would leave 6 dB ignoring the
+     * knob entirely. */
+    for (int s = 0; s < 2; s++)
+        fm1_tpt1_set_pitch(&c->tpt1[s], pitch);
+}
+
+/* RESONANCE into both SVF stages of both sides -- the ONE place that knows
+ * what P2 means to the rack's filter.
+ *
+ * Two things live here and they were each missing from one of the two
+ * callers. First, EVERY stage: fx_chan_set_p2_q8 tuned tpt[] and left
+ * tpt2[] holding whatever P2 was when the TYPE was chosen, so the 24 dB
+ * slope's second stage never heard the knob at all -- measured frozen at
+ * k = 2926 while the first stage moved between k = 1312 and k = 4001.
+ *
+ * Second, the CASCADE DERATING, which fm1_filter_set_res_raw has and this
+ * did not: two cascaded resonant sections do not make a steeper filter, they
+ * make a louder one, because the peaks MULTIPLY. At full P2 in both stages
+ * the rack was +5.4 dB up on the voice filter at RES ZERO. The derating is
+ * NOT `res * 2 / 3` -- that was a guess, in both files, and it left the
+ * 24 dB peak six decibels above the 12 dB one. fm1_tpt_cascade_k solves
+ * P(kc)^2 = P(k1) in closed form and BOTH stages then run at the same kc,
+ * which is also what stops the signal between them being louder than the
+ * signal out of the pair.
+ *
+ * Deriving casc_g here and not in the cutoff path is deliberate: this runs
+ * when a knob moves, and fx_lphp_apply_cut runs whenever a modulated CUTOFF
+ * does. */
+static inline void fx_lphp_set_res(fx_chan_t *c, uint8_t res)
+{
+    int32_t k1 = fm1_tpt_res_k(res);
+    int32_t k  = k1;
+
+    if (c->poles == FP_24) {
+        k = fm1_tpt_cascade_k(k1);
+        c->casc_g = fm1_tpt_cascade_g(k1, k);
+    } else {
+        c->casc_g = 1 << 24;        /* defined, but unused until SLOPE is 24 */
+    }
+    for (int s = 0; s < 2; s++) {
+        fm1_tpt_set_k(&c->tpt[s],  k);
+        fm1_tpt_set_k(&c->tpt2[s], k);
+    }
+    fx_lphp_apply_cut(c);           /* casc_g has moved; the tuning follows */
+}
 
 static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
 {
@@ -976,20 +1060,15 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
         }
     }
     if (t == FX_LP || t == FX_HP) {
-        for (int s = 0; s < 2; s++) {
-            /* No mode to set: a trapezoidal SVF produces all three
-             * responses from the same state, so LP against HP is chosen at
-             * the output. Resonance BEFORE cutoff would be equivalent --
-             * both setters re-solve the loop (fm1_tpt.h). */
-            fm1_tpt_set_res(&c->tpt[s], c->p2);
-            fm1_tpt_set_res(&c->tpt2[s], c->p2);
-            fm1_tpt_set_pitch(&c->tpt[s], (int32_t)c->p1 << 7);
-            /* The second stage too, or 24 dB would be one tuned filter
-             * feeding one stuck at whatever it last held. */
-            fm1_tpt_set_res(&c->tpt2[s], c->p2);
-            fm1_tpt_set_pitch(&c->tpt2[s], (int32_t)c->p1 << 7);
-            fm1_tpt1_set_pitch(&c->tpt1[s], (int32_t)c->p1 << 7);
-        }
+        /* No mode to set: a trapezoidal SVF produces all three responses
+         * from the same state, so LP against HP is chosen at the output.
+         * Resonance BEFORE cutoff would be equivalent -- both setters
+         * re-solve the loop (fm1_tpt.h). */
+        /* Resonance FIRST and cutoff second is no longer merely equivalent:
+         * fx_lphp_set_res derives the cascade's multiplier on g and then
+         * retunes every stage through it, so this one call is the whole
+         * filter. */
+        fx_lphp_set_res(c, c->p2);
     }
 }
 
@@ -1051,14 +1130,11 @@ static inline void fx_chan_set_p1_q8(fx_chan_t *c, int32_t q8)
     c->p1 = (uint8_t)(q8 >> 8);
     c->p1_q8 = q8;
     if (c->type == FX_LP || c->type == FX_HP)
-        for (int s = 0; s < 2; s++) {
-            /* ALL THREE STAGES. Tuning only the first would leave 24 dB as
-             * one tracking filter feeding one stuck where it was, and 6 dB
-             * ignoring the knob entirely. */
-            fm1_tpt_set_pitch(&c->tpt[s], q8 >> 1);
-            fm1_tpt_set_pitch(&c->tpt2[s], q8 >> 1);
-            fm1_tpt1_set_pitch(&c->tpt1[s], q8 >> 1);
-        }
+        /* ALL THREE STAGES, and through the cascade's correction when the
+         * slope is 24 dB. Tuning only the first would leave 24 dB as one
+         * tracking filter feeding one stuck where it was, and 6 dB ignoring
+         * the knob entirely. */
+        fx_lphp_apply_cut(c);
     else if (c->type == FX_CRUSH)
         c->cr_inc = fm1_crush_inc_q8(q8);
     else if (c->type == FX_DELAY) {
@@ -1093,8 +1169,7 @@ static inline void fx_chan_set_p2_q8(fx_chan_t *c, int32_t q8)
     if (q8 > 127 << 8) q8 = 127 << 8;
     c->p2 = (uint8_t)(q8 >> 8);
     if (c->type == FX_LP || c->type == FX_HP)
-        for (int s = 0; s < 2; s++)
-            fm1_tpt_set_res(&c->tpt[s], c->p2);
+        fx_lphp_set_res(c, c->p2);          /* BOTH stages, and derated */
     else if (c->type == FX_CRUSH)
         c->cr_step = fm1_crush_step(c->p2);
     else if (c->type == FX_DELAY)
@@ -1123,6 +1198,13 @@ static inline void fx_chan_set_p3(fx_chan_t *c, uint8_t v)
                 fm1_tpt1_clear(&c->tpt1[s]);
                 fm1_tpt_clear(&c->tpt2[s]);
             }
+            /* And the damping and the tuning follow the slope, exactly as
+             * fm1_filter_set_poles re-enters fm1_filter_set_res_raw: a
+             * cascade is damped and tuned differently from a single section,
+             * so crossing this knob has to re-derive both. Without it, 24 dB
+             * would run two Butterworths at the plain corner -- 6 dB of
+             * missing peak and a corner a third of an octave low. */
+            fx_lphp_set_res(c, c->p2);
         }
     }
 }
@@ -1320,22 +1402,61 @@ static inline int32_t fx_drive1(int32_t x, int32_t g, int32_t bias)
     return fm1_saturate(((x + bias) * g) >> 12);
 }
 
+/* The accumulator clamp, needed by the filter below as well as by the
+ * routing at the bottom of the file. FM1_FX_CEIL, not Q15: this bus is
+ * eight times full scale on purpose. */
+static inline int32_t fx_clamp(int32_t v)
+{
+    if (v >  FM1_FX_CEIL) return  FM1_FX_CEIL;
+    if (v < -FM1_FX_CEIL) return -FM1_FX_CEIL;
+    return v;
+}
+
+/* CLAMPED TO THE BUS, NOT TO Q15 -- at the stage boundary and on the way
+ * out, both.
+ *
+ * fm1_q31_to_q15_sat used to stand in all three places, and it put back
+ * exactly the 18 dB hard clip the comment at FX_LP below congratulates this
+ * file for removing. The >> 3 and << 3 scaling went, the integrators got
+ * their 1 << 28 of room -- and then every sample was squeezed through
+ * +/-32767 on the way home, an eighth of what the bus carries. Measured on
+ * a wide-open 12 dB lowpass, gain at 440 Hz against drive level:
+ *
+ *      1x full scale   -0.00 dB        4x   -5.35 dB
+ *      2x full scale   -1.04 dB        8x  -10.92 dB
+ *
+ * -- a filter that gets quieter the harder you hit it, with the output
+ * pinned at 32768. The voice filter's identical saturation is CORRECT where
+ * it is, because the voice bus really is Q15; this one is not Q15 and never
+ * was. fx_clamp is the bus's own ceiling and the same one fx_deposit and
+ * fx_chan_block already apply either side of this call. */
 static inline int32_t fx_lphp1(fx_chan_t *c, int s, int32_t x, int lp)
 {
     int32_t y;
     if (c->poles == FP_6) {
         int32_t o = fm1_tpt1_lp(&c->tpt1[s], x);
-        return fm1_q31_to_q15_sat(lp ? o : (int32_t)x - o);
+        return fx_clamp(lp ? o : (int32_t)x - o);
     }
     {
-        fm1_tpt_out_t o = fm1_tpt_tick(&c->tpt[s], x);
+        /* THE HAND-OFF BETWEEN THE STAGES STAYS HOT -- Q15 scaled up by
+         * FM1_TPT_IN bits, clamped at the same 2^28 the integrator states
+         * use, which is what fm1_filter_tick does and therefore what this
+         * has to do. Requantising to the bus in the middle of a loop
+         * carrying up to 32 dB of gain throws away thirteen bits for
+         * nothing; the CEILING was never the problem here (fx_clamp is the
+         * bus's own and eight times Q15), the RESOLUTION was.
+         *
+         * Only the return path is cooled and clamped, so the bus's full
+         * headroom still comes out the end. */
+        fm1_tpt_out_t o = fm1_tpt_tick_hot(&c->tpt[s], x << FM1_TPT_IN);
         y = lp ? o.lp : o.hp;
         if (c->poles == FP_24) {
-            o = fm1_tpt_tick(&c->tpt2[s], fm1_q31_to_q15_sat(y));
+            o = fm1_tpt_tick_hot(&c->tpt2[s], fm1_tpt_hot_clamp(y));
             y = lp ? o.lp : o.hp;
         }
+        y = fm1_tpt_cool(y);
     }
-    return fm1_q31_to_q15_sat(y);
+    return fx_clamp(y);
 }
 
 static inline void fx_delay1(fx_chan_t *c, uint32_t w,
@@ -1885,7 +2006,13 @@ static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,
          * deliberately carries up to 8.0 -- an 18 dB hard clip inside the
          * loop on a channel the panel calls LOWPASS. fm1_tpt_t clamps at
          * 1 << 28 and runs the signal three bits hot internally, so the
-         * headroom the bus exists to provide survives the filter. */
+         * headroom the bus exists to provide survives the filter.
+         *
+         * It survives the RETURN now too. That claim was false for as long
+         * as it has been written here: the integrators had the room, and
+         * then fx_lphp1 handed the sample back through a Q15 saturator and
+         * threw the top three bits away at the door. See the measurements
+         * above fx_lphp1. */
         {
             const int lp = (c->type == FX_LP);
             wl = fx_lphp1(c, 0, il, lp);
@@ -1919,13 +2046,6 @@ static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,
     if (c->mix >= 127) { *ol = wl; *orr = wr; return; }
     *ol  = il + (((wl - il) * (int32_t)c->mix) >> 7);
     *orr = ir + (((wr - ir) * (int32_t)c->mix) >> 7);
-}
-
-static inline int32_t fx_clamp(int32_t v)
-{
-    if (v >  FM1_FX_CEIL) return  FM1_FX_CEIL;
-    if (v < -FM1_FX_CEIL) return -FM1_FX_CEIL;
-    return v;
 }
 
 /* Deposit a stereo sample at `dest`.

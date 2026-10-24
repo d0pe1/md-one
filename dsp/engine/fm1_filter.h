@@ -64,6 +64,12 @@ struct fm1_filter_t {
     fm1_tpt_t   t1;
     fm1_tpt_t   t2;                 /* the second pair, for 24 dB */
     fm1_tpt1_t  t0;                 /* one pole, for 6 dB */
+
+    /* The 24 dB cascade's two derived constants, cached because they depend
+     * only on RES and the derivation costs five integer square roots. A
+     * modulated CUTOFF re-tunes every block and must not pay for them. */
+    int32_t     casc_k;             /* Q12 damping for BOTH stages */
+    int32_t     casc_g;             /* Q24 multiplier on g for BOTH stages */
 };
 
 
@@ -82,25 +88,76 @@ static inline void fm1_filter_apply_cut(fm1_filter_t *f);
  * useful settings are usually between, and there was no way to ask for any of
  * them before -- the knob did not exist.
  */
+/* Is the two-pole pair being used as a 24 dB CASCADE right now?
+ *
+ * It matters because a cascade is tuned and damped differently from a single
+ * section (fm1_tpt_cascade_g / _k), and t1 serves both roles. BAND PASS and
+ * NOTCH always take t1 alone -- cascading a notch deepens it rather than
+ * steepening it -- so detuning t1 by the cascade correction whenever SLOPE
+ * happened to read 24 would move the band pass centre by a third of an
+ * octave as a side effect of a knob that is not supposed to do that. The two
+ * configurations coexist in the struct; only one is ever ticked. */
+static inline int fm1_filter_cascade(const fm1_filter_t *f)
+{
+    return f->poles == FP_24 && (f->mode == F_LP || f->mode == F_HP);
+}
+
 static inline void fm1_filter_apply_cut(fm1_filter_t *f)
 {
     int32_t hz = f->cut_p;
+    int32_t g;
 
     if (hz < 0)         hz = 0;
     if (hz > 127 * 128) hz = 127 * 128;
-    fm1_tpt_set_pitch(&f->t1, hz);
-    fm1_tpt_set_pitch(&f->t2, hz);
+    g = fm1_tpt_g(hz);
+
+    if (fm1_filter_cascade(f)) {
+        /* Both stages: same corner, same damping, both lifted off the stated
+         * cutoff by the compensation. Clamped at the top of the table, which
+         * is the rule FILTER.md 2.2 states -- there is nothing above 0.45 fs
+         * to tune into. */
+        int32_t gc = (int32_t)(((int64_t)g * f->casc_g) >> 24);
+        if (gc > FM1_TPT_G_MAX) gc = FM1_TPT_G_MAX;
+        fm1_tpt_set_g(&f->t1, gc);
+        fm1_tpt_set_g(&f->t2, gc);
+    } else {
+        fm1_tpt_set_g(&f->t1, g);
+        fm1_tpt_set_g(&f->t2, g);
+    }
     fm1_tpt1_set_pitch(&f->t0, hz);
 }
 
+/* RES -> the damping of every stage, and the cascade's two constants.
+ *
+ * The second pair used to run at `res * 2 / 3`, a guess that left stage two
+ * at Q = 2.02 with the knob at the top and the 24 dB peak six decibels above
+ * the 12 dB one (+38.06 against +31.94). Two cascaded sections multiply their
+ * peaks, so the derating has to carry a SQUARE ROOT of the peak gain, not a
+ * fraction of the knob; fm1_tpt_cascade_k solves P(kc)^2 = P(k1) in closed
+ * form and the derivation is written out there. Both stages then run at the
+ * SAME kc -- equal stages are also what stops the signal between them being
+ * louder than the signal out of the pair. */
 static inline void fm1_filter_set_res_raw(fm1_filter_t *f, uint8_t res)
 {
-    fm1_tpt_set_res(&f->t1, res);
-    /* The second pair runs at LOWER resonance than the first. Two cascaded
-     * filters each at full Q is not a steeper filter, it is an oscillator:
-     * the peaks multiply and the pair screams well before the knob reaches
-     * the top. Two thirds keeps 24 dB usable across the whole range. */
-    fm1_tpt_set_res(&f->t2, (uint8_t)(((int32_t)res * 2) / 3));
+    int32_t k1 = fm1_tpt_res_k(res);
+
+    if (fm1_filter_cascade(f)) {
+        /* Five integer square roots and two reciprocals. Derived only when
+         * the pair is actually a cascade, and only from here -- a modulated
+         * CUTOFF goes through fm1_filter_apply_cut, which just reuses the
+         * cached multiplier. fm1_filter_set_poles re-enters this path, so
+         * crossing the SLOPE knob is what pays for it, not the audio loop. */
+        f->casc_k = fm1_tpt_cascade_k(k1);
+        f->casc_g = fm1_tpt_cascade_g(k1, f->casc_k);
+        fm1_tpt_set_k(&f->t1, f->casc_k);
+        fm1_tpt_set_k(&f->t2, f->casc_k);
+    } else {
+        f->casc_k = k1;
+        f->casc_g = 1 << 24;        /* defined, but unused until SLOPE is 24 */
+        fm1_tpt_set_k(&f->t1, k1);
+        fm1_tpt_set_k(&f->t2, k1);
+    }
+    fm1_filter_apply_cut(f);        /* casc_g has moved; the tuning follows */
 }
 
 /* Push the tuning into both stages.
@@ -119,7 +176,8 @@ static inline void fm1_filter_set_res_raw(fm1_filter_t *f, uint8_t res)
  * The failure mode is gone by construction, not by remembering to undo it. */
 static inline void fm1_filter_push(fm1_filter_t *f)
 {
-    fm1_filter_apply_cut(f);
+    /* set_res_raw ends in apply_cut: the cascade's g multiplier is a function
+     * of RES, so the tuning cannot be pushed before the damping is known. */
     fm1_filter_set_res_raw(f, f->res);
 }
 
@@ -165,10 +223,15 @@ static inline void fm1_filter_set_poles(fm1_filter_t *f, uint8_t poles)
 {
     if (poles >= FP_NPOLES || poles == f->poles) return;
     f->poles = poles;
-    /* State only; every stage's tuning is already correct. The one-pole's
-     * state means nothing at 12 or 24 dB and vice versa. */
+    /* The one-pole's state means nothing at 12 or 24 dB and vice versa. */
     fm1_tpt1_clear(&f->t0);
     fm1_tpt_clear(&f->t2);
+    /* The tuning is NOT already correct, which it used to be: a 24 dB cascade
+     * tunes its stages above the stated corner and damps them differently, so
+     * crossing this knob re-solves both stages. Without it SLOPE would leave
+     * the cascade correction applied to a 12 dB filter, or missing from a
+     * 24 dB one -- a third of an octave either way. */
+    fm1_filter_push(f);
 }
 
 /* Cutoff in 1/128 SEMITONE -- the unit the pitch, the comb and the key all
@@ -245,8 +308,15 @@ static inline q15_t fm1_filter_tick(fm1_filter_t *f, q15_t x)
         break;
     }
     case F_BP: {
+        /* The NORMALISED tap, k*v1, not the raw v1 the struct also carries.
+         * v1's peak magnitude is exactly Q, so taking it straight made
+         * RESONANCE a 35 dB volume control on this mode -- -3.01 dB at RES 0
+         * and +31.92 dB at RES 127 -- and guaranteed saturation downstream of
+         * anyone who turned the knob up. k*v1 peaks at 1.000 at every
+         * resonance (FILTER.md B2) and costs nothing: the product is already
+         * formed for the high pass. */
         fm1_tpt_out_t o = fm1_tpt_tick(&f->t1, x);
-        w = fm1_q31_to_q15_sat(o.bp);
+        w = fm1_q31_to_q15_sat(o.bpn);
         break;
     }
     case F_LP: case F_HP:
@@ -273,14 +343,26 @@ static inline q15_t fm1_filter_tick(fm1_filter_t *f, q15_t x)
         {
             /* 12 and 24 dB are the same stage, run once or twice. The
              * response is picked at the output rather than configured into
-             * the filter, so a cascade is literally the same call again. */
-            fm1_tpt_out_t o = fm1_tpt_tick(&f->t1, x);
+             * the filter, so a cascade is literally the same call again.
+             *
+             * The hand-off between the stages stays in the HOT domain -- Q15
+             * scaled up by FM1_TPT_IN bits, clamped at the same 2^28 the
+             * integrator states use. It used to go through
+             * fm1_q31_to_q15_sat, which put a hard ceiling in the middle of a
+             * loop carrying up to 32 dB of gain: any input above about
+             * -32 dBFS clipped there, stage two then saw a flattened sine,
+             * and the resonant peak FELL as the player played harder
+             * (+38.06 dB at amplitude 200 against +14.48 at 8000 --
+             * FILTER.md 4.6). Carrying the extra thirteen bits costs nothing
+             * and removes the ceiling; it also drops the saturate that was
+             * being done here per sample. */
+            fm1_tpt_out_t o = fm1_tpt_tick_hot(&f->t1, x << FM1_TPT_IN);
             int32_t y = (f->mode == F_LP) ? o.lp : o.hp;
             if (f->poles == FP_24) {
-                o = fm1_tpt_tick(&f->t2, fm1_q31_to_q15_sat(y));
+                o = fm1_tpt_tick_hot(&f->t2, fm1_tpt_hot_clamp(y));
                 y = (f->mode == F_LP) ? o.lp : o.hp;
             }
-            w = fm1_q31_to_q15_sat(y);
+            w = fm1_q31_to_q15_sat(fm1_tpt_cool(y));
         }
         break;
     default:

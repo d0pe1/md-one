@@ -32,7 +32,7 @@
  * high shelf that is mistuned does not sound broken, it just never does
  * what you asked.
  *
- * This header is plain C -- fm1_svf.h replaced the braids::Svf an earlier
+ * This header is plain C -- fm1_tpt.h replaced the braids::Svf an earlier
  * version used, so dsp/tests can exercise it directly.
  */
 #ifndef FM1_EQ_H

@@ -639,19 +639,23 @@ uint8_t Drone::GetGlobal(fm1_gidx_t param) const
  * four bits and BLENDS across the low twelve, so a coarse knob reaches 16 of
  * its 4096 blend positions.
  *
- * The filters deliberately do NOT. fm1_svf_f[] is indexed by MIDI note
- * 0..127, so seven bits is exactly the table's own resolution and a fine
- * click would move nothing until that table is interpolated. Offering
- * precision that changes nothing is the same lie as a mislabelled knob, one
- * step quieter -- so it is not offered. */
+ * The filters deliberately did NOT, on the grounds that the tuning table
+ * was indexed by whole MIDI notes, so seven bits was exactly its resolution
+ * and a fine click would move nothing. Offering precision that changes
+ * nothing is the same lie as a mislabelled knob, one step quieter.
+ *
+ * That reasoning no longer applies and the paragraph below says why: the
+ * table interpolates within the semitone now (fm1_tpt_g, fm1_tpt.h). The
+ * old table it named, fm1_svf_f[], has been deleted. */
 int Drone::HasFine(uint8_t param)
 {
     /* The filter cutoffs joined once the filter stopped rounding them. They
-     * were excluded on the grounds that fm1_svf_f[] is indexed by MIDI note
-     * and seven bits IS its resolution -- true of the table, false of the
-     * filter: braids::Svf interpolates, and the one-pole does now too. The
-     * conclusion was wrong because it looked at the table instead of at what
-     * reads it. */
+     * were excluded on the grounds that the tuning table was indexed by
+     * whole MIDI notes and seven bits IS its resolution -- true of that
+     * table, false of the filter that read it. The conclusion was wrong
+     * because it looked at the table instead of at what reads it.
+     *
+     * Moot now in any case: fm1_tpt_g interpolates within the semitone. */
     /* The envelope times joined because seven bits is genuinely coarse over
      * a range this wide: fm1_env_a[] sweeps 0.4 ms to 32 s in 128 steps, so
      * one click near the top moves a swell by seconds. SUSTAIN is a level

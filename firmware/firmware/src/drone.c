@@ -398,6 +398,15 @@ typedef struct {
  * the LFOs, the modulation envelopes, the mix buses and the whole matrix --
  * every global from 59 upward. A DD patch loaded here would put an LFO rate
  * where a cable gain was. */
+/* E4 -> E5: THE 24 dB CASCADE IS TUNED AND DAMPED CORRECTLY NOW, so three
+ * stored bytes land somewhere else than they used to. The cascade's real
+ * corner sat 3.8 semitones below the stated one -- switching SLOPE moved the
+ * filter by a third of an octave -- and its resonant peak overshot the 12 dB
+ * slope's by 6 dB. Both are fixed against docs/dsp/FILTER.md, so at SLOPE 24
+ * a stored CUT now corners a third of an octave higher and a stored RES is
+ * about 6 dB quieter near the top. F_BP changed too: its gain used to BE the
+ * resonance, a 35 dB swing, and is now normalised. Ranges and encoding are
+ * untouched; only the frequency and the level a byte asks for have moved. */
 /* E3 -> E4: EVERY CUTOFF MOVED UP EIGHT SEMITONES. The TPT tuning table is
  * indexed by knob position and now tunes position p to note p + 8, so that a
  * fully open lowpass reaches 19.9 kHz instead of 12.5 and can actually get
@@ -418,7 +427,7 @@ typedef struct {
  * unchanged, so nothing would have caught this: the patch would load
  * cleanly and just sound wrong, which is the quiet loss this magic exists
  * to prevent. */
-#define PATCH_MAGIC 0xE4
+#define PATCH_MAGIC 0xE5
 
 static void patch_store(patch_t *q)
 {

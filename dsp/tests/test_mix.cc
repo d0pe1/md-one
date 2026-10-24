@@ -1252,15 +1252,23 @@ static void test_meters(void)
     d.Init();
     d.SetGlobal(G_SPREAD, 0);
     d.SetParam(0, P_LEVEL, 127);
-    /* A resonant bandpass tuned to the note, not a comb: the comb normalises
-     * its own resonant gain (fm1_comb_set_feedback), so it cannot drive a
-     * channel past full scale by design. The SVF can. */
-    d.SetParam(0, P_F1_TYPE, F_BP);
-    d.SetParam(0, P_F1_CUT, 45);        /* the note being played */
+    /* A resonant LOWPASS with its corner on the note, not a comb and no
+     * longer a bandpass: the comb normalises its own resonant gain
+     * (fm1_comb_set_feedback) so it cannot drive a channel past full scale by
+     * design, and as of FILTER.md B2 neither can F_BP -- the bandpass tap is
+     * k*v1 now, whose peak is 1.000 at every resonance, instead of the raw v1
+     * whose peak was Q. The lowpass peak is still +32.1 dB at RES 127 (Q2),
+     * which is the gain this rig needs and the reason the spec says the whole
+     * instrument downstream has to be designed for that number.
+     *
+     * The corner goes on knob 37, not 45: knob position p tunes to MIDI note
+     * p + 8 (FM1_TPT_CUT_OFFSET), so 37 is where the peak lands on note 45. */
+    d.SetParam(0, P_F1_TYPE, F_LP);
+    d.SetParam(0, P_F1_CUT, 37);        /* the note being played */
     d.SetParam(0, P_F1_RES, 127);
     d.SetParam(0, P_F1_MIX, 127);
-    d.SetParam(0, P_F2_TYPE, F_BP);     /* a second one, in series */
-    d.SetParam(0, P_F2_CUT, 45);
+    d.SetParam(0, P_F2_TYPE, F_LP);     /* a second one, in series */
+    d.SetParam(0, P_F2_CUT, 37);
     d.SetParam(0, P_F2_RES, 127);
     d.SetParam(0, P_F2_MIX, 127);
     d.SetParam(0, P_FM, 64);
@@ -1278,7 +1286,7 @@ static void test_meters(void)
         if (d.Meter(0) > hottest) hottest = d.Meter(0);
         if (d.Clipping(0)) sawRed = 1;
     }
-    printf("    hottest with resonant BP: %d / 127\n", hottest);
+    printf("    hottest with resonant LP: %d / 127\n", hottest);
     ok(sawRed, "a channel driven to full scale reports clipping",
        "the clip indicator never fires");
 }
@@ -1505,6 +1513,125 @@ static void test_env_curves(void)
     ok(total[0] < total[1] * 3u,
        "a logarithmic release is the same order of length as a linear one",
        "the seed is wrong, so CURVE is retiming the envelope behind the knob");
+}
+
+/* --- the rack's LOWPASS against the voice's ------------------------------
+ *
+ * Three claims, all of them about what comes out rather than about what a
+ * setter happens to write:
+ *
+ *   1 and 2. THE RACK'S 24 dB LOWPASS IS THE VOICE'S 24 dB LOWPASS. Same
+ *   trapezoidal stages, same table, same CUT unit -- so at the same knobs
+ *   the two must produce the same audio, and "FX LOWPASS sounds nothing
+ *   like the filter on the voice" is a bug report, not taste. Two faults
+ *   used to break it and each shows at a different resonance:
+ *
+ *     RES 0   catches a second stage that never hears the knob at all.
+ *             fx_chan_set_p2_q8 tuned tpt[] and left tpt2[] frozen at
+ *             whatever P2 held when the TYPE was chosen -- the default 64,
+ *             Q = 1.4 -- so a filter the player had set to ZERO resonance
+ *             carried a 3 dB peak it could not turn off. Measured against
+ *             the voice at CUT 60: +5.85 dB at 440 Hz.
+ *
+ *     RES 64  catches the missing two-thirds rule. Two cascaded resonant
+ *             sections multiply their peaks, so the voice filter derates
+ *             its second stage to res*2/3 (fm1_filter_set_res_raw) and the
+ *             rack did not. A cascade is a steeper filter, not a louder
+ *             one (FILTER.md 2.4, claim Q3).
+ *
+ *   3. THE BUS'S HEADROOM SURVIVES THE FILTER. The FX bus carries
+ *   FM1_FX_CEIL = 8.0, which is the whole reason it is int32, and
+ *   fx_lphp1 used to hand every sample back through a Q15 saturator: an
+ *   18 dB hard clip on a channel the panel calls LOWPASS. A wide-open
+ *   lowpass at 4x full scale measured -5.35 dB with its output pinned at
+ *   32768 -- a filter that gets quieter the harder it is driven.
+ */
+static void fx_lp_fill(int32_t *x, int n, double amp)
+{
+    /* Eight harmonics of 110 Hz at 1/h, the saw the host probe uses. Rich
+     * enough that a difference anywhere in the band shows up in the error
+     * energy below. */
+    for (int i = 0; i < n; i++) {
+        double s = 0.0;
+        for (int h = 1; h <= 8; h++)
+            s += sin(2.0 * M_PI * 110.0 * h * i / 44100.0) / h;
+        x[i] = (int32_t)(amp * s);
+    }
+}
+
+static void test_rack_filter(void)
+{
+    static fm1::fx_chan_t c;
+    static int32_t src[8192];
+    enum { N = 8192 };
+
+    printf("\nFX rack LOWPASS vs the voice LOWPASS\n");
+
+    fx_lp_fill(src, N, 9000.0);
+
+    for (int pass = 0; pass < 2; pass++) {
+        const uint8_t res = pass ? 64 : 0;
+        fm1::fm1_filter_t f;
+        double es = 0.0, ee = 0.0;
+
+        fm1_filter_init(&f);
+        fm1_filter_set_mode(&f, F_LP);
+        fm1_filter_set_poles(&f, FP_24);
+        fm1_filter_set_cut(&f, 84);
+        fm1_filter_set_res(&f, res);
+
+        fx_chan_init(&c);
+        fx_chan_set_type(&c, FX_LP);
+        fx_chan_set_p3(&c, 127);            /* 24 dB */
+        fx_chan_set_p1(&c, 84);
+        fx_chan_set_p2(&c, res);
+
+        for (int i = 0; i < N; i++) {
+            int32_t v = fm1_filter_tick(&f, (q15_t)src[i]);
+            int32_t k = fx_lphp1(&c, 0, src[i], 1);
+            if (i < 1024) continue;         /* let both settle */
+            es += (double)v * v;
+            ee += (double)(k - v) * (k - v);
+        }
+        {
+            double db = 10.0 * log10((ee + 1e-12) / (es + 1e-12));
+            char what[80];
+            printf("    RES %3u: rack-vs-voice error energy %+7.1f dB\n",
+                   res, db);
+            snprintf(what, sizeof what,
+                     "the rack's 24 dB lowpass IS the voice's, at RES %u", res);
+            ok(db < -40.0, what,
+               res == 0 ? "RES 0 differs: the second stage is not hearing P2"
+                        : "RES 64 differs: the second stage is not derated "
+                          "to two thirds the way the voice's is");
+        }
+    }
+
+    /* And the headroom. Four times full scale into a wide-open 12 dB
+     * lowpass: the bus carries it, so the filter must too. */
+    {
+        int32_t peak_in = 0, peak_out = 0;
+        fx_lp_fill(src, N, 4.0 * 32767.0 / 1.2);    /* ~4x FS after the sum */
+        fx_chan_init(&c);
+        fx_chan_set_type(&c, FX_LP);
+        fx_chan_set_p3(&c, 64);             /* 12 dB */
+        fx_chan_set_p1(&c, 127);            /* wide open */
+        fx_chan_set_p2(&c, 0);
+        for (int i = 0; i < N; i++) {
+            int32_t a = src[i] < 0 ? -src[i] : src[i];
+            int32_t y = fx_lphp1(&c, 0, src[i], 1);
+            int32_t b = y < 0 ? -y : y;
+            if (i < 1024) continue;
+            if (a > peak_in)  peak_in  = a;
+            if (b > peak_out) peak_out = b;
+        }
+        printf("    wide open at %d in -> %d out (%.2fx)\n",
+               peak_in, peak_out, (double)peak_out / (double)peak_in);
+        ok(peak_out > peak_in - peak_in / 20 && peak_out < peak_in + peak_in / 20,
+           "a wide-open rack lowpass passes the bus's headroom, not Q15",
+           "the return path is clipping at 32767 -- an 18 dB hard clip "
+           "inside a channel the panel calls LOWPASS");
+    }
 }
 
 static void test_env(void)
@@ -3221,6 +3348,304 @@ static void test_fx_does_not_modulate(void)
     }
 }
 
+/* --- the voice filter, against docs/dsp/FILTER.md -------------------------
+ *
+ * Five faults were measured in this block and every one of them was invisible
+ * to the tests that existed, because those tests asked "does it still do what
+ * it did yesterday" rather than "does it do what the specification says". The
+ * numbers below come from FILTER.md section 2 and the acceptance table in
+ * 3.4; none of them come from the implementation.
+ *
+ * TWO DRIVE LEVELS, always, because one cannot test both resonance and
+ * stopband (FILTER.md 3.2). A resonant filter measured at full scale reads
+ * the LIMITER, not the filter: the 24 dB peak at RES 127 measured +38.1 dB at
+ * amplitude 200 and +14.5 dB at amplitude 8000, the same filter twice. Every
+ * resonance assertion here therefore runs at QUIET (512) and at a quarter of
+ * it (200) and requires the two to agree.
+ */
+#define SVF_SR 44100.0
+
+/* One bin of a DFT, on a window holding a whole number of periods so the
+ * sinusoid lands dead centre and nothing leaks. */
+static double svf_goertzel(const double *x, long n, long k)
+{
+    double w = 2.0 * M_PI * (double)k / (double)n;
+    double cw = cos(w), sw = sin(w), c = 2.0 * cw, s1 = 0.0, s2 = 0.0;
+    for (long i = 0; i < n; i++) { double s0 = x[i] + c * s1 - s2; s2 = s1; s1 = s0; }
+    double re = s1 - s2 * cw, im = s2 * sw;
+    return 2.0 * sqrt(re * re + im * im) / (double)n;
+}
+
+static void svf_setup(fm1::fm1_filter_t *f, uint8_t mode, uint8_t cut,
+                      uint8_t res, uint8_t poles)
+{
+    fm1_filter_init(f);
+    fm1_filter_set_mode(f, mode);
+    fm1_filter_set_poles(f, poles);
+    fm1_filter_set_cut(f, cut);
+    fm1_filter_set_res(f, res);
+}
+
+/* Gain in dB at one frequency, driven at `amp` Q15 peak. Two windows are run
+ * and discarded before the third is measured -- at Q = 40 the ring is 7.7 ms
+ * and a window here is at least 90 ms. `sat` comes back set if the output
+ * ever reached Q15, which invalidates the reading (FILTER.md 3.2). */
+static double svf_gain(uint8_t mode, uint8_t cut, uint8_t res, uint8_t poles,
+                       double hz, double amp, int *sat)
+{
+    static double o[8192];
+    fm1::fm1_filter_t f;
+    long per = 64, win;
+    double fe;
+
+    while ((double)per * SVF_SR / hz < 4096.0 && per < 2048) per *= 2;
+    win = lround((double)per * SVF_SR / hz);
+    if (win > 8192) { win = 8192; per = lround((double)win * hz / SVF_SR); }
+    fe = SVF_SR * (double)per / (double)win;
+
+    svf_setup(&f, mode, cut, res, poles);
+    for (int p = 0; p < 3; p++)
+        for (long i = 0; i < win; i++) {
+            double v = amp * sin(2.0 * M_PI * fe * (double)i / SVF_SR);
+            long q = lround(v);
+            if (q >  32767) q =  32767;
+            if (q < -32768) q = -32768;
+            int32_t y = fm1_filter_tick(&f, (q15_t)q);
+            if (sat && (y >= 32767 || y <= -32768)) *sat = 1;
+            if (p == 2) o[i] = (double)y;
+        }
+    return 20.0 * log10((svf_goertzel(o, win, per) + 1e-12) / amp);
+}
+
+/* The fine sweep A8 and A13 call for: 1 % steps either side of the corner. */
+static double svf_peak(uint8_t mode, uint8_t cut, uint8_t res, uint8_t poles,
+                       double amp, double *at, int *sat)
+{
+    double fc = 440.0 * pow(2.0, (cut + FM1_TPT_CUT_OFFSET - 69) / 12.0);
+    double best = -1e9;
+    for (int i = -40; i <= 40; i++) {
+        double hz = fc * pow(1.01, i);
+        if (hz > 0.45 * SVF_SR || hz < 20.0) continue;
+        double db = svf_gain(mode, cut, res, poles, hz, amp, sat);
+        if (db > best) { best = db; if (at) *at = hz / fc; }
+    }
+    return best;
+}
+
+static void test_voice_filter(void)
+{
+    static const uint8_t SLOPE[3] = { FP_6, FP_12, FP_24 };
+    static const char   *SNAME[3] = { "6 dB", "12 dB", "24 dB" };
+    char what[96], why[160];
+
+    printf("\nvoice filter (docs/dsp/FILTER.md)\n");
+
+    /* --- C1 / A3: -3.01 dB AT THE CORNER, AT EVERY SLOPE -----------------
+     *
+     * FILTER.md 2.2. Two Butterworth sections cascaded at the same corner are
+     * -6.02 dB there, not -3.01, and their real -3 dB point sits at
+     * (sqrt(2)-1)^(1/4) = 0.8022 of it -- 3.81 semitones flat. The spec
+     * adopts the -3 dB convention for all three slopes, so SLOPE changes
+     * steepness and nothing else; the cascade's stages are tuned above the
+     * stated corner to pay for it, and because the correction is a constant
+     * on g = tan(pi fc/fs) and not on pitch, it has to hold at every cutoff.
+     * Measured before the compensation: 0.8014x at knob 60 and 0.8228x at
+     * 108, which is why a fixed semitone offset would not have done. */
+    for (int s = 0; s < 3; s++) {
+        int bad = 0; double worst = 0; int wk = 0;
+        for (int cut = 60; cut <= 108; cut += 12) {
+            double fc = 440.0 * pow(2.0, (cut + FM1_TPT_CUT_OFFSET - 69) / 12.0);
+            int sat = 0;
+            double db = svf_gain(F_LP, (uint8_t)cut, 0, SLOPE[s], fc, 16000.0, &sat);
+            if (fabs(db + 3.01) > fabs(worst)) { worst = db + 3.01; wk = cut; }
+            if (fabs(db + 3.01) > 0.7 || sat) bad++;
+        }
+        snprintf(what, sizeof what, "%s lowpass is -3.01 dB at the stated corner", SNAME[s]);
+        snprintf(why, sizeof why,
+                 "worst %+.2f dB from -3.01 at knob %d: the corner is not where "
+                 "the knob says it is", worst, wk);
+        printf("    %-5s worst corner gain error %+.2f dB (knob %d)\n",
+               SNAME[s], worst, wk);
+        ok(!bad, what, why);
+    }
+
+    /* --- Q2 / Q3 / A8 / A9 / 4.6: THE RESONANT PEAK, AT TWO DRIVE LEVELS --
+     *
+     * Three claims in one measurement, because they are the same measurement:
+     *
+     *   Q2  the peak at RES 127 is +32.1 dB, with the peak within 5 % of fc;
+     *   Q3  the 24 dB peak is within 1.5 dB of the 12 dB peak -- a cascade is
+     *       a steeper filter, not a louder one. `res * 2 / 3` left stage two
+     *       at Q = 2.02 and the 24 dB slope 6.1 dB hot (+38.06 vs +31.94);
+     *   4.6 the answer must not depend on how hard the player is playing. A
+     *       cascade that requantises to Q15 between stages puts a ceiling in
+     *       the middle of a loop carrying 32 dB of gain, and the peak FELL
+     *       from +38.06 to +14.48 dB between amplitude 200 and 8000.
+     *
+     * Both levels sit inside the output's headroom at +32 dB of gain
+     * (512 * 40 = 20480 of 32767), so neither reading is the limiter's. */
+    {
+        double q12 = 0, q24 = 0, l12 = 0, l24 = 0, a12 = 0, a24 = 0;
+        /* One flag per reading, never shared: a saturated 24 dB measurement
+         * must not be able to condemn the 12 dB one, and a reading taken at
+         * the Q15 ceiling is not evidence about the filter either way. */
+        int s12 = 0, s24 = 0, t12 = 0, t24 = 0;
+        q12 = svf_peak(F_LP, 84, 127, FP_12, 512.0, &a12, &s12);
+        q24 = svf_peak(F_LP, 84, 127, FP_24, 512.0, &a24, &s24);
+        l12 = svf_peak(F_LP, 84, 127, FP_12, 200.0, 0, &t12);
+        l24 = svf_peak(F_LP, 84, 127, FP_24, 200.0, 0, &t24);
+        printf("    RES 127 peak: 12 dB %+6.2f (amp 512) %+6.2f (amp 200) at %.3f fc\n",
+               q12, l12, a12);
+        printf("    RES 127 peak: 24 dB %+6.2f (amp 512) %+6.2f (amp 200) at %.3f fc\n",
+               q24, l24, a24);
+
+        snprintf(why, sizeof why, "12 dB peaks at %+.2f dB%s, not +32.1",
+                 q12, s12 ? " (saturated, so the reading is the limiter)" : "");
+        ok(fabs(q12 - 32.1) <= 1.5 && !s12,
+           "12 dB peak gain at RES 127 is +32.1 dB", why);
+        snprintf(why, sizeof why, "24 dB peaks at %+.2f dB%s, not +32.1",
+                 q24, s24 ? " (saturated, so the reading is the limiter)" : "");
+        ok(fabs(q24 - 32.1) <= 1.5 && !s24,
+           "24 dB peak gain at RES 127 is +32.1 dB", why);
+        snprintf(why, sizeof why,
+                 "24 dB is %+.2f dB against the 12 dB slope's %+.2f: the second "
+                 "stage is not derated enough and the peaks multiply", q24, q12);
+        ok(fabs(q24 - q12) <= 1.5,
+           "the 24 dB peak matches the 12 dB peak (slope != loudness)", why);
+        /* FILTER.md 4.6's own test: A8 at both levels, agreeing within 3 dB.
+         * Worth knowing what this clause can and cannot catch. Once the two
+         * cascade stages are EQUAL, stage one's gain is the square root of
+         * the pair's, so the signal between them can never be the first thing
+         * to clip -- the output ceiling always arrives first. This therefore
+         * guards the derating (which was what let stage one run 16 dB hotter
+         * than the pair) rather than the hand-off format on its own. */
+        snprintf(why, sizeof why,
+                 "the peak moved %+.2f dB between amplitude 200 and 512: "
+                 "something inside the filter is saturating", l24 - q24);
+        ok(fabs(l24 - q24) <= 3.0 && fabs(l12 - q12) <= 3.0 && !t12 && !t24,
+           "the peak is the same at both drive levels", why);
+        snprintf(why, sizeof why, "peaks at %.3f fc / %.3f fc, not within 5 %% of fc",
+                 a12, a24);
+        ok(fabs(a12 - 1.0) <= 0.05 && fabs(a24 - 1.0) <= 0.05,
+           "both slopes peak within 5 % of the stated corner", why);
+    }
+
+    /* --- B2 / A13: THE BANDPASS TAP IS NORMALISED ------------------------
+     *
+     * The raw v1 tap has a peak magnitude of exactly Q, so F_BP read
+     * -3.01 dB at RES 0 and +31.92 dB at RES 127 -- RESONANCE acting as a
+     * 35 dB volume control on a mode, and a guaranteed saturation downstream
+     * of anyone who turned it up. k*v1 peaks at 1.000 at every k. */
+    {
+        static const uint8_t R[3] = { 0, 64, 127 };
+        int bad = 0; double worst = 0; int wr = 0;
+        for (int i = 0; i < 3; i++) {
+            int sat = 0;
+            double amp = R[i] > 32 ? 512.0 : 31128.0;
+            double db = svf_peak(F_BP, 84, R[i], FP_12, amp, 0, &sat);
+            printf("    BP peak at RES %3u (amp %5.0f): %+6.2f dB%s\n",
+                   R[i], amp, db, sat ? "  SATURATED" : "");
+            if (fabs(db) > fabs(worst)) { worst = db; wr = R[i]; }
+            if (fabs(db) > 1.0 || sat) bad++;
+        }
+        snprintf(why, sizeof why,
+                 "%+.2f dB at RES %d: F_BP is the raw v1 tap, whose peak is Q",
+                 worst, wr);
+        ok(!bad, "the bandpass peaks at 0.00 dB at every resonance", why);
+    }
+
+    /* --- Q4 / A10 / 4.5: NO SELF-OSCILLATION, NO LIMIT CYCLE -------------
+     *
+     * (a) with no excitation at all the output is exactly zero, which has
+     *     always held -- the states do start clean.
+     * (b) after an impulse the residual three seconds later is <= 16 LSB.
+     *
+     * (b) alone is not enough and that is the point of the third clause: the
+     * measured fault was a 5 LSB (12 dB) / 10 LSB (24 dB) residual that was
+     * INSIDE the 16 LSB bound and still wrong, because it was a sustained
+     * OSCILLATION -- 3,394 zero crossings a second, sitting on the resonant
+     * frequency, four seconds after the note. Inaudible alone, a whistle when
+     * two filters do it at once. A settled DC remainder of an LSB crosses
+     * zero at most once; a limit cycle crosses it thousands of times. */
+    {
+        int bad_zero = 0, bad_res = 0, bad_osc = 0;
+        int worst_res = 0, worst_zc = 0;
+        static const uint8_t RES[6] = { 0, 32, 64, 96, 112, 127 };
+        for (int s = 1; s < 3; s++)
+            for (int ri = 0; ri < 6; ri++) {
+                const int r = RES[ri];
+                fm1::fm1_filter_t f;
+                int32_t pk = 0, prev = 0, zc = 0;
+                svf_setup(&f, F_LP, 84, (uint8_t)r, SLOPE[s]);
+                for (long i = 0; i < (long)(10.0 * SVF_SR); i++)
+                    if (fm1_filter_tick(&f, 0) != 0) { bad_zero = 1; break; }
+                (void)fm1_filter_tick(&f, 20000);
+                for (long i = 0; i < (long)(3.0 * SVF_SR); i++)
+                    (void)fm1_filter_tick(&f, 0);
+                for (long i = 0; i < (long)SVF_SR; i++) {
+                    int32_t y = fm1_filter_tick(&f, 0);
+                    int32_t a = y < 0 ? -y : y;
+                    if (a > pk) pk = a;
+                    if ((y > 0 && prev <= 0) || (y < 0 && prev >= 0)) zc++;
+                    prev = y;
+                }
+                if (pk > worst_res) worst_res = pk;
+                if (zc > worst_zc) worst_zc = zc;
+                if (pk > 16) bad_res = 1;
+                if (zc > 2)  bad_osc = 1;
+            }
+        printf("    after an impulse: worst residual %d LSB, worst %d zero "
+               "crossings/s\n", worst_res, worst_zc);
+        ok(!bad_zero, "no input at all gives exactly zero for 10 s",
+           "the filter makes sound with nothing going in");
+        snprintf(why, sizeof why, "%d LSB still ringing three seconds later", worst_res);
+        ok(!bad_res, "the residual after an impulse is <= 16 LSB", why);
+        snprintf(why, sizeof why,
+                 "%d zero crossings a second three seconds after the impulse: "
+                 "a limit cycle, not a settled remainder", worst_zc);
+        ok(!bad_osc, "and it is settled, not oscillating", why);
+    }
+
+    /* --- R1 / A5: THE CASCADE STILL HAS FOUR POLES -----------------------
+     *
+     * The guard on everything above: it is independent of the corner
+     * convention, so it is the first thing to check when a slope misbehaves.
+     * FULL drive, because this reads into the stopband. */
+    for (int s = 0; s < 3; s++) {
+        static const double WANT[3] = { 6.0, 12.0, 24.0 };
+        static const double TOL [3] = { 0.5,  0.7,  1.5 };
+        double fc = 440.0 * pow(2.0, (60 + FM1_TPT_CUT_OFFSET - 69) / 12.0);
+        double a4 = svf_gain(F_LP, 60, 0, SLOPE[s], 4.0 * fc, 31128.0, 0);
+        double a8 = svf_gain(F_LP, 60, 0, SLOPE[s], 8.0 * fc, 31128.0, 0);
+        snprintf(what, sizeof what, "%s loses %.0f dB over the octave 4fc..8fc",
+                 SNAME[s], WANT[s]);
+        snprintf(why, sizeof why, "lost %.2f dB, not %.1f: wrong number of poles",
+                 a4 - a8, WANT[s]);
+        ok(fabs((a4 - a8) - WANT[s]) <= TOL[s], what, why);
+    }
+
+    /* --- T1 / A11: FULLY OPEN IS STILL TRANSPARENT -----------------------
+     *
+     * The cascade correction tunes its stages ABOVE the stated corner, and at
+     * the top of the knob there is no table left to tune into, so it clamps
+     * (FILTER.md 2.2). This is the assertion that the clamp is harmless:
+     * knob 127 must still be out of the way across the audio band. */
+    {
+        static const double HZ[3] = { 1000.0, 8000.0, 12500.0 };
+        int bad = 0; double worst = 0;
+        for (int s = 0; s < 3; s++)
+            for (int h = 0; h < 3; h++) {
+                double db = svf_gain(F_LP, 127, 0, SLOPE[s], HZ[h], 16000.0, 0);
+                if (fabs(db) > fabs(worst)) worst = db;
+                if (fabs(db) > 0.5) bad++;
+            }
+        snprintf(why, sizeof why,
+                 "%+.2f dB below 12.5 kHz with the knob fully open", worst);
+        printf("    fully open, worst deviation below 12.5 kHz: %+.3f dB\n", worst);
+        ok(!bad, "a fully open lowpass is transparent at every slope", why);
+    }
+}
+
 int main(void)
 {
     test_soft_clip();
@@ -3234,6 +3659,7 @@ int main(void)
     test_verb();
     test_meters();
     test_eq();
+    test_rack_filter();
     test_saturator();
     test_env();
     test_slew();
@@ -3250,6 +3676,7 @@ int main(void)
     test_fine_moves_something();
     test_fine_global();
     test_detune_symmetry();
+    test_voice_filter();
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "passed",
            failures, failures == 1 ? "" : "s");

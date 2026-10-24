@@ -714,8 +714,6 @@ Today SysEx handles only the 6-byte UBOOT / M-UPGRADE key (`usb.c:675`).
   A/R curvature.
 - **LFO sync** would mean syncing to incoming USB MIDI clock (bytes reach
   `usb.c:746`); there is no internal tempo.
-- `fm1_svf.h` / `fm1_svf_table.h` are now referenced only by comments. Dead, left
-  in place deliberately — deleting is the owner's call.
 - The banded painter (vendor's 16-row dirty-band scheme in
   `references/mvave-sdk/x/app/screen.c`) was never built; the signature-based
   clear made it unnecessary for now.
