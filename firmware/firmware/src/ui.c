@@ -165,12 +165,21 @@ static void ui_dec1(uint32_t whole, uint32_t tenth, const char *unit, char *s)
     s[i] = 0;
 }
 
-/* The filter knob IS a MIDI note -- fm1_svf_table.h is indexed by one, and
- * tuned to 440 * 2^((note-69)/12). Same arithmetic the engine uses for the
- * comb (fm1_drone.cc), in tenths of a hertz so the bottom octave keeps a
- * decimal: note 0 is 8.1 Hz and note 127 is 12.5 kHz. */
-static void ui_hz(uint8_t note, char *s)
+/* The filter knob is a MIDI note PLUS FM1_TPT_CUT_OFFSET -- fm1_tpt_table.h
+ * is indexed by knob position and tuned eight semitones above the note that
+ * position used to mean, so that a fully open lowpass is genuinely open.
+ * Same arithmetic the engine uses for the comb (fm1_drone.cc), in tenths of
+ * a hertz so the bottom octave keeps a decimal: position 0 is 13.0 Hz and
+ * position 127 is 19.9 kHz.
+ *
+ * The offset is added HERE and nowhere in the signal path: the table
+ * carries it, so this is only the screen agreeing with the filter. Every
+ * K_HZ parameter is tuned through fm1_tpt -- the two voice cutoffs, the
+ * three EQ bands and the rack's filters -- so they all shift together and
+ * none of them needs a special case. */
+static void ui_hz(uint8_t pos, char *s)
 {
+    uint8_t note = (uint8_t)(pos + FM1_TPT_CUT_OFFSET);
     static const uint16_t kSemi[12] = {        /* 2^(n/12) in Q12 */
         4096, 4339, 4596, 4868, 5157, 5462,
         5786, 6129, 6492, 6877, 7286, 7719

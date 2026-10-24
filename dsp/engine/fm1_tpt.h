@@ -81,6 +81,17 @@ static inline int32_t fm1_tpt_recip(uint32_t den)
     return (int32_t)q;
 }
 
+/* HOW FAR THE TUNING TABLE IS OFFSET FROM A MIDI NOTE.
+ *
+ * Knob position p is tuned to note p + 8, so a fully open lowpass lands at
+ * 19912 Hz instead of 12543 -- a four-pole whose highest corner is inside
+ * the audio band cannot get out of the way, and measured fully open it was
+ * 5.9 dB down at 12.5 kHz and 20.3 dB down at 16 kHz. The offset lives in
+ * the TABLE (scripts/gen_tpt_table.py), so nothing in the signal path knows
+ * about it; this constant exists only so the SCREEN can print the frequency
+ * the filter is actually tuned to. */
+#define FM1_TPT_CUT_OFFSET 8
+
 /* tan(pi fc / fs) for a cutoff in 1/128 semitone, Q24, interpolated within
  * the semitone so a modulated sweep is smooth rather than stepping. */
 static inline int32_t fm1_tpt_g(int32_t pitch)

@@ -226,6 +226,90 @@ static double wet_db_at(uint8_t room, uint8_t decay, uint8_t p2, double amp)
 static double wet_db(uint8_t room, uint8_t decay, uint8_t p2)
 { return wet_db_at(room, decay, p2, 1.0); }
 
+/* WHERE DOES THE LOW END COME FROM?
+ *
+ * Fed a tone at 2 kHz, a linear reverb cannot put energy below it: there is
+ * nothing down there to reverberate. Anything this finds under 200 Hz was
+ * MADE, and the two ways a tank makes it are a bias that recirculates (the
+ * damping filter passes DC at unity, so a half-LSB of it comes back
+ * multiplied by 1/(1-krt) -- fifty times over at DECAY 127) and arithmetic
+ * that wraps.
+ *
+ * Measured against the tail's own level, not absolutely, because a quiet
+ * reverb with a quiet rumble is still a reverb with a rumble.
+ */
+static void lowend(void)
+{
+    static const struct { const char *n; uint8_t room, p2; } R[] = {
+        { "ROOM   ", RVK_ROOM,  40 },
+        { "PLATE  ", RVK_PLATE, 40 },
+        { "HALL   ", RVK_HALL,  40 },
+        { "SHIMMER", RVK_SHIM,  0  },
+    };
+    static const uint8_t D[] = { 40, 100, 127 };
+    uint32_t ri, di;
+
+    printf("\n\nLow end from two tones at 2.0 and 2.3 kHz -- none can be real.\n");
+    printf("DC and sub-400 Hz energy (the 300 Hz difference product), dB below the reverb's own output.\n");
+    printf("              DECAY        DC    <200Hz\n");
+
+    for (ri = 0; ri < 4u; ri++)
+        for (di = 0; di < 3u; di++) {
+            int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+            double sum = 0.0, sq = 0.0, lsq = 0.0, z1 = 0, z2 = 0, z3 = 0;
+            long n = SR * 4, i;
+
+            fx_rack_init(&r);
+            fx_chan_set_type(&r.ch[0], FX_VERB);
+            fx_chan_set_slot_q8(&r.ch[0], 1, (int32_t)R[ri].room << 8);
+            fx_chan_set_slot_q8(&r.ch[0], 2, (int32_t)D[di] << 8);
+            fx_chan_set_slot_q8(&r.ch[0], 3, (int32_t)R[ri].p2 << 8);
+            fx_chan_set_dest(&r.ch[0], DEST_OUT);
+            for (uint32_t k = 0; k < FM1_FX_CHANS; k++) in_l[k] = in_r[k] = 0;
+
+            for (i = 0; i < n; i++) {
+                int32_t ol = 0, orr = 0;
+                uint8_t act[FM1_FX_CHANS];
+                uint32_t nact;
+                double lp;
+                /* TWO TONES, 2.0 and 2.3 kHz. One sine saturating makes
+                 * odd harmonics, which are all ABOVE it and tell you
+                 * nothing about low end. Two tones make SUM AND DIFFERENCE
+                 * products, and the difference of these two is 300 Hz --
+                 * so anything non-linear in the tank shows up exactly where
+                 * the complaint is. A real voice is at least this rich. */
+                int32_t s = (int32_t)(15000.0
+                            * sin(2.0 * M_PI * 2000.0 * (double)i / SR)
+                          + 15000.0
+                            * sin(2.0 * M_PI * 2300.0 * (double)i / SR));
+                in_l[0] += s; in_r[0] += s;
+                nact = fx_rack_active(&r, act);
+                fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
+                r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
+                if (i <= SR) continue;              /* let it fill */
+                /* Three one-poles at 200 Hz: about 18 dB an octave down,
+                 * enough that 2 kHz contributes nothing to the figure. */
+                { const double a = 2.0 * M_PI * 400.0 / SR;
+                  z1 += a * ((double)ol - z1);
+                  z2 += a * (z1 - z2);
+                  z3 += a * (z2 - z3);
+                  lp = z3; }
+                sum += (double)ol;
+                sq  += (double)ol * (double)ol;
+                lsq += lp * lp;
+            }
+            {
+                double m = (double)(n - SR);
+                double rms = sqrt(sq / m), dc = sum / m, lrms = sqrt(lsq / m);
+                if (di == 0) printf("    %s   ", R[ri].n);
+                else         printf("                 ");
+                printf("%3d   %7.1f   %7.1f\n", D[di],
+                       20.0 * log10(fabs(dc) / (rms + 1e-9) + 1e-12),
+                       20.0 * log10(lrms / (rms + 1e-9) + 1e-12));
+            }
+        }
+}
+
 /* IS IT REVERBERATING OR IS IT CLIPPING?
  *
  * A tail whose level does not move when DECAY does has stopped being a
@@ -442,6 +526,7 @@ int main(void)
 
     level_sweep();
     headroom();
+    lowend();
 
     printf("\n\nLevel.\n");
     level("ROOM   ", RVK_ROOM,  100, 40);

@@ -395,6 +395,12 @@ typedef struct {
  * the LFOs, the modulation envelopes, the mix buses and the whole matrix --
  * every global from 59 upward. A DD patch loaded here would put an LFO rate
  * where a cable gain was. */
+/* E3 -> E4: EVERY CUTOFF MOVED UP EIGHT SEMITONES. The TPT tuning table is
+ * indexed by knob position and now tunes position p to note p + 8, so that a
+ * fully open lowpass reaches 19.9 kHz instead of 12.5 and can actually get
+ * out of the way. Both voice cutoffs, the three EQ band frequencies and the
+ * rack's filters are tuned through that table, so an E3 patch would load
+ * with ten controls sitting a minor sixth above where they were set. */
 /* E2 -> E3: THE CURVE KNOBS BECAME BIPOLAR. 64 is the straight line now, so
  * 0 means fully LOGARITHMIC where it used to mean linear. Ten controls moved
  * under the player's hands -- two on the VCA envelope and two on each of the
@@ -409,7 +415,7 @@ typedef struct {
  * unchanged, so nothing would have caught this: the patch would load
  * cleanly and just sound wrong, which is the quiet loss this magic exists
  * to prevent. */
-#define PATCH_MAGIC 0xE3
+#define PATCH_MAGIC 0xE4
 
 static void patch_store(patch_t *q)
 {

@@ -50,6 +50,41 @@ static double gain_at(uint8_t cut, uint8_t res, uint8_t poles, uint8_t mode,
 /* MIDI note -> Hz, the unit the CUT knob is documented in. */
 static double note_hz(int n) { return 440.0 * pow(2.0, (n - 69) / 12.0); }
 
+/* THE ACTUAL FREQUENCY RESPONSE, which nothing here was measuring.
+ *
+ * top_end() below asks what a 110 Hz SAW's total RMS does as the cutoff
+ * moves, and the answer is "almost nothing" -- a saw at 110 Hz keeps nearly
+ * all its energy in the fundamental and the first few harmonics, so the
+ * figure sits at +0.1 dB whatever the filter is doing above 2 kHz. It
+ * passed while the filter ate the top of the band, because it was never
+ * looking up there.
+ *
+ * This asks directly: one tone at a time, gain in dB, across the band, at
+ * cutoffs the knob actually claims. Referenced to the filter's own 110 Hz
+ * so what is printed is the SHAPE, not the overall level.
+ */
+static void response(const char *what, uint8_t poles, uint8_t res)
+{
+    static const double HZ[] = { 110, 440, 1000, 2000, 2900, 5200,
+                                 8000, 10000, 12500, 16000 };
+    static const uint8_t CUT[] = { 102, 112, 120, 127 };
+    uint32_t i, j;
+
+    printf("\n%s, RES %d -- gain in dB, one tone at a time\n", what, res);
+    printf("  CUT  SAYS Hz ");
+    for (j = 0; j < sizeof HZ / sizeof HZ[0]; j++) printf("%7.0f", HZ[j]);
+    printf("\n");
+    for (i = 0; i < sizeof CUT / sizeof CUT[0]; i++) {
+        double ref = gain_at(CUT[i], res, poles, F_LP, 110.0);
+        printf("  %3d %8.0f ", CUT[i], note_hz(CUT[i] + FM1_TPT_CUT_OFFSET));
+        for (j = 0; j < sizeof HZ / sizeof HZ[0]; j++) {
+            double g = gain_at(CUT[i], res, poles, F_LP, HZ[j]);
+            printf("%7.1f", 20.0 * log10(g / (ref > 0 ? ref : 1e-9) + 1e-12));
+        }
+        printf("\n");
+    }
+}
+
 /* Where the response is 3 dB down, found by scanning the test tone. */
 static double corner(uint8_t cut, uint8_t res, uint8_t poles)
 {
@@ -70,7 +105,7 @@ static void sweep(const char *what, uint8_t poles, uint8_t res)
     printf("  %-6s %10s %12s %12s %12s\n",
            "------", "----------", "------------", "------------", "------------");
     for (int cut = 48; cut <= 127; cut += 8) {
-        double says = note_hz(cut);
+        double says = note_hz(cut + FM1_TPT_CUT_OFFSET);
         double pb   = gain_at((uint8_t)cut, res, poles, F_LP, 50.0);
         double real = corner((uint8_t)cut, res, poles);
         printf("  %-6d %10.0f %9.2fx %12.0f %11.2fx\n",
@@ -111,7 +146,7 @@ static void top_end(const char *what, uint8_t poles)
     for (int cut = 100; cut <= 127; cut += 3) {
         double r = rms_saw((uint8_t)cut, 0, poles);
         printf("  %-6d %10.0f %12.0f %+9.1f\n",
-               cut, note_hz(cut), r, 20.0 * log10(r / ref));
+               cut, note_hz(cut + FM1_TPT_CUT_OFFSET), r, 20.0 * log10(r / ref));
     }
 }
 
@@ -174,7 +209,7 @@ static void tpt_sweep(const char *what, int cascade)
     printf("  %-6s %10s %12s %12s %10s\n",
            "------", "----------", "------------", "------------", "----------");
     for (int cut = 48; cut <= 127; cut += 8) {
-        double says = note_hz(cut);
+        double says = note_hz(cut + FM1_TPT_CUT_OFFSET);
         double pb   = tpt_gain_at((uint8_t)cut, 0, cascade, 50.0);
         double real = tpt_corner((uint8_t)cut, 0, cascade);
         printf("  %-6d %10.0f %9.2fx %12.0f %9.2fx\n",
@@ -192,6 +227,9 @@ int main(void)
     sweep("12 dB (FP_12)", FP_12, 0);
     sweep("24 dB (FP_24)", FP_24, 0);
     sweep("6 dB  (FP_6)",  FP_6,  0);
+    response("24 dB (FP_24)", FP_24, 0);
+    response("12 dB (FP_12)", FP_12, 0);
+    response("6 dB  (FP_6)",  FP_6,  0);
     top_end("24 dB (FP_24)", FP_24);
     top_end("12 dB (FP_12)", FP_12);
     top_end("6 dB  (FP_6)",  FP_6);
