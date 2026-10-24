@@ -23,8 +23,8 @@ import time
 
 ID = (0x7D, 0x4D, 0x31)          # non-commercial manufacturer ID, then "M1"
 
-C_HELLO, C_DUMP, C_LOAD_BEGIN, C_LOAD_DATA, C_LOAD_END = 1, 2, 3, 4, 5
-R_INFO, R_DATA, R_END, R_ACK = 0x41, 0x42, 0x43, 0x44
+C_HELLO, C_DUMP, C_LOAD_BEGIN, C_LOAD_DATA, C_LOAD_END, C_SUBSCRIBE = 1, 2, 3, 4, 5, 6
+R_INFO, R_DATA, R_END, R_ACK, R_CHANGE = 0x41, 0x42, 0x43, 0x44, 0x45
 
 ACK = {
     0: "ok",
@@ -154,6 +154,30 @@ class Bridge:
             raise SystemExit("the dump did not check: %04X against %04X" % (got, want))
         return bytes(buf)
 
+    def subscribe(self, on=True):
+        self.send(C_SUBSCRIBE, bytes([1 if on else 0]))
+        self.expect_ack("subscribe")
+
+    def changes(self, timeout):
+        """Deltas the device pushed, as (offset, bytes). [] on a quiet tick.
+
+        Only CHANGE frames; an ack or a dump arriving here would mean the
+        two ends are out of step, and silently eating it would hide that.
+        """
+        try:
+            cmd, b = self.recv(timeout)
+        except SystemExit:
+            return []
+        if cmd != R_CHANGE:
+            raise SystemExit("expected a change, got command 0x%02X" % cmd)
+        out, i = [], 0
+        while i + 3 <= len(b):
+            off = b[i] | (b[i + 1] << 8)
+            n = b[i + 2]
+            out.append((off, b[i + 3:i + 3 + n]))
+            i += 3 + n
+        return out
+
     def load(self, patch):
         self.send(C_LOAD_BEGIN, bytes([len(patch) & 0xFF, len(patch) >> 8]))
         self.expect_ack("begin")
@@ -166,9 +190,49 @@ class Bridge:
         self.expect_ack("apply")
 
 
+def where(off, nfo):
+    """A patch offset as something a person can read.
+
+    The layout is patch_t in firmware/firmware/src/drone.c -- magic, note[],
+    on[], p[voice][param], g[], fine[voice][param] -- and every bound comes
+    from the INFO reply, so this follows the firmware rather than guessing.
+    """
+    nv, np, ng = nfo["voices"], nfo["params"], nfo["globals"]
+    for name, size, fmt in (
+        ("magic", 1, lambda i: "magic"),
+        ("note", nv, lambda i: "voice %d note" % i),
+        ("on", nv, lambda i: "voice %d gate" % i),
+        ("p", nv * np, lambda i: "voice %d param %d" % (i // np, i % np)),
+        ("g", ng, lambda i: "global %d" % i),
+        ("fine", nv * np, lambda i: "voice %d param %d (fine)" % (i // np, i % np)),
+    ):
+        if off < size:
+            return fmt(off)
+        off -= size
+    return "past the end of the patch (%d)" % off
+
+
+def watch(br, nfo):
+    br.subscribe(True)
+    print("  watching. turn something on the device -- Ctrl-C to stop")
+    try:
+        while True:
+            for off, data in br.changes(timeout=1.0):
+                for k, v in enumerate(data):
+                    print("    %-28s = %3d" % (where(off + k, nfo), v))
+    except KeyboardInterrupt:
+        print("\n  done")
+    finally:
+        try:
+            br.subscribe(False)
+        except SystemExit:
+            pass
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("action", choices=["info", "dump", "load", "verify"])
+    ap.add_argument("action",
+                    choices=["info", "dump", "load", "verify", "watch"])
     ap.add_argument("file", nargs="?")
     ap.add_argument("--port", default="FM-1", help="substring of the MIDI port name")
     a = ap.parse_args()
@@ -185,6 +249,10 @@ def main():
         print("  %d voices, %d params each, %d globals, %d bytes a patch"
               % (nfo["voices"], nfo["params"], nfo["globals"], nfo["bytes"]))
         if a.action == "info":
+            return
+
+        if a.action == "watch":
+            watch(br, nfo)
             return
 
         if a.action == "dump":

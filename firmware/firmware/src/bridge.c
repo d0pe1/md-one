@@ -51,11 +51,13 @@
 #define BR_C_LOAD_BEGIN 0x03u
 #define BR_C_LOAD_DATA  0x04u
 #define BR_C_LOAD_END   0x05u
+#define BR_C_SUBSCRIBE  0x06u
 
 #define BR_R_INFO       0x41u
 #define BR_R_DATA       0x42u
 #define BR_R_END        0x43u
 #define BR_R_ACK        0x44u
+#define BR_R_CHANGE     0x45u
 
 /* ACK codes. Everything that can go wrong says WHICH thing went wrong --
  * a bridge that only answers "no" is a bridge nobody can debug from the
@@ -72,12 +74,30 @@
  * USB-MIDI stall would matter. */
 #define BR_CHUNK    112u
 
+/* How often the instrument is compared against what the host last saw, and
+ * the most delta bytes one frame carries.
+ *
+ * 25 ms is a knob's worth of resolution without flooding the port: a sweep
+ * that takes a second arrives as forty updates, which is finer than anyone
+ * can turn and far below what a DAW notices. Polling faster would send the
+ * same gesture in more frames and tell the host nothing it did not have. */
+#define BR_SCAN_MS   25u
+#define BR_DELTA_MAX 96u
+
 static uint8_t  br_body[BR_CHUNK + 8u];
 static uint8_t  br_wire[BR_HDR + 2u + ((BR_CHUNK + 8u) * 8u + 6u) / 7u];
 static patch_t  br_stage;
 static uint32_t br_got;             /* bytes staged so far */
 static uint8_t  br_seq;             /* the chunk we expect next */
 static uint8_t  br_loading;
+
+/* WHAT THE HOST LAST SAW, and what the instrument holds now. The difference
+ * between the two IS the change notification -- there is no list of "things
+ * that can change" to keep in step with the parameter table, and no way for
+ * a new control to be added and silently not reported. */
+static patch_t  br_shadow, br_now;
+static uint8_t  br_sub;             /* the host asked to be told */
+static uint32_t br_t_scan;
 
 static int br_send(uint8_t cmd, const uint8_t *body, uint32_t n)
 {
@@ -200,7 +220,90 @@ static void br_load_end(const uint8_t *b, uint32_t n)
 
     patch_apply(&br_stage);
     redraw_req = 1;
+
+    /* The shadow becomes WHAT THE HOST SENT, not what the instrument ended
+     * up holding. The two are not always the same -- patch_apply goes
+     * through the setters, which clamp -- and the difference is exactly what
+     * a subscribed host needs to hear about and has no other way to learn.
+     * Setting the shadow from patch_store here would swallow it; leaving the
+     * shadow alone would echo the entire patch straight back. This reports
+     * the corrections and nothing else. */
+    {
+        const uint8_t *s = (const uint8_t *)&br_stage;
+        uint8_t *d = (uint8_t *)&br_shadow;
+        uint32_t i;
+        for (i = 0; i < sizeof(patch_t); i++) d[i] = s[i];
+    }
     br_ack(BR_OK);
+}
+
+static void br_subscribe(const uint8_t *b, uint32_t n)
+{
+    if (n < 1u) { br_ack(BR_E_SIZE); return; }
+    br_sub = b[0] ? 1u : 0u;
+    /* Subscribing starts from AGREEMENT. The shadow is set to what the
+     * instrument holds right now, so the host is told about what happens
+     * next rather than handed the whole patch as six hundred bytes of
+     * "change" it already has from the dump it just did. */
+    if (br_sub) {
+        patch_store(&br_shadow);
+        br_t_scan = fm1_ms;
+    }
+    br_ack(BR_OK);
+}
+
+/* WHAT CHANGED SINCE THE HOST LAST HEARD, as runs of patch bytes.
+ *
+ * Deltas over the patch image rather than (parameter, value) pairs, because
+ * the host already has that image -- it is what a dump returns and what a
+ * load takes -- and the layout it needs to read them is the three numbers
+ * INFO already gave it. One format, used three ways.
+ *
+ * Bounded per tick. A preset recalled on the instrument changes nearly the
+ * whole patch, and sending six hundred bytes from one poll would stall the
+ * main loop behind a USB queue; what does not fit is simply still different
+ * next time round, because the shadow only advances over what was sent.
+ */
+static void br_scan(void)
+{
+    const uint8_t *now = (const uint8_t *)&br_now;
+    uint8_t *was = (uint8_t *)&br_shadow;
+    uint32_t n = sizeof(patch_t), i = 0, w = 0;
+
+    /* Not while a load is in flight: the staging buffer is only half a
+     * patch, and the instrument is about to change wholesale anyway. */
+    if (!br_sub || br_loading)
+        return;
+    if (fm1_ms - br_t_scan < BR_SCAN_MS)
+        return;
+    br_t_scan = fm1_ms;
+
+    patch_store(&br_now);
+
+    while (i < n && w + 4u <= BR_DELTA_MAX) {
+        uint32_t s, k, j;
+        if (was[i] == now[i]) { i++; continue; }
+        s = i;
+        while (i < n && was[i] != now[i]) i++;
+        k = i - s;
+        if (k > BR_DELTA_MAX - w - 3u)
+            k = BR_DELTA_MAX - w - 3u;      /* the rest keeps for next tick */
+        br_body[w++] = (uint8_t)(s & 0xFFu);
+        br_body[w++] = (uint8_t)(s >> 8);
+        br_body[w++] = (uint8_t)k;
+        for (j = 0; j < k; j++) {
+            br_body[w++] = now[s + j];
+            was[s + j] = now[s + j];        /* only what is actually sent */
+        }
+        i = s + k;
+    }
+
+    /* A send that fails means the host is gone -- the port is unconfigured
+     * or its queue has stopped draining. Carrying on would block the main
+     * loop for half a second every poll, so the subscription lapses and the
+     * instrument goes back to costing nothing. */
+    if (w && br_send(BR_R_CHANGE, br_body, w) < 0)
+        br_sub = 0;
 }
 
 /* One received frame, if it is ours. Called from platform_poll, just ahead
@@ -246,6 +349,15 @@ static void bridge_service(void)
     case BR_C_LOAD_BEGIN: br_load_begin(br_body, bn); break;
     case BR_C_LOAD_DATA:  br_load_data(br_body, bn);  break;
     case BR_C_LOAD_END:   br_load_end(br_body, bn);   break;
+    case BR_C_SUBSCRIBE:  br_subscribe(br_body, bn);  break;
     default: break;                 /* a command from a newer host: ignored */
     }
+}
+
+/* The bridge's whole main-loop share: take a frame if one is ours, then tell
+ * the host anything that has moved since it last heard. */
+static void bridge_poll(void)
+{
+    bridge_service();
+    br_scan();
 }

@@ -240,7 +240,7 @@ static void app_main(void);
 /* FM-Bridge (src/bridge.c, pulled in by the application). It takes only the
  * SysEx frames addressed to it and leaves every other one where it lies, so
  * it can sit ahead of ota_service without ever taking the installer's. */
-static void bridge_service(void);
+static void bridge_poll(void);
 
 void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) */
 {
@@ -276,7 +276,7 @@ static void platform_poll(void)
     int32_t a;
     fm1_wdt_feed();
     usb_retry(fm1_ms);
-    bridge_service();
+    bridge_poll();
     ota_service();
     if (usb.ota_req) {
         usb.ota_req = 0;
