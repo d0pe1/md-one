@@ -573,6 +573,12 @@ static void ui_pump(void)
 static void pump_arm(void)    { lcd_yield_fn = ui_pump; }
 static void pump_disarm(void) { lcd_yield_fn = 0; }
 
+/* FM-Bridge, down here because it moves whole patches and so needs patch_t,
+ * patch_store and patch_apply -- the instrument's own serialiser rather than
+ * a second one that would agree today and drift later. platform_poll calls
+ * bridge_service; the forward declaration is beside app_main's. */
+#include "bridge.c"
+
 static void app_main(void)
 {
     patch_t saved;
