@@ -28,6 +28,13 @@
 /tools/toolchain/
 /tools/*/bin/
 
+# Python bytecode. tools/ holds scripts people run directly, and fm1_bridge.py
+# is imported by the one-off measurements around it -- which leaves a
+# __pycache__ beside it. One of those .pyc files reached a commit before this
+# line existed; drop it with `git rm -r --cached tools/__pycache__`.
+__pycache__/
+*.pyc
+
 # Editors / OS
 .vscode/
 .idea/
