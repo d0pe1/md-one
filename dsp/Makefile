@@ -39,7 +39,7 @@ ENG_DIR := engine
 ENG_SRC := $(ENG_DIR)/fm1_drone.cc
 ENG_HDR := $(wildcard $(ENG_DIR)/*.h) $(wildcard shared/*.h)
 
-.PHONY: all test bench demo target clean table braids braids-all braids-bench braids-ram drone drone-all gain fresp envshape verb
+.PHONY: all test bench demo target clean table braids braids-all braids-bench braids-ram drone drone-all gain fresp envshape verb sawprobe
 all: $(BUILD)/render $(BUILD)/bench $(BUILD)/test_osc $(BUILD)/render_braids
 
 $(BUILD):
@@ -211,3 +211,19 @@ $(BUILD)/verb_probe: host/verb_probe.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR
 
 verb: $(BUILD)/verb_probe
 	./$(BUILD)/verb_probe
+
+# The standard measurement. One additive saw carries 40+ harmonics at exactly
+# 1/n, so a single pass reads a block's transfer function at every one of them
+# against a source whose level there is KNOWN rather than estimated. Reusable:
+# saw_response() takes any one-sample-in/one-sample-out block, so filters,
+# reverbs and every other effect get measured the same way. Self-checks
+# against a pass-through first -- if that is not 0.00 dB at every harmonic,
+# nothing the tool says about anything else means a thing.
+#
+# Headers only: the voice filter is header-inline, so this links no engine
+# object and stays fast to rebuild.
+$(BUILD)/saw_probe: host/saw_probe.cc $(ENG_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) -o $@ host/saw_probe.cc -lm
+
+sawprobe: $(BUILD)/saw_probe
+	./$(BUILD)/saw_probe
