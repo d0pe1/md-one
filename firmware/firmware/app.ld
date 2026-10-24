@@ -10,7 +10,7 @@
  * that move bought only ~8%.) The three are CONTIGUOUS and in that order,
  * because the PC guard has two execution windows, one is XIP, and the other
  * has to span all three (fm1_guard.h; build.py checks it).
- * RAM  : .data/.bss (80 KiB)
+ * RAM  : .data/.bss (64 KiB; 80 before RAMTEXT needed the room)
  * POOL : big zero-initialised buffers (FX lines, canvases), section .pool
  * STACKS with 256-byte guard bands; NOINIT survives resets and UBOOT entry.
  * 0x01C7FD50.. is reserved: boot_info, boot-state mailbox, vector table. */
@@ -20,8 +20,14 @@ MEMORY
     /* 48 KiB, up from 24: it holds the flash driver AND the audio path now.
      * RAM gives up the 16 KiB, which it was not using -- .data and .bss
      * come to 16 KiB of the 96 it had. */
-    RAMTEXT (rwx): ORIGIN = 0x01C00000, LENGTH = 0xC000
-    RAM    (rwx) : ORIGIN = 0x01C0C000, LENGTH = 80K
+    /* 64 KiB, up from 48: the audio path, the flash driver and core 1's
+     * waiting loop came to 49,068 B of 49,152 -- eighty-four bytes from
+     * .fast_text running into .data, which build.py treats as a brick
+     * check because that is exactly what it would be.
+     *
+     * The 16 KiB comes from RAM, which has 80 and uses 21. */
+    RAMTEXT (rwx): ORIGIN = 0x01C00000, LENGTH = 0x10000
+    RAM    (rwx) : ORIGIN = 0x01C10000, LENGTH = 64K
     POOL   (rw)  : ORIGIN = 0x01C20000, LENGTH = 0x54000
     NOINIT (rw)  : ORIGIN = 0x01C7C000, LENGTH = 0x3D50
 }

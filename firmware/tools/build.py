@@ -280,17 +280,17 @@ def check(img, syms, dis, rt):
     def sym(name):
         mm = re.search(r"^([0-9a-f]+) .*\s" + name + r"$", syms, re.M)
         return int(mm.group(1), 16) if mm else 0
-    ram = sym("_bss_end") - 0x01C0C000
+    ram = sym("_bss_end") - 0x01C10000
     pool = sym("_pool_end") - 0x01C20000
     # RAMTEXT holds the flash driver AND the audio path now, so its ceiling
     # is a brick check too: overflow it and .fast_text runs into .data.
     ramtext = sym("_ft_end") - 0x01C00000
-    notes.append(f"image {len(img)} B of {APP_SLOT}; RAM .data+.bss {ram} B of 81920; "
-                 f"ramtext {ramtext} B of 49152; pool {pool} B of 344064")
-    if ram > 80 * 1024:
-        errors.append(f"RAM .data+.bss {ram} B > 80 KiB")
-    if ramtext > 48 * 1024:
-        errors.append(f"RAMTEXT {ramtext} B > 48 KiB -- the audio path no longer fits")
+    notes.append(f"image {len(img)} B of {APP_SLOT}; RAM .data+.bss {ram} B of 65536; "
+                 f"ramtext {ramtext} B of 65536; pool {pool} B of 344064")
+    if ram > 64 * 1024:
+        errors.append(f"RAM .data+.bss {ram} B > 64 KiB")
+    if ramtext > 64 * 1024:
+        errors.append(f"RAMTEXT {ramtext} B > 64 KiB -- the audio path no longer fits")
     # The PC guard has two execution windows and the first is XIP, so the
     # second must span .ram_text AND .fast_text (fm1_guard.h). If they are
     # not contiguous and in that order, part of the code is unreachable and
