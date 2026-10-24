@@ -395,6 +395,12 @@ typedef struct {
  * the LFOs, the modulation envelopes, the mix buses and the whole matrix --
  * every global from 59 upward. A DD patch loaded here would put an LFO rate
  * where a cable gain was. */
+/* E2 -> E3: THE CURVE KNOBS BECAME BIPOLAR. 64 is the straight line now, so
+ * 0 means fully LOGARITHMIC where it used to mean linear. Ten controls moved
+ * under the player's hands -- two on the VCA envelope and two on each of the
+ * four modulation envelopes -- and an E2 patch with a curve dialled down to
+ * taste would load with that segment bent hard the other way. The layout did
+ * not move again, so again nothing but the magic would have caught it. */
 /* E1 -> E2: TWO FX SLOTS CHANGED MEANING without the layout moving. Slot 7
  * became the reverb's PREDELAY and slot 8 its ATTACK, and slot 5 became the
  * delay's MODE. An E1 patch has 64 sitting in all three -- the old "unused"
@@ -403,7 +409,7 @@ typedef struct {
  * unchanged, so nothing would have caught this: the patch would load
  * cleanly and just sound wrong, which is the quiet loss this magic exists
  * to prevent. */
-#define PATCH_MAGIC 0xE2
+#define PATCH_MAGIC 0xE3
 
 static void patch_store(patch_t *q)
 {

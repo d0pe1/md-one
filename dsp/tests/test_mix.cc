@@ -1431,6 +1431,82 @@ static int32_t max_step(const int16_t *buf, uint32_t frames)
     return worst;
 }
 
+/* THE CURVE KNOB BENDS BOTH WAYS.
+ *
+ * Exponential leaves fast and trails; logarithmic creeps and arrives at
+ * speed; linear sits between them at the centre of the knob. Measured as the
+ * share of the segment spent falling the FIRST tenth, which separates the
+ * three without a reference recording.
+ *
+ * The durations are checked too. The logarithm grows geometrically from a
+ * seed, so the seed sets how long the segment takes: too small a seed and
+ * the same knob position would quietly make a release several times longer
+ * than the exponential it is meant to mirror. */
+static void test_env_curves(void)
+{
+    const struct { const char *name; uint8_t knob; } C[3] = {
+        { "LOG", 0 }, { "LIN", 64 }, { "EXP", 127 },
+    };
+    uint32_t first[3], total[3], share[3];
+    uint32_t i;
+
+    printf("\nVCA envelope: the curve knob bends both ways\n");
+
+    ok(fm1_env_curve_signed(64) == 0,
+       "the centre of the knob is the straight line",
+       "the detent and the neutral shape have come apart");
+    ok(fm1_env_curve_signed(127) == 127 && fm1_env_curve_signed(0) == -127,
+       "both ends reach their pure curve",
+       "an end stops short, so the knob's maximum is not what it names");
+
+    for (i = 0; i < 3; i++) {
+        fm1_env_t e;
+        uint32_t n = 0;
+        int32_t  start;
+
+        fm1_env_init(&e);
+        fm1_env_set_release(&e, 70);
+        fm1_env_set_curve_r(&e, C[i].knob);
+        /* Straight to a full sustain, then let go: the release is where the
+         * shape is easiest to hear and easiest to measure. */
+        fm1_env_gate(&e, 1);
+        e.level = FM1_ENV_ONE;
+        e.stage = ENV_SUSTAIN;
+        fm1_env_tick(&e);
+        fm1_env_gate(&e, 0);
+
+        start = e.level;
+        first[i] = 0;
+        while (e.stage != ENV_IDLE && n < 44100u * 20u) {
+            fm1_env_tick(&e);
+            n++;
+            if (!first[i] && e.level <= start - start / 10) first[i] = n;
+        }
+        total[i] = n;
+        share[i] = total[i] ? first[i] * 100u / total[i] : 0;
+        printf("    %s: first tenth %6u, whole fall %6u samples (%2u%% of it)\n",
+               C[i].name, first[i], total[i], share[i]);
+        ok(total[i] > 0 && total[i] < 44100u * 20u,
+           "the release ends rather than crawling for ever",
+           "a curve left the segment unable to reach its target");
+    }
+
+    ok(share[2] < share[1],
+       "exponential falls its first tenth quicker than linear does",
+       "the exponential end stopped bending");
+    ok(share[0] > share[1],
+       "logarithmic takes LONGER over its first tenth than linear",
+       "the knob below centre does not bend the other way -- the whole point");
+    ok(share[1] >= 5u && share[1] <= 15u,
+       "linear spends about a tenth of the fall on the first tenth",
+       "the centre of the knob is not a straight line");
+
+    /* And the log segment is not secretly a much longer one. */
+    ok(total[0] < total[1] * 3u,
+       "a logarithmic release is the same order of length as a linear one",
+       "the seed is wrong, so CURVE is retiming the envelope behind the knob");
+}
+
 static void test_env(void)
 {
     printf("\nVCA envelope\n");
@@ -3063,6 +3139,7 @@ int main(void)
     test_voice_independence();
     test_delay_long();
     test_delay_mode();
+    test_env_curves();
     test_late_additions();
     test_fine();
     test_fine_moves_something();

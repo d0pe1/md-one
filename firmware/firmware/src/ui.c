@@ -490,6 +490,20 @@ static void ui_fmt(int id, char *out)
     case K_BIP:
         ui_i16((int32_t)v - 64, out);
         break;
+    /* The shape of a segment, by name: LIN in the middle, LOG below it and
+     * EXP above. Through the engine's own mapping so the word on the screen
+     * and the curve in the audio change at the same knob position. */
+    case K_CURVE: {
+        int32_t s = fm1_env_curve_signed(v), m;
+        if (!s) { ui_str(out, &i, "LIN"); out[i] = 0; break; }
+        ui_str(out, &i, s > 0 ? "EXP " : "LOG ");
+        m = s > 0 ? s : -s;
+        if (m >= 100) out[i++] = (char)('0' + m / 100);
+        if (m >= 10)  out[i++] = (char)('0' + (m / 10) % 10);
+        out[i++] = (char)('0' + m % 10);
+        out[i] = 0;
+        break;
+    }
     /* Cents, with the unit on screen. These two used to share K_BIP's line,
      * which printed the raw offset and let the label call it cents -- so
      * DETUNE read +63 while the oscillator moved 49. A number with a unit
@@ -813,6 +827,11 @@ static uint32_t ui_heat_of(const fm1_pdef_t *d, uint8_t v)
      * guessing, and the two move together if either changes. */
     switch (d->kind) {
     case K_BIP:
+    /* The curve knobs grow their bar from the middle too -- linear is the
+     * neutral the two directions depart from, and a bar filling from the
+     * left would make LOG 127 read as "nearly nothing" when it is the far
+     * end of a travel. */
+    case K_CURVE:
         zero = 64;
         break;
     case K_CENTS:
@@ -1460,12 +1479,18 @@ static void cv_env_seg(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
                        int32_t cv, uint16_t c)
 {
     int32_t px = x0, py = y0, k;
+    int32_t neg = cv < 0;                      /* logarithmic, the other way */
 
-    if (cv <= 0) { cv_line(x0, y0, x1, y1, c); return; }   /* linear: one line */
+    if (neg) cv = -cv;
+    if (cv == 0) { cv_line(x0, y0, x1, y1, c); return; }   /* linear: one line */
 
     for (k = 1; k <= 16; k++) {
         int32_t lin = (k * 255) / 16;              /* the straight line at t */
-        int32_t ex  = ENV_CURVE[k];
+        /* The logarithm is the exponential rotated half a turn about the
+         * middle of the segment -- 1 - E(1 - t) -- which is the same table
+         * read backwards and upside down. One curve, and no second table to
+         * fall out of step with the first. */
+        int32_t ex  = neg ? 255 - ENV_CURVE[16 - k] : ENV_CURVE[k];
         int32_t sh  = cv >= 127 ? ex : lin + (((ex - lin) * cv) >> 7);
         int32_t nx  = x0 + ((x1 - x0) * k) / 16;
         int32_t ny  = y0 + ((y1 - y0) * sh) / 255;
@@ -1486,8 +1511,10 @@ static void ui_body_env_n(int mod)
         dc = fm1_drone_get_param(v, P_DECAY);
         s  = fm1_drone_get_param(v, P_SUSTAIN);
         r  = fm1_drone_get_param(v, P_RELEASE);
-        cva = fm1_drone_get_param(v, P_ENV_ACRV);
-        cvr = fm1_drone_get_param(v, P_ENV_RCRV);
+        /* Through the engine's own mapping, so the centre of the picture and
+         * the centre of the knob are the same number by construction. */
+        cva = fm1_env_curve_signed(fm1_drone_get_param(v, P_ENV_ACRV));
+        cvr = fm1_env_curve_signed(fm1_drone_get_param(v, P_ENV_RCRV));
         /* DIGITAL is straight lines whatever the curve knobs say, so the
          * picture has to be straight too -- fm1_env.h forces cv to 0 in that
          * mode and the graph would otherwise show a bend nobody can hear. */
@@ -1502,8 +1529,10 @@ static void ui_body_env_n(int mod)
         r  = fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_REL));
         /* The modulation envelopes have no MODE -- nine slots, and none of
          * them is one -- so their curves always apply. */
-        cva = fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_ACRV));
-        cvr = fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_RCRV));
+        cva = fm1_env_curve_signed(
+                  fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_ACRV)));
+        cvr = fm1_env_curve_signed(
+                  fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_RCRV)));
         stage = fm1_drone_env_stage_mod((uint8_t)mod);
     }
 

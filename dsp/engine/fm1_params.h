@@ -716,7 +716,18 @@ enum {
     K_FXPOLE,   /* the rack's filter slope: fm1_fx_poles() in fm1_route.h */
     K_ROOM,     /* a reverb room, FM1_RVROOM_NAME in fm1_route.h */
     K_RVMS,     /* the reverb's pre-delay / attack, in ms */
-    K_DMODE     /* the delay's tap layout: FM1_DLY_MN in fm1_route.h */
+    K_DMODE,    /* the delay's tap layout: FM1_DLY_MN in fm1_route.h */
+    /* AN ENVELOPE CURVE: linear at the middle, logarithmic below it and
+     * exponential above, printed by NAME rather than as a signed number.
+     *
+     * Deliberately not K_BIP. A bipolar control has to start at its centre
+     * detent or it lies about where its zero is (test_bipolar), and these
+     * start at the top because these segments have always been exponential
+     * -- making them linear by default would requantise the voice of every
+     * patch to buy a tidier audit. Naming the direction sidesteps the whole
+     * question and is better reading on a curve besides: "EXP 63" says what
+     * the segment DOES, where "+63" only says which way the knob went. */
+    K_CURVE
 };
 
 typedef struct {
@@ -869,8 +880,14 @@ static const fm1_pdef_t FM1_PDEF[NPARAM] = {
     [P_ENV_MODE]   = {"ENV MODE", 2,   0, K_ENVMODE, 0},
     /* 127 is linear, as the modulation envelopes have it: a default that
      * changes nothing about an existing patch. */
-    [P_ENV_ACRV]   = {"A CURVE",127, 127, K_PCT,     0},
-    [P_ENV_RCRV]   = {"R CURVE",127, 127, K_PCT,     0},
+    /* K_BIP, not K_PCT: the centre of the knob is the STRAIGHT LINE, below
+     * it bends logarithmic and above it exponential. K_BIP is what puts the
+     * detent at 64 and prints the sign, so the one control whose whole output
+     * is a shape reads as the two-way control it now is. The default stays at
+     * the top -- fully exponential, which is what these segments always
+     * were. */
+    [P_ENV_ACRV]   = {"A CURVE",127, 127, K_CURVE,     0},
+    [P_ENV_RCRV]   = {"R CURVE",127, 127, K_CURVE,     0},
 };
 
 static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
@@ -1047,8 +1064,8 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_EN1_DEC]  = {"EN1 DEC",127,  40, K_MS,      0},
     [G_EN1_SUS]  = {"EN1 SUS",127,127, K_NUM,    0},
     [G_EN1_REL]  = {"EN1 REL",127, 20, K_MS,     0},
-    [G_EN1_ACRV] = {"EN1 ACURV",127,127, K_PCT,    0},
-    [G_EN1_RCRV] = {"EN1 RCURV",127,127, K_PCT,    0},
+    [G_EN1_ACRV] = {"EN1 ACURV",127,127, K_CURVE,    0},
+    [G_EN1_RCRV] = {"EN1 RCURV",127,127, K_CURVE,    0},
     [G_EN1_TRIG] = {"EN1 TRIG",    3,  0, K_ENTRIG,  0},
     [G_EN1_LOOP] = {"EN1 LOOP",    1,  0, K_ONOFF,   0},
     [G_EN2_ATK]  = {"EN2 ATT",127,  8, K_MS,      0},
@@ -1056,8 +1073,8 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_EN2_DEC]  = {"EN2 DEC",127,  40, K_MS,      0},
     [G_EN2_SUS]  = {"EN2 SUS",127,127, K_NUM,    0},
     [G_EN2_REL]  = {"EN2 REL",127, 20, K_MS,     0},
-    [G_EN2_ACRV] = {"EN2 ACURV",127,127, K_PCT,    0},
-    [G_EN2_RCRV] = {"EN2 RCURV",127,127, K_PCT,    0},
+    [G_EN2_ACRV] = {"EN2 ACURV",127,127, K_CURVE,    0},
+    [G_EN2_RCRV] = {"EN2 RCURV",127,127, K_CURVE,    0},
     [G_EN2_TRIG] = {"EN2 TRIG",    3,  0, K_ENTRIG,  0},
     [G_EN2_LOOP] = {"EN2 LOOP",    1,  0, K_ONOFF,   0},
     [G_EN3_ATK]  = {"EN3 ATT",127,  8, K_MS,      0},
@@ -1065,8 +1082,8 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_EN3_DEC]  = {"EN3 DEC",127,  40, K_MS,      0},
     [G_EN3_SUS]  = {"EN3 SUS",127,127, K_NUM,    0},
     [G_EN3_REL]  = {"EN3 REL",127, 20, K_MS,     0},
-    [G_EN3_ACRV] = {"EN3 ACURV",127,127, K_PCT,    0},
-    [G_EN3_RCRV] = {"EN3 RCURV",127,127, K_PCT,    0},
+    [G_EN3_ACRV] = {"EN3 ACURV",127,127, K_CURVE,    0},
+    [G_EN3_RCRV] = {"EN3 RCURV",127,127, K_CURVE,    0},
     [G_EN3_TRIG] = {"EN3 TRIG",    3,  0, K_ENTRIG,  0},
     [G_EN3_LOOP] = {"EN3 LOOP",    1,  0, K_ONOFF,   0},
     [G_EN4_ATK]  = {"EN4 ATT",127,  8, K_MS,      0},
@@ -1074,8 +1091,8 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_EN4_DEC]  = {"EN4 DEC",127,  40, K_MS,      0},
     [G_EN4_SUS]  = {"EN4 SUS",127,127, K_NUM,    0},
     [G_EN4_REL]  = {"EN4 REL",127, 20, K_MS,     0},
-    [G_EN4_ACRV] = {"EN4 ACURV",127,127, K_PCT,    0},
-    [G_EN4_RCRV] = {"EN4 RCURV",127,127, K_PCT,    0},
+    [G_EN4_ACRV] = {"EN4 ACURV",127,127, K_CURVE,    0},
+    [G_EN4_RCRV] = {"EN4 RCURV",127,127, K_CURVE,    0},
     [G_EN4_TRIG] = {"EN4 TRIG",    3,  0, K_ENTRIG,  0},
     [G_EN4_LOOP] = {"EN4 LOOP",    1,  0, K_ONOFF,   0},
     [G_MIX1_LEVEL] = {"MIX1 LVL",127, 100, K_NUM,     0},

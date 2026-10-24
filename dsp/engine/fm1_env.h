@@ -126,8 +126,39 @@ typedef struct {
      * Attack gets its own because the two ends of an envelope want opposite
      * things: a percussive attack wants the straight line (it ARRIVES), a
      * percussive release wants the exponential (it trails). */
-    uint8_t  curve_a, curve_r;
+    int8_t   curve_a, curve_r;
+
+    /* WHERE THE CURRENT SEGMENT STARTED, and which segment that was.
+     *
+     * The exponential only ever needs the distance REMAINING, which is
+     * target minus level and costs nothing to know. The logarithm needs the
+     * distance TRAVELLED, and that is not recoverable from the level alone:
+     * a release begins wherever the key was let go, and an attack that
+     * retriggers mid-note begins wherever it had got to.
+     *
+     * Updated lazily in the tick, by noticing the stage changed, rather than
+     * at the nine places that assign one. Those nine include a retrigger, a
+     * hard reset and three ends of segments; a rule that lives in one place
+     * cannot be forgotten at the tenth. */
+    int32_t  seg_from;
+    uint8_t  seg_stage;
 } fm1_env_t;
+
+/* THE CURVE KNOB IS BIPOLAR. 64 is the straight line, 127 the exponential,
+ * 0 the logarithm -- so one knob bends a segment either way from linear
+ * instead of only toward the exponential.
+ *
+ * The two halves are scaled separately because they are not the same size:
+ * 64 counts sit below the centre and 63 above it. Mapping each onto the full
+ * 0..127 the blend expects is what lets both ends REACH their pure curve --
+ * with one shared scale the exponential end would stop at 126 of 127, and a
+ * knob at its maximum would sound and draw 1% short of the thing it names. */
+static inline int32_t fm1_env_curve_signed(uint8_t v)
+{
+    if (v > 64) return  ((int32_t)(v - 64) * 127) / 63;
+    if (v < 64) return -((int32_t)(64 - v) * 127) / 64;
+    return 0;
+}
 
 /* The straight-line step that covers the same ground in the same time.
  *
@@ -157,13 +188,20 @@ static inline void fm1_env_init(fm1_env_t *e)
     e->gate = 0;
     e->mode = ENV_M_DRONE;
     e->curve_a = e->curve_r = 127;      /* exponential, as it always was */
+    e->seg_from = 0;
+    e->seg_stage = ENV_IDLE;
 }
 
 static inline void fm1_env_set_mode(fm1_env_t *e, uint8_t m)
 { e->mode = m < ENV_M_NMODES ? m : ENV_M_DRONE; }
 
-static inline void fm1_env_set_curve_a(fm1_env_t *e, uint8_t v) { e->curve_a = v; }
-static inline void fm1_env_set_curve_r(fm1_env_t *e, uint8_t v) { e->curve_r = v; }
+/* Both take the KNOB, 0..127, and store the signed blend the tick wants --
+ * so the conversion happens when a knob moves rather than per sample, and
+ * there is one definition of where the centre is. */
+static inline void fm1_env_set_curve_a(fm1_env_t *e, uint8_t v)
+{ e->curve_a = (int8_t)fm1_env_curve_signed(v); }
+static inline void fm1_env_set_curve_r(fm1_env_t *e, uint8_t v)
+{ e->curve_r = (int8_t)fm1_env_curve_signed(v); }
 
 /* The rate for a Q8 knob position -- the coarse byte plus its fraction.
  *
@@ -309,24 +347,65 @@ static inline int32_t fm1_env_tick(fm1_env_t *e)
      * shift -- detune, the comb's tuning, the resonator's, and now this. */
     int32_t diff = target - e->level;
     int32_t mag  = diff < 0 ? -diff : diff;
-    int32_t step, se, sl, delta;
+    int32_t step, se, sl, delta, trav, total;
     int32_t cv = (e->stage == ENV_ATTACK) ? e->curve_a : e->curve_r;
 
     /* DIGITAL is the straight line, whatever the curves say -- it is a mode
-     * about what the envelope IS, and the VCA envelope has no curve knobs to
-     * contradict it with. */
+     * about what the envelope IS. (The VCA envelope has curve knobs now, and
+     * this is what stops them contradicting the mode.) */
     if (e->mode == ENV_M_DIGITAL) cv = 0;
+
+    /* The segment changed under us: remember where this one set out from.
+     * See seg_from above for why it is noticed here and not assigned at the
+     * stage transitions themselves. */
+    if (e->stage != e->seg_stage) {
+        e->seg_stage = (uint8_t)e->stage;
+        e->seg_from  = e->level;
+    }
 
     /* A straight line ARRIVES; clamped to what is left so it lands exactly
      * on the target rather than stepping past it and sawing back, and so the
      * snap below still fires to end the segment. */
     sl = (int32_t)lin;
     if (sl > mag) sl = mag;
-    se = (int32_t)(((int64_t)mag * (int64_t)a) >> FM1_ENV_BITS);
 
-    /* Blended, with both ends exact: at 127 the shift would leave 0.8% of
-     * the line in an envelope that says it is fully exponential. */
-    step = cv >= 127 ? se : (cv <= 0 ? sl : sl + (((se - sl) * cv) >> 7));
+    if (cv > 0) {
+        /* EXPONENTIAL: the step is a fraction of what is LEFT, so it starts
+         * fast and trails off. Blended with both ends exact -- at 127 the
+         * shift would leave 0.8% of the line in an envelope that says it is
+         * fully exponential. */
+        se = (int32_t)(((int64_t)mag * (int64_t)a) >> FM1_ENV_BITS);
+        step = cv >= 127 ? se : sl + (((se - sl) * cv) >> 7);
+    } else if (cv < 0) {
+        /* LOGARITHMIC: the step is a fraction of what has been TRAVELLED, so
+         * it creeps away from the start and arrives at speed. It is the
+         * exponential turned through half a turn, which is why it reads off
+         * the same rate table.
+         *
+         * The seed matters. Travelled is zero on the segment's first sample
+         * and a fraction of zero never moves, so the distance is floored at
+         * a 256th of the segment. That number is not free choice: growth
+         * from the seed is geometric, so the segment lasts log2(256) = 8
+         * doublings, about 5.5 time constants, against the exponential's
+         * 4.6. Seeding at an LSB instead would be 24 doublings and make a
+         * logarithmic segment over three times longer than the exponential
+         * one the same knob position asks for -- the CURVE control would be
+         * silently retiming the envelope. */
+        int32_t ncv = -cv;
+        total = target - e->seg_from;
+        if (total < 0) total = -total;
+        trav = e->level - e->seg_from;
+        if (trav < 0) trav = -trav;
+        se = (int32_t)(((int64_t)((total >> 8) + trav) * (int64_t)a)
+                       >> FM1_ENV_BITS);
+        step = ncv >= 127 ? se : sl + (((se - sl) * ncv) >> 7);
+    } else {
+        step = sl;
+    }
+
+    /* The logarithm accelerates into the target, so unlike the other two it
+     * can ask for more than is left. */
+    if (step > mag) step = mag;
     delta = diff < 0 ? -step : step;
 
     /* An exponential approaches but never arrives, and in integer arithmetic
@@ -338,8 +417,16 @@ static inline int32_t fm1_env_tick(fm1_env_t *e)
      * fast end, 310,000 at the slow end. A fixed threshold near the target
      * therefore works for fast envelopes and silently leaves slow ones 1.9%
      * short, which is exactly what the first version did. Testing the STEP
-     * rather than the distance adapts to whatever rate is loaded. */
-    if (delta == 0) {
+     * rather than the distance adapts to whatever rate is loaded.
+     *
+     * `step >= mag` ends it from the other side, which the logarithm needs:
+     * it arrives at full speed and would otherwise reach the target with a
+     * step still to give and sit there, the segment never ending. The clamp
+     * above makes the two conditions meet exactly. For the straight line
+     * this fires one sample earlier than the old stall test did -- the line
+     * had already landed on the target and spent a sample proving its next
+     * step was zero. */
+    if (delta == 0 || step >= mag) {
         e->level = target;
         switch (e->stage) {
         case ENV_ATTACK:
