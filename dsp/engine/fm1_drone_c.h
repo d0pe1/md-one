@@ -306,7 +306,13 @@ uint8_t fm1_drone_env_stage_mod(uint8_t n);  /* FD_ENV_* */
 #define FD_G_EN_HOLD  1
 #define FD_G_EN_DEC   2
 #define FD_G_EN_SUS   3
-#define FD_G_EN_REL   4          /* the sum, after master, 0..127 */
+#define FD_G_EN_REL   4
+/* The curves, mirrored so the UI can DRAW the shape it is editing: linear at
+ * 0, exponential at 127. ACRV shapes the rising segment, RCRV every falling
+ * one -- which is what fm1_env.h picks between on stage, not per segment. */
+#define FD_G_EN_ACRV  5
+#define FD_G_EN_RCRV  6
+                                 /* the sum, after master, 0..127 */
 uint8_t fm1_drone_scope(uint8_t i);         /* oldest first, 0..255 */
 #define FD_SCOPE_POINTS 120
 

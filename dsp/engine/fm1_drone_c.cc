@@ -7,6 +7,8 @@
 static_assert(FD_P_ENV_MODE   == P_ENV_MODE,    "param mirror drifted");
 static_assert(FD_P_ENV_ACRV   == P_ENV_ACRV,    "param mirror drifted");
 static_assert(FD_P_ENV_RCRV   == P_ENV_RCRV,    "param mirror drifted");
+static_assert(FD_G_EN_ACRV    == G_EN_ACRV,     "env slot mirror drifted");
+static_assert(FD_G_EN_RCRV    == G_EN_RCRV,     "env slot mirror drifted");
 static_assert(FD_G_FX_P1      == G_FX_P1,       "patchbay slot base mirror drifted");
 static_assert(FD_FX_NPARM     == FM1_FX_NPARM,  "patchbay slot count mirror drifted");
 static_assert(FD_ENV_M_DRONE  == ENV_M_DRONE,   "env mode mirror drifted");

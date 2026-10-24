@@ -1427,10 +1427,58 @@ static int32_t ui_band_db(uint8_t band, uint8_t mode, int32_t dx,
  * and the wrong one for an envelope, which is nothing but shape.
  *
  * `mod` is the modulation envelope index, or -1 for the voice's VCA. */
+/* THE SHAPE OF ONE SEGMENT, normalised: 0 where it starts, 255 where it
+ * arrives, sampled at seventeen points.
+ *
+ * This is (1 - e^-5t) / (1 - e^-5), the one-pole approach fm1_env.h makes by
+ * stepping a fixed fraction of what is LEFT each sample. Five time constants
+ * is roughly what a segment covers before its step rounds to nothing and the
+ * stage ends (the `delta == 0` snap), so that is the span drawn.
+ *
+ * A table and not a formula because the chip has no FPU: an exp() here would
+ * be a soft-float call per pixel, on a redraw that happens while the player
+ * is turning the very knob it is drawing. */
+static const uint8_t ENV_CURVE[17] = {
+      0,  69, 119, 156, 183, 203,
+    217, 228, 236, 241, 245, 248,
+    251, 252, 253, 254, 255,
+};
+
+/* One segment of the envelope picture, bent the way the engine bends it.
+ *
+ * THE BLEND IS THE SAME EXPRESSION fm1_env.h USES -- the straight line, plus
+ * the curve's distance from it scaled by cv -- including the exactness at the
+ * top: at 127 the shift alone would leave 0.8% of the line in a segment that
+ * claims to be fully exponential, which the engine special-cases and so does
+ * this. Any other interpolation would draw a shape the envelope does not
+ * have, which is worse than drawing no shape at all.
+ *
+ * Falling segments need nothing special. An exponential APPROACH is fast at
+ * first and slow at the end whichever direction it travels, so the same table
+ * read against a lower endpoint gives the decay and the release. */
+static void cv_env_seg(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                       int32_t cv, uint16_t c)
+{
+    int32_t px = x0, py = y0, k;
+
+    if (cv <= 0) { cv_line(x0, y0, x1, y1, c); return; }   /* linear: one line */
+
+    for (k = 1; k <= 16; k++) {
+        int32_t lin = (k * 255) / 16;              /* the straight line at t */
+        int32_t ex  = ENV_CURVE[k];
+        int32_t sh  = cv >= 127 ? ex : lin + (((ex - lin) * cv) >> 7);
+        int32_t nx  = x0 + ((x1 - x0) * k) / 16;
+        int32_t ny  = y0 + ((y1 - y0) * sh) / 255;
+        cv_line(px, py, nx, ny, c);
+        px = nx; py = ny;
+    }
+}
+
 static void ui_body_env_n(int mod)
 {
     uint8_t v = ui_voice();
     uint8_t a, h, dc, s, r, stage;
+    int32_t cva, cvr;
 
     if (mod < 0) {
         a  = fm1_drone_get_param(v, P_ATTACK);
@@ -1438,6 +1486,13 @@ static void ui_body_env_n(int mod)
         dc = fm1_drone_get_param(v, P_DECAY);
         s  = fm1_drone_get_param(v, P_SUSTAIN);
         r  = fm1_drone_get_param(v, P_RELEASE);
+        cva = fm1_drone_get_param(v, P_ENV_ACRV);
+        cvr = fm1_drone_get_param(v, P_ENV_RCRV);
+        /* DIGITAL is straight lines whatever the curve knobs say, so the
+         * picture has to be straight too -- fm1_env.h forces cv to 0 in that
+         * mode and the graph would otherwise show a bend nobody can hear. */
+        if (fm1_drone_get_param(v, P_ENV_MODE) == FD_ENV_M_DIGITAL)
+            cva = cvr = 0;
         stage = fm1_drone_env_stage(v);
     } else {
         a  = fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_ATK));
@@ -1445,6 +1500,10 @@ static void ui_body_env_n(int mod)
         dc = fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_DEC));
         s  = fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_SUS));
         r  = fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_REL));
+        /* The modulation envelopes have no MODE -- nine slots, and none of
+         * them is one -- so their curves always apply. */
+        cva = fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_ACRV));
+        cvr = fm1_drone_get_global((uint16_t)FD_G_EN(mod, FD_G_EN_RCRV));
         stage = fm1_drone_env_stage_mod((uint8_t)mod);
     }
 
@@ -1466,11 +1525,16 @@ static void ui_body_env_n(int mod)
     cv_begin(240, ENV_CV_H, C_BLACK);
     cv_line(0, bot, 239, bot, C_TRACK);                 /* the floor */
 
-    cv_line(x, bot, x + wa, top, line);          x += wa;    /* attack  */
+    /* The three SLOPED segments bend; hold and sustain are level and have
+     * nothing to bend. DECAY takes cvr, not cva: fm1_env.h chooses the curve
+     * on the STAGE -- attack against everything else -- so decay and release
+     * are shaped by the same knob, and showing decay under the attack curve
+     * would be a picture of an envelope this synth does not have. */
+    cv_env_seg(x, bot, x + wa, top, cva, line);  x += wa;    /* attack  */
     cv_line(x, top, x + wh, top, line);          x += wh;    /* hold    */
-    cv_line(x, top, x + wd, sy,  line);          x += wd;    /* decay   */
+    cv_env_seg(x, top, x + wd, sy,  cvr, line);  x += wd;    /* decay   */
     cv_line(x, sy,  x + ENV_SUS_W, sy, line);    x += ENV_SUS_W;
-    cv_line(x, sy,  x + wr, bot, line);                      /* release */
+    cv_env_seg(x, sy,  x + wr, bot, cvr, line);              /* release */
     cv_blit(0, Y_BODY);
 
     /* Which segment the voice is in now. On a drone an envelope is often
