@@ -182,6 +182,100 @@ static void attack(const char *label, uint8_t atk)
     printf("  (%% of peak)\n");
 }
 
+/* THE WET LEVEL ACROSS THE DECAY KNOB, in dB against the dry.
+ *
+ * level() below only ever asked at DECAY 100, and the input gains were
+ * chosen from it -- so all four rooms land near unity THERE and nothing
+ * said what happens anywhere else. The makeup is entirely the tank's own
+ * recirculation, and a loop that recirculates less settles lower, so a
+ * shorter decay must be quieter. HOW MUCH quieter is the question this
+ * answers, because at 100% wet the player hears the wet and nothing else.
+ */
+static double wet_db_at(uint8_t room, uint8_t decay, uint8_t p2, double amp)
+{
+    int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+    double sq = 0.0;
+    long n = SR * 3, i;
+
+    fx_rack_init(&r);
+    fx_chan_set_type(&r.ch[0], FX_VERB);
+    fx_chan_set_slot_q8(&r.ch[0], 1, (int32_t)room  << 8);
+    fx_chan_set_slot_q8(&r.ch[0], 2, (int32_t)decay << 8);
+    fx_chan_set_slot_q8(&r.ch[0], 3, (int32_t)p2    << 8);
+    fx_chan_set_dest(&r.ch[0], DEST_OUT);
+    for (uint32_t k = 0; k < FM1_FX_CHANS; k++) in_l[k] = in_r[k] = 0;
+
+    for (i = 0; i < n; i++) {
+        int32_t ol = 0, orr = 0;
+        uint8_t act[FM1_FX_CHANS];
+        uint32_t nact;
+        int32_t s = (int32_t)(32000.0 * amp
+                              * sin(2.0 * M_PI * 220.0 * (double)i / SR));
+        in_l[0] += s; in_r[0] += s;
+        nact = fx_rack_active(&r, act);
+        fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
+        r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
+        if (i > SR) sq += (double)ol * (double)ol;
+    }
+    {
+        double rms = sqrt(sq / (double)(n - SR));
+        return 20.0 * log10(rms / (32000.0 * amp / 1.4142) + 1e-9);
+    }
+}
+
+static double wet_db(uint8_t room, uint8_t decay, uint8_t p2)
+{ return wet_db_at(room, decay, p2, 1.0); }
+
+/* IS IT REVERBERATING OR IS IT CLIPPING?
+ *
+ * A tail whose level does not move when DECAY does has stopped being a
+ * decay and started being a limiter. The test is to ask the same question
+ * twenty decibels quieter: a linear reverb answers the same in dB-relative
+ * terms, and one that is railing answers quite differently, because the
+ * quiet version has room to ring and the loud one does not. */
+static void headroom(void)
+{
+    static const struct { const char *n; uint8_t room, p2; } R[] = {
+        { "ROOM   ", RVK_ROOM,  40 },
+        { "PLATE  ", RVK_PLATE, 40 },
+        { "HALL   ", RVK_HALL,  40 },
+        { "SHIMMER", RVK_SHIM,  0  },
+    };
+    uint32_t i;
+    printf("\n\nThe same measurement 20 dB down. A reverb that is merely\n"
+           "loud reads the same; one that is clipping reads higher quiet.\n");
+    printf("              DECAY 20 full / -20dB      DECAY 127 full / -20dB\n");
+    for (i = 0; i < 4u; i++)
+        printf("    %s      %6.1f %6.1f            %6.1f %6.1f\n", R[i].n,
+               wet_db_at(R[i].room, 20, R[i].p2, 1.0),
+               wet_db_at(R[i].room, 20, R[i].p2, 0.1),
+               wet_db_at(R[i].room, 127, R[i].p2, 1.0),
+               wet_db_at(R[i].room, 127, R[i].p2, 0.1));
+}
+
+static void level_sweep(void)
+{
+    static const uint8_t D[] = { 20, 40, 60, 80, 100, 127 };
+    static const struct { const char *n; uint8_t room, p2; } R[] = {
+        { "ROOM   ", RVK_ROOM,  40 },
+        { "PLATE  ", RVK_PLATE, 40 },
+        { "HALL   ", RVK_HALL,  40 },
+        { "SHIMMER", RVK_SHIM,  0  },
+    };
+    uint32_t i, j;
+
+    printf("\n\nWet level at MIX 100%%, dB against the dry, across DECAY.\n");
+    printf("              DECAY");
+    for (j = 0; j < sizeof D / sizeof D[0]; j++) printf(" %6d", D[j]);
+    printf("\n");
+    for (i = 0; i < sizeof R / sizeof R[0]; i++) {
+        printf("    %s       ", R[i].n);
+        for (j = 0; j < sizeof D / sizeof D[0]; j++)
+            printf(" %6.1f", wet_db(R[i].room, D[j], R[i].p2));
+        printf("\n");
+    }
+}
+
 /* Wet against dry, driven continuously: a reverb whose wet is hotter than
  * its dry cannot be balanced with the MIX knob. */
 static void level(const char *label, uint8_t room, uint8_t p1, uint8_t p2)
@@ -345,6 +439,9 @@ int main(void)
     attack("ATTACK   0", 0);
     attack("ATTACK  64", 64);
     attack("ATTACK 127", 127);
+
+    level_sweep();
+    headroom();
 
     printf("\n\nLevel.\n");
     level("ROOM   ", RVK_ROOM,  100, 40);

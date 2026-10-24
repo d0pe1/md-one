@@ -233,10 +233,84 @@ def load_names():
         return None, None
 
 
+def load_fx():
+    """The FX rack's block layout and its per-type slot names.
+
+    An effect slot has no fixed name: slot 2 is DECAY on a reverb, FEEDBK on
+    a delay and BITS on a crusher. Naming one means knowing what the channel
+    currently IS, which is why a flat index table cannot do it and why this
+    reads FM1_FX_PN out of fm1_route.h instead.
+    """
+    import os
+    import re
+    d = os.path.dirname(os.path.abspath(__file__))
+    try:
+        rt = open(os.path.join(d, "..", "dsp", "engine", "fm1_route.h"),
+                  encoding="utf-8", errors="replace").read()
+        pm = open(os.path.join(d, "..", "dsp", "engine", "fm1_params.h"),
+                  encoding="utf-8", errors="replace").read()
+    except OSError:
+        return None
+
+    def const(src, name):
+        m = re.search(r"#define\s+%s\s+(\w+)" % name, src)
+        return int(m.group(1)) if m and m.group(1).isdigit() else None
+
+    try:
+        types = re.search(r"FM1_FXNAME\[FX_NTYPES\]\s*=\s*\{(.*?)\}", rt, re.S)
+        types = re.findall(r'"([^"]*)"', types.group(1))
+        body = re.search(r"FM1_FX_PN\[FX_NTYPES\]\[FM1_FX_NPARM\]\s*=\s*\{(.*?)\n\};",
+                         rt, re.S).group(1)
+        rows = [re.findall(r'"([^"]*)"', r)
+                for r in re.findall(r"FXP\((.*?)\)", body, re.S)]
+        base = re.search(r"#define\s+G_FX_BASE\s+(\w+)", pm).group(1)
+        return {
+            "types": types, "slots": rows,
+            "base_sym": base,
+            "stride": const(pm, "G_FX_STRIDE"),
+            "p1": const(pm, "G_FX_P1"),
+            "nparm": const(pm, "FM1_FX_NPARM"),
+        }
+    except (AttributeError, ValueError):
+        return None
+
+
 P_NAME, G_NAME = load_names()
+FX = load_fx()
 
 
-def where(off, nfo):
+def fx_global_name(gi, nfo, state):
+    """An FX-block global, named by what its channel currently holds.
+
+    Returns None when gi is not in the rack, or when the slot is one this
+    effect does not use -- the caller falls back to the flat table then.
+    `state` is the host's mirror of the patch, which is where the channel's
+    TYPE is read from; without it a slot cannot be named at all.
+    """
+    if not FX or state is None or not G_NAME:
+        return None
+    base = next((i for i, n in G_NAME.items() if n == "FX1 TYPE"), None)
+    if base is None:
+        return None
+    off = gi - base
+    stride, p1, nparm = FX["stride"], FX["p1"], FX["nparm"]
+    if off < 0 or off >= 4 * stride:
+        return None
+    ch, j = off // stride, off % stride
+    if not (p1 <= j < p1 + nparm):
+        return None                      # TYPE or a cable: the flat name is right
+    # The channel's type byte lives at the block's first global.
+    gbase = 1 + 2 * nfo["voices"] + nfo["voices"] * nfo["params"]
+    t = state[gbase + base + ch * stride]
+    if t >= len(FX["types"]):
+        return None
+    slot = FX["slots"][t][j - p1]
+    if slot in ("----", ""):
+        return "FX%d %s %s" % (ch + 1, FX["types"][t], "slot %d" % (j - p1))
+    return "FX%d %s %s" % (ch + 1, FX["types"][t], slot)
+
+
+def where(off, nfo, state=None):
     """A patch offset as something a person can read.
 
     The layout is patch_t in firmware/firmware/src/drone.c -- magic, note[],
@@ -260,7 +334,8 @@ def where(off, nfo):
         ("note", nv, lambda i: "v%d NOTE" % i),
         ("on", nv, lambda i: "v%d GATE" % i),
         ("p", nv * np, pname),
-        ("g", ng, lambda i: (gn[i] if gn else "global %d" % i)),
+        ("g", ng, lambda i: (fx_global_name(i, nfo, state)
+                             or (gn[i] if gn else "global %d" % i))),
         ("fine", nv * np, lambda i: pname(i) + " (fine)"),
     ):
         if off < size:
@@ -270,13 +345,22 @@ def where(off, nfo):
 
 
 def watch(br, nfo):
+    # A MIRROR, not just a feed. The FX slots cannot be named without
+    # knowing what each channel currently is, so the host keeps the patch
+    # and applies every delta to it -- which is what a plugin has to do
+    # anyway, and makes the naming fall out of the state it already holds.
+    state = bytearray(br.dump())
     br.subscribe(True)
     print("  watching. turn something on the device -- Ctrl-C to stop")
     try:
         while True:
             for off, data in br.changes(timeout=1.0):
+                # Applied BEFORE naming: a TYPE change in the same frame as
+                # its slots has to rename them, not label them as the effect
+                # that was there a moment ago.
+                state[off:off + len(data)] = data
                 for k, v in enumerate(data):
-                    print("    %-28s = %3d" % (where(off + k, nfo), v))
+                    print("    %-30s = %3d" % (where(off + k, nfo, state), v))
     except KeyboardInterrupt:
         print("\n  done")
     finally:

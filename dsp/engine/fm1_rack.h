@@ -209,6 +209,52 @@ static const uint16_t FX_RV_SMEAR[RV_G_NGEO][3] = {
  * is exactly what the plate's own note says. 250 measures 0.85x. */
 static const uint16_t FM1_RV_GAIN[RV_G_NGEO] = { 819, 300, 250 };
 
+/* --- AND THE SAME GAIN AGAINST THE DECAY KNOB ----------------------------
+ *
+ * The numbers above were all measured at DECAY 100, which turned out to be
+ * the one setting where every room happens to sit near unity. Everywhere
+ * else they did not: ROOM ran from -10.5 dB at DECAY 20 to +2.7 at 127, a
+ * THIRTEEN decibel swing on a control that is supposed to change how long
+ * the tail is, not how loud the effect is. PLATE and SHIMMER did the same
+ * over 7 and 6 dB. HALL did not, because its input gain is four times the
+ * others' and its level is carried by early reflections rather than by what
+ * the tank accumulates -- which is the mechanism in one sentence: the
+ * makeup was never anything but recirculation, so a loop that recirculates
+ * less arrives quieter.
+ *
+ * A loop whose round trip multiplies by krt settles proportional to
+ * 1/sqrt(1 - krt^2), so feeding it sqrt(1 - krt^2) holds the settled level
+ * still. Normalised at DECAY 100, so the measured calibration above stays
+ * the fixed point and nothing that was already right becomes wrong.
+ *
+ * It also buys back headroom exactly where it was short. PLATE at DECAY 127
+ * was compressing by 3.7 dB -- the same measurement twenty decibels down
+ * read 3.7 dB hotter, which is a limiter, not a reverb -- and this takes
+ * 3.9 dB off its input right there.
+ *
+ * A table and not a square root because it is indexed by the KNOB: the
+ * whole correction is one lookup and one multiply when DECAY moves, and
+ * nothing per sample. sqrt(1-krt^2)/sqrt(1-krt(100)^2) in Q12.
+ */
+static const uint16_t FM1_RV_DCOMP[128] = {
+    12466, 12418, 12368, 12318, 12266, 12213, 12160, 12104,
+    12048, 11991, 11932, 11872, 11811, 11749, 11687, 11624,
+    11559, 11494, 11426, 11359, 11290, 11220, 11150, 11079,
+    11005, 10934, 10859, 10785, 10709, 10633, 10554, 10478,
+    10398, 10319, 10239, 10156, 10075,  9992,  9911,  9828,
+     9743,  9657,  9572,  9485,  9397,  9310,  9222,  9135,
+     9046,  8957,  8865,  8775,  8683,  8590,  8499,  8406,
+     8312,  8219,  8125,  8033,  7936,  7840,  7748,  7653,
+     7557,  7459,  7364,  7267,  7169,  7073,  6975,  6876,
+     6780,  6682,  6582,  6486,  6387,  6287,  6191,  6093,
+     5993,  5897,  5799,  5699,  5603,  5506,  5407,  5312,
+     5216,  5117,  5016,  4921,  4832,  4732,  4639,  4552,
+     4454,  4363,  4270,  4184,  4096,  4006,  3924,  3840,
+     3754,  3666,  3587,  3518,  3435,  3363,  3288,  3225,
+     3160,  3094,  3026,  2971,  2915,  2871,  2828,  2783,
+     2753,  2707,  2692,  2661,  2645,  2629,  2629,  2629,
+};
+
 /* --- PRE-DELAY AND ATTACK -------------------------------------------------
  *
  * Both live in the SPARE HALF of the channel line. The largest geometry is
@@ -431,7 +477,11 @@ struct fx_chan_t {
     uint16_t rv_len[FM1_RV_NLINE];      /* and its length */
     uint16_t rv_tap2;                   /* where del2 is read */
     uint16_t rv_sm[3];                  /* AP1 smear: base, depth, write */
-    int32_t  rv_gain;                   /* input gain, Q12 */
+    int32_t  rv_gain;                   /* input gain, Q12: base x decay */
+    uint16_t rv_gbase;                  /* the room's own figure */
+    uint8_t  rv_dcy;                    /* the DECAY knob, for FM1_RV_DCOMP */
+    uint16_t rv_dstr;                   /* how much of it this room wants */
+    uint16_t rv_trim;                   /* and the room's own level trim */
     /* SHIMMER only. rv_shim is zero for the other two rooms, which is what
      * switches the pitch shifter off -- there is no second code path. */
     int32_t  rv_shim;                   /* how much octave is fed back, Q12 */
@@ -671,6 +721,62 @@ static inline int32_t fm1_rv_shim(uint8_t p2)
     return ((int32_t)(p2 & 127u) * 4096) / 127;          /* 0 .. 1.0 */
 }
 
+/* HOW MUCH OF THE CORRECTION EACH ROOM WANTS, Q12, by RV_* room.
+ *
+ * The table above is the right SHAPE but not the right amount, because the
+ * rooms do not depend on their tanks equally. Measured swing from DECAY 20
+ * to 127 before any of this: ROOM 13.2 dB, PLATE 7.5, SHIMMER 5.6, HALL
+ * none at all. Full correction is 12.7 dB, so applying it everywhere fixed
+ * ROOM and wrecked HALL -- which went from flat to 5 dB down at the top and
+ * started clipping at the bottom, where its already-high input gain was
+ * being multiplied by 2.76.
+ *
+ * So each room takes the fraction its own measurement asks for. HALL takes
+ * none: its level rides on the early reflections, not on what the tank
+ * accumulates, and the whole model behind FM1_RV_DCOMP simply does not
+ * describe it. SHIMMER is on the plate's geometry but wants less than the
+ * plate does, so this is keyed on the ROOM rather than the geometry.
+ */
+static const uint16_t FM1_RV_DSTR[RV_NROOM] = {
+    4096,       /* ROOM    -- the full correction, 13.2 against 12.7 */
+    3200,       /* PLATE   -- 7.5 of 12.7, and a little more; see below */
+    0,          /* HALL    -- none; it never had the fault */
+    1800,       /* SHIMMER -- 5.6 of 12.7 */
+};
+
+/* A LEVEL TRIM PER ROOM, Q12, on top of the geometry's gain.
+ *
+ * FM1_RV_GAIN is indexed by GEOMETRY, and shimmer borrows the plate's -- so
+ * there was no way to say that shimmer, which loses energy in the pitch
+ * shifter's crossfade, needs more input than the plate to arrive at the
+ * same level. It measured 2.5 dB below the other three across the whole
+ * decay range, which on an effect you switch between rooms reads as the
+ * shimmer being broken rather than as a different room.
+ *
+ * PLATE's share of this is in DSTR above rather than here: what it had left
+ * was 2.4 dB of COMPRESSION at the top of the decay knob, which is a
+ * headroom problem and wants less input exactly there, not a flat trim.
+ */
+static const uint16_t FM1_RV_RTRIM[RV_NROOM] = {
+    4096,       /* ROOM */
+    4096,       /* PLATE */
+    4096,       /* HALL */
+    5500,       /* SHIMMER -- +2.6 dB, measured against the other three */
+};
+
+/* The input gain is the room's figure, scaled by what the decay knob does
+ * to that room. Recomputed whenever ANY of the three moves, which is why it
+ * is a function rather than a line in each setter -- the fault this fixes
+ * was a gain that accounted for the room and not for the decay. */
+static inline void fx_rv_regain(fx_chan_t *c)
+{
+    int32_t comp = (int32_t)FM1_RV_DCOMP[c->rv_dcy & 127u];
+    /* Scaled toward unity, in the linear domain the gain is applied in. */
+    comp = 4096 + (((comp - 4096) * (int32_t)c->rv_dstr) >> 12);
+    c->rv_gain = (((int32_t)c->rv_gbase * comp) >> 12) * (int32_t)c->rv_trim
+                 >> 12;
+}
+
 /* Load one room's geometry into the channel. Called when the type changes,
  * never in the sample loop. */
 static inline void fx_rv_setgeo(fx_chan_t *c, uint8_t geo)
@@ -683,7 +789,8 @@ static inline void fx_rv_setgeo(fx_chan_t *c, uint8_t geo)
     }
     c->rv_tap2 = FX_RV_TAP2[geo];
     for (n = 0; n < 3; n++) c->rv_sm[n] = FX_RV_SMEAR[geo][n];
-    c->rv_gain = FM1_RV_GAIN[geo];
+    c->rv_gbase = FM1_RV_GAIN[geo];
+    fx_rv_regain(c);
 }
 
 static inline void fx_chan_init(fx_chan_t *c)
@@ -753,6 +860,13 @@ static inline void fx_chan_init(fx_chan_t *c)
 
     for (uint32_t i = 0; i < FM1_RV_NLINE; i++) c->rv_c[i] = 0;
     c->rv_lp[0] = c->rv_lp[1] = 0;
+    /* BEFORE setgeo, which computes the input gain from it. The slot
+     * default below is 64 and the krt a few lines down is taken from the
+     * same number; a geometry loaded against an unset decay would scale the
+     * gain by whatever was in the struct. */
+    c->rv_dcy  = 64;
+    c->rv_dstr = FM1_RV_DSTR[RV_HALL];   /* the geometry loaded below */
+    c->rv_trim = FM1_RV_RTRIM[RV_HALL];
     fx_rv_setgeo(c, RV_G_HALL);
     c->rv_kap  = FM1_RV_KAP;
     c->rv_pre  = 0;
@@ -962,8 +1076,13 @@ static inline void fx_chan_set_p1_q8(fx_chan_t *c, int32_t q8)
          * do it over and over. */
         c->d_sh = (uint8_t)fm1_fx_delay_stage(c->d_tgt >> 8, c->d_sh);
     }
-    else if (FX_IS_VERB(c->type))
-        c->rv_krt = fm1_rv_krt(c->p1);
+    /* NOTHING FOR THE REVERB HERE. This used to read `rv_krt =
+     * fm1_rv_krt(c->p1)`, from when P1 was DECAY -- it is ROOM now, so that
+     * line set the decay coefficient from the room NUMBER: four rooms, four
+     * arbitrary tail lengths, and the real DECAY knob overwritten by
+     * whichever room was chosen. fx_chan_set_slot_q8 owns every reverb
+     * control and reaches none of them through here, which is the only
+     * reason this was not audible. */
 }
 static inline void fx_chan_set_p1(fx_chan_t *c, uint8_t v)
 { fx_chan_set_p1_q8(c, (int32_t)v << 8); }
@@ -1035,6 +1154,11 @@ static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8)
         switch (k) {
         case 1: {                                 /* ROOM */
             uint8_t room = fm1_fx_room(v);
+            /* Before setgeo, which computes the gain from it. Keyed on the
+             * ROOM and not the geometry: SHIMMER shares the plate's space
+             * and wants two thirds of the plate's correction. */
+            c->rv_dstr = FM1_RV_DSTR[room];
+            c->rv_trim = FM1_RV_RTRIM[room];
             /* SHIMMER is the plate plus the octave, so it shares that
              * geometry -- it is a character, not a fourth space. */
             fx_rv_setgeo(c, (uint8_t)(room == RV_ROOM  ? RV_G_ROOM  :
@@ -1049,7 +1173,11 @@ static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8)
             c->rv_kap  = fm1_rv_kap(c->p[4], room);
             break;
         }
-        case 2: c->rv_krt = fm1_rv_krt(v); break;            /* DECAY */
+        case 2:                                              /* DECAY */
+            c->rv_krt = fm1_rv_krt(v);
+            c->rv_dcy = v;
+            fx_rv_regain(c);    /* how long the tail is, not how loud it is */
+            break;
         case 3: if (fm1_fx_room(c->p[1]) != RV_SHIMMER)       /* DAMP */
                     c->rv_klp = fm1_rv_klp(v);
                 break;
