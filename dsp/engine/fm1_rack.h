@@ -209,6 +209,37 @@ static const uint16_t FX_RV_SMEAR[RV_G_NGEO][3] = {
  * is exactly what the plate's own note says. 250 measures 0.85x. */
 static const uint16_t FM1_RV_GAIN[RV_G_NGEO] = { 819, 300, 250 };
 
+/* --- PRE-DELAY AND ATTACK -------------------------------------------------
+ *
+ * Both live in the SPARE HALF of the channel line. The largest geometry is
+ * the hall at 8180 samples and the shimmer's pitch buffer ends at 7110, so
+ * everything from 8192 up is free in every room -- and a channel is either
+ * a reverb or a delay, never both, so the delay's claim on the whole line
+ * does not collide.
+ *
+ * 8192 half-rate samples is 371 ms, which is more pre-delay than anybody
+ * wants and exactly enough for the attack to spread into.
+ *
+ * ATTACK is Valhalla's Concert Hall behaviour and it is NOT a ramp on the
+ * wet level: the input is injected at FOUR taps spread over the attack
+ * time with rising gain, so an impulse excites the tank four times over
+ * that window instead of once. That is what makes the reverb bloom rather
+ * than appear -- a level ramp would fade the whole tail in, including the
+ * part that should already be ringing.
+ *
+ * The weights are 1:2:3:4 of ten, so the sum is unity and the level does
+ * not move as ATTACK opens. */
+#define FM1_RV_PREB  8192u
+#define FM1_RV_PREN  8192u
+#define FM1_RV_PREM  (FM1_RV_PREN - 1u)
+#define FM1_RV_NATK  4
+/* The furthest either may reach. PRE + ATK must stay inside the buffer
+ * with the +1 the read adds, so they are bounded to half of it each --
+ * 186 ms of pre-delay and 186 ms of attack spread, which is past what
+ * either is useful for. */
+#define FM1_RV_PRELIM (FM1_RV_PREN / 2u - 8u)
+#define FM1_RV_ATKLIM (FM1_RV_PREN / 2u - 8u)
+
 #define FM1_RV_KAP   2560       /* hall diffusion,  0.625 in Q12 */
 #define FM1_RV_KAPP  2867       /* plate diffusion, 0.700 -- denser */
 
@@ -383,6 +414,10 @@ struct fx_chan_t {
     int32_t  rv_krt;                    /* DECAY, Q12 */
     int32_t  rv_klp;                    /* DAMP, Q12: 4096 is a wire */
     int32_t  rv_kap;                    /* diffusion, Q12: per room */
+    uint16_t rv_pre;                    /* PREDELAY, line samples */
+    uint16_t rv_atk;                    /* ATTACK spread, line samples */
+    uint16_t rv_pw;                     /* the pre-delay write cursor */
+    uint16_t d_rmul;                    /* right tap, Q8 of the left's time */
     uint8_t  rv_geo;                    /* RV_G_HALL or RV_G_PLATE */
     /* THE ROOM'S GEOMETRY, COPIED IN rather than indexed out of a table
      * by room on every access.
@@ -668,6 +703,12 @@ static inline void fx_chan_init(fx_chan_t *c)
         uint8_t k;
         c->p[0] = 127;
         for (k = 1; k < FM1_FX_NPARM; k++) c->p[k] = 64;
+        /* Except the reverb's PREDELAY and ATTACK, which are neutral at
+         * zero rather than at mid-scale. Same reasoning and the same two
+         * numbers as the FX1 P7 entry in fm1_params.h -- the engine's
+         * defaults and the parameter table's have to agree, or a channel
+         * sounds one way until the first time anything writes that slot. */
+        c->p[6] = c->p[7] = 0;
     }
     /* Primed so the FIRST sample latches. Starting at zero would hold the
      * initial cr_hold -- silence -- for up to 220 samples at the slowest
@@ -714,6 +755,10 @@ static inline void fx_chan_init(fx_chan_t *c)
     c->rv_lp[0] = c->rv_lp[1] = 0;
     fx_rv_setgeo(c, RV_G_HALL);
     c->rv_kap  = FM1_RV_KAP;
+    c->rv_pre  = 0;
+    c->rv_atk  = 0;
+    c->rv_pw   = 0;
+    c->d_rmul  = FM1_DLY_RMUL[DLY_PINGPONG];
     c->rv_shim = 0;
     c->rv_shp  = 0;
     c->rv_shw  = 0;
@@ -793,6 +838,14 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
         c->d_in = 0;
         c->d_pl = c->d_cl = c->d_pr = c->d_cr = 0;
         c->fb    = ((int32_t)c->p2 * 122) / 127;
+        /* MODE, replayed for the reason the reverb replays its five: the
+         * slot survived the type change (psave above) but the state it
+         * drives did not, because fx_chan_init reset d_rmul to ping-pong.
+         * Without this, passing a channel through another type and back
+         * silently returns a DUAL delay to ping-pong while the screen goes
+         * on reading DUAL -- and fx_chan_set_slot_q8 cannot have applied it
+         * on the way in either, since the type was not DELAY yet. */
+        fx_chan_set_slot_q8(c, 4, (int32_t)c->p[4] << 8);
     }
     if (FX_IS_VERB(t)) {
         /* Which room, and what the second knob does in it. The geometry,
@@ -804,7 +857,7 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
          * what a reverb slot means. */
         {
             uint8_t k;
-            for (k = 1; k <= 5; k++)
+            for (k = 1; k <= 7; k++)       /* 6 and 7 are PREDELAY, ATTACK */
                 fx_chan_set_slot_q8(c, k, (int32_t)c->p[k] << 8);
         }
     }
@@ -1004,6 +1057,13 @@ static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8)
         case 5: if (fm1_fx_room(c->p[1]) == RV_SHIMMER)       /* SHIMMER */
                     c->rv_shim = fm1_rv_shim(v);
                 break;
+        /* PREDELAY and ATTACK, in LINE samples -- the network runs at half
+         * rate, so a line sample is two input samples. Bounded together so
+         * the two taps can never reach past the buffer. */
+        case 6: c->rv_pre = (uint16_t)(((uint32_t)v * FM1_RV_PRELIM) / 127u);
+                break;
+        case 7: c->rv_atk = (uint16_t)(((uint32_t)v * FM1_RV_ATKLIM) / 127u);
+                break;
         default: break;
         }
         return;
@@ -1013,6 +1073,13 @@ static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8)
     case 1: fx_chan_set_p1_q8(c, q8); break;
     case 2: fx_chan_set_p2_q8(c, q8); break;
     case 3: fx_chan_set_p3(c, v);     break;
+    case 4:
+        /* MODE, the delay's only slot past the first three. Spread over the
+         * full 0..127 of a control so an encoder and a CC both reach all
+         * three, through the same mapper the screen prints from. */
+        if (c->type == FX_DELAY)
+            c->d_rmul = FM1_DLY_RMUL[fm1_fx_dly_mode(v)];
+        break;
     default: break;                  /* this type does not use the slot */
     }
 }
@@ -1172,8 +1239,13 @@ static inline void fx_delay1(fx_chan_t *c, uint32_t w,
         c->d_ph = 0;
         /* The tap, in LINE samples: the time is in full-rate samples and
          * each line sample covers 1 << sh of them. */
+        /* MODE is where the RIGHT tap sits, as a fraction of the left's
+         * time -- a multiply rather than a divide, because at stage 0 this
+         * runs every sample and pi32v2 has no divider worth the name.
+         * PING-PONG's 128/256 is exactly the >> 1 this always did. */
         tl = fx_line_read(c->line.s16, c->d_w, c->d_q8 >> sh);
-        tr = fx_line_read(c->line.s16, c->d_w, (c->d_q8 >> sh) >> 1);
+        tr = fx_line_read(c->line.s16, c->d_w,
+                          ((c->d_q8 >> sh) * (int32_t)c->d_rmul) >> 8);
 
         fbk = fm1_tpt1_lp(&c->damp, (tl * c->fb) >> 7);
         x = sh ? (c->d_in >> sh) : c->d_in;
@@ -1432,7 +1504,55 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
      * would put (il + ir) << 4 into the multiply, which at a 4.0 bus is
      * 6.9e9 and wraps. This is the input, once, outside the loop -- the
      * fraction it drops is not the fraction that mattered. */
-    acc = fx_rv_mul(il + ir, c->rv_gain) << FX_RV_Q;
+    /* THE PRE-DELAY LINE, written at the network's own rate.
+     *
+     * Mono, because the diffusers are: what goes into the tank has been
+     * summed since the first version. Written before it is read, and read
+     * at least one sample back, so there is no same-slot hazard. */
+    {
+        int32_t in = fx_rv_mul(il + ir, c->rv_gain) << FX_RV_Q;
+        /* fx_rv_pack, not fx_line_pack: this line is at the REVERB's
+         * Q4 resolution, and the delay's packer scales the bus by four on
+         * the way in. Mixing the two conventions would put the input in
+         * twelve decibels hot. */
+        c->line.s16[FM1_RV_PREB + c->rv_pw] = fx_rv_pack(in);
+        c->rv_pw = (uint16_t)((c->rv_pw + 1u) & FM1_RV_PREM);
+
+        if (!c->rv_atk) {
+            /* ONE TAP. The common case, and the whole of what this costs
+             * when ATTACK is closed: a compare. */
+            uint32_t d = (uint32_t)c->rv_pre + 1u;
+            acc = (int32_t)c->line.s16[FM1_RV_PREB
+                                       + ((c->rv_pw - d) & FM1_RV_PREM)]
+                  << FX_RV_Q;
+        } else {
+            /* FOUR, spread across the attack window with rising gain, so
+             * the tank is excited progressively instead of at once.
+             *
+             * Delay and weight must rise TOGETHER. The tap read d samples
+             * back carries the input from d samples ago, so a larger d
+             * arrives later: pairing the largest weight with the largest
+             * delay is what makes the burst grow. Pairing them the other
+             * way round -- which is what this did first -- gives four
+             * decaying excitations, and the bloom you then hear is only
+             * the tank's own diffusion filling in behind them.
+             *
+             * k == 0 sits at the pre-delay itself, so ATTACK lengthens the
+             * swell without also pushing the onset later. That is PREDLY's
+             * job, and the two stay independent. */
+            static const int32_t W[FM1_RV_NATK] = { 1, 2, 3, 4 };
+            int32_t sum = 0;
+            uint32_t k;
+            for (k = 0; k < FM1_RV_NATK; k++) {
+                uint32_t d = (uint32_t)c->rv_pre + 1u
+                           + ((uint32_t)c->rv_atk * k) / (FM1_RV_NATK - 1u);
+                sum += (int32_t)c->line.s16[FM1_RV_PREB
+                                            + ((c->rv_pw - d) & FM1_RV_PREM)]
+                       * W[k];
+            }
+            acc = (sum / 10) << FX_RV_Q;
+        }
+    }
 
     /* Diffuse. The sign of the coefficient alternates, which is what stops
      * the four stages from reinforcing each other into a single longer

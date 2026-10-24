@@ -137,6 +137,51 @@ static void envelope(const char *label, uint8_t room,
     printf("\n");
 }
 
+/* ATTACK: the wet envelope over the first 50 ms after a short burst.
+ *
+ * The control exists so the tank is excited at four moments spread over the
+ * window instead of once, which makes the reverb bloom.  A level ramp would
+ * move the peak later too, and sound quite different -- it would fade down
+ * the part that should already be ringing -- so what is printed here is the
+ * envelope's shape, not just its time to peak. */
+static void attack(const char *label, uint8_t atk)
+{
+    int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+    int32_t env[10], peak = 0;
+    long n = SR / 4, i, peak_at = 0;
+
+    fx_rack_init(&r);
+    fx_chan_set_type(&r.ch[0], FX_VERB);                 /* type first */
+    fx_chan_set_slot_q8(&r.ch[0], 1, (int32_t)RVK_HALL << 8);
+    fx_chan_set_slot_q8(&r.ch[0], 2, 100 << 8);          /* DECAY */
+    fx_chan_set_slot_q8(&r.ch[0], 3, 0);                 /* DAMP off */
+    fx_chan_set_slot_q8(&r.ch[0], 7, (int32_t)atk << 8); /* ATTACK */
+    fx_chan_set_dest(&r.ch[0], DEST_OUT);
+    for (uint32_t k = 0; k < FM1_FX_CHANS; k++) in_l[k] = in_r[k] = 0;
+    for (i = 0; i < 10; i++) env[i] = 0;
+
+    for (i = 0; i < n; i++) {
+        int32_t ol = 0, orr = 0, a;
+        uint8_t act[FM1_FX_CHANS];
+        uint32_t nact;
+        long b;
+        if (i < SR / 400) { in_l[0] = 30000; in_r[0] = 30000; }  /* 2.5 ms */
+        nact = fx_rack_active(&r, act);
+        fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
+        r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
+        in_l[0] = in_r[0] = 0;
+        a = ol < 0 ? -ol : ol;
+        if (a > peak) { peak = a; peak_at = i; }
+        b = i / (SR / 200);                              /* 5 ms buckets */
+        if (b < 10 && a > env[b]) env[b] = a;
+    }
+    printf("  %s: peak at %2ld ms   envelope 0-50 ms:", label,
+           peak_at * 1000 / SR);
+    for (i = 0; i < 10; i++)
+        printf(" %3ld", (long)(peak ? env[i] * 100L / peak : 0));
+    printf("  (%% of peak)\n");
+}
+
 /* Wet against dry, driven continuously: a reverb whose wet is hotter than
  * its dry cannot be balanced with the MIX knob. */
 static void level(const char *label, uint8_t room, uint8_t p1, uint8_t p2)
@@ -295,6 +340,11 @@ int main(void)
     envelope("SHIMMER DECAY 100, SHIM  0", RVK_SHIM, 100, 0,  12.0);
     envelope("SHIMMER DECAY 100, SHIM 80", RVK_SHIM, 100, 80, 12.0);
     envelope("SHIMMER DECAY 127, SHIM127", RVK_SHIM, 127, 127, 12.0);
+
+    printf("\n\nAttack.\n");
+    attack("ATTACK   0", 0);
+    attack("ATTACK  64", 64);
+    attack("ATTACK 127", 127);
 
     printf("\n\nLevel.\n");
     level("ROOM   ", RVK_ROOM,  100, 40);

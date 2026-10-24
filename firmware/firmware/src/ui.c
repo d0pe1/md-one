@@ -597,6 +597,13 @@ static void ui_fmt(int id, char *out)
         ui_str(out, &i, FM1_RVROOM_NAME[fm1_fx_room(v)]);
         out[i] = 0;
         break;
+    case K_RVMS:
+        ui_ms_val(FM1_RV_PRE_MS(v), out);
+        break;
+    case K_DMODE:
+        ui_str(out, &i, FM1_DLY_MN[fm1_fx_dly_mode(v)]);
+        out[i] = 0;
+        break;
     case K_EQMODE:
         ui_str(out, &i,
                FM1_EQ_MODE_NAME[ui_nav.sel[SUBJ_BAND] % EQ_BANDS][v & 1u]);

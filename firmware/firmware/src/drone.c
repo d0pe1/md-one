@@ -395,7 +395,15 @@ typedef struct {
  * the LFOs, the modulation envelopes, the mix buses and the whole matrix --
  * every global from 59 upward. A DD patch loaded here would put an LFO rate
  * where a cable gain was. */
-#define PATCH_MAGIC 0xE1
+/* E1 -> E2: TWO FX SLOTS CHANGED MEANING without the layout moving. Slot 7
+ * became the reverb's PREDELAY and slot 8 its ATTACK, and slot 5 became the
+ * delay's MODE. An E1 patch has 64 sitting in all three -- the old "unused"
+ * default -- so loading one here would give every reverb a third of a second
+ * of pre-delay and a soft attack it was never dialled with. The stride is
+ * unchanged, so nothing would have caught this: the patch would load
+ * cleanly and just sound wrong, which is the quiet loss this magic exists
+ * to prevent. */
+#define PATCH_MAGIC 0xE2
 
 static void patch_store(patch_t *q)
 {

@@ -714,7 +714,9 @@ enum {
     K_MODTGT,   /* a matrix target: composed by fm1_modtgt_decode above */
     K_MODCRV,   /* a matrix curve, FM1_MODCRV_NAME above */
     K_FXPOLE,   /* the rack's filter slope: fm1_fx_poles() in fm1_route.h */
-    K_ROOM      /* a reverb room, FM1_RVROOM_NAME in fm1_route.h */
+    K_ROOM,     /* a reverb room, FM1_RVROOM_NAME in fm1_route.h */
+    K_RVMS,     /* the reverb's pre-delay / attack, in ms */
+    K_DMODE     /* the delay's tap layout: FM1_DLY_MN in fm1_route.h */
 };
 
 typedef struct {
@@ -900,8 +902,16 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX1_P4]     = {"FX1 P4", 127,  64, K_NUM,     0},
     [G_FX1_P5]     = {"FX1 P5", 127,  64, K_NUM,     0},
     [G_FX1_P6]     = {"FX1 P6", 127,  64, K_NUM,     0},
-    [G_FX1_P7]     = {"FX1 P7", 127,  64, K_NUM,     0},
-    [G_FX1_P8]     = {"FX1 P8", 127,  64, K_NUM,     0},
+    /* SLOTS 7 AND 8 DEFAULT TO ZERO, not to 64 like the rest.
+     *
+     * They are the reverb's PREDELAY and ATTACK. Every other slot's
+     * mid-scale default is a reasonable place to find a control, but a
+     * reverb that arrives with a third of a second of pre-delay and a soft
+     * attack nobody asked for is not a reverb anyone would call untouched.
+     * Zero is the neutral value for both, and the slots are unused by the
+     * other nine effect types, so zero costs nothing there. */
+    [G_FX1_P7]     = {"FX1 P7", 127,   0, K_NUM,     0},
+    [G_FX1_P8]     = {"FX1 P8", 127,   0, K_NUM,     0},
     [G_FX1_P9]     = {"FX1 P9", 127,  64, K_NUM,     0},
     [G_FX1_P10]     = {"FX1 P10", 127,  64, K_NUM,     0},
     [G_FX1_P11]     = {"FX1 P11", 127,  64, K_NUM,     0},
@@ -925,8 +935,8 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX2_P4]     = {"FX2 P4", 127,  64, K_NUM,     0},
     [G_FX2_P5]     = {"FX2 P5", 127,  64, K_NUM,     0},
     [G_FX2_P6]     = {"FX2 P6", 127,  64, K_NUM,     0},
-    [G_FX2_P7]     = {"FX2 P7", 127,  64, K_NUM,     0},
-    [G_FX2_P8]     = {"FX2 P8", 127,  64, K_NUM,     0},
+    [G_FX2_P7]     = {"FX2 P7", 127,   0, K_NUM,     0},   /* see FX1 P7 */
+    [G_FX2_P8]     = {"FX2 P8", 127,   0, K_NUM,     0},
     [G_FX2_P9]     = {"FX2 P9", 127,  64, K_NUM,     0},
     [G_FX2_P10]     = {"FX2 P10", 127,  64, K_NUM,     0},
     [G_FX2_P11]     = {"FX2 P11", 127,  64, K_NUM,     0},
@@ -950,8 +960,8 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX3_P4]     = {"FX3 P4", 127,  64, K_NUM,     0},
     [G_FX3_P5]     = {"FX3 P5", 127,  64, K_NUM,     0},
     [G_FX3_P6]     = {"FX3 P6", 127,  64, K_NUM,     0},
-    [G_FX3_P7]     = {"FX3 P7", 127,  64, K_NUM,     0},
-    [G_FX3_P8]     = {"FX3 P8", 127,  64, K_NUM,     0},
+    [G_FX3_P7]     = {"FX3 P7", 127,   0, K_NUM,     0},   /* see FX1 P7 */
+    [G_FX3_P8]     = {"FX3 P8", 127,   0, K_NUM,     0},
     [G_FX3_P9]     = {"FX3 P9", 127,  64, K_NUM,     0},
     [G_FX3_P10]     = {"FX3 P10", 127,  64, K_NUM,     0},
     [G_FX3_P11]     = {"FX3 P11", 127,  64, K_NUM,     0},
@@ -975,8 +985,8 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX4_P4]     = {"FX4 P4", 127,  64, K_NUM,     0},
     [G_FX4_P5]     = {"FX4 P5", 127,  64, K_NUM,     0},
     [G_FX4_P6]     = {"FX4 P6", 127,  64, K_NUM,     0},
-    [G_FX4_P7]     = {"FX4 P7", 127,  64, K_NUM,     0},
-    [G_FX4_P8]     = {"FX4 P8", 127,  64, K_NUM,     0},
+    [G_FX4_P7]     = {"FX4 P7", 127,   0, K_NUM,     0},   /* see FX1 P7 */
+    [G_FX4_P8]     = {"FX4 P8", 127,   0, K_NUM,     0},
     [G_FX4_P9]     = {"FX4 P9", 127,  64, K_NUM,     0},
     [G_FX4_P10]     = {"FX4 P10", 127,  64, K_NUM,     0},
     [G_FX4_P11]     = {"FX4 P11", 127,  64, K_NUM,     0},

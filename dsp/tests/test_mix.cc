@@ -599,6 +599,93 @@ static void test_delay_long(void)
     }
 }
 
+/* Where the biggest sample of one side of dt_long sits. */
+static uint32_t dt_long_peak_side(int side, uint32_t from, uint32_t to)
+{
+    uint32_t best = from;
+    int32_t  mag = -1;
+    for (uint32_t i = from; i < to; i++) {
+        int32_t v = dt_long[2 * i + side];
+        if (v < 0) v = -v;
+        if (v > mag) { mag = v; best = i; }
+    }
+    return best;
+}
+
+/* DELAY MODE: where the right tap lands.
+ *
+ * One mono line and two taps -- the left always at TIME, the right at a
+ * fraction of it. That fraction IS the mode, so this measures it directly:
+ * send one impulse, find each side's peak, and check the ratio.
+ *
+ * The default matters as much as the three settings. An unset slot is 64,
+ * not 0, so PING-PONG has to sit in the middle of the enum for a delay with
+ * MODE never touched to sound the way it did before MODE existed. That is
+ * checked here too, because getting it wrong is silent: every patch would
+ * just quietly turn into a mono echo. */
+static void test_delay_mode(void)
+{
+    static fm1::fx_rack_t r;
+    const uint8_t KNOB = 40;
+    const uint32_t want = (uint32_t)(fm1_fx_delay_q8((int32_t)KNOB << 8) >> 8);
+    const struct { uint8_t v; const char *name; uint32_t num, den; } M[] = {
+        {   0, "SINGLE", 1, 1 },
+        {  64, "PNGPNG", 1, 2 },
+        { 127, "DUAL",   2, 3 },
+    };
+    uint32_t i;
+
+    printf("\ndelay: MODE places the right tap (left tap %u samples)\n", want);
+
+    for (i = 0; i < sizeof M / sizeof M[0]; i++) {
+        uint32_t expect = want * M[i].num / M[i].den;
+        uint32_t lp, rp, span = want + 2000u < DT_LONG ? want + 2000u : DT_LONG;
+
+        /* Slots BEFORE the type, which is how the delay gets measured:
+         * fx_chan_set_type is the only thing that snaps d_q8 onto its
+         * target, and set_p1 on an already-running delay slews there over
+         * seconds. Set the type first and the first echo lands wherever the
+         * glide happens to have reached. The slots survive the change and
+         * are replayed, MODE included. */
+        fx_rack_init(&r);
+        fx_chan_set_slot_q8(&r.ch[0], 1, (int32_t)KNOB << 8);   /* TIME */
+        fx_chan_set_slot_q8(&r.ch[0], 2, 0);                    /* no tail */
+        fx_chan_set_slot_q8(&r.ch[0], 4, (int32_t)M[i].v << 8); /* MODE */
+        fx_chan_set_type(&r.ch[0], FX_DELAY);
+        fx_chan_set_dest(&r.ch[0], DEST_OUT);
+
+        ok(!strcmp(FM1_DLY_MN[fm1_fx_dly_mode(M[i].v)], M[i].name),
+           "the knob value names the mode it selects",
+           "the screen and the tap ratio disagree");
+
+        delay_impulse_long(&r, 20000, span);
+        lp = dt_long_peak_side(0, 1, span);
+        rp = dt_long_peak_side(1, 1, span);
+
+        printf("    %-6s: left %6u  right %6u  (want right %6u)\n",
+               M[i].name, lp, rp, expect);
+        ok(lp + 4u >= want && lp <= want + 4u,
+           "the left tap stays on TIME whatever the mode is",
+           "MODE moved the tap the feedback loop is measured from");
+        ok(rp + 8u >= expect && rp <= expect + 8u,
+           "the right tap lands on the mode's fraction of TIME",
+           "the mode table and the tap arithmetic disagree");
+    }
+
+    /* The untouched default. */
+    {
+        fm1::fx_chan_t c;
+        fm1::fx_chan_init(&c);
+        fm1::fx_chan_set_type(&c, FX_DELAY);
+        ok(c.d_rmul == FM1_DLY_RMUL[DLY_PINGPONG],
+           "a delay nobody has set MODE on is still ping-pong",
+           "the default moved: every patch written before MODE just changed");
+        ok(fm1_fx_dly_mode(64) == DLY_PINGPONG,
+           "the middle of the knob is ping-pong",
+           "an unset slot is 64, so this is what an old patch replays as");
+    }
+}
+
 /* Where the biggest sample of one side sits, searching from `from`. */
 static uint32_t dt_peak_at(int side, uint32_t from, uint32_t to)
 {
@@ -2975,6 +3062,7 @@ int main(void)
     test_matrix_reach();
     test_voice_independence();
     test_delay_long();
+    test_delay_mode();
     test_late_additions();
     test_fine();
     test_fine_moves_something();

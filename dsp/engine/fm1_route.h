@@ -79,6 +79,12 @@ enum { RV_ROOM = 0, RV_PLATE, RV_HALL, RV_SHIMMER, RV_NROOM };
 static const char *const FM1_RVROOM_NAME[RV_NROOM] = {
     "ROOM", "PLATE", "HALL", "SHIMMER"
 };
+/* The reverb's PREDELAY / ATTACK in MILLISECONDS, from the same expression
+ * the engine bounds them with -- the network runs at HALF RATE, so a line
+ * sample is two input samples and a figure derived any other way would be
+ * out by exactly a factor of two. */
+#define FM1_RV_PRE_MS(v)  (((uint32_t)(v) * ((8192u / 2u - 8u) * 2000u / 44100u)) / 127u)
+
 static inline uint8_t fm1_fx_room(uint8_t v)
 {
     uint32_t n = ((uint32_t)v * (uint32_t)RV_NROOM) / 128u;
@@ -118,9 +124,9 @@ static const char *const FM1_FX_PN[FX_NTYPES][FM1_FX_NPARM] = {
                  "----","----","----","----","----","----","----","----"),
 /* CRUSH  */ FXP("MIX","RATE","BITS","----","----","----","----","----",
                  "----","----","----","----","----","----","----","----"),
-/* DELAY  */ FXP("MIX","TIME","FEEDBK","DAMP","----","----","----","----",
+/* DELAY  */ FXP("MIX","TIME","FEEDBK","DAMP","MODE","----","----","----",
                  "----","----","----","----","----","----","----","----"),
-/* REVERB */ FXP("MIX","ROOM","DECAY","DAMP","DIFFUS","SHIMMR","----","----",
+/* REVERB */ FXP("MIX","ROOM","DECAY","DAMP","DIFFUS","SHIMMR","PREDLY","ATTACK",
                  "----","----","----","----","----","----","----","----"),
 };
 
@@ -141,9 +147,9 @@ static const uint8_t FM1_FX_PKIND[FX_NTYPES][FM1_FX_NPARM] = {
                  K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
 /* CRUSH  */ FXP(K_PCT,K_SRATE,K_BITS,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,
                  K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
-/* DELAY  */ FXP(K_PCT,K_DMS,K_PCT,K_PCT,K_NUM,K_NUM,K_NUM,K_NUM,
+/* DELAY  */ FXP(K_PCT,K_DMS,K_PCT,K_PCT,K_DMODE,K_NUM,K_NUM,K_NUM,
                  K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
-/* REVERB */ FXP(K_PCT,K_ROOM,K_PCT,K_PCT,K_PCT,K_PCT,K_NUM,K_NUM,
+/* REVERB */ FXP(K_PCT,K_ROOM,K_PCT,K_PCT,K_PCT,K_PCT,K_RVMS,K_RVMS,
                  K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
 };
 #undef FXP
@@ -229,6 +235,43 @@ static const char *const FM1_DESTNAME[DEST_NDEST] = {
 #define FM1_FX_CWIN   1024u                     /* 23 ms at 44.1 kHz */
 #define FM1_FX_CMASK  (FM1_FX_CWIN - 1u)
 #define FM1_FX_CSIDE  (FM1_FX_LINE / 2u)        /* where the right side starts */
+
+/* --- DELAY mode ----------------------------------------------------------
+ *
+ * One mono line, two taps. The LEFT tap is always the delay's TIME; MODE
+ * chooses where the RIGHT one sits, as a fraction of it. Feedback is taken
+ * from the left tap in every mode, so the loop period is TIME throughout and
+ * the right tap is a voice inside the repeat rather than a second delay --
+ * which is what makes all three fit in one line.
+ *
+ *   SINGLE     1/1   both taps together -- a centred mono echo
+ *   PING-PONG  1/2   right lands between the left's repeats: L . R . L . R
+ *   DUAL       2/3   a triplet against the left's straight time, which is
+ *                    the cross-rhythm a dual delay is usually set up for
+ *
+ * PING-PONG SITS IN THE MIDDLE ON PURPOSE. An unset slot is 64, not 0
+ * (fx_chan_init), and 64 maps to the middle of three -- so the delay keeps
+ * the voicing it had before MODE existed, and every patch written without
+ * the control still sounds the way it was dialled. Put PING-PONG first and
+ * the default silently becomes SINGLE instead.
+ *
+ * It is also the right order for the knob: centre is the usual answer, one
+ * way is simpler, the other is stranger.
+ */
+enum { DLY_SINGLE = 0, DLY_PINGPONG, DLY_DUAL, DLY_NMODE };
+
+static const char *const FM1_DLY_MN[DLY_NMODE] = { "SINGLE", "PNGPNG", "DUAL" };
+
+/* Q8 of the left tap's time. 171/256 is 0.668, two thirds to within 0.2%. */
+static const uint16_t FM1_DLY_RMUL[DLY_NMODE] = { 256, 128, 171 };
+
+/* 0..127 onto a mode, the way fm1_fx_room and fm1_fx_poles do it, so the
+ * name the screen prints and the ratio the loop uses can never disagree. */
+static inline uint8_t fm1_fx_dly_mode(uint8_t v)
+{
+    uint32_t n = ((uint32_t)v * (uint32_t)DLY_NMODE) / 128u;
+    return (uint8_t)(n < (uint32_t)DLY_NMODE ? n : (uint32_t)DLY_NMODE - 1u);
+}
 
 /* --- DELAY time, and the three rates that reach it ------------------------
  *
