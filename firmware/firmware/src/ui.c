@@ -462,7 +462,7 @@ static uint8_t ui_kind(int id, const fm1_pdef_t *d)
     } else {
         for (n = 0; n < FM1_FX_CHANS; n++) {
             uint8_t t = fm1_drone_get_global(
-                            (uint8_t)FD_G_FX(n, FD_G_FX_TYPE)) % FX_NTYPES;
+                            (uint16_t)FD_G_FX(n, FD_G_FX_TYPE)) % FX_NTYPES;
             /* The whole kind, not just "is it bipolar". An effect's CUTOFF
              * is a MIDI note like every other cutoff in the instrument and
              * is now printed in hertz; CRUSH's two knobs are a sample rate
@@ -681,7 +681,7 @@ static const char *ui_label(int id)
         uint8_t fn;
         for (fn = 0; fn < FM1_FX_CHANS; fn++) {
             uint8_t t = fm1_drone_get_global(
-                            (uint8_t)FD_G_FX(fn, FD_G_FX_TYPE)) % FX_NTYPES;
+                            (uint16_t)FD_G_FX(fn, FD_G_FX_TYPE)) % FX_NTYPES;
             {
 
                 int off = id - G_FX(fn, 0);

@@ -1869,10 +1869,13 @@ static int count_crossings(const int16_t *buf, uint32_t frames)
 static void mod_slot(fm1::Drone &d, int slot, int src, int tgt,
                      int crv, int amt)
 {
-    d.SetGlobal((uint8_t)G_MD(slot, G_MD_SRC), (uint8_t)src);
-    d.SetGlobal((uint8_t)G_MD(slot, G_MD_TGT), (uint8_t)tgt);
-    d.SetGlobal((uint8_t)G_MD(slot, G_MD_CRV), (uint8_t)crv);
-    d.SetGlobal((uint8_t)G_MD(slot, G_MD_AMT), (uint8_t)amt);
+    /* The INDEX is a fm1_gidx_t and only the VALUE is a byte. Slot 20 starts
+     * at 259, so a uint8_t here would have written the effect patchbay and
+     * quietly tested nothing. */
+    d.SetGlobal((fm1_gidx_t)G_MD(slot, G_MD_SRC), (uint8_t)src);
+    d.SetGlobal((fm1_gidx_t)G_MD(slot, G_MD_TGT), (uint8_t)tgt);
+    d.SetGlobal((fm1_gidx_t)G_MD(slot, G_MD_CRV), (uint8_t)crv);
+    d.SetGlobal((fm1_gidx_t)G_MD(slot, G_MD_AMT), (uint8_t)amt);
 }
 
 /* The target byte for voice `v`'s destination `dest`. */
@@ -2265,7 +2268,7 @@ static void test_matrix_reach(void)
         (void)mean_peak(8);
         lin = mean_peak(200);
 
-        d.SetGlobal((uint8_t)G_MD(0, G_MD_CRV), MC_UNI);
+        d.SetGlobal((fm1_gidx_t)G_MD(0, G_MD_CRV), MC_UNI);
         d.SnapParams();
         (void)mean_peak(8);
         uni = mean_peak(200);
@@ -3117,6 +3120,107 @@ static void test_mod_envs(void)
     }
 }
 
+/* --- the matrix must not be aliased onto the patchbay ---------------------
+ *
+ * A global parameter index is a uint16_t and the matrix lives at the top of
+ * the table, so slot 20 starts at 259. Held in a uint8_t that is 3 --
+ * G_FX1_TYPE -- and the slot then read its SOURCE from the first effect's
+ * TYPE, its TARGET from that effect's first cable, and its AMOUNT from the
+ * second cable, which decodes as full NEGATIVE depth. Any effect channel
+ * carrying a type and a destination silently applied full-depth modulation
+ * to voice 1: FX1 = HP into SUM wrote v_[0].mod[MD_PAN] = -32767 and hard
+ * panned a voice nobody had routed anywhere.
+ *
+ * Written as BEHAVIOUR on purpose. The fault was a cast at a USE site, not a
+ * declaration, so every sizeof and every static_assert on the type passed
+ * the whole time it was live. What cannot pass is this: an effect channel
+ * that is fed no signal cannot be heard, and with an empty matrix it cannot
+ * move a voice either -- so the rendered audio must come back bit-identical
+ * however the rack happens to be configured.
+ */
+static uint32_t fx_idle_sum(fm1::Drone &d, int type, int dest)
+{
+    static int16_t buf[FM1_BLOCK * 2];
+    uint32_t sum = 0;
+
+    d.Init();
+    d.SetGlobal(G_SPREAD, 0);
+    for (uint8_t v = 0; v < FM1_VOICES; v++) d.SetGate(v, v == 0);
+    d.SetParam(0, P_SHAPE, 3);              /* SINE_TRIANGLE, as elsewhere */
+    d.SetParam(0, P_F1_TYPE, F_OFF);
+    d.SetParam(0, P_F2_TYPE, F_OFF);
+    d.SetParam(0, P_FM,  64);               /* drift off: the rack alone */
+    d.SetParam(0, P_MOD, 64);
+    d.SetParam(0, P_LEVEL, 100);            /* room to move either way */
+    d.SetParam(0, P_PAN,   64);             /* centre, so a pan mod shows */
+    d.SetParam(0, P_DEST, DEST_OUT);        /* straight out, never via FX1 */
+    d.NoteOn(0, 45);
+
+    /* The rack is given a type and a cable and NOTHING TO PROCESS. That is
+     * the configuration the bug needed and the one a patch reaches by
+     * loading an effect before routing a voice into it. */
+    d.SetGlobal(G_FX(0, G_FX_TYPE), (uint8_t)type);
+    d.SetGlobal(G_FX(0, G_FX_DEST), (uint8_t)dest);
+    d.SnapParams();
+
+    for (int b = 0; b < 24; b++) {
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++)
+            sum = sum * 31u + (uint32_t)(uint16_t)buf[i];
+    }
+    return sum;
+}
+
+static void test_fx_does_not_modulate(void)
+{
+    printf("\nan idle effect channel does not reach the matrix\n");
+
+    static fm1::Drone d;
+    uint32_t ref;
+    int moved = 0, first_t = 0, first_d = 0, t, dst;
+
+    /* Warm up and throw it away. The FIRST render in a process differs from
+     * every one after it -- the vendored oscillator carries static state
+     * Init() does not reach -- so taking the reference from it would make
+     * every later render "different" for a reason that has nothing to do
+     * with the rack. */
+    (void)fx_idle_sum(d, FX_NONE, DEST_OFF);
+    ref = fx_idle_sum(d, FX_NONE, DEST_OFF);
+
+    for (t = 1; t < FX_NTYPES; t++)
+        for (dst = 1; dst < DEST_NDEST; dst++) {
+            if (fx_idle_sum(d, t, dst) == ref) continue;
+            if (!moved) { first_t = t; first_d = dst; }
+            moved++;
+        }
+
+    printf("    %d of %d rack settings changed a render they do not touch\n",
+           moved, (FX_NTYPES - 1) * (DEST_NDEST - 1));
+    if (moved)
+        printf("    first was TYPE %s -> %s\n",
+               FM1_FXNAME[first_t], FM1_DESTNAME[first_d]);
+    ok(!moved, "a rack channel fed nothing leaves the voices alone",
+       "an effect channel is modulating a voice: a matrix slot is "
+       "aliased onto the patchbay");
+
+    /* The same read on the path the MATRIX page draws from. Every row is
+     * empty, so every bar must be flat -- a screen that shows a slot
+     * delivering depth nobody patched is the same defect seen from the
+     * other side. */
+    {
+        int live = 0;
+        uint8_t s;
+        (void)fx_idle_sum(d, FX_HP, DEST_OUT);
+        for (s = 0; s < FM1_MD_SLOTS; s++)
+            if (d.ModValue(s) != 0) live++;
+        printf("    %d of %d empty matrix rows report a value\n",
+               live, (int)FM1_MD_SLOTS);
+        ok(!live, "an empty matrix row delivers nothing",
+           "ModValue is reading a row that was never written");
+    }
+}
+
 int main(void)
 {
     test_soft_clip();
@@ -3135,6 +3239,7 @@ int main(void)
     test_slew();
     test_lfo();
     test_mod_matrix();
+    test_fx_does_not_modulate();
     test_matrix_reach();
     test_voice_independence();
     test_delay_long();

@@ -960,7 +960,10 @@ void Drone::ModBlock()
     for (k = 0; k < FM1_GMOD_N; k++) gmod_[k] = 0;
 
     for (s = 0; s < FM1_MD_SLOTS; s++) {
-        const uint8_t base = (uint8_t)G_MD(s, 0);
+        /* A GLOBAL INDEX, so fm1_gidx_t. Slot 20 starts at 259 and a
+         * uint8_t made that 3 -- G_FX1_TYPE -- so the top twelve rows read
+         * their source, target and amount out of the effect patchbay. */
+        const fm1_gidx_t base = G_MD(s, 0);
         uint8_t src = g_[base + G_MD_SRC];
         uint8_t tgt = g_[base + G_MD_TGT];
         uint8_t crv;
@@ -1049,7 +1052,7 @@ void Drone::ModPushGlobals()
              * effect keeps the fine value it was tuned to instead of being
              * rounded to the nearest knob step every block. +-64 knob steps
              * of modulation is +-(64 << 8) here. */
-            uint8_t  p  = (uint8_t)G_FX(d.inst, G_FX_P1 + d.sub);
+            fm1_gidx_t p = G_FX(d.inst, G_FX_P1 + d.sub);
             int32_t  x  = (int32_t)gacc_[p] + ((m * (64 << 8)) >> 15);
             fx_chan_t *c = &rack_.ch[d.inst];
             if (x < 0)         x = 0;
@@ -1081,11 +1084,12 @@ void Drone::ModPushGlobals()
  * drew a flat line for every drift and envelope source it was given. */
 q15_t Drone::ModValue(uint8_t slot) const
 {
-    uint8_t base, src;
+    fm1_gidx_t base;
+    uint8_t src;
     int32_t amt, x;
 
     if (slot >= FM1_MD_SLOTS) return 0;
-    base = (uint8_t)G_MD(slot, 0);
+    base = G_MD(slot, 0);                   /* a global index: see ModBlock */
     src  = g_[base + G_MD_SRC];
     if (src == MD_SRC_NONE || g_[base + G_MD_TGT] == MT_NONE) return 0;
 
@@ -1944,9 +1948,9 @@ void Drone::Render(int16_t *out, uint32_t n)
              * to push a modulated value into -- they are read right here,
              * once a block -- so this is where the modulation lands. */
             lvl = ModGlobal((uint8_t)(MT_MBASE + mb * MT_MIX_N + MT_MIX_LVL),
-                            (uint8_t)G_MIX(mb, G_MIX_LEVEL));
+                            (fm1_gidx_t)G_MIX(mb, G_MIX_LEVEL));
             pan = ModGlobal((uint8_t)(MT_MBASE + mb * MT_MIX_N + MT_MIX_PAN),
-                            (uint8_t)G_MIX(mb, G_MIX_PAN));
+                            (fm1_gidx_t)G_MIX(mb, G_MIX_PAN));
             gl  = pan <= 64 ? Q12_ONE : ((127 - pan) * Q12_ONE) / 63;
             gr  = pan >= 64 ? Q12_ONE : ( pan        * Q12_ONE) / 64;
 

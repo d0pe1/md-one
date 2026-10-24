@@ -202,7 +202,11 @@ int fm1_drone_midi_cc(uint8_t channel, uint8_t cc, uint8_t value)
     if (channel == 15) {
         uint16_t p = g_cc.global[cc];      /* index + 1: as wide as the index */
         if (!p) return 0;
-        g_drone.SetGlobal((uint8_t)(p - 1), value);
+        /* NOT (uint8_t): the map stores the index + 1 as a uint16_t exactly
+         * so this subtraction can reach past 255, and narrowing it here
+         * would hand CC-assigned globals above 255 to whatever index they
+         * wrapped onto. */
+        g_drone.SetGlobal((fm1_gidx_t)(p - 1), value);
         return 1;
     }
     return 0;

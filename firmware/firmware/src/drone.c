@@ -237,9 +237,12 @@ void drone_bench_apply(uint8_t lvl)
     fx     = (uint8_t)(lvl >= BM_MAX);
 
     for (f = 0; f < 4; f++) {
-        fm1_drone_set_global((uint8_t)FD_G_FX(f, FD_G_FX_TYPE),
+        /* uint16_t: a global INDEX, never a byte. The patchbay happens to
+         * sit low enough to survive a narrowing cast, which is exactly how
+         * one of these goes unnoticed until the table grows past it. */
+        fm1_drone_set_global((uint16_t)FD_G_FX(f, FD_G_FX_TYPE),
                              fx ? kFx[f] : (uint8_t)FD_FX_NONE);
-        fm1_drone_set_global((uint8_t)FD_G_FX(f, FD_G_FX_DEST),
+        fm1_drone_set_global((uint16_t)FD_G_FX(f, FD_G_FX_DEST),
                              fx ? (uint8_t)FD_DEST_OUT : (uint8_t)0);
     }
 

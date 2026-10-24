@@ -234,10 +234,6 @@ extern "C" {
 #define FD_MC_ABS          5
 #define FD_MC_NCURVE       6
 
-/* A GLOBAL PARAMETER INDEX IS A uint8_t AND THERE IS NO ROOM LEFT. The
- * prototypes below take one; 255 is the last index that fits. See the
- * fm1_global_index_fits_a_byte guard in fm1_params.h before adding to this
- * table -- the overflow is silent. */
 /* A GLOBAL PARAMETER INDEX IS A uint16_t above, not a uint8_t.
  *
  * It was a byte until the modulation matrix took this count to exactly 255,
