@@ -885,7 +885,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
      * fm1_rack.h; fm1_drone.cc static_asserts both. Every channel starts
      * unplugged (DEST OFF), so a patch opts into the FX rather than having
      * to switch them off. */
-    [G_FX1_TYPE]   = {"FX1 TYPE",  8,   0, K_FXTYPE,  0},
+    [G_FX1_TYPE]   = {"FX1 TYPE",  9,   0, K_FXTYPE,  0},
     [G_FX1_DEST]   = {"FX1 O1 TO",  9,   0, K_DEST,    0},
     [G_FX1_O1GAIN] = {"FX1 O1 SEND",127, 127, K_PCT,     0},
     [G_FX1_O2DEST] = {"FX1 O2 TO",  9,   0, K_DEST,    0},
@@ -910,7 +910,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX1_P14]     = {"FX1 P14", 127,  64, K_NUM,     0},
     [G_FX1_P15]     = {"FX1 P15", 127,  64, K_NUM,     0},
     [G_FX1_P16]     = {"FX1 P16", 127,  64, K_NUM,     0},
-    [G_FX2_TYPE]   = {"FX2 TYPE",  8,   0, K_FXTYPE,  0},
+    [G_FX2_TYPE]   = {"FX2 TYPE",  9,   0, K_FXTYPE,  0},
     [G_FX2_DEST]   = {"FX2 O1 TO",  9,   0, K_DEST,    0},
     [G_FX2_O1GAIN] = {"FX2 O1 SEND",127, 127, K_PCT,     0},
     [G_FX2_O2DEST] = {"FX2 O2 TO",  9,   0, K_DEST,    0},
@@ -935,7 +935,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX2_P14]     = {"FX2 P14", 127,  64, K_NUM,     0},
     [G_FX2_P15]     = {"FX2 P15", 127,  64, K_NUM,     0},
     [G_FX2_P16]     = {"FX2 P16", 127,  64, K_NUM,     0},
-    [G_FX3_TYPE]   = {"FX3 TYPE",  8,   0, K_FXTYPE,  0},
+    [G_FX3_TYPE]   = {"FX3 TYPE",  9,   0, K_FXTYPE,  0},
     [G_FX3_DEST]   = {"FX3 O1 TO",  9,   0, K_DEST,    0},
     [G_FX3_O1GAIN] = {"FX3 O1 SEND",127, 127, K_PCT,     0},
     [G_FX3_O2DEST] = {"FX3 O2 TO",  9,   0, K_DEST,    0},
@@ -960,7 +960,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_FX3_P14]     = {"FX3 P14", 127,  64, K_NUM,     0},
     [G_FX3_P15]     = {"FX3 P15", 127,  64, K_NUM,     0},
     [G_FX3_P16]     = {"FX3 P16", 127,  64, K_NUM,     0},
-    [G_FX4_TYPE]   = {"FX4 TYPE",  8,   0, K_FXTYPE,  0},
+    [G_FX4_TYPE]   = {"FX4 TYPE",  9,   0, K_FXTYPE,  0},
     [G_FX4_DEST]   = {"FX4 O1 TO",  9,   0, K_DEST,    0},
     [G_FX4_O1GAIN] = {"FX4 O1 SEND",127, 127, K_PCT,     0},
     [G_FX4_O2DEST] = {"FX4 O2 TO",  9,   0, K_DEST,    0},

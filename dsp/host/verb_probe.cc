@@ -49,14 +49,24 @@ static int32_t out_l[SR * 12];
  * changed. A burst is what a drone release actually is, and it fills the
  * network to the level it really runs at before the decay starts.
  */
-static void excite(uint8_t type, uint8_t p1, uint8_t p2, long n, long burst)
+/* Knob values that land on each room -- fm1_fx_room spreads four bands
+ * across 0..127, so these are the middles of them. HALL, PLATE and
+ * SHIMMER stopped being effect TYPES and became one REVERB with a ROOM
+ * slot, so the probe picks a room the way the instrument does. */
+#define RVK_ROOM   10
+#define RVK_PLATE  45
+#define RVK_HALL   75
+#define RVK_SHIM  110
+
+static void excite(uint8_t room, uint8_t p1, uint8_t p2, long n, long burst)
 {
     int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
 
     fx_rack_init(&r);
-    fx_chan_set_p1(&r.ch[0], p1);
-    fx_chan_set_p2(&r.ch[0], p2);
-    fx_chan_set_type(&r.ch[0], type);
+    fx_chan_set_type(&r.ch[0], FX_VERB);
+    fx_chan_set_slot_q8(&r.ch[0], 1, (int32_t)room << 8);   /* ROOM  */
+    fx_chan_set_slot_q8(&r.ch[0], 2, (int32_t)p1   << 8);   /* DECAY */
+    fx_chan_set_slot_q8(&r.ch[0], 3, (int32_t)p2   << 8);   /* DAMP or SHIMMER */
     fx_chan_set_dest(&r.ch[0], DEST_OUT);
     for (uint32_t i = 0; i < FM1_FX_CHANS; i++) in_l[i] = in_r[i] = 0;
 
@@ -78,15 +88,15 @@ static void excite(uint8_t type, uint8_t p1, uint8_t p2, long n, long burst)
     }
 }
 
-static void impulse(uint8_t type, uint8_t p1, uint8_t p2, long n)
-{ excite(type, p1, p2, n, 0); }
+static void impulse(uint8_t room, uint8_t p1, uint8_t p2, long n)
+{ excite(room, p1, p2, n, 0); }
 
-static void density(const char *label, uint8_t type, uint8_t p1, uint8_t p2)
+static void density(const char *label, uint8_t room, uint8_t p1, uint8_t p2)
 {
     const long win = SR / 100;              /* 10 ms */
     long n = SR / 2;                        /* the first half second */
 
-    impulse(type, p1, p2, n);
+    impulse(room, p1, p2, n);
     printf("\n  %s\n", label);
     printf("    ms     peak     rms   crest    zcr/s\n");
     for (long w = 0; w + win <= n; w += win * 2) {   /* every 20 ms */
@@ -109,14 +119,14 @@ static void density(const char *label, uint8_t type, uint8_t p1, uint8_t p2)
     }
 }
 
-static void envelope(const char *label, uint8_t type,
+static void envelope(const char *label, uint8_t room,
                      uint8_t p1, uint8_t p2, double secs)
 {
     long n = (long)(secs * SR);
     long step = n / 12;
     long burst = SR / 2;                /* half a second of tone, then release */
 
-    excite(type, p1, p2, n, burst);
+    excite(room, p1, p2, n, burst);
     printf("\n  %s -- mean |L| per %.2f s, after a 0.5 s burst\n    ",
            label, secs / 12.0);
     for (long w = 0; w + step <= n; w += step) {
@@ -129,7 +139,7 @@ static void envelope(const char *label, uint8_t type,
 
 /* Wet against dry, driven continuously: a reverb whose wet is hotter than
  * its dry cannot be balanced with the MIX knob. */
-static void level(const char *label, uint8_t type, uint8_t p1, uint8_t p2)
+static void level(const char *label, uint8_t room, uint8_t p1, uint8_t p2)
 {
     int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
     int32_t peak = 0;
@@ -137,9 +147,10 @@ static void level(const char *label, uint8_t type, uint8_t p1, uint8_t p2)
     long n = SR * 4;
 
     fx_rack_init(&r);
-    fx_chan_set_p1(&r.ch[0], p1);
-    fx_chan_set_p2(&r.ch[0], p2);
-    fx_chan_set_type(&r.ch[0], type);
+    fx_chan_set_type(&r.ch[0], FX_VERB);
+    fx_chan_set_slot_q8(&r.ch[0], 1, (int32_t)room << 8);   /* ROOM  */
+    fx_chan_set_slot_q8(&r.ch[0], 2, (int32_t)p1   << 8);   /* DECAY */
+    fx_chan_set_slot_q8(&r.ch[0], 3, (int32_t)p2   << 8);   /* DAMP or SHIMMER */
     fx_chan_set_dest(&r.ch[0], DEST_OUT);
     for (uint32_t i = 0; i < FM1_FX_CHANS; i++) in_l[i] = in_r[i] = 0;
 
@@ -180,7 +191,8 @@ static void shifter_gain(void)
     long n = SR * 4;
 
     fx_chan_init(&ch);
-    fx_chan_set_type(&ch, FX_SHIMR);
+    fx_chan_set_type(&ch, FX_VERB);
+    fx_chan_set_slot_q8(&ch, 1, (int32_t)RVK_SHIM << 8);   /* ROOM = SHIMMER */
 
     for (long i = 0; i < n; i++) {
         int32_t s = (int32_t)(16000.0 * sin(2.0 * M_PI * 220.0 * (double)i / SR));
@@ -268,25 +280,27 @@ int main(void)
     printf("\nREVERB -- echo density in the first half second.\n");
     printf("Crest near 3.5 is noise (dense). 8 and up is separate echoes.\n");
 
-    density("HALL    DECAY 100, DAMP 0",  FX_VERB,  100, 0);
-    density("PLATE   DECAY 100, DAMP 0",  FX_PLATE, 100, 0);
-    density("SHIMMER DECAY 100, SHIM 80", FX_SHIMR, 100, 80);
+    density("ROOM    DECAY 100, DAMP 0",  RVK_ROOM,  100, 0);
+    density("PLATE   DECAY 100, DAMP 0",  RVK_PLATE, 100, 0);
+    density("HALL    DECAY 100, DAMP 0",  RVK_HALL,  100, 0);
+    density("SHIMMER DECAY 100, SHIM 80", RVK_SHIM,  100, 80);
 
     printf("\n\nDecay envelopes.\n");
-    envelope("HALL    DECAY  10",          FX_VERB,  10,  0,   3.0);
-    envelope("HALL    DECAY  64",          FX_VERB,  64,  0,   6.0);
-    envelope("HALL    DECAY 127",          FX_VERB,  127, 0,  12.0);
-    envelope("HALL    DECAY 127, DAMP100", FX_VERB,  127, 100, 12.0);
-    envelope("PLATE   DECAY  64",          FX_PLATE, 64,  0,   6.0);
-    envelope("PLATE   DECAY 127",          FX_PLATE, 127, 0,  12.0);
-    envelope("SHIMMER DECAY 100, SHIM  0", FX_SHIMR, 100, 0,  12.0);
-    envelope("SHIMMER DECAY 100, SHIM 80", FX_SHIMR, 100, 80, 12.0);
-    envelope("SHIMMER DECAY 127, SHIM127", FX_SHIMR, 127, 127, 12.0);
+    envelope("HALL    DECAY  10",          RVK_HALL,  10,  0,   3.0);
+    envelope("HALL    DECAY  64",          RVK_HALL,  64,  0,   6.0);
+    envelope("HALL    DECAY 127",          RVK_HALL,  127, 0,  12.0);
+    envelope("HALL    DECAY 127, DAMP100", RVK_HALL,  127, 100, 12.0);
+    envelope("PLATE   DECAY  64",          RVK_PLATE, 64,  0,   6.0);
+    envelope("PLATE   DECAY 127",          RVK_PLATE, 127, 0,  12.0);
+    envelope("SHIMMER DECAY 100, SHIM  0", RVK_SHIM, 100, 0,  12.0);
+    envelope("SHIMMER DECAY 100, SHIM 80", RVK_SHIM, 100, 80, 12.0);
+    envelope("SHIMMER DECAY 127, SHIM127", RVK_SHIM, 127, 127, 12.0);
 
     printf("\n\nLevel.\n");
-    level("HALL   ", FX_VERB,  100, 40);
-    level("PLATE  ", FX_PLATE, 100, 40);
-    level("SHIMMER", FX_SHIMR, 127, 127);
+    level("ROOM   ", RVK_ROOM,  100, 40);
+    level("HALL   ", RVK_HALL,  100, 40);
+    level("PLATE  ", RVK_PLATE, 100, 40);
+    level("SHIMMER", RVK_SHIM, 127, 127);
     printf("\n");
     return 0;
 }

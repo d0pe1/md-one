@@ -35,6 +35,14 @@ enum {
     FX_NONE = 0,
     FX_CHORUS,      /* modulated short delay, stereo by construction */
     FX_FOLD,        /* wavefolder: drive, then reflect */
+    /* OVERDRIVE. The odd-symmetric cubic the mixer's DRIVE and the insert
+     * slots already use -- third and fifth harmonic, no second and no DC
+     * -- so a rack channel can saturate without being a wavefolder.
+     *
+     * They are not the same effect and that is the point: a clipper
+     * REMOVES harmonics as it compresses the peaks, a folder ADDS them by
+     * reflecting. One is warmth and the other is destruction. */
+    FX_DRIVE,
     FX_WIDTH,       /* mid/side width */
     FX_LP,          /* state-variable low pass, stereo */
     FX_HP,
@@ -54,16 +62,22 @@ enum {
 };
 
 static const char *const FM1_FXNAME[FX_NTYPES] = {
-    "OFF", "CHORUS", "FOLD", "WIDTH", "LOWPASS", "HIGHPASS", "CRUSH",
-    "DELAY", "REVERB"
+    "OFF", "CHORUS", "FOLD", "DRIVE", "WIDTH", "LOWPASS", "HIGHPASS",
+    "CRUSH", "DELAY", "REVERB"
 };
 
 /* The reverb's rooms, on its ROOM parameter. HALL and PLATE are two
  * geometries; SHIMMER is the plate with the octave-up shifter crossfaded
  * into one loop tap. */
-enum { RV_HALL = 0, RV_PLATE, RV_SHIMMER, RV_NROOM };
+/* Smallest to largest, so the knob reads as a size -- and SHIMMER last,
+ * because it is a character rather than a space: the plate with an
+ * octave-up shifter crossfaded into one loop tap.
+ *
+ * The default knob (64) lands on HALL, which is what the reverb has always
+ * opened as. */
+enum { RV_ROOM = 0, RV_PLATE, RV_HALL, RV_SHIMMER, RV_NROOM };
 static const char *const FM1_RVROOM_NAME[RV_NROOM] = {
-    "HALL", "PLATE", "SHIMMER"
+    "ROOM", "PLATE", "HALL", "SHIMMER"
 };
 static inline uint8_t fm1_fx_room(uint8_t v)
 {
@@ -94,6 +108,8 @@ static const char *const FM1_FX_PN[FX_NTYPES][FM1_FX_NPARM] = {
                  "----","----","----","----","----","----","----","----"),
 /* FOLD   */ FXP("MIX","DRIVE","BIAS","----","----","----","----","----",
                  "----","----","----","----","----","----","----","----"),
+/* DRIVE  */ FXP("MIX","DRIVE","BIAS","----","----","----","----","----",
+                 "----","----","----","----","----","----","----","----"),
 /* WIDTH  */ FXP("MIX","WIDTH","----","----","----","----","----","----",
                  "----","----","----","----","----","----","----","----"),
 /* LP     */ FXP("MIX","CUTOFF","RES","SLOPE","----","----","----","----",
@@ -114,6 +130,8 @@ static const uint8_t FM1_FX_PKIND[FX_NTYPES][FM1_FX_NPARM] = {
 /* CHORUS */ FXP(K_PCT,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,
                  K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
 /* FOLD   */ FXP(K_PCT,K_NUM,K_BIP,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,
+                 K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
+/* DRIVE  */ FXP(K_PCT,K_NUM,K_BIP,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,
                  K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
 /* WIDTH  */ FXP(K_PCT,K_BIP,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,
                  K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),

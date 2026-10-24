@@ -22,7 +22,7 @@ static_assert(SL_NTYPES - 1 == 4,
               "slot type count changed -- update P_SL*_TYPE max in fm1_params.h");
 static_assert(F_OFF == 0,
               "F_OFF moved -- update P_F1_TYPE/P_F2_TYPE def in fm1_params.h");
-static_assert(FX_NTYPES - 1 == 8,
+static_assert(FX_NTYPES - 1 == 9,
               "effect count changed -- update G_FX*_TYPE max in fm1_params.h");
 /* The reverb's lines are carved from the same buffer the delay uses, at
  * literal offsets, and int16 again: the Griesinger topology needs ten lines and Q15 is enough for a loop that recirculates three times a second.

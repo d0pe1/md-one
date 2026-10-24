@@ -382,6 +382,8 @@ typedef struct {
  * at its tail. A DC patch loaded into this layout would put a slot TYPE
  * where a modulation depth was: an instrument that comes back as a different
  * instrument, which is the loudest version of what this byte prevents. */
+/* E0 -> E1: FX_DRIVE was inserted beside FX_FOLD, so every effect type
+ * above it renumbered -- WIDTH, LOWPASS, HIGHPASS, CRUSH, DELAY, REVERB. */
 /* DF -> E0: the FX channels carry SIXTEEN slots (stride 25) and HALL,
  * PLATE and SHIMMER stopped being types -- one REVERB with a ROOM slot, so
  * every effect type above DELAY renumbered too. */
@@ -393,7 +395,7 @@ typedef struct {
  * the LFOs, the modulation envelopes, the mix buses and the whole matrix --
  * every global from 59 upward. A DD patch loaded here would put an LFO rate
  * where a cable gain was. */
-#define PATCH_MAGIC 0xE0
+#define PATCH_MAGIC 0xE1
 
 static void patch_store(patch_t *q)
 {

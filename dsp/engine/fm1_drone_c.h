@@ -274,17 +274,18 @@ extern "C" {
 #define FD_FX_NONE        0
 #define FD_FX_CHORUS      1
 #define FD_FX_FOLD        2
-#define FD_FX_WIDTH       3
-#define FD_FX_LP          4
-#define FD_FX_HP          5
-#define FD_FX_CRUSH       6
-#define FD_FX_DELAY       7
+#define FD_FX_DRIVE       3
+#define FD_FX_WIDTH       4
+#define FD_FX_LP          5
+#define FD_FX_HP          6
+#define FD_FX_CRUSH       7
+#define FD_FX_DELAY       8
 /* ONE reverb. HALL, PLATE and SHIMMER were three TYPES and are a
  * parameter now -- they share one delay line and could never coexist, so
  * three entries were three mutually exclusive choices pretending not to
  * be. */
-#define FD_FX_VERB        8
-#define FD_FX_NTYPES      9
+#define FD_FX_VERB        9
+#define FD_FX_NTYPES     10
 
 /* Mirrors FM1_VOICES in fm1_drone.h, which carries the reason it is three.
  * fm1_drone_c.cc static_asserts the pair. */

@@ -132,7 +132,7 @@ enum { RV_AP1, RV_AP2, RV_AP3, RV_AP4,
  * 4.6 times a second instead of 2.9: the echoes merge sooner and the tail
  * is brighter and tighter. That IS what distinguishes a plate from a
  * hall; a plate has no room to have early reflections in. */
-enum { RV_G_HALL, RV_G_PLATE, RV_G_NGEO };
+enum { RV_G_HALL, RV_G_PLATE, RV_G_ROOM, RV_G_NGEO };
 
 /* THE NETWORK RUNS AT HALF THE SAMPLE RATE, so every length here is about
  * half Clouds', rounded to the nearest prime. The ROOM is the same size --
@@ -156,15 +156,27 @@ enum { RV_G_HALL, RV_G_PLATE, RV_G_NGEO };
 static const uint16_t FX_RV_B[RV_G_NGEO][FM1_RV_NLINE] = {
     { 0, 59, 142, 255, 454, 1281, 2300, 4009, 4962, 5791 },    /* 8180 */
     { 0, 37,  90, 163, 276,  785, 1416, 2467, 3060, 3581 },    /* 5062 */
+    { 0, 23,  54,  97, 164,  471,  850, 1481, 1834, 2147 },    /* 3034 */
 };
 static const uint16_t FX_RV_L[RV_G_NGEO][FM1_RV_NLINE] = {
     { 59, 83, 113, 199, 827, 1019, 1709, 953, 829, 2389 },
     { 37, 53,  73, 113, 509,  631, 1051, 593, 521, 1481 },
+    /* ROOM: three fifths of the plate, and every length CHOSEN rather than
+     * scaled -- the paragraph above is the reason. 0.6 x 593 is 355.8 and
+     * the nearest prime is 353, not 356; dividing and rounding produces
+     * composites and the modes start lining up.
+     *
+     * 3034 samples recirculates 14.5 times a second at half rate, against
+     * the plate's 8.7 and the hall's 5.4. That is what makes it a small
+     * space: the echoes merge almost at once and the tail is over quickly
+     * however long DECAY says. */
+    { 23, 31,  43,  67, 307,  379,  631, 353, 313,  887 },
 };
 /* Where del2 is tapped, short of its own length so the write head is never
  * overtaken -- and short by enough to leave room for the LFO's 50 on top.
  * Hall: 2320 + 50 against 2389. Plate: 1410 + 50 against 1481. */
-static const uint16_t FX_RV_TAP2[RV_G_NGEO] = { 2320, 1410 };
+/* Room: 816 + 50 against 887. */
+static const uint16_t FX_RV_TAP2[RV_G_NGEO] = { 2320, 1410, 816 };
 
 /* The AP1 smear's three offsets -- read base, LFO depth, write point -- per
  * room, because they are a fraction of AP1 and AP1 is 113 samples in one
@@ -179,6 +191,7 @@ static const uint16_t FX_RV_TAP2[RV_G_NGEO] = { 2320, 1410 };
 static const uint16_t FX_RV_SMEAR[RV_G_NGEO][3] = {
     { 5, 30, 50 },          /* hall,  AP1 = 59 */
     { 3, 19, 32 },          /* plate, AP1 = 37 */
+    { 2, 12, 20 },          /* room,  AP1 = 23 */
 };
 
 /* Input gain, Q12, PER ROOM.
@@ -190,7 +203,11 @@ static const uint16_t FX_RV_SMEAR[RV_G_NGEO][3] = {
  * the MIX knob, so the plate gets its own number -- 0.073, chosen by
  * measurement rather than by scaling, which lands all three rooms between
  * 0.77x and 0.94x of dry. */
-static const uint16_t FM1_RV_GAIN[RV_G_NGEO] = { 819, 300 };
+/* Room: MEASURED, not scaled. 170 was the estimate from the hall/plate
+ * ratio and it came back at 0.58x dry against their 0.83..0.87 -- the
+ * relationship between loop length and settled level is not linear, which
+ * is exactly what the plate's own note says. 250 measures 0.85x. */
+static const uint16_t FM1_RV_GAIN[RV_G_NGEO] = { 819, 300, 250 };
 
 #define FM1_RV_KAP   2560       /* hall diffusion,  0.625 in Q12 */
 #define FM1_RV_KAPP  2867       /* plate diffusion, 0.700 -- denser */
@@ -965,7 +982,11 @@ static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8)
         switch (k) {
         case 1: {                                 /* ROOM */
             uint8_t room = fm1_fx_room(v);
-            fx_rv_setgeo(c, (uint8_t)(room == RV_HALL ? RV_G_HALL : RV_G_PLATE));
+            /* SHIMMER is the plate plus the octave, so it shares that
+             * geometry -- it is a character, not a fourth space. */
+            fx_rv_setgeo(c, (uint8_t)(room == RV_ROOM  ? RV_G_ROOM  :
+                                      room == RV_HALL  ? RV_G_HALL  :
+                                                         RV_G_PLATE));
             /* SHIMMER is the plate plus the octave; leaving the shifter on
              * when the room changes away from it is how it would otherwise
              * keep shimmering in a hall. */
@@ -1089,6 +1110,21 @@ static inline void fx_crush1(fx_chan_t *c, int32_t il, int32_t ir,
  * them agreeing is to give them one filter. Structured exactly as the
  * voice filter's -- the one-pole, or the SVF once or twice, with the
  * response picked at the output so a cascade is the same call again. */
+/* OVERDRIVE: one side, at a drive and a bias.
+ *
+ * The same odd-symmetric cubic the mixer's DRIVE and the insert slots use
+ * (fm1_saturate) -- third and fifth harmonic, no second and no DC -- with
+ * BIAS pushing the input off centre to break that symmetry when you want
+ * the even harmonics.
+ *
+ * Shared by the per-sample and the block path for the reason the filter
+ * is: test_rack asserts those two agree, and one implementation cannot
+ * disagree with itself. */
+static inline int32_t fx_drive1(int32_t x, int32_t g, int32_t bias)
+{
+    return fm1_saturate(((x + bias) * g) >> 12);
+}
+
 static inline int32_t fx_lphp1(fx_chan_t *c, int s, int32_t x, int lp)
 {
     int32_t y;
@@ -1561,6 +1597,15 @@ static inline void fx_chan_tick(fx_chan_t *c, uint32_t w,
         wr = fx_fold1(ir, drive, bias);
         break;
     }
+    case FX_DRIVE: {
+        /* Up to 4x in, which is where the cubic has clearly stopped being
+         * linear without being a square wave. */
+        int32_t g    = Q12_ONE + ((int32_t)c->p1 * 3 * Q12_ONE) / 127;
+        int32_t bias = ((int32_t)c->p2 - 64) * 64;
+        wl = fx_drive1(il, g, bias);
+        wr = fx_drive1(ir, g, bias);
+        break;
+    }
     case FX_WIDTH: {
         /* Mid/side. p1 = 0 is mono, 64 is unchanged, 127 is about 2x wide.
          * The side gain is p1/64, so 64 maps to exactly 1.0 -- an earlier
@@ -1769,6 +1814,12 @@ static inline void fx_chan_block(fx_chan_t *c, uint32_t w0,
         const int32_t drive = Q12_ONE + (int32_t)c->p1 * 24;
         const int32_t bias  = ((int32_t)c->p2 - 64) * 64;
         FX_BLK({ wl = fx_fold1(il, drive, bias); wr = fx_fold1(ir, drive, bias); })
+        break;
+    }
+    case FX_DRIVE: {
+        const int32_t g    = Q12_ONE + ((int32_t)c->p1 * 3 * Q12_ONE) / 127;
+        const int32_t bias = ((int32_t)c->p2 - 64) * 64;
+        FX_BLK({ wl = fx_drive1(il, g, bias); wr = fx_drive1(ir, g, bias); })
         break;
     }
     /* No local copies of the accumulator and the held sample: the state is
