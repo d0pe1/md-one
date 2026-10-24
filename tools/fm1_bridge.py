@@ -190,6 +190,52 @@ class Bridge:
         self.expect_ack("apply")
 
 
+def load_names():
+    """Parameter names, read out of dsp/engine/fm1_params.h.
+
+    A stop-gap until the device can dump its own descriptors: the names
+    belong to the firmware, and a copy kept here would go stale the first
+    time a control is added. Parsing the header at least fails loudly -- a
+    count that disagrees with the device's INFO is caught below -- where a
+    hardcoded list would quietly mislabel everything after the new entry.
+    """
+    import os
+    import re
+    h = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "..", "dsp", "engine", "fm1_params.h")
+    try:
+        src = open(h, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return None, None
+
+    def syms(term):
+        i = src.index("\n    " + term + "\n};")
+        j = src.rindex("enum {", 0, i)
+        body = re.sub(r"/\*.*?\*/", "", src[j + 6:i], flags=re.S)
+        out, nxt = {}, 0
+        for tok in body.replace("\n", " ").split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if "=" in tok:
+                tok, val = tok.split("=", 1)
+                nxt, tok = int(val.strip(), 0), tok.strip()
+            out[nxt] = tok
+            nxt += 1
+        return out
+
+    try:
+        named = dict(re.findall(r"\[\s*([A-Za-z0-9_]+)\s*\]\s*=\s*\{\s*\"([^\"]*)\"", src))
+        p = {i: named.get(s, s) for i, s in syms("NPARAM").items()}
+        g = {i: named.get(s, s) for i, s in syms("NGPARAM").items()}
+        return p, g
+    except (ValueError, KeyError):
+        return None, None
+
+
+P_NAME, G_NAME = load_names()
+
+
 def where(off, nfo):
     """A patch offset as something a person can read.
 
@@ -198,13 +244,24 @@ def where(off, nfo):
     from the INFO reply, so this follows the firmware rather than guessing.
     """
     nv, np, ng = nfo["voices"], nfo["params"], nfo["globals"]
+    # The names are only trusted if the header agrees with the device about
+    # how many there are. A header from a different build would name every
+    # parameter after the first added one wrongly, which is worse than
+    # printing numbers.
+    pn = P_NAME if P_NAME and len(P_NAME) == np else None
+    gn = G_NAME if G_NAME and len(G_NAME) == ng else None
+
+    def pname(i):
+        v, k = i // np, i % np
+        return "v%d %s" % (v, pn[k] if pn else "param %d" % k)
+
     for name, size, fmt in (
         ("magic", 1, lambda i: "magic"),
-        ("note", nv, lambda i: "voice %d note" % i),
-        ("on", nv, lambda i: "voice %d gate" % i),
-        ("p", nv * np, lambda i: "voice %d param %d" % (i // np, i % np)),
-        ("g", ng, lambda i: "global %d" % i),
-        ("fine", nv * np, lambda i: "voice %d param %d (fine)" % (i // np, i % np)),
+        ("note", nv, lambda i: "v%d NOTE" % i),
+        ("on", nv, lambda i: "v%d GATE" % i),
+        ("p", nv * np, pname),
+        ("g", ng, lambda i: (gn[i] if gn else "global %d" % i)),
+        ("fine", nv * np, lambda i: pname(i) + " (fine)"),
     ):
         if off < size:
             return fmt(off)
