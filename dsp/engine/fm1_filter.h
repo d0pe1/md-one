@@ -313,10 +313,14 @@ static inline q15_t fm1_filter_tick(fm1_filter_t *f, q15_t x)
          * RESONANCE a 35 dB volume control on this mode -- -3.01 dB at RES 0
          * and +31.92 dB at RES 127 -- and guaranteed saturation downstream of
          * anyone who turned the knob up. k*v1 peaks at 1.000 at every
-         * resonance (FILTER.md B2) and costs nothing: the product is already
-         * formed for the high pass. */
-        fm1_tpt_out_t o = fm1_tpt_tick(&f->t1, x);
-        w = fm1_q31_to_q15_sat(o.bpn);
+         * resonance (FILTER.md B2).
+         *
+         * Its own entry point, not a fourth member of fm1_tpt_out_t: this is
+         * the only caller in the instrument that wants it, and the EQ, the
+         * slot resonator and the rack's filters should not have to carry an
+         * output in their signature to get one here. (It cost them nothing in
+         * practice -- see fm1_tpt_tick_bpn, where that was measured.) */
+        w = fm1_q31_to_q15_sat(fm1_tpt_tick_bpn(&f->t1, x));
         break;
     }
     case F_LP: case F_HP:

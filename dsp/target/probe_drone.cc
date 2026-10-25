@@ -92,6 +92,21 @@
 #ifndef F1_MODE
 #define F1_MODE F_OFF
 #endif
+/* SLOPE on BOTH voice filters: FP_6, FP_12 or FP_24.
+ *
+ * FP_12 is what P_F1_POLE/P_F2_POLE default to in fm1_params.h, so this knob
+ * changes nothing until it is asked to -- the same rule F1_MODE above was
+ * written to enforce.
+ *
+ * It exists because without it the 24 dB path could not be priced here at
+ * all. Two of the three slopes run a SECOND trapezoidal stage per sample per
+ * filter, and the cascade also re-solves on every SLOPE or RES move; a probe
+ * that can only build 12 dB measures the cheap half of the filter and calls
+ * it the filter. A change to fm1_tpt.h that cost the cascade dearly would
+ * have been invisible to every row in docs/. */
+#ifndef SLOPE
+#define SLOPE FP_12
+#endif
 
 static fm1::Drone drone;
 static int16_t out[FM1_BLOCK * 2];      /* stereo */
@@ -180,6 +195,8 @@ extern "C" int main(void)
          * second filter. */
         drone.SetParam(v, P_F2_TYPE,     F2_MODE);
         drone.SetParam(v, P_F2_RES,      60);
+        drone.SetParam(v, P_F1_POLE,     SLOPE);
+        drone.SetParam(v, P_F2_POLE,     SLOPE);
         /* Through the FX when there is any, straight out otherwise. In
          * PARALLEL mode each voice gets its own channel, which is the
          * patch that costs 92% on the device. */

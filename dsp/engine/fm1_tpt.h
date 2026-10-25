@@ -323,14 +323,6 @@ static inline int32_t fm1_tpt_cascade_g(int32_t k1, int32_t kc)
  * filter stays stable where a Chamberlin falls apart. */
 typedef struct {
     int32_t lp, bp, hp;
-    /* The NORMALISED bandpass, k*v1. The raw v1 tap in `bp` has a peak
-     * magnitude of exactly Q, so it reads -3.01 dB at RES 0 and +31.9 dB at
-     * RES 127 -- turning RESONANCE into a 35 dB volume control on anything
-     * that takes it straight (FILTER.md B2). k*v1 peaks at exactly 1.000 at
-     * every k, by construction. `bp` stays raw because the notch (v0 - k*v1)
-     * and the EQ bells need it unscaled, and because the slot resonator wants
-     * the gain. Free: k*v1 is already computed for the highpass. */
-    int32_t bpn;
 } fm1_tpt_out_t;
 
 /* THE TWO QUANTISERS, and why the two integrators do not get the same one.
@@ -400,7 +392,6 @@ static inline fm1_tpt_out_t fm1_tpt_tick_hot(fm1_tpt_t *t, int32_t x)
 
     o.lp  = v2;
     o.bp  = v1;
-    o.bpn = kv1;
     o.hp  = x - kv1 - v2;
     return o;
 }
@@ -428,9 +419,44 @@ static inline fm1_tpt_out_t fm1_tpt_tick(fm1_tpt_t *t, int32_t in)
 
     o.lp  = fm1_tpt_cool(o.lp);
     o.bp  = fm1_tpt_cool(o.bp);
-    o.bpn = fm1_tpt_cool(o.bpn);
     o.hp  = fm1_tpt_cool(o.hp);
     return o;
+}
+
+/* THE NORMALISED BANDPASS, k*v1, Q15 -- and its OWN entry point, because it
+ * has exactly one caller and used to be a fourth member of the struct above.
+ *
+ * The raw v1 tap in `bp` has a peak magnitude of exactly Q, so taken straight
+ * it reads -3.01 dB at RES 0 and +31.9 dB at RES 127 -- RESONANCE acting as a
+ * 35 dB volume control on whatever takes it (FILTER.md B2). k*v1 peaks at
+ * exactly 1.000 at every k, by construction, which is what F_BP wants. `bp`
+ * stays raw because the notch (v0 - k*v1) and the EQ bells need it unscaled,
+ * and because the slot resonator wants the gain.
+ *
+ * As a fourth struct member it LOOKED like every other caller -- the three EQ
+ * bands, the slot resonator, both of the rack's filters -- was rounding and
+ * returning a tap it never reads. MEASURED, it was not: these ticks are all
+ * inlined, the dead member is scalarised away, and fm1_drone.cc compiles
+ * byte-for-byte identically either way at -Os (and the three-voice drone probe
+ * reports the same 564,889 cycles a block at 12 dB and 644,669 at 24 dB before
+ * and after the split). So this is a contract, not a saving: the cost of an
+ * output now sits with the one caller that asked for it, where no change of
+ * inlining, optimisation level or struct shape can quietly hand it to the
+ * other five. Do not expect a cycle count to move when something like this is
+ * tidied -- measure it (scripts/measure-drone-cycles.sh, which takes -DSLOPE
+ * now so the cascade can be priced too) before believing either direction.
+ *
+ * Here it costs two subtractions, and they are not a reconstruction trick:
+ * lp + k*v1 + hp = x is the state-variable filter's defining identity, and
+ * `hp` is literally formed as x - kv1 - v2 one function up. So x - hp - lp is
+ * kv1 exactly -- same integer, every sample, no rounding anywhere near it --
+ * and the cooling that follows is the same cooling the member used to get. */
+static inline int32_t fm1_tpt_tick_bpn(fm1_tpt_t *t, int32_t in)
+{
+    int32_t x = in << FM1_TPT_IN;
+    fm1_tpt_out_t o = fm1_tpt_tick_hot(t, x);
+
+    return fm1_tpt_cool(x - o.hp - o.lp);
 }
 
 /* --- one pole, 6 dB per octave ------------------------------------------
