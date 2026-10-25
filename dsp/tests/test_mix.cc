@@ -912,6 +912,184 @@ static void rv_patch(fm1::fx_rack_t *r, uint8_t decay, uint8_t damp)
     fx_chan_set_dest(&r->ch[0], DEST_OUT);
 }
 
+/* --- the two faults in docs/dsp/REVERB.md section 5 that are fixed --------
+ *
+ * Both of these are BEHAVIOUR tests with a stated bound, and both were
+ * written by first reverting the fix and watching them fail. The numbers in
+ * the comments are what the reverted build printed.
+ *
+ * The rooms, by the knob value that selects each one. fm1_fx_room spreads
+ * four bands over 0..127 and these are the middles of them, the same four
+ * the probe uses. */
+static const struct { uint8_t knob; const char *n; } rv_rooms[4] = {
+    {  10, "ROOM"    }, {  45, "PLATE"   },
+    {  75, "HALL"    }, { 110, "SHIMMER" },
+};
+
+static void rv_room(fm1::fx_rack_t *r, uint8_t room, uint8_t decay, uint8_t p2)
+{
+    fx_rack_init(r);
+    fx_chan_set_type(&r->ch[0], FX_VERB);
+    fx_chan_set_slot_q8(&r->ch[0], 1, (int32_t)room  << 8);   /* ROOM  */
+    fx_chan_set_slot_q8(&r->ch[0], 2, (int32_t)decay << 8);   /* DECAY */
+    fx_chan_set_slot_q8(&r->ch[0], 3, (int32_t)p2    << 8);   /* DAMP / SHIMMER */
+    fx_chan_set_dest(&r->ch[0], DEST_OUT);
+}
+
+/* REVERB.md 2.2: NOTHING IN THE TANK REMOVES DC.
+ *
+ * Every element is unity at z = 1 -- the damping low pass by definition, the
+ * six allpasses because (1-g)/(1-g) is 1, the delays trivially -- so an
+ * offset that ARRIVES is multiplied by the decay gain and added to itself
+ * for ever, settling at x/(1-krt). At DECAY 127 that is fifty times.
+ *
+ * The source here is an explicit 2% offset on the input, which is what a
+ * saw or a pulse that is not DC-corrected actually looks like. Measured as
+ * the output's mean against its own RMS, so a quiet reverb with a quiet
+ * rumble still fails, and taken over the LAST second of a six-second run so
+ * that the accumulation has had time to happen.
+ *
+ * Reverted (the two fx_rv_dc calls taken back out of fx_rv1) this printed:
+ *
+ *     ROOM -18.3   PLATE -15.8   HALL -8.6   SHIMMER -11.6 dB
+ *
+ * HALL worst, because its loop is the longest and it accumulates for the
+ * most laps before anything else limits it: DC was 37% of the tail. With
+ * the blocker in they read
+ *
+ *     ROOM -62.7   PLATE -60.7   HALL -68.9   SHIMMER -61.1 dB
+ *
+ * so the bound is -55: six decibels below the worst fixed figure and
+ * thirty-seven above the worst broken one. */
+static void test_verb_dc(void)
+{
+    static fm1::fx_rack_t r;
+    const long n = 44100L * 6, meas = 44100L;
+
+    printf("\nreverb: DC does not accumulate in the loop (REVERB.md 2.2)\n");
+    for (int k = 0; k < 4; k++) {
+        int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+        double sum = 0.0, sq = 0.0, db;
+
+        /* DECAY 127 is the worst case: the longest loop gain, so the
+         * biggest multiplier on whatever DC gets in. DAMP 0 so the only
+         * thing that could remove it is the blocker. */
+        rv_room(&r, rv_rooms[k].knob, 127, 0);
+        for (uint32_t i = 0; i < FM1_FX_CHANS; i++) in_l[i] = in_r[i] = 0;
+
+        for (long i = 0; i < n; i++) {
+            int32_t ol = 0, orr = 0;
+            uint8_t act[FM1_FX_CHANS];
+            uint32_t nact;
+            /* 220 Hz at 0.6 full scale, riding on 2% of DC. */
+            int32_t s = (int32_t)(20000.0 * sin(2.0 * M_PI * 220.0
+                                                * (double)i / 44100.0))
+                      + 400;
+            in_l[0] += s; in_r[0] += s;
+            nact = fx_rack_active(&r, act);
+            fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
+            r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
+            if (i < n - meas) continue;
+            sum += (double)ol;
+            sq  += (double)ol * (double)ol;
+        }
+        {
+            double m = (double)meas;
+            double dc = fabs(sum / m), rms = sqrt(sq / m);
+            db = 20.0 * log10(dc / (rms + 1e-9) + 1e-12);
+        }
+        printf("    %-8s DC at the output after 6 s: %6.1f dB below the tail\n",
+               rv_rooms[k].n, db);
+        ok(db < -55.0,
+           "the loop does not accumulate the offset it is fed",
+           "DC is recirculating -- the in-loop blocker after the damping "
+           "filter is missing or is in the wrong place (REVERB.md 2.2)");
+    }
+}
+
+/* REVERB.md 2.3 and T5: THE WET LEVEL MUST NOT FOLLOW THE DECAY KNOB.
+ *
+ * DECAY says how LONG the tail is. If it also says how loud, the control is
+ * unusable: the mix that is right at one setting is wrong at every other.
+ *
+ * DRIVEN WITH NOISE, and that is not a detail. The 1/sqrt(1-G^2) law is a
+ * statement about laps that are mutually uncorrelated, and a steady sine
+ * does not decorrelate them -- it sits on one tooth of the tank's comb, and
+ * which tooth depends on the room's loop length. Measured on a 220 Hz sine
+ * the four rooms disagree by a factor of eight and HALL reads flat; measured
+ * on noise they agree to 0.06 dB. Fitting anything to the sine is fitting
+ * the comb. (That is what FM1_RV_DSTR used to be.)
+ *
+ * Reverted (sqrt(1-krt^2) in FM1_RV_DCOMP and the old fitted FM1_RV_DSTR
+ * of 4096/3200/0/1800) against the same measurement now:
+ *
+ *                 ROOM   PLATE   HALL   SHIMMER
+ *     before       3.4     1.3    8.5      3.5
+ *     after        1.1     1.2    5.3      0.8
+ *
+ * HALL being the one that took none of the correction at all, on the
+ * strength of a sine measurement and an explanation about early reflections
+ * that this reverb has no taps for.
+ *
+ * TWO BOUNDS, and the second one is an admission rather than a target.
+ * Three rooms are held to 3.0 dB, which they clear by two. HALL is held to
+ * 6.0, which it clears by less than one, because its input gain is 2.7
+ * times the other rooms' and the compensation works by feeding MORE input
+ * at short decay -- so HALL runs out of headroom before it runs out of
+ * fault, and 1024 is as much correction as it can take without clipping.
+ * See the measured table above FM1_RV_DSTR. Closing the rest needs
+ * FM1_RV_GAIN[RV_G_HALL] lowered, which moves HALL's level and is a
+ * separate change; until then this bound records where it got to. */
+static void test_verb_level(void)
+{
+    static fm1::fx_rack_t r;
+    static const uint8_t D[] = { 20, 40, 60, 80, 100, 127 };
+    const long n = 44100L * 5, meas = 44100L * 2;
+    uint32_t seed;
+
+    printf("\nreverb: the wet level does not follow DECAY (REVERB.md 2.3)\n");
+    for (int k = 0; k < 4; k++) {
+        double lo = 1e9, hi = -1e9;
+        printf("    %-8s", rv_rooms[k].n);
+        for (uint32_t j = 0; j < sizeof D / sizeof D[0]; j++) {
+            int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+            double sq = 0.0, dsq = 0.0, db;
+
+            /* DAMP 0 for the three plain rooms so the loop's only loss is
+             * the decay gain; SHIMMER's third slot is SHIMMER, not DAMP,
+             * and 0 is the setting that leaves its loop comparable. */
+            rv_room(&r, rv_rooms[k].knob, D[j], 0);
+            for (uint32_t i = 0; i < FM1_FX_CHANS; i++) in_l[i] = in_r[i] = 0;
+            seed = 12345u;
+
+            for (long i = 0; i < n; i++) {
+                int32_t ol = 0, orr = 0, s;
+                uint8_t act[FM1_FX_CHANS];
+                uint32_t nact;
+                seed = seed * 1664525u + 1013904223u;
+                s = (int32_t)(int16_t)(seed >> 16) / 4;   /* ~ -12 dBFS */
+                in_l[0] += s; in_r[0] += s;
+                nact = fx_rack_active(&r, act);
+                fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
+                r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
+                if (i < n - meas) continue;        /* let the tank fill */
+                sq  += (double)ol * (double)ol;
+                dsq += (double)s * (double)s;
+            }
+            db = 20.0 * log10(sqrt(sq / dsq) + 1e-9);
+            if (db < lo) lo = db;
+            if (db > hi) hi = db;
+            printf(" %6.1f", db);
+        }
+        printf("   spread %4.1f dB\n", hi - lo);
+        /* HALL's bound is looser, and the comment above says why. */
+        ok(hi - lo < (rv_rooms[k].knob == 75 ? 6.0 : 3.0),
+           "the room's wet level holds across the whole DECAY knob",
+           "the level follows the decay -- FM1_RV_DCOMP's model or "
+           "FM1_RV_DSTR's strength is wrong (REVERB.md 2.3)");
+    }
+}
+
 static void test_verb(void)
 {
     static fm1::fx_rack_t r;
@@ -3657,6 +3835,8 @@ int main(void)
     test_rack();
     test_delay();
     test_verb();
+    test_verb_dc();
+    test_verb_level();
     test_meters();
     test_eq();
     test_rack_filter();
