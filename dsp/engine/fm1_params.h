@@ -248,7 +248,8 @@ static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
 #define MT_MIX_N   2
 #define MT_GLO_MASTER 0
 #define MT_GLO_SPREAD 1
-#define MT_GLO_N      2
+#define MT_GLO_GAIN   2      /* the output boost -- tremolo, swells, ducking */
+#define MT_GLO_N      3
 
 enum {
     MT_NONE  = 0,
@@ -281,7 +282,7 @@ static const char *const FM1_MDEST_NAME[MD_NDEST] = {
 };
 static const char *const FM1_MTFX_NAME[MT_FX_N]   = { "P1", "P2", "MIX" };
 static const char *const FM1_MTMIX_NAME[MT_MIX_N] = { "LVL", "PAN" };
-static const char *const FM1_MTGLO_NAME[MT_GLO_N] = { "MASTER", "SPREAD" };
+static const char *const FM1_MTGLO_NAME[MT_GLO_N] = { "MASTER", "SPREAD", "GAIN" };
 
 /* Split a target byte into category, instance and sub-index.
  *
@@ -572,7 +573,53 @@ enum {
     G_MD30_SRC, G_MD30_TGT, G_MD30_CRV, G_MD30_AMT,
     G_MD31_SRC, G_MD31_TGT, G_MD31_CRV, G_MD31_AMT,
     G_MD32_SRC, G_MD32_TGT, G_MD32_CRV, G_MD32_AMT,
+
+    /* OUT GAIN -- appended, deliberately, at the very end.
+     *
+     * Every global index above is a stored patch byte and a CC number, so
+     * inserting this next to G_MASTER where it belongs by subject would
+     * renumber 300-odd parameters and invalidate every saved patch and every
+     * controller map for the sake of tidiness. The menu page puts it beside
+     * MASTER; the enum does not have to.
+     *
+     * The ONE control in the instrument that can exceed unity. G_MASTER tops
+     * out at 127, which the engine reads as 1.0, and the physical MASTER knob
+     * is a 10-bit ADC squared into Q12 (platform.c), whose maximum is 4088 --
+     * also 1.0. So before this, nothing anywhere could make the instrument
+     * louder than the oscillators happened to be. */
+    G_GAIN,
     NGPARAM
+};
+
+/* OUT GAIN, 0..127 -> Q12 amplitude, 4096 (unity) to 16306 (+12.0 dB).
+ *
+ * Linear in DECIBELS, not in amplitude: 0.0945 dB a step, evenly across the
+ * whole travel. An amplitude-linear control spends its first half getting to
+ * +6 dB and crams the top 6 dB into the last few degrees, which is the
+ * failure mode a boost control is least able to afford -- the useful range is
+ * at the top by definition.
+ *
+ *     FM1_GAIN_Q12[v] = round(4096 * 10^((12.0/20) * v/127))
+ *
+ * A table rather than an expression because the engine is integer-only and
+ * there is no pow() on the target; 256 bytes of flash, read once a block. */
+static const uint16_t FM1_GAIN_Q12[128] = {
+     4096,  4141,  4186,  4232,  4278,  4325,  4372,  4420,
+     4468,  4517,  4567,  4617,  4667,  4718,  4770,  4822,
+     4875,  4928,  4982,  5036,  5092,  5147,  5204,  5260,
+     5318,  5376,  5435,  5494,  5554,  5615,  5677,  5739,
+     5802,  5865,  5929,  5994,  6060,  6126,  6193,  6261,
+     6329,  6398,  6468,  6539,  6610,  6683,  6756,  6830,
+     6904,  6980,  7056,  7134,  7212,  7290,  7370,  7451,
+     7532,  7615,  7698,  7782,  7867,  7953,  8040,  8128,
+     8217,  8307,  8398,  8490,  8583,  8676,  8771,  8867,
+     8964,  9062,  9161,  9262,  9363,  9465,  9569,  9674,
+     9779,  9886,  9995, 10104, 10214, 10326, 10439, 10553,
+    10669, 10785, 10903, 11023, 11143, 11265, 11388, 11513,
+    11639, 11766, 11895, 12025, 12156, 12289, 12424, 12560,
+    12697, 12836, 12976, 13118, 13262, 13407, 13553, 13702,
+    13851, 14003, 14156, 14311, 14467, 14626, 14786, 14947,
+    15111, 15276, 15443, 15612, 15783, 15956, 16130, 16306,
 };
 
 /* Matrix slot n (0-based), control j. Same shape as G_FX() and P_EQ(). */
@@ -1139,6 +1186,20 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     FM1_MDROW(24) FM1_MDROW(25) FM1_MDROW(26) FM1_MDROW(27)
     FM1_MDROW(28) FM1_MDROW(29) FM1_MDROW(30) FM1_MDROW(31)
 #undef FM1_MDROW
+
+    /* Default 0 -- unity, no boost. The one default this parameter is
+     * allowed to have: every patch ever saved carries a zero in this byte
+     * when the format grows, so the instrument sounds EXACTLY as it did
+     * until somebody turns this up on purpose.
+     *
+     * K_NUM, not a dB kind: the only formatter is in firmware/src/ui.c and
+     * adding a kind there is a separate change. 0..127 beside MASTER's
+     * 0..127 is at least consistent.
+     *
+     * No CC. The global auto-assignment is full (see the matrix block
+     * above); this is reachable over SysEx through the FM-Bridge, which is
+     * how a DAW would automate it anyway. */
+    [G_GAIN]       = {"OUT GAIN", 127, 0, K_NUM, 0},
 };
 
 /* --- which parameters are slewed -----------------------------------------

@@ -124,7 +124,7 @@ static const char *const FM1_FX_PN[FX_NTYPES][FM1_FX_NPARM] = {
                  "----","----","----","----","----","----","----","----"),
 /* CRUSH  */ FXP("MIX","RATE","BITS","----","----","----","----","----",
                  "----","----","----","----","----","----","----","----"),
-/* DELAY  */ FXP("MIX","TIME","FEEDBK","DAMP","MODE","----","----","----",
+/* DELAY  */ FXP("MIX","TIME","FEEDBK","DAMP","SPREAD","----","----","----",
                  "----","----","----","----","----","----","----","----"),
 /* REVERB */ FXP("MIX","ROOM","DECAY","DAMP","DIFFUS","SHIMMR","PREDLY","ATTACK",
                  "----","----","----","----","----","----","----","----"),
@@ -236,41 +236,77 @@ static const char *const FM1_DESTNAME[DEST_NDEST] = {
 #define FM1_FX_CMASK  (FM1_FX_CWIN - 1u)
 #define FM1_FX_CSIDE  (FM1_FX_LINE / 2u)        /* where the right side starts */
 
-/* --- DELAY mode ----------------------------------------------------------
+/* --- DELAY spread --------------------------------------------------------
  *
- * One mono line, two taps. The LEFT tap is always the delay's TIME; MODE
+ * One mono line, two taps. The LEFT tap is always the delay's TIME; SPREAD
  * chooses where the RIGHT one sits, as a fraction of it. Feedback is taken
- * from the left tap in every mode, so the loop period is TIME throughout and
- * the right tap is a voice inside the repeat rather than a second delay --
- * which is what makes all three fit in one line.
+ * from the left tap at every spread, so the loop period is TIME throughout
+ * and the right tap is a voice inside the repeat rather than a second delay
+ * -- which is what makes the whole range fit in one line.
  *
- *   SINGLE     1/1   both taps together -- a centred mono echo
- *   PING-PONG  1/2   right lands between the left's repeats: L . R . L . R
- *   DUAL       2/3   a triplet against the left's straight time, which is
- *                    the cross-rhythm a dual delay is usually set up for
+ *     knob   0   1/1    both taps together -- a centred mono echo
+ *     knob  43   2/3    a triplet against the left's straight time
+ *     knob  64   1/2    right lands between the left's: L . R . L . R
+ *     knob 127   1/4    twice inside each repeat: a gallop, not a bounce
  *
- * PING-PONG SITS IN THE MIDDLE ON PURPOSE. An unset slot is 64, not 0
- * (fx_chan_init), and 64 maps to the middle of three -- so the delay keeps
- * the voicing it had before MODE existed, and every patch written without
- * the control still sounds the way it was dialled. Put PING-PONG first and
- * the default silently becomes SINGLE instead.
+ * THIS WAS THREE POSITIONS AND IS NOW A KNOB. The engine never needed the
+ * three: fx_delay1 has always read the right tap as a continuous Q8
+ * multiple of the left's time, with no branch and no table, and only this
+ * setter quantised it -- FM1_DLY_RMUL was {256, 128, 171} for SINGLE,
+ * PING-PONG and DUAL. So a sweep costs nothing per sample
+ * (docs/dsp/DELAY.md 7.2) and buys the thing that was asked for: the slew
+ * between ping and pong.
  *
- * It is also the right order for the knob: centre is the usual answer, one
- * way is simpler, the other is stranger.
+ * TWO POSITIONS MAY NOT MOVE, and they are the reason this is piecewise and
+ * not one straight line. Slot 4 is a byte in every patch ever saved: 0 was
+ * SINGLE and 64 -- which is what an UNSET slot holds (fx_chan_init) -- was
+ * PING-PONG. So 0 must give exactly 256 and 64 exactly 128 or every patch
+ * dialled before this existed moves its stereo image. Two anchors and an
+ * end point need two segments:
+ *
+ *     knob 0..64    256 - 2*v            256 .. 128, exactly 2 a step
+ *     knob 65..127  128 - 64*(v-64)/63   127 ..  64, about 1 a step
+ *
+ * LINEAR IN THE RATIO, not exponential like TIME. TIME is exponential
+ * because it spans 150:1 and the ear hears delay times as ratios; this spans
+ * 4:1 and is a tap PLACEMENT inside one repeat, where even steps are what a
+ * player is reaching for. An exponential sweep over the same four anchors
+ * also fails D7: its steps run from 2.8 units at the bottom to 0.7 at the
+ * top, so the median step is 1 and the steps down at knob 42 are 2, which
+ * reads as a discontinuity to the very test that is there to find one.
+ *
+ * NO TABLE. docs/dsp/DELAY.md 2.4 specifies "a 128-entry Q8 table"; two
+ * lines of arithmetic give the same 128 values exactly, with the anchors
+ * visible in the source rather than asserted about 256 bytes of constants.
+ * The top is exact as well: (63*64 + 31)/63 = 64, so knob 127 is 64/256 =
+ * T/4 and the floor of DELAY.md 6.4 -- the right tap can never collapse
+ * onto the write head, and at the shortest TIME it is still 110 samples out.
+ *
+ * WHAT A STORED 127 BECOMES. It was DUAL, 171/256; it is now 64/256. The
+ * old ordering cannot be kept because {256, 128, 171} is not monotone and
+ * this knob is. 171 now lands at knob 43, and a patch saved with MODE at the
+ * top reads as a gallop rather than a triplet -- the one compatibility break
+ * (DELAY.md 2.4), and the reason the patch format's magic wants a bump.
  */
-enum { DLY_SINGLE = 0, DLY_PINGPONG, DLY_DUAL, DLY_NMODE };
-
-static const char *const FM1_DLY_MN[DLY_NMODE] = { "SINGLE", "PNGPNG", "DUAL" };
-
-/* Q8 of the left tap's time. 171/256 is 0.668, two thirds to within 0.2%. */
-static const uint16_t FM1_DLY_RMUL[DLY_NMODE] = { 256, 128, 171 };
-
-/* 0..127 onto a mode, the way fm1_fx_room and fm1_fx_poles do it, so the
- * name the screen prints and the ratio the loop uses can never disagree. */
-static inline uint8_t fm1_fx_dly_mode(uint8_t v)
+static inline uint16_t fm1_fx_dly_spread(uint8_t v)
 {
-    uint32_t n = ((uint32_t)v * (uint32_t)DLY_NMODE) / 128u;
-    return (uint8_t)(n < (uint32_t)DLY_NMODE ? n : (uint32_t)DLY_NMODE - 1u);
+    if (v > 127u) v = 127u;
+    if (v <= 64u) return (uint16_t)(256u - 2u * (uint32_t)v);
+    return (uint16_t)(128u - (64u * ((uint32_t)v - 64u) + 31u) / 63u);
+}
+
+/* Where the right tap sits, as TENTHS of the division of TIME it lands on:
+ * 10 is T/1.0, 20 is T/2.0, 40 is T/4.0. The screen prints this rather than
+ * the knob's own percentage, for the reason K_ROOM and K_FXPOLE print
+ * through their mappers: a number taken from anywhere but the ratio the loop
+ * runs on is a number that can disagree with it.
+ *
+ * Rounded, so the three landmarks are exact: 256 -> 10, 128 -> 20, 64 -> 40.
+ */
+static inline uint32_t fm1_fx_dly_spread_d10(uint8_t v)
+{
+    uint32_t r = fm1_fx_dly_spread(v);
+    return (256u * 10u + r / 2u) / r;
 }
 
 /* --- DELAY time, and the three rates that reach it ------------------------

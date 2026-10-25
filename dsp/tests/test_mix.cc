@@ -612,77 +612,251 @@ static uint32_t dt_long_peak_side(int side, uint32_t from, uint32_t to)
     return best;
 }
 
-/* DELAY MODE: where the right tap lands.
+/* DELAY SPREAD: where the right tap lands, at every knob position.
  *
  * One mono line and two taps -- the left always at TIME, the right at a
- * fraction of it. That fraction IS the mode, so this measures it directly:
- * send one impulse, find each side's peak, and check the ratio.
+ * fraction of it. That fraction IS the control, so this measures it
+ * directly: send one impulse, find each side's peak, and read the ratio off
+ * the two positions. That measurement is what this test has always been
+ * worth; what changed is that there are 128 of them rather than three.
  *
- * The default matters as much as the three settings. An unset slot is 64,
- * not 0, so PING-PONG has to sit in the middle of the enum for a delay with
- * MODE never touched to sound the way it did before MODE existed. That is
- * checked here too, because getting it wrong is silent: every patch would
- * just quietly turn into a mono echo. */
-static void test_delay_mode(void)
+ * SPREAD replaced MODE, so the three things that could silently break are
+ * (docs/dsp/DELAY.md D7):
+ *
+ *   1. the sweep is monotone and has no step where the old three positions
+ *      were -- a continuous knob built out of a quantiser reads as three
+ *      plateaux and a cliff, which is exactly what MODE was;
+ *   2. knob 0 and knob 64 land on the OLD SINGLE and PING-PONG positions
+ *      exactly, or every patch ever dialled moves its stereo image. An
+ *      unset slot is 64, so the second one is also the default;
+ *   3. the right tap GLIDES to a new ratio rather than jumping to it
+ *      (test_delay_spread_slew below).
+ *
+ * Measured at TIME knob 40, where a tap is about 2130 samples and one Q8
+ * ratio unit is about eight of them -- fine enough for the steps to be
+ * visible and coarse enough that the peak search is unambiguous. */
+#define DT_SPR_KNOB 40u
+
+static uint32_t dt_spr_pos[128];        /* right-tap peak, per knob position */
+
+static void test_delay_spread(void)
 {
     static fm1::fx_rack_t r;
-    const uint8_t KNOB = 40;
-    const uint32_t want = (uint32_t)(fm1_fx_delay_q8((int32_t)KNOB << 8) >> 8);
-    const struct { uint8_t v; const char *name; uint32_t num, den; } M[] = {
-        {   0, "SINGLE", 1, 1 },
-        {  64, "PNGPNG", 1, 2 },
-        { 127, "DUAL",   2, 3 },
-    };
-    uint32_t i;
+    const uint32_t want =
+        (uint32_t)(fm1_fx_delay_q8((int32_t)DT_SPR_KNOB << 8) >> 8);
+    const uint32_t span = want + 2000u < DT_LONG ? want + 2000u : DT_LONG;
+    uint32_t v, step[127], sorted[127], med;
+    uint32_t i, j, mono = 1, wide = 0, lmoved = 0;
 
-    printf("\ndelay: MODE places the right tap (left tap %u samples)\n", want);
+    printf("\ndelay: SPREAD places the right tap (left tap %u samples)\n", want);
 
-    for (i = 0; i < sizeof M / sizeof M[0]; i++) {
-        uint32_t expect = want * M[i].num / M[i].den;
-        uint32_t lp, rp, span = want + 2000u < DT_LONG ? want + 2000u : DT_LONG;
+    for (v = 0; v < 128u; v++) {
+        uint32_t lp;
 
         /* Slots BEFORE the type, which is how the delay gets measured:
          * fx_chan_set_type is the only thing that snaps d_q8 onto its
          * target, and set_p1 on an already-running delay slews there over
          * seconds. Set the type first and the first echo lands wherever the
          * glide happens to have reached. The slots survive the change and
-         * are replayed, MODE included. */
+         * are replayed, SPREAD included. */
         fx_rack_init(&r);
-        fx_chan_set_slot_q8(&r.ch[0], 1, (int32_t)KNOB << 8);   /* TIME */
+        fx_chan_set_slot_q8(&r.ch[0], 1, (int32_t)DT_SPR_KNOB << 8); /* TIME */
         fx_chan_set_slot_q8(&r.ch[0], 2, 0);                    /* no tail */
-        fx_chan_set_slot_q8(&r.ch[0], 4, (int32_t)M[i].v << 8); /* MODE */
+        fx_chan_set_slot_q8(&r.ch[0], 4, (int32_t)v << 8);      /* SPREAD */
         fx_chan_set_type(&r.ch[0], FX_DELAY);
         fx_chan_set_dest(&r.ch[0], DEST_OUT);
 
-        ok(!strcmp(FM1_DLY_MN[fm1_fx_dly_mode(M[i].v)], M[i].name),
-           "the knob value names the mode it selects",
-           "the screen and the tap ratio disagree");
-
         delay_impulse_long(&r, 20000, span);
         lp = dt_long_peak_side(0, 1, span);
-        rp = dt_long_peak_side(1, 1, span);
+        dt_spr_pos[v] = dt_long_peak_side(1, 1, span);
 
-        printf("    %-6s: left %6u  right %6u  (want right %6u)\n",
-               M[i].name, lp, rp, expect);
-        ok(lp + 4u >= want && lp <= want + 4u,
-           "the left tap stays on TIME whatever the mode is",
-           "MODE moved the tap the feedback loop is measured from");
-        ok(rp + 8u >= expect && rp <= expect + 8u,
-           "the right tap lands on the mode's fraction of TIME",
-           "the mode table and the tap arithmetic disagree");
+        /* The left tap is where the feedback is taken from, so the loop
+         * period is TIME at every spread. */
+        if (!(lp + 4u >= want && lp <= want + 4u)) lmoved = 1;
     }
 
-    /* The untouched default. */
+    printf("    right tap, knob 0..127:");
+    for (v = 0; v < 128u; v++) {
+        if (v % 16u == 0u) printf("\n      %3u:", v);
+        printf(" %5u", dt_spr_pos[v]);
+    }
+    printf("\n");
+
+    ok(!lmoved,
+       "the left tap stays on TIME at every SPREAD",
+       "SPREAD moved the tap the feedback loop is measured from");
+
+    for (v = 0; v + 1u < 128u; v++) {
+        if (dt_spr_pos[v + 1u] > dt_spr_pos[v]) mono = 0;
+        step[v] = dt_spr_pos[v] >= dt_spr_pos[v + 1u]
+                ? dt_spr_pos[v] - dt_spr_pos[v + 1u] : 0u;
+        if (step[v] > want / 64u) wide = 1;
+    }
+    for (v = 0; v < 127u; v++) sorted[v] = step[v];
+    for (i = 1; i < 127u; i++) {           /* insertion sort, 127 entries */
+        uint32_t t = sorted[i];
+        for (j = i; j > 0u && sorted[j - 1u] > t; j--) sorted[j] = sorted[j - 1u];
+        sorted[j] = t;
+    }
+    med = sorted[63];
+
+    printf("    steps: median %u, largest %u, limit TIME/64 = %u\n",
+           med, sorted[126], want / 64u);
+    ok(mono,
+       "the right tap moves one way across the whole SPREAD knob",
+       "the sweep is not monotone: a quantiser or a non-monotone table");
+    ok(!wide,
+       "and never by more than TIME/64 in one step",
+       "the knob steps the tap far enough to be heard as a jump, not a sweep");
+
+    /* No discontinuity where the three old MODE positions were. 42 and 43
+     * are where the old DUAL ratio (171/256) now lands, 64 is the old
+     * PING-PONG anchor, and 85 sits beside the old quantiser's second
+     * boundary -- the four DELAY.md D7 names. */
+    {
+        const uint32_t AT[] = { 42u, 43u, 64u, 85u };
+        uint32_t k, bad = 0;
+        printf("    step at the old MODE positions:");
+        for (k = 0; k < 4u; k++) {
+            printf(" %u:%u", AT[k], step[AT[k] - 1u]);
+            if (step[AT[k] - 1u] * 2u > med * 3u) bad = 1;
+        }
+        printf("  (limit 1.5 x median = %u.%u)\n", med * 3u / 2u,
+               (med * 3u % 2u) * 5u);
+        ok(!bad,
+           "and no step at the old MODE positions is 1.5x the median step",
+           "the old three-position quantiser is still in there somewhere");
+    }
+
+    /* THE TWO POSITIONS THAT MAY NOT MOVE. Every patch ever saved holds a
+     * byte in slot 4; 0 was SINGLE and 64 -- the unset default -- was
+     * PING-PONG, so those two tap positions are a compatibility contract
+     * and not a preference. Measured, not read back out of the setter. */
+    printf("    knob   0: right %5u, want %5u (the old SINGLE)\n",
+           dt_spr_pos[0], want);
+    ok(dt_spr_pos[0] + 4u >= want && dt_spr_pos[0] <= want + 4u,
+       "SPREAD 0 is exactly where MODE = SINGLE was",
+       "every patch with SPREAD at the bottom just changed its stereo image");
+    printf("    knob  64: right %5u, want %5u (the old PING-PONG, "
+           "and the unset default)\n", dt_spr_pos[64], want / 2u);
+    ok(dt_spr_pos[64] + 4u >= want / 2u && dt_spr_pos[64] <= want / 2u + 4u,
+       "SPREAD 64 is exactly where MODE = PING-PONG was",
+       "an unset slot is 64: every patch written before SPREAD just moved");
+    printf("    knob 127: right %5u, want %5u (T/4, the new top)\n",
+           dt_spr_pos[127], want / 4u);
+    ok(dt_spr_pos[127] + 4u >= want / 4u && dt_spr_pos[127] <= want / 4u + 4u,
+       "SPREAD 127 is T/4",
+       "the top of the knob is not the quarter the panel prints");
+
+    /* The same two anchors as EXACT RATIOS rather than as tap positions
+     * within four samples. The measurement above is the one that matters --
+     * it is the sound -- but it cannot tell 256 from 255, and 255 is a
+     * stereo image that has moved on every patch ever saved. */
     {
         fm1::fx_chan_t c;
+        const struct { uint8_t v; uint16_t r; } A[] = {
+            { 0u, 256u }, { 64u, 128u }, { 127u, 64u }
+        };
+        uint32_t k, exact = 1;
+        printf("    the ratio, exactly: ");
+        for (k = 0; k < 3u; k++) {
+            printf("%u -> %u/256%s", A[k].v, fm1_fx_dly_spread(A[k].v),
+                   k < 2u ? ", " : "\n");
+            if (fm1_fx_dly_spread(A[k].v) != A[k].r) exact = 0;
+        }
+        ok(exact,
+           "SPREAD 0, 64 and 127 are exactly 256, 128 and 64 in Q8",
+           "the anchors are off by a unit: every saved patch has moved");
+
+        /* And the untouched default, which is the same 128 by a different
+         * route: fx_chan_init's own value, not the knob's. */
         fm1::fx_chan_init(&c);
         fm1::fx_chan_set_type(&c, FX_DELAY);
-        ok(c.d_rmul == FM1_DLY_RMUL[DLY_PINGPONG],
-           "a delay nobody has set MODE on is still ping-pong",
-           "the default moved: every patch written before MODE just changed");
-        ok(fm1_fx_dly_mode(64) == DLY_PINGPONG,
-           "the middle of the knob is ping-pong",
-           "an unset slot is 64, so this is what an old patch replays as");
+        printf("    a delay nobody has touched: %u/256\n", c.d_rmul);
+        ok(c.d_rmul == 128u,
+           "a delay nobody has set SPREAD on is still ping-pong",
+           "the default moved: every patch written before SPREAD changed");
+
+        /* What the screen says, from the same mapper -- the fault this
+         * directory exists to catch is a panel printing a number the engine
+         * is not delivering, and SPREAD prints a RATIO, so it is checkable
+         * against the ratio itself. */
+        printf("    the screen reads: T/%u.%u, T/%u.%u, T/%u.%u\n",
+               fm1_fx_dly_spread_d10(0) / 10u, fm1_fx_dly_spread_d10(0) % 10u,
+               fm1_fx_dly_spread_d10(64) / 10u, fm1_fx_dly_spread_d10(64) % 10u,
+               fm1_fx_dly_spread_d10(127) / 10u, fm1_fx_dly_spread_d10(127) % 10u);
+        ok(fm1_fx_dly_spread_d10(0) == 10u && fm1_fx_dly_spread_d10(64) == 20u
+           && fm1_fx_dly_spread_d10(127) == 40u,
+           "and the panel prints T/1.0, T/2.0 and T/4.0 at those three",
+           "the screen and the tap ratio disagree");
+    }
+}
+
+/* SPREAD GLIDES, AND AT WHAT RATE.
+ *
+ * The ratio is continuous now, so the right tap has to arrive the way the
+ * left one does -- by walking. Slewing the RATIO instead would move the tap
+ * by TIME/256 samples a unit, which at the longest TIME is 256 samples per
+ * knob step and a tear (docs/dsp/DELAY.md 2.4, 6.5); and applying it at
+ * once, which is what MODE did, is the same tear in one go.
+ *
+ * Measured the way test_delay_glide measures TIME's: snap the tap with a
+ * type change, move the knob to the far end, run the per-sample path with
+ * silence until the tap arrives, and watch every step on the way. At TIME
+ * 127 the right tap travels 65504 - 16376 = 49128 samples, which is the
+ * longest journey this control has. */
+static void test_delay_spread_slew(void)
+{
+    static fm1::fx_rack_t r;
+    int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+    const long LIMIT = 44100L * 30;
+    int dir;
+
+    printf("\ndelay: SPREAD glides the right tap, it does not step it\n");
+
+    for (dir = 0; dir < 2; dir++) {
+        int32_t from, to, worst = 0;
+        long n;
+
+        fx_rack_init(&r);
+        fx_chan_set_slot_q8(&r.ch[0], 1, 127 << 8);        /* the longest TIME */
+        fx_chan_set_slot_q8(&r.ch[0], 2, 0);
+        fx_chan_set_slot_q8(&r.ch[0], 4, dir ? (127 << 8) : 0);
+        fx_chan_set_type(&r.ch[0], FX_DELAY);
+        fx_chan_set_dest(&r.ch[0], DEST_OUT);
+        from = r.ch[0].d_rq8;
+        fx_chan_set_slot_q8(&r.ch[0], 4, dir ? 0 : (127 << 8));
+        to = r.ch[0].d_rtgt;
+
+        ok(r.ch[0].d_rq8 == from,
+           "moving SPREAD does not move the tap on the spot",
+           "the knob writes the read position directly: that is the tear");
+
+        for (uint32_t i = 0; i < FM1_FX_CHANS; i++) in_l[i] = in_r[i] = 0;
+        for (n = 0; n < LIMIT && r.ch[0].d_rq8 != to; n++) {
+            int32_t ol = 0, orr = 0, was = r.ch[0].d_rq8, d;
+            uint8_t act[FM1_FX_CHANS];
+            uint32_t nact = fx_rack_active(&r, act);
+            fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
+            r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
+            d = r.ch[0].d_rq8 - was;
+            if (d < 0) d = -d;
+            if (d > worst) worst = d;
+        }
+
+        printf("    %s: %6d -> %6d samples in %7ld samples = %6.3f s,"
+               " biggest step %d/256 of a sample\n",
+               dir ? "T/4 -> T/1" : "T/1 -> T/4", from >> 8, to >> 8,
+               n, (double)n / 44100.0, worst);
+        ok(r.ch[0].d_rq8 == to && n <= 44100L * 4,
+           "a full SPREAD sweep finishes inside four seconds",
+           "the right tap's slew rate is too slow to be a gesture");
+        ok(n >= 44100L / 2,
+           "and it is a glide, not a jump",
+           "the right tap arrives at once: a delay read at a new point tears");
+        ok(worst <= FM1_FX_DSLEW,
+           "and no single sample moves it further than the left tap moves",
+           "the right tap is slewing faster than FM1_FX_DSLEW allows");
     }
 }
 
@@ -4168,7 +4342,8 @@ int main(void)
     test_matrix_reach();
     test_voice_independence();
     test_delay_long();
-    test_delay_mode();
+    test_delay_spread();
+    test_delay_spread_slew();
     test_delay_damp();
     test_delay_glide();
     test_env_curves();

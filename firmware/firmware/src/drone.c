@@ -398,6 +398,17 @@ typedef struct {
  * the LFOs, the modulation envelopes, the mix buses and the whole matrix --
  * every global from 59 upward. A DD patch loaded here would put an LFO rate
  * where a cable gain was. */
+/* E5 -> E6: TWO CHANGES, EITHER OF WHICH WOULD NEED THIS.
+ *
+ * The patch GREW. G_GAIN is appended, so g[] goes 307 -> 308 and
+ * sizeof(patch_t) changes outright -- the FM-Bridge's size check rejects an
+ * E5 image on arrival rather than misreading it.
+ *
+ * And the delay's slot 5 changed meaning. It was MODE, three positions, and
+ * is now a continuous SPREAD. Knob 0 and knob 64 are exact by construction
+ * -- a patch set to SINGLE or PING-PONG sounds the same -- but everything
+ * between is reinterpreted, and a patch saved at 127 goes from DUAL's 2T/3
+ * triplet to T/4. The old DUAL ratio now lives at knob 43. */
 /* E4 -> E5: THE 24 dB CASCADE IS TUNED AND DAMPED CORRECTLY NOW, so three
  * stored bytes land somewhere else than they used to. The cascade's real
  * corner sat 3.8 semitones below the stated one -- switching SLOPE moved the
@@ -427,7 +438,7 @@ typedef struct {
  * unchanged, so nothing would have caught this: the patch would load
  * cleanly and just sound wrong, which is the quiet loss this magic exists
  * to prevent. */
-#define PATCH_MAGIC 0xE5
+#define PATCH_MAGIC 0xE6
 
 static void patch_store(patch_t *q)
 {

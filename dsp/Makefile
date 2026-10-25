@@ -69,6 +69,14 @@ $(BUILD)/test_comb: tests/test_comb.c $(ENG_HDR) | $(BUILD)
 $(BUILD)/test_mix: tests/test_mix.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
 	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ tests/test_mix.cc $(ENG_SRC) $(MI_SRC)
 
+# OUT GAIN. Links the whole engine for the same reason test_mix does: the
+# master stage exists only inside Drone::Render, and the claim that matters
+# -- that the control's default renders BIT-IDENTICALLY to before it existed
+# -- can only be made by rendering through it. -lm for the dBFS reporting;
+# the engine itself stays integer.
+$(BUILD)/test_level: tests/test_level.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ tests/test_level.cc $(ENG_SRC) $(MI_SRC) $(LDLIBS)
+
 # Pure data and pure logic: no engine, no Braids, no libm. The expensive
 # assertion here is reachability -- that every parameter in fm1_params.h can
 # be found by a human turning a knob.
@@ -103,12 +111,14 @@ test-race: $(BUILD)/test_par_tsan $(BUILD)/test_split_tsan
 	@echo
 	./$(BUILD)/test_split_tsan
 
-test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_mix $(BUILD)/test_pages $(BUILD)/test_par $(BUILD)/test_split
+test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_mix $(BUILD)/test_level $(BUILD)/test_pages $(BUILD)/test_par $(BUILD)/test_split
 	./$(BUILD)/test_osc
 	@echo
 	./$(BUILD)/test_comb
 	@echo
 	./$(BUILD)/test_mix
+	@echo
+	./$(BUILD)/test_level
 	@echo
 	./$(BUILD)/test_pages
 	@echo

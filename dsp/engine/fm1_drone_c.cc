@@ -65,6 +65,7 @@ static_assert(FD_P_OUT(3, FD_P_OUT_GAIN) == P_OUT(3, P_OUT_GAIN), "cable mirror 
 static_assert(FD_NODE_OUTS    == FM1_NODE_OUTS, "cable count mirror drifted");
 static_assert(FD_NPARAM       == NPARAM,        "param mirror drifted");
 static_assert(FD_NGPARAM      == NGPARAM,       "global mirror drifted");
+static_assert(FD_G_GAIN       == G_GAIN,        "global mirror drifted");
 static_assert(FD_G_EN_BASE    == G_EN_BASE,     "mod envelope base mirror drifted");
 static_assert(FD_G_EN(3, FD_G_EN_STRIDE - 1) == G_EN(3, G_EN_LOOP), "mod envelope index mirror drifted");
 static_assert(FD_MOD_ENVS     == FM1_MOD_ENVS,  "mod envelope count mirror drifted");

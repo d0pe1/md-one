@@ -223,7 +223,7 @@ extern "C" {
 #define FD_MT_FBASE       37
 #define FD_MT_MBASE       49
 #define FD_MT_GBASE       57
-#define FD_MT_NTARGET     59
+#define FD_MT_NTARGET     60
 
 /* Curves, mirroring MC_* in fm1_params.h. */
 #define FD_MC_LIN          0
@@ -241,7 +241,11 @@ extern "C" {
  * parameter, the reverb's room selector and a tempo division for the delay.
  * A uint8_t left anywhere on the path truncates silently: 256 becomes 0 and
  * the engine writes G_MASTER. The VALUE stays a byte. */
-#define FD_NGPARAM       307
+/* OUT GAIN, appended at the very end rather than beside FD_G_MASTER: every
+ * index here is a stored patch byte, and inserting would renumber 300-odd
+ * of them. See the note on G_GAIN in fm1_params.h. */
+#define FD_G_GAIN        307
+#define FD_NGPARAM       308
 
 /* LFO shapes, mirroring the LFO_* enum in fm1_lfo.h. */
 #define FD_LFO_TRI        0

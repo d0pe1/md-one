@@ -75,8 +75,19 @@ static_assert(G_EN(FM1_MOD_ENVS - 1, G_EN_LOOP) + 1 == G_MIX_BASE,
               "the modulation envelope and mix bus blocks are no longer adjacent");
 static_assert(G_MIX(FM1_MIX_CHANS - 1, G_MIX_PAN) + 1 == G_MD_BASE,
               "the mix bus and matrix blocks are no longer adjacent");
-static_assert(G_MD(FM1_MD_SLOTS - 1, G_MD_AMT) == NGPARAM - 1,
-              "the matrix is not the tail of the global table");
+/* The matrix used to be the tail. G_GAIN is now, and that is SAFE rather
+ * than merely tolerated: ApplyGlobal's topmost arm is `param >= G_MIX_BASE`
+ * and does nothing, because everything from the mix buses up is read where
+ * it is used instead of being pushed into a device. G_GAIN is read in the
+ * master stage of Render, so it belongs in exactly that arm -- which is
+ * what this pair of asserts pins down. Anything appended after G_GAIN that
+ * DOES need pushing has to grow a branch of its own first. */
+static_assert(G_MD(FM1_MD_SLOTS - 1, G_MD_AMT) + 1 == G_GAIN,
+              "the matrix and the output gain are no longer adjacent");
+static_assert(G_GAIN == NGPARAM - 1,
+              "the output gain is not the tail of the global table");
+static_assert(G_GAIN > G_MIX_BASE,
+              "ApplyGlobal would try to push the output gain into a device");
 /* ApplyGlobal dispatches by testing lower bounds from the top down, so the
  * matrix has to BE the top -- and it is deliberately the one block with
  * nothing to push: a slot is read by ModBlock, not applied to a device. */
@@ -1074,9 +1085,9 @@ void Drone::ModPushGlobals()
              * live, and once more when it stops. */
             for (uint8_t v = 0; v < FM1_VOICES; v++) ApplyPitch(v);
         } else {
-            /* MIX level / pan and MASTER are read out of g_ at the point
-             * they are used, once a block, so there is nothing to push:
-             * those call sites read ModGlobal() instead of g_ directly. */
+            /* MIX level / pan, MASTER and OUT GAIN are read out of g_ at
+             * the point they are used, once a block, so there is nothing to
+             * push: those call sites read ModGlobal() instead of g_. */
         }
     }
 }
@@ -1976,12 +1987,49 @@ void Drone::Render(int16_t *out, uint32_t n)
             }
         }
 
-        int32_t m = ModGlobal(MT_GBASE + MT_GLO_MASTER, G_MASTER);
+        /* --- master, then OUT GAIN, as ONE multiply --------------------
+         *
+         * MASTER attenuates (127 has always meant unity here, which is why
+         * the old code skipped the multiply entirely at 127) and OUT GAIN
+         * boosts, up to +12 dB. Multiplying twice would cost the audio ISR
+         * a second multiply on every output sample for no reason: both are
+         * constants for the whole block, so they are combined once here and
+         * the per-sample loop keeps the single multiply it always had.
+         *
+         * Q9 -- 512 is unity -- rather than MASTER's old Q7. Q7 would
+         * quantise the whole +12 dB travel into four steps; Q12 would put
+         * the worst-case product (a bus carrying four correlated voices,
+         * ~2^17, times 2038) uncomfortably close to int32. Q9 leaves a
+         * factor of 8 of margin above that and still resolves OUT GAIN to
+         * better than a quarter of its own step.
+         *
+         * EXACT at the default. MASTER 127 with GAIN 0 skips the multiply
+         * and the sample is untouched, as before. For any other MASTER,
+         * mg = (m * 4096) >> 10 = 4m, and (s * 4m) >> 9 == (s * m) >> 7 for
+         * every s, since both shifts floor the same quotient. So a patch
+         * that does not touch OUT GAIN renders bit-for-bit as it did.
+         *
+         * `scale` is a separate flag and not `mg != 0`: MASTER at 0 gives
+         * mg == 0, and that has to MUTE the output, not pass it through. */
+        int32_t m  = ModGlobal(MT_GBASE + MT_GLO_MASTER, G_MASTER);
+        int32_t gv = ModGlobal(MT_GBASE + MT_GLO_GAIN,   G_GAIN);
+        int  scale = (m != 127 || gv != 0);
+        int32_t mg = scale
+            ? (((m == 127 ? 128 : m) * (int32_t)FM1_GAIN_Q12[gv]) >> 10) : 512;
+
         int32_t sumpk = 0, slice = 0;
         uint32_t sl = 0;
         for (uint32_t i = 0; i < chunk * 2u; i++) {
             int32_t s = bus_[i], a;
-            if (m != 127) s = (s * m) >> 7;
+            if (scale) s = (s * mg) >> 9;
+            /* The boost lands BEFORE the limiter that was always here:
+             * fm1_soft_clip (shared/fm1_fixed.h), the quadratic knee that is
+             * flat below 0.5, reaches 1.0 at 1.5 with zero slope, and is
+             * hard beyond. Driving OUT GAIN past full scale therefore bends
+             * into that knee rather than wrapping -- monotonic, bounded at
+             * +-Q15_ONE, and the same curve the mix bus has always used, so
+             * overdriving the output sounds like the instrument rather than
+             * like a different one. */
             s = fm1_soft_clip(s);
             out[i] = fm1_q31_to_q15_sat((int32_t)out[i] + s);
 

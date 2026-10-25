@@ -411,7 +411,12 @@ static const fm1_page_t FM1_PG_MIX[] = {
      * out of here -- it is the output. One channel, so it gets the page to
      * itself: a wide horizontal meter instead of a quarter-width strip, and
      * room underneath for the waveform. */
-    { "SUM",    { G_MASTER, PG_NONE, PG_NONE, PG_NONE },
+    /* OUT GAIN belongs HERE and only here: it is the one control that can
+     * push the output above unity, and the SUM page is the only screen that
+     * shows what the output is actually doing -- the wide meter and the
+     * waveform underneath it. Turning up a boost you cannot see the effect
+     * of is how an instrument ends up clipping without anyone noticing. */
+    { "SUM",    { G_MASTER, G_GAIN, PG_NONE, PG_NONE },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       PG_NONE, SUBJ_NONE, 0, FM1_PAGE_GLOBAL, 0, 0, 0, PB_SUM },
 };

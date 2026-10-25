@@ -266,6 +266,26 @@ static void ui_dms(uint8_t knob, char *s)
     ui_ms_val((samples * 1000u) / 44100u, s);
 }
 
+/* THE DELAY'S SPREAD, as the division of TIME the right tap lands on:
+ * "T/1.0" is both taps together, "T/2.0" is the ping-pong, "T/4.0" is the
+ * top of the knob, and every value between is a real place the tap sits.
+ *
+ * NOT a percentage. This slot was MODE and printed SINGLE / PNGPNG / DUAL,
+ * which was true of three positions and is a lie about a sweep; and the
+ * obvious replacement -- the knob's own 0..100% -- would have read 0% at
+ * the end of the knob where the two taps are TOGETHER, i.e. backwards from
+ * the control's name. The division is what the player is placing and it is
+ * what the loop is running on: fm1_fx_dly_spread_d10 reads the same mapper
+ * fx_chan_set_slot_q8 sets the ratio from, the way K_ROOM and K_FXPOLE
+ * print through fm1_fx_room and fm1_fx_poles. */
+static void ui_spread(uint8_t knob, char *s)
+{
+    uint32_t d10 = fm1_fx_dly_spread_d10(knob & 127u);
+    s[0] = 'T';
+    s[1] = '/';
+    ui_dec1(d10 / 10u, d10 % 10u, "", s + 2);
+}
+
 /* A MATRIX TARGET -- "V2 F1CUT", "ALL PITCH", "FX3 P1", "MIX2 LVL",
  * "MASTER".
  *
@@ -624,8 +644,7 @@ static void ui_fmt(int id, char *out)
         ui_ms_val(FM1_RV_PRE_MS(v), out);
         break;
     case K_DMODE:
-        ui_str(out, &i, FM1_DLY_MN[fm1_fx_dly_mode(v)]);
-        out[i] = 0;
+        ui_spread(v, out);
         break;
     case K_EQMODE:
         ui_str(out, &i,

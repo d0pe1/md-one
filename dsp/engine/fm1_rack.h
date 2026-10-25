@@ -568,6 +568,21 @@ struct fx_chan_t {
      * is a pitch bend of about two semitones while the knob moves. */
     int32_t  d_q8;          /* current read offset, Q8 FULL-RATE samples */
     int32_t  d_tgt;         /* where TIME says it should be */
+    /* AND THE SAME PAIR FOR THE RIGHT TAP, in Q8 full-rate samples -- NOT a
+     * ratio that gets multiplied in on the read.
+     *
+     * The ratio is what SPREAD sets (d_rmul), but slewing the RATIO moves
+     * the tap by TIME/256 samples per unit: 256 samples a step at the
+     * longest time, which is a tear and not a glide. So the ratio is turned
+     * into a target in samples when the knob moves, and the tap chases it
+     * here at exactly the rate d_q8 chases d_tgt -- the two taps then bend
+     * by the same interval during any gesture, which is the audible
+     * property FM1_FX_DSLEW is tuned for. docs/dsp/DELAY.md 2.4, 6.5.
+     *
+     * It also takes the multiply OUT of the per-sample path: the read is a
+     * shift now, where it used to be a multiply and two shifts. */
+    int32_t  d_rq8;         /* current right-tap offset, Q8 full-rate */
+    int32_t  d_rtgt;        /* where SPREAD x TIME says it should be */
     /* THE LINE RUNS AT FS >> d_sh. See FM1_FX_DSPAN in fm1_route.h: 16384
      * samples reach 0.37 s at the full rate and 1.49 s at a quarter, and
      * a short delay has no use for the length while a long one has little
@@ -822,6 +837,27 @@ static inline int32_t fx_half(int32_t x)
  * octave down on a full sweep rather than two semitones -- and that is the
  * trade a single constant makes, because the two are the same number. */
 #define FM1_FX_DSLEW  128
+
+/* WHERE THE RIGHT TAP IS HEADING, in Q8 full-rate samples: the left tap's
+ * TARGET times the SPREAD ratio.
+ *
+ * From d_tgt and not from d_q8, exactly as d_sh is taken from the target
+ * (fx_chan_set_p1_q8): both taps then glide at the same rate toward
+ * positions that are already in the right proportion, instead of the right
+ * one chasing a target that is itself moving. The ratio is only momentarily
+ * off during a TIME sweep, and the right tap arrives first because it has
+ * less distance to cover.
+ *
+ * `d_tgt >> 8` BEFORE the multiply. d_tgt reaches 65504 << 8 and the ratio
+ * reaches 256, so the product in Q8 would be 4.29e9 and overflow; taken in
+ * whole samples it peaks at 16,769,024 and fits with seven bits to spare.
+ * The cost is the dropped Q8 fraction of d_tgt -- 1/256 of a sample, which
+ * docs/dsp/DELAY.md 1.8 prices at 0.055 dB of interpolator error at 16 kHz
+ * and is three orders below D7's eight-sample tolerance. */
+static inline int32_t fx_dly_rtgt(const fx_chan_t *c)
+{
+    return (c->d_tgt >> 8) * (int32_t)c->d_rmul;
+}
 
 /* HICUT: where the delay's feedback damping sits, from slot 3.
  *
@@ -1140,7 +1176,18 @@ static inline void fx_chan_init(fx_chan_t *c)
     c->rv_pre  = 0;
     c->rv_atk  = 0;
     c->rv_pw   = 0;
-    c->d_rmul  = FM1_DLY_RMUL[DLY_PINGPONG];
+    /* THE UNSET SLOT, through the same mapper the knob uses -- 64 is what
+     * fx_chan_init leaves in p[4] and what an old patch replays, and it maps
+     * to exactly 128, which is where PING-PONG always was. Writing the 128
+     * here instead would be a second place for the default to live and a
+     * second place for it to drift from the knob. */
+    c->d_rmul  = fm1_fx_dly_spread(64);
+    /* AFTER d_tgt above, and at the position rather than at zero: a right
+     * tap starting from 0 would glide up out of the write head on the first
+     * sample a delay ever runs. fx_chan_set_type snaps it again anyway,
+     * which is the only way a channel becomes a delay; this is so the two
+     * cannot disagree if it ever is not. */
+    c->d_rq8   = c->d_rtgt = fx_dly_rtgt(c);
     c->rv_shim = 0;
     c->rv_shp  = 0;
     c->rv_shw  = 0;
@@ -1297,14 +1344,19 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
         c->d_in = 0;
         c->d_pl = c->d_cl = c->d_pr = c->d_cr = 0;
         c->fb    = ((int32_t)c->p2 * 122) / 127;
-        /* MODE, replayed for the reason the reverb replays its five: the
+        /* SPREAD, replayed for the reason the reverb replays its five: the
          * slot survived the type change (psave above) but the state it
-         * drives did not, because fx_chan_init reset d_rmul to ping-pong.
+         * drives did not, because fx_chan_init reset d_rmul to the default.
          * Without this, passing a channel through another type and back
-         * silently returns a DUAL delay to ping-pong while the screen goes
-         * on reading DUAL -- and fx_chan_set_slot_q8 cannot have applied it
-         * on the way in either, since the type was not DELAY yet. */
+         * silently returns a wide delay to ping-pong while the screen goes
+         * on reading what the player set -- and fx_chan_set_slot_q8 cannot
+         * have applied it on the way in either, since the type was not
+         * DELAY yet. AFTER d_tgt above, which it is derived from. */
         fx_chan_set_slot_q8(c, 4, (int32_t)c->p[4] << 8);
+        /* Set, not slewed toward, for d_q8's reason three lines up: the
+         * line was just cleared, so a glide would only be audible as the
+         * right tap taking a couple of seconds to find its place. */
+        c->d_rq8 = c->d_rtgt;
         /* DAMP, replayed for exactly the reason MODE is: the slot survived
          * the type change in psave[] but fx_chan_init has just put the
          * one-pole back at the default corner. Without this, passing a
@@ -1419,6 +1471,11 @@ static inline void fx_chan_set_p1_q8(fx_chan_t *c, int32_t q8)
          * fm1_fx_delay_stage is for: a tap sitting on a boundary must not
          * do it over and over. */
         c->d_sh = (uint8_t)fm1_fx_delay_stage(c->d_tgt >> 8, c->d_sh);
+        /* The right tap is a fraction of the left's TIME, so moving TIME
+         * moves it too -- and it has to be re-derived here rather than
+         * multiplied in on the read, which is where the per-sample multiply
+         * went. It chases from wherever it is, so TIME still glides. */
+        c->d_rtgt = fx_dly_rtgt(c);
     }
     /* NOTHING FOR THE REVERB HERE. This used to read `rv_krt =
      * fm1_rv_krt(c->p1)`, from when P1 was DECAY -- it is ROOM now, so that
@@ -1564,11 +1621,17 @@ static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8)
             fx_chan_set_p3(c, v);
         break;
     case 4:
-        /* MODE, the delay's only slot past the first three. Spread over the
-         * full 0..127 of a control so an encoder and a CC both reach all
-         * three, through the same mapper the screen prints from. */
-        if (c->type == FX_DELAY)
-            c->d_rmul = FM1_DLY_RMUL[fm1_fx_dly_mode(v)];
+        /* SPREAD, the delay's only slot past the first three, through the
+         * same mapper the screen prints from so the ratio the loop runs on
+         * and the division the panel shows can never disagree.
+         *
+         * The TARGET moves here and the tap walks to it in fx_delay1. This
+         * is a knob a player sweeps now rather than a three-way switch they
+         * click, so the step it used to take is a tear. */
+        if (c->type == FX_DELAY) {
+            c->d_rmul = fm1_fx_dly_spread(v);
+            c->d_rtgt = fx_dly_rtgt(c);
+        }
         break;
     default: break;                  /* this type does not use the slot */
     }
@@ -1758,6 +1821,22 @@ static inline void fx_delay1(fx_chan_t *c, uint32_t w,
         if (c->d_q8 < c->d_tgt) c->d_q8 = c->d_tgt;
     }
 
+    /* And chase SPREAD, at the SAME rate and for the same reason. Moving
+     * the right tap is moving a read position, so it is the one class of
+     * control that cannot be applied per block (DELAY.md 6.5); and sharing
+     * FM1_FX_DSLEW rather than inventing a second constant is what keeps
+     * the two taps bending by the same interval while a knob moves. The
+     * right tap covers less ground than the left -- a quarter of it at the
+     * top of SPREAD -- so it arrives sooner, which is a glide finishing
+     * early and not a jump. */
+    if (c->d_rq8 < c->d_rtgt) {
+        c->d_rq8 += FM1_FX_DSLEW;
+        if (c->d_rq8 > c->d_rtgt) c->d_rq8 = c->d_rtgt;
+    } else if (c->d_rq8 > c->d_rtgt) {
+        c->d_rq8 -= FM1_FX_DSLEW;
+        if (c->d_rq8 < c->d_rtgt) c->d_rq8 = c->d_rtgt;
+    }
+
     /* Mono in, accumulated across the step so the line is written the
      * AVERAGE of the samples it stands for. */
     c->d_in += (il + ir) >> 1;
@@ -1768,13 +1847,13 @@ static inline void fx_delay1(fx_chan_t *c, uint32_t w,
         c->d_ph = 0;
         /* The tap, in LINE samples: the time is in full-rate samples and
          * each line sample covers 1 << sh of them. */
-        /* MODE is where the RIGHT tap sits, as a fraction of the left's
-         * time -- a multiply rather than a divide, because at stage 0 this
-         * runs every sample and pi32v2 has no divider worth the name.
-         * PING-PONG's 128/256 is exactly the >> 1 this always did. */
+        /* SPREAD is where the RIGHT tap sits, as a fraction of the left's
+         * time -- and it is read here as a POSITION, not as a ratio applied
+         * to the left tap. The ratio was a multiply and two shifts on every
+         * line step; carrying the position instead makes it the same shift
+         * the left tap takes, and is what lets it be slewed at all. */
         tl = fx_line_read(c->line.s16, c->d_w, c->d_q8 >> sh);
-        tr = fx_line_read(c->line.s16, c->d_w,
-                          ((c->d_q8 >> sh) * (int32_t)c->d_rmul) >> 8);
+        tr = fx_line_read(c->line.s16, c->d_w, c->d_rq8 >> sh);
 
         fbk = fm1_tpt1_lp(&c->damp, (tl * c->fb) >> 7);
         x = sh ? (c->d_in >> sh) : c->d_in;
