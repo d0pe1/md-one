@@ -959,3 +959,778 @@ and testable rather than implicit.
     one block in the loop that can generate DC and low-frequency junk the
     input never had, which makes gap 1 matter more here than elsewhere; T2 run
     on the SHIMMER room is the test for it.
+
+---
+
+## 6. The control surface
+
+§1–§3 say what the reverb must *be*. This section says what the player may
+*touch*, what each control costs in cycles, and which of them cannot be built
+until a gap in §5 is closed. It is appended rather than folded in because §1–§5
+are a target for the algorithm and this is a target for the panel; they are
+judged by different measurements.
+
+The comparison that prompted it is ValhallaVintageVerb, which exposes MIX,
+DECAY, PREDELAY, DAMPING (HighFreq + HighShelf), BASS (BassFreq + BassMult),
+SHAPE (Size + Attack), DIFF (Early + Late), MOD (Rate + Depth), EQ (HighCut +
+LowCut), plus MODE and COLOR. Not all of it maps onto a figure-of-eight tank
+running at half rate on an integer core, and the parts that do not are more
+interesting than the parts that do.
+
+### 6.0 What was verified in the code, and two findings
+
+Everything in §6.2's cost column rests on reading `dsp/engine/fm1_rack.h`
+rather than on estimating from the outside. Four things were checked and two
+of them came back as faults.
+
+**The two tank LFO rates are compile-time constants, as suspected.**
+`FM1_RV_INC1 = 97390u` and `FM1_RV_INC2 = 58434u` are `#define`s, used in
+exactly one place each — `c->rv_ph[0] += FM1_RV_INC1;` and the same for
+`rv_ph[1]`, once per network sample. As 32-bit phase increments at the
+network's 22,050 Hz they are **0.5000 Hz and 0.3000 Hz**, exactly as the
+comment beside them claims. Promoting them to two `uint32_t` in `fx_chan_t`
+costs **eight bytes of RAM and zero cycles per sample** — the add is already
+being executed; only its operand changes. MOD RATE is free in the strongest
+sense of the word.
+
+> **Finding 1 — the two LFOs are in exact 5:3 lock, and the comment says they
+> are not.** The comment reads "mutually irrational enough that the two never
+> settle into a pattern". `58434 x 5 = 292170 = 97390 x 3`, exactly. 0.5 Hz
+> and 0.3 Hz have a common period of **10.0 seconds**: the pair returns to its
+> starting phase relationship ten times a minute, for ever. On a short tail
+> this is inaudible. On a held drone with DECAY near the top it is a
+> ten-second cycle in the tail's texture, and that is precisely the complaint
+> that gets reported as "it breathes" or "it sounds like it's looping". The
+> fix is one digit in one constant and it should be made whether or not MOD
+> RATE is ever exposed. If MOD RATE *is* exposed, the two rates must be
+> derived from one knob through a fixed **irrational-ish ratio** (something
+> near the golden ratio, 1.618, rather than 5/3 = 1.667) so that the lock
+> cannot be re-created at any knob position.
+
+**The smear depths are the `FX_RV_SMEAR` table, and they are already
+per-channel.** `FX_RV_SMEAR[RV_G_NGEO][3]` holds `{5,30,50}` / `{3,19,32}` /
+`{2,12,20}` — read base, LFO depth, write point — and `fx_rv_setgeo` copies
+all three into `c->rv_sm[]` whenever ROOM changes. The depth a knob would want
+to scale is therefore **already a per-channel variable being read every
+sample**. Scaling it at knob rate costs **zero cycles per sample**.
+
+> **Finding 2 — LFO2's excursion is clamped, and has been flat-topped in every
+> room.** The del2 tap is read at `(rv_tap2 << 8) + ((lfo * 100) >> 7)`, which
+> asks for up to **99 samples** of excursion. `FX_RV_TAP2` leaves
+> `len - 2 - tap2` samples of headroom: **67** in the hall (2389 − 2 − 2320),
+> **69** in the plate and **69** in the room. `fx_rv_frac` clamps the integer
+> offset to `len - 2`, so the request is cut short. The tap therefore stops
+> moving for **38.5% of every LFO cycle in the hall and 37.1% in the plate and
+> room** — well over a second out of every 3.33-second period, during which
+> the modulation is doing none of the pole-sweeping §1.5 requires of it. The
+> comment beside `FX_RV_TAP2` still says the bases leave "room for the LFO's
+> 50", so the literal was raised from 50 to 100 at some point and the bases
+> were not moved with it.
+>
+> A second-order consequence: the clamp applies to the integer offset only —
+> the fractional part `o_q8 & 255` keeps cycling, so during the held portion
+> the read **saw-tooths between taps `len-2` and `len-1`** instead of holding
+> still. A probe should characterise that before anyone decides it is benign.
+>
+> This is why MOD DEPTH is free in cycles but not free in work: the knob's
+> range must be derived from `len - 2 - tap2` per geometry, and 67 is the
+> number, not 99.
+
+**The other two claims in §5 were re-checked.** Gap 3 holds: `RV_AP1` is index
+0 of `enum { RV_AP1, RV_AP2, RV_AP3, RV_AP4, RV_D1A, ... }`, the first of the
+four *input* diffusers, and LFO1's smear is applied to it. Gap 2 holds:
+`*wl = acc >> (FX_RV_Q - 1)` is one node per half and there are no other taps.
+
+> **Gap 1 is stale and should be struck from §5 at the next edit of that
+> section.** `fx_rv_dc()` exists, is a direct-form first-order blocker at
+> `FM1_RV_KHP = 4090` (5.14 Hz), and is called **inside the loop, after the
+> damping lowpass and before the tank allpasses**, once per half. That is
+> exactly where §2.2 says it belongs. §6.3 depends on it being there: without
+> it, BASS MULT is unsafe at any setting.
+
+### 6.1 The sixteen slots
+
+MIX occupies slot 1 for every effect type. Eight slots are in use. The
+proposal fills the other eight and renames one.
+
+| # | Name | Range | At minimum | At maximum | Must NOT |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `MIX` | 0…127 | dry, **bit-identical** (T1) | wet only | scale, filter or delay the dry at 0 — §2.4 |
+| 2 | `ROOM` | ROOM / PLATE / HALL / SHIMMER (+ proposed SIZE steps, §6.5) | 3,034-sample loop, 14.5 laps/s | 8,180-sample loop, 5.4 laps/s | change the wet **level** between rooms by more than 1.5 dB (T5); leave the shifter running when it moves off SHIMMER |
+| 3 | `DECAY` | 0…127 → `krt` 0.33…0.98, squared curve | shortest tail the loop length allows | longest | claim no time — §1.6, gap 6. The knob must publish an RT60 table or T4 cannot be run |
+| 4 | `DAMP` | 0…127 → **shelf amount** 0…1 (today: the pole, 1.0…0.45) | a wire, exactly | full one-pole at `DAMPFRQ` | be a second DECAY. At 0 it must be bit-identical to no filter, which the present code guarantees and the shelf form must preserve |
+| 5 | `DIFF-E` (was `DIFFUS`) | 0…127 → 0.30…0.86 around the room's own figure at 64 | audible discrete input echoes | maximum input smear | reach 1.0 — an allpass at unity is a resonator, not a diffuser |
+| 6 | `SHIMMR` | 0…127, SHIMMER room only | plain tail | the loop tap is entirely octave | be added *beside* the loop instead of crossfaded *into* it — that makes two loop gains that sum (§5.12) |
+| 7 | `PREDLY` | 0…127 → 0…186 ms | plate: walls inside the head | large hall | move the attack window — it and ATTACK stay independent |
+| 8 | `ATTACK` | 0…127 → 0…186 ms of 4-tap spread | tank excited once | excited four times across the window | ramp the wet *level*; the 1:2:3:4-of-ten weights sum to unity and must keep doing so |
+| 9 | `BASSMUL` | bipolar, 9 detents, 0.5x…3.2x the mid decay time, **centre exactly 1.00** | low end dies first — a small dead room | low end rings 3x the mids — a cathedral | let the loop gain reach 1.0 at **any** frequency; change the **mid** decay (T10) |
+| 10 | `BASSFRQ` | 100 Hz…1 kHz, log | only the sub rings long | the whole bottom half rings long | go above ~1 kHz, where it stops being a size cue and becomes a tone control; go so low it fights the 5.14 Hz DC blocker |
+| 11 | `DAMPFRQ` | 1 kHz…11 kHz, log | dark from the first lap | the shelf acts only at the very top | exceed the network's 11.025 kHz Nyquist, where a one-pole coefficient means nothing |
+| 12 | `MODRATE` | 0.05…3.0 Hz, both LFOs from one knob at a fixed ratio | nearly static tank | fast enough to hear as movement | reach vibrato rates; land on a small-integer ratio of the shimmer's 10.8 Hz window rate; re-create the 5:3 lock of Finding 1 |
+| 13 | `MODDEP` | bipolar, **centre = today's excursion** | static tank — the tail goes modal, and that is the control working | the geometry's full headroom: **67 samples** (hall), 69 (plate, room) | exceed `len - 2 - tap2` (Finding 2); step the tap without interpolation (§1.5) |
+| 14 | `DIFF-L` | 0…127 around the room's figure; default tied to Dattorro's `clip(decay+0.15, 0.25, 0.50)` | the tank's echoes stay countable | maximum in-loop smear | reach 1.0; be driven from the same variable as `DIFF-E` (that is gap 8) |
+| 15 | `HICUT` | 11 kHz…1 kHz, log, **top = bypass** | dark wet | full bandwidth, bit-identical to no filter | sit inside the loop (that is DAMP's job); touch the dry; be offered as the fix for T8's fold-down |
+| 16 | `LOCUT` | 20 Hz…400 Hz, log, **bottom = bypass** | full bottom, bit-identical to no filter | thin wet that sits above the bass guitar | sit inside the loop (the DC blocker is already there and is not this) |
+
+**If continuous SIZE ever ships** (§6.5 argues it should not, yet) it takes
+slot 9 and `HICUT`/`LOCUT` merge into one bipolar `EQ` slot — centre bypass,
+left a low cut, right a high cut. That is the only spare slot in the design
+and it is worth knowing where it is.
+
+#### What does not map, and why
+
+* **MODE.** This *is* `ROOM`. It is capped at three geometries plus SHIMMER
+  not for want of slots but because all four share one 16,384-word channel
+  line, and the shimmer's pitch buffer is nailed to `FX_SH_B = 5062` —
+  immediately above where the plate's lines end. More modes cost ROM (about
+  52 bytes of tables per geometry) and hand work: §1.8's rescale rule forbids
+  dividing an existing table, so every length in a new room must be *chosen*
+  and then proved coprime by T7.
+* **COLOR.** Does not map, and should not be attempted. VintageVerb's "1970s"
+  is a deliberate downsample to 10 kHz bandwidth with its own alias character
+  and noisier modulation. **We already have the artefact and not the control**:
+  the network runs at half rate behind a `[1,2,1]/4` decimator measured at
+  −12.4 dB of fold-down against T8's −40 dB bar (gap 11). Adding COLOR would
+  mean building a *second, steeper* decimator so that the "clean" setting
+  could exist — spending cycles to buy back something we never had. The dark,
+  grainy character is reachable from the controls above as `DAMPFRQ` low +
+  `MODDEP` high + `DIFF-L` low, which is a better answer than a mode switch
+  because it is continuous.
+* **SHAPE/Size.** See §6.5. Attack already exists as slot 8 and the header
+  comment in `fm1_rack.h` already names Valhalla's Concert Hall behaviour as
+  its source.
+* **What VintageVerb does not have and we do: SHIMMER.** §6.8 is about keeping
+  it.
+
+### 6.2 Cost, per parameter
+
+The deciding section. Numbers, not adjectives.
+
+**The accounting.** Budget is **1,393,152 cycles per 256-frame block** =
+**5,442 cycles per frame** (`docs/SIGNAL_PATH.md` §8). The reverb network runs
+at **half rate**, so there are **128 network samples per block** and a cost of
+*n* cycles per network sample is `n x 128` cycles per block and `n / 2` cycles
+per audio frame. The reverb channel measures **88,327 cycles/block** on the
+emulator — **690 cycles per network sample**, 345 per frame, **6.3% of
+budget**. Measured device cost has run about **2x** the emulator's instruction
+count (`docs/ROADMAP.md` records 1.92x for the whole engine), so the honest
+device figure for the channel as it stands is **~12.7%**.
+
+**The headroom.** The device sits at 85% with 3 voices and 4 FX. The remaining
+15% is **209,000 device cycles per block ≈ 104,500 emulator cycles ≈ 408
+emulator cycles per audio frame**, and that is the total for everything — every
+FX channel, every voice, every future feature. Every row below is measured
+against that number and not against the 1,393,152.
+
+**Unit costs used.** On the integer core, from the shape of the existing code:
+a one-pole with saturation (`fx_rv_muls` + sub + add + store) ≈ **14**
+instructions; a bare Q12 coefficient multiply with its sign branch ≈ **6**; an
+add or shift ≈ **1–2**; a `fx_rv_at` indexed line read ≈ **5**; a fractional
+read (`fx_rv_frac`, two indexed reads plus the interpolation) ≈ **26**. These
+reproduce the measured 690 for the whole network to within about 10%, which is
+the accuracy the ranking needs.
+
+| # | Parameter | Cyc / net smp | / frame | / block (emu) | % bud emu | % bud dev | Class |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 14 | `DIFF-L` split from `DIFF-E` | **0** | 0 | 0 | 0.00% | 0.00% | **free** |
+| 12 | `MODRATE` | **0** | 0 | 0 | 0.00% | 0.00% | **free** |
+| 13 | `MODDEP` | **0** | 0 | 0 | 0.00% | 0.00% | **free** |
+| — | Tank modulation moved inside (gap 3) | **0** | 0 | 0 | 0.00% | 0.00% | **free** |
+| 11 | `DAMPFRQ` (coefficient only, once DAMP is a shelf) | **0** | 0 | 0 | 0.00% | 0.00% | **free** |
+| 10 | `BASSFRQ` (coefficient only, once the shelf exists) | **0** | 0 | 0 | 0.00% | 0.00% | **free** |
+| 4 | `DAMP` as a shelf (1 mul + 1 sub + 1 add, x2 halves) | **18** | 9 | 2,304 | 0.17% | 0.33% | cheap |
+| 9 | `BASSMUL` (1 one-pole + 1 mul + 1 add, x2 halves) | **44** | 22 | 5,632 | 0.40% | 0.81% | cheap |
+| 15 | `HICUT` (1 one-pole x 2 channels, at half rate) | **28** | 14 | 3,584 | 0.26% | 0.51% | cheap |
+| 16 | `LOCUT` (1 one-pole x 2 channels, at half rate) | **28** | 14 | 3,584 | 0.26% | 0.51% | cheap |
+| — | Input bandwidth filter (gap 4, not a slot) | **14** | 7 | 1,792 | 0.13% | 0.26% | cheap |
+| 9alt | Continuous `SIZE`, fractional taps (del1 becomes fractional) | **21** | 10 | 2,688 | 0.19% | 0.39% | cheap in cycles, dear in calibration |
+| — | Multi-tap output, **reduced** to 3 taps/side (gap 2) | **60** | 30 | 7,680 | 0.55% | 1.10% | moderate |
+| — | Multi-tap output, **Dattorro's 14** (gap 2) | **140** | 70 | 17,920 | **1.29%** | **2.57%** | **expensive** |
+| — | Three-band Jot absorption instead of one shelf | **~84** | 42 | 10,752 | 0.77% | 1.54% | **does not fit** (and wants 2 more slots) |
+| — | Output EQ at **full** rate instead of half | **+56** | +28 | +7,168 | 0.51% | 1.03% | **does not fit, and buys nothing** |
+
+**Ranked by value per cycle.**
+
+1. `DIFF-L` — free, and it closes gap 8. A single `rv_kap` driving all eight
+   allpasses is one number doing two jobs; Dattorro's are 0.75/0.625 on the
+   input and 0.70/0.50 in the tank, and the tank's is tied to the decay.
+   Infinite value per cycle, because the denominator is zero.
+2. `MODDEP` — free, and fixing Finding 2 is required to build it, so the knob
+   pays for a correctness fix on its way in.
+3. `MODRATE` — free, and fixing Finding 1 is required to build it.
+4. `BASSMUL` + `BASSFRQ` — 44 cycles/network sample for the single largest
+   change in perceived size available anywhere on this panel. §6.3 argues it
+   at length.
+5. `DAMP` as corner + amount — 18 cycles/network sample to stop the brightness
+   control also being a decay control.
+6. `HICUT` — 28, and it will be the most-used control on the list by a player
+   fitting a reverb into a mix.
+7. `LOCUT` — 28, same argument, used less often.
+8. Multi-tap output, reduced — 60, and it is the only thing on the list that
+   buys early reflections and real L/R decorrelation at once.
+9. Continuous `SIZE` — 21 cycles buys the engine change; the calibration is
+   the cost and it is not counted in cycles (§6.5).
+
+**The recommended set is items 1–7: 118 cycles per network sample = 59 per
+frame = 15,104 cycles per block = 1.08% of budget on the emulator, 2.17% on
+the device.** That is **14.5% of the 408-cycle-per-frame headroom**, for one
+reverb channel.
+
+**What does not fit, stated plainly.**
+
+* **Dattorro's full fourteen taps.** 2.57% of device budget per reverb channel,
+  on top of the 12.7% the channel already costs. Alone it is affordable; with
+  the recommended set it takes the channel to 17.4% device and consumes 31% of
+  all remaining headroom for one effect. **Build the reduced 3-taps-per-side
+  version or none.**
+* **Four reverb channels with the full control surface.** 4 x 2.17% = 8.7%, or
+  **58% of everything left**, and that is before the taps. The honest cap is
+  **one reverb channel with the full surface, or two with the output EQ
+  bypassed** — and the EQ's bypass must therefore be a real compare-and-skip
+  (§6.1 slots 15/16), not a unity coefficient.
+* **Per-band (3-band) frequency-dependent decay**, the full Jot absorption
+  filter. 1.54% device *and* two more slots that do not exist. The one-shelf
+  approximation in §6.3 is what fits.
+* **Output EQ at full rate.** Costs double and filters a band the half-rate
+  network has already removed at 11 kHz.
+* **Continuous `SIZE` that rescales the delay lines at run time.** Not a cycle
+  problem — see §6.5.
+
+### 6.3 BASS MULT: the one most worth understanding
+
+A multiplier on the decay time *below* a crossover frequency. Above the
+crossover the tail lasts what DECAY says; below it, longer (or shorter).
+
+**Why it is the size cue.** Room acoustics has a name and a number for this.
+Beranek's **bass ratio**, `BR = (T125 + T250) / (T500 + T1000)`, is the only
+widely-used single figure that separates a large hall from a small one at the
+*same* reverberation time. Concert halls described as warm sit at BR ≈
+1.1–1.25; a dry studio room sits at or below 1.0. The physical cause is that
+air absorption and most surface absorption rise with frequency, and a large
+room gives sound more surface encounters and more metres of air before it dies
+— so the high end is removed faster in absolute terms but the low end is barely
+touched at all. A listener reads the *ratio*, not the absolute time: a 2-second
+tail with BR 0.9 sounds like a big plate, and a 2-second tail with BR 1.3
+sounds like a building. **DECAY alone cannot produce that distinction, because
+DECAY is one scalar and the distinction is a slope.**
+
+Dattorro's plate has BR well below 1 by construction. The only
+frequency-dependent element in the tank is the damping *lowpass*, which can
+make the top die faster and can never make the bottom live longer. That is
+correct for a plate and it is exactly why a plate sounds like a plate. A
+control that can push BR above 1 is a control that can make the same tank sound
+like a room.
+
+**Where it belongs in a figure of eight.** Three placement constraints, and all
+three are forced rather than chosen.
+
+1. **In series with the decay multiply, in *each* half — twice per round trip,
+   not once.** The decay scalar `krt` is applied once per half
+   (`acc = apout + t2*krt` and the mirror), so a signal meets it twice before
+   it returns. Putting the shelf in one half only gives the two halves
+   different low-frequency decay times, and because L and R are built from the
+   two halves, the stereo image would split by frequency — the bottom of the
+   tail would sit on one side. Both halves, same coefficients.
+2. **At the node that already carries the loop's frequency-dependent gain**:
+   after the damping lowpass, where `rv_lp[h]` already lives. Putting all the
+   loop's frequency shaping at one node keeps the per-lap transfer function
+   something you can write down.
+3. **Before the DC blocker, never after it.** This is the safety argument and
+   it is not optional. A low shelf with gain `m > 1` at DC raises the loop's
+   gain at 0 Hz above the gain everywhere else, and §2.2 already establishes
+   that every element in this tank is unity at DC. The DC pole is therefore the
+   *first* thing that runs away when `m` goes up. `fx_rv_dc()` — verified
+   present, 5.14 Hz corner, inside the loop, immediately after the damping
+   filter — caps the 0 Hz gain at zero regardless of `m`. **BASS MULT is only
+   safe because that blocker exists**, which is why §6.0 flags gap 1 as stale:
+   anyone reading §5 and concluding there is no DC blocker would also conclude
+   this control cannot be built.
+
+So the order inside each half becomes:
+
+```
+   sum -> damping LP -> BASS SHELF -> DC blocker -> tank allpasses -> delay
+```
+
+**What filter it needs: a low *shelf*, not a lowpass.** Built from the one-pole
+that is already the cheapest filter in the file:
+
+```
+    lo  = lp(x)                       one pole, corner = BASSFRQ
+    y   = x + (m - 1)*lo              gain m at DC, gain 1 at HF
+```
+
+One state, one coefficient for the corner, one for `(m - 1)`. At `m = 1` the
+second term is zero and the shelf is a wire — which is what makes the centre
+detent exactly neutral and makes T12's bit-exactness achievable. A *lowpass* in
+this position would attenuate the mids to boost the lows relatively, which is a
+different and worse thing: it would move the mid decay, which is the one
+behaviour §6.1 forbids this control.
+
+**The knob must be calibrated in the time ratio, and the gains involved are
+tiny.** This is the same trap as §1.6's DECAY, one level deeper. Jot's
+formulation (*Digital delay networks for designing artificial reverberators*,
+AES 90th, 1991) gives the absorbent filter directly: for a delay of `m` samples
+and a target `RT60(f)`, the filter's magnitude must be
+
+```
+    |H(f)| = 10^( -3*m / (fs * RT60(f)) )
+```
+
+Applying that to our figure of eight, where the round-trip gain is `krt^2`
+(§1.1), the ratio of low-band to mid-band reverberation time is
+
+```
+    RT60_low / RT60_mid  =  log(krt) / log(krt * m)
+```
+
+Solve it for a target ratio `r` and the numbers come out small. At `krt = 0.90`
+a doubling of the bass decay (`r = 2`) needs `m = 1.054` — a **5.4% gain
+lift**. At `krt = 0.98` the same doubling needs `m = 1.010`, **one percent**.
+The usable range of `m` is a thin shell just above 1.0 whose thickness depends
+entirely on where DECAY is set, and a knob that hands `m` to the player
+directly is a knob that does nothing at one end of DECAY and oscillates at the
+other.
+
+**Therefore it is a two-dimensional table, generated offline.** A
+`FM1_RV_BASS[128][9]` of Q12 values — 128 DECAY positions by 9 detented BASSMUL
+ratios (0.5, 0.63, 0.79, **1.00**, 1.26, 1.59, 2.0, 2.5, 3.2) — giving the
+low-band loop gain `krt_low` directly. 2,304 bytes of ROM, one lookup at knob
+rate, nothing per sample, and the generator clamps every entry to
+`krt_low <= 4055` (0.99) so that no combination of the two knobs can put the
+low band's loop gain at unity. The generator belongs beside
+`scripts/gen_rv_dcomp.py` and for the same reason: the arithmetic is where it
+can be read, and the engine does a lookup.
+
+Nine detents rather than 128 steps because this is a *ratio* control. Players
+set bass ratios in halves and doubles; nobody asks for 1.31.
+
+### 6.4 The other three that need argument
+
+**DAMPING as two controls.** A one-pole lowpass has one parameter, and that
+parameter is both "where" and "how much" at the same time — the response falls
+6 dB/octave above the corner and keeps falling for ever. There is no setting
+that means "take 3 dB off the top and leave it there". Inside a loop that
+matters more than outside one, because §1.6's per-lap argument cuts both ways:
+twenty laps of a gentle filter is a steep one, and twenty laps of a filter that
+never stops falling is a tail with no top at all after a second.
+
+Splitting it is the standard high shelf:
+
+```
+    y = x + a*(lp(x) - x)             a = DAMP amount, 0..1
+```
+
+`a = 0` is a wire (and must be bit-identical to one, preserving the property
+`fm1_rv_klp`'s comment already insists on); `a = 1` is today's full one-pole;
+the corner is `DAMPFRQ`. One extra multiply and one extra add per half, 18
+cycles per network sample for both.
+
+What this buys is that **DECAY starts meaning the mid-band time**. Today,
+turning DAMP up shortens the tail at every frequency the filter reaches, so
+DAMP is partly a decay control and the two knobs cannot be set independently —
+which is exactly the failure §6.1 forbids. With a shelf, the HF loss per lap
+settles at `(1-a)` instead of running to zero, and T10's "mid decay must not
+move" measurement becomes meaningful for both DAMP and BASSMUL.
+
+**DIFFUSION split into EARLY and LATE.** Gap 8 records that one `rv_kap` drives
+all four input diffusers *and* all four tank allpasses, with the signs
+alternating. These are two different jobs:
+
+* The **input** chain (`RV_AP1…AP4`, outside the loop) turns the transient into
+  a cloud once. Its coefficient sets how much of the original attack survives
+  into the tank — low values leave a recognisable click, high values leave a
+  puff of air. This is what Valhalla calls Early.
+* The **tank** allpasses (`RV_D1A/B`, `RV_D2A/B`, inside the loop) are applied
+  on *every lap*. Their coefficient compounds, so it sets how fast echo density
+  multiplies and therefore whether a long tail is smooth or grainy. This is
+  Late, and Dattorro ties it to the decay —
+  `decay_diffusion_2 = clip(decay + 0.15, 0.25, 0.50)` — because a long decay
+  gets more laps in which to ring and wants more smearing per lap, while a
+  short one wants less, since at short decays the diffusion *is* the sound.
+
+Cost: **zero cycles per sample.** One more `int32_t` in `fx_chan_t`, one more
+case in `fx_chan_set_slot_q8`, and the four tank calls read `rv_kapl` instead
+of `rv_kap`. The multiplies are already being executed. `DIFF-L`'s centre
+detent should be Dattorro's decay-tied value rather than a constant, so that
+leaving the knob alone gives the paper's behaviour and moving it is a
+deliberate departure.
+
+**MODULATION rate and depth.** Free, per §6.0, with two prerequisites that are
+really bug fixes (Findings 1 and 2) and one that is a gap (gap 3, §6.6).
+
+Ranges: `MODRATE` 0.05–3.0 Hz with both LFOs driven from one knob through a
+fixed non-rational ratio. Two independent rate knobs are a worse control, not a
+better one — the player cannot hear two LFO rates in a reverb tail, they can
+only hear whether the tail is locked or not, and two knobs make locking
+reachable. `MODDEP` bipolar with **centre at today's excursion**, running down
+to a genuinely static tank and up to the geometry's headroom (67 samples in the
+hall = 3.0 ms at 22.05 kHz, which is deep).
+
+**Output EQ: outside the loop, inside the wet branch, at half rate.** Three
+decisions, each with a reason:
+
+* **Outside the loop.** A high cut inside the loop is a damping control, and
+  DAMP already is one. Two controls doing the same thing at different points in
+  the same loop is how a panel becomes unsettable.
+* **Inside the wet branch.** Putting it after the mix would filter the dry and
+  break T1's bit-identity, which §2.4 makes absolute.
+* **At half rate**, i.e. applied to `wl`/`wr` inside `fx_rv1` before
+  `fx_rv_half` interpolates them. Half the cycles, and a HICUT has nothing to
+  do above 11 kHz because the half-rate network has already removed it.
+
+Both must bypass by **compare-and-skip at their neutral end**, not by a unity
+coefficient: a one-pole at a "neutral" corner is never exactly unity in integer
+arithmetic, and T12 is an integer test.
+
+One warning worth putting in writing: **HICUT must not be offered as the answer
+to gap 11.** It will make the fold-down measured by T8 quieter and will not
+make it less wrong, and the difference matters because the alias products land
+at 7 kHz, inside the band HICUT would be used to shape rather than above it.
+
+### 6.5 SIZE: continuous, or a set of geometries?
+
+§1.8's rescale rule is the constraint: delay lengths scale with time, then
+**move to the nearest prime** and **re-verify pairwise coprimality**, and §2.1
+says what happens when that is skipped — coincident modes ring longer than the
+rest of the tail and the tail acquires a note.
+
+**Continuous SIZE by rescaling the lines cannot be done at run time.** Four
+reasons, in order of how final they are:
+
+1. **There is no run-time prime search.** Snapping to the nearest prime is a
+   table lookup or a sieve, and neither belongs in a knob handler on this core.
+   A table of pre-snapped lengths *is* a set of pre-computed geometries, which
+   is the answer this section arrives at.
+2. **Primes are not dense enough for "continuous" to be true.** Near the hall's
+   1,709-sample line, consecutive primes are 10–20 apart. A SIZE knob that
+   snapped the lines would move the loop in steps of roughly 1% — audible as a
+   step, not a sweep. The word "continuous" would be a lie on the panel.
+3. **Changing a line's length invalidates its contents.** `rv_c[n]` indexes
+   modulo `rv_len[n]`; changing the length re-points every read in the line at
+   a sample written at a different time. The result is a burst of broadband
+   noise, not a smooth size change.
+4. **The level calibration is per geometry and was measured, not derived.** This
+   is the one that actually decides it. `FM1_RV_GAIN` is `{819, 300, 250}` and
+   the comment beside the room's 250 records that **170 was the arithmetic
+   estimate and it came back at 0.58x dry against the others' 0.85** — "the
+   relationship between loop length and settled level is not linear". On top of
+   that, `FM1_RV_DSTR` is per *room* and `FM1_RV_DCOMP` is normalised at
+   DECAY 100. A continuous SIZE therefore needs a **two-dimensional measured
+   calibration (size x decay)**, or it will fail T5 the moment it moves. That
+   is not a cycle cost and it cannot be estimated away; it is a measurement
+   campaign.
+
+**What *is* achievable, and it is worth having.** A limited continuous SIZE by
+**moving the read taps of the two long delays**, leaving every line length
+alone:
+
+* `RV_DEL2` is already read fractionally, at `rv_tap2` with the LFO on top.
+* `RV_DEL1` is read with `FX_RV_TAIL` — the oldest sample, delay exactly `len`.
+  Making it fractional too costs about **21 cycles per network sample** (a
+  `fx_rv_frac` at ~26 replacing a tail read at ~5).
+* Scale both taps by the same factor over, say, **0.60x…1.00x**. The lines stay
+  their prime lengths; only the portion of them in use changes.
+* Coprimality survives, and for a better reason than luck: with fractional taps
+  the **effective lengths are not integers**, so §2.1's exact mode-coincidence
+  condition — `k1/L1 = k2/L2` for small integers — is not satisfiable in the
+  first place. The same ratio is held between the two halves throughout, so
+  their relationship is exactly the one the geometry was chosen for.
+* The allpasses do **not** scale. Musically this is defensible and is close to
+  what Valhalla's Size does at the short end: the room gets smaller while the
+  diffusion stays where it was, so a small setting is dense and tight rather
+  than merely short.
+
+It still needs the size x decay level calibration of point 4 — but over a
+0.6–1.0 range on a *fixed* geometry that is one table per room rather than a
+redesign, and T14 is written to decide whether it passes.
+
+**Recommendation.** Ship SIZE first as **more entries in `ROOM`** — additional
+pre-computed geometries, each with hand-chosen primes, a T7 check and a
+measured gain. That costs **zero cycles** and about 52 bytes of ROM per
+geometry. Promote it to a continuous slot-9 control only after the level model
+of §2.3 and gaps 5/6 are settled, because until DECAY claims a time (gap 6)
+there is nothing for SIZE to be measured against.
+
+### 6.6 Which controls require a gap to be closed first
+
+The implementation order is only honest if it names its dependencies. Each row
+is a proposed control and the §5 gap it waits on.
+
+| Control | Blocked on | Why, exactly |
+| --- | --- | --- |
+| `DIFF-L` | **nothing** | Closes gap 8 itself. Ship first. |
+| `MODRATE` | **nothing** (but fix Finding 1 with it) | The increments already exist; only the 5:3 lock has to go. |
+| `MODDEP` | **gap 3**, and Finding 2 | The knob is free; its *meaning* is not. LFO1 smears `RV_AP1`, an **input** diffuser. §1.5 is explicit that modulating the input stage does not move the tank's poles and is not a substitute. A DEPTH knob on LFO1 as wired today is a depth knob on input smear — it will be turned up by a player chasing a metallic tail and it will not help. Move the modulation into the tank first, then the knob means what the label says. The move itself is free. |
+| `DAMP` split | **nothing**, but read gap 7 | Gap 7 records that the present floor lands a quarter octave low (2,098 Hz where the rate-scaling rule gives 2,503). Re-deriving the corner is part of building `DAMPFRQ`, so the two should be done together or the new knob inherits the old error as its calibration. |
+| `BASSMUL` / `BASSFRQ` | **gap 6**, hard | A multiplier on the decay time cannot be calibrated against a decay time nobody has measured. §5.6 records that the arithmetic predicts RT60 ≈ 59 s at DECAY 127 and the probe reports nothing like it, and that **nobody currently knows which is wrong**. The `FM1_RV_BASS` table of §6.3 is generated from `log(krt)`; if `krt` is not what sets the decay time, the table is generated from the wrong variable. **Run T4 before writing the generator.** |
+| `BASSMUL` | gap 1 — **already closed** | Verified: `fx_rv_dc` is present, inside the loop, after the damping filter. §5's gap 1 is stale. Without it this control would be unbuildable at any setting above 1.0. |
+| `HICUT` / `LOCUT` | **nothing** | But see gap 11: neither is the fix for fold-down. |
+| `SIZE`, continuous | **gaps 5 and 6**, hard | Needs the level model to be a *function* rather than a per-room measured constant. Gap 5 (the `sqrt(1-krt^2)` vs `sqrt(1-krt^4)` question, now fixed in `FM1_RV_DCOMP` per the generated comment) and the per-room `FM1_RV_DSTR` fractions must be shown to be measuring room physics before a continuous size can interpolate between them. |
+| `DIFF-E`, as an *early reflection* control | **gap 2** | The input-diffusion coefficient works today and will change the sound today. What it cannot do today is behave like Valhalla's Early, because there is **no early-reflection structure at all** — §5.2 and §1.7. Early vs Late only becomes two audibly separate controls once there are short output taps for the early energy to arrive on. **T13 is the test that decides whether the split is real, and it will fail on the present single-tap output.** |
+| Multi-tap output (gap 2 itself) | nothing, but 2.57% device for the full fourteen | The enabler for `DIFF-E`-as-early, for SIZE's size cue, and for the L/R decorrelation T3 measures. Build the reduced 3-taps-per-side version at 1.10%. |
+
+**Recommended implementation order.**
+
+| Step | What | Cyc/net smp | % budget (device) | Gate |
+| --- | --- | ---: | ---: | --- |
+| 0 | Fix Findings 1 and 2; strike gap 1 from §5 | 0 | 0.00% | T3 (ZCR stability), then T15 |
+| 1 | `DIFF-L` split (closes gap 8) | 0 | 0.00% | T13 (expected to fail its early half until step 9) |
+| 2 | Move LFO1 into the tank (closes gap 3) | 0 | 0.00% | T3, T15 |
+| 3 | `MODRATE`, `MODDEP` | 0 | 0.00% | T9, T11, T15 |
+| 4 | **Run T4.** Publish knob → RT60 (closes gap 6) | 0 | 0.00% | T4 itself |
+| 5 | `DAMP` shelf + `DAMPFRQ` (closes gap 7) | 18 | 0.33% | T9, T10's mid-decay half |
+| 6 | `BASSMUL` + `BASSFRQ` | 44 | 0.81% | T10, T5, T15 |
+| 7 | `HICUT` + `LOCUT` | 56 | 1.03% | T12, T1 |
+| 8 | SIZE as extra `ROOM` geometries | 0 | 0.00% | T7, T5 |
+| 9 | Multi-tap output, 3 per side (partly closes gap 2) | 60 | 1.10% | T3, T13 |
+| 10 | Continuous `SIZE`, only if steps 4 and 8 settled the level model | 21 | 0.39% | T14 |
+| | **steps 1–7 (the recommended set)** | **118** | **2.17%** | |
+| | **steps 1–9** | **178** | **3.27%** | |
+| | steps 1–10 | 199 | 3.66% | |
+
+Steps 0–4 cost nothing and are where most of the value is. That is not a
+coincidence: the controls that are free are free because the arithmetic is
+already being executed on a constant, and a constant that is already being
+multiplied is the cheapest knob in any engine.
+
+### 6.7 Acceptance tests for the new controls
+
+Same style as §3. Signals come from `dsp/host/saw_probe.cc`'s bin-aligned
+additive saw unless stated otherwise; §3.0's rules about bin-alignment,
+band-limiting, level and settling apply unchanged. Every test reports its
+measured number, not PASS/FAIL alone (§3, Reporting).
+
+---
+
+#### T9 — Every new control is monotonic and click-free
+
+**Setup.** MIX = 127, every room. One control at a time; all others at default.
+
+**Signal.** The bin-aligned saw at −12 dBFS, continuous. Step the control under
+test from 0 to 127 in single steps, 50 ms apart, then back down.
+
+**Measure.**
+1. A per-control monotone metric, sampled over the 40 ms before each step:
+   `BASSMUL` → T30 at 110 Hz; `DAMP`/`DAMPFRQ`/`HICUT` → spectral centroid of
+   the wet; `LOCUT` → energy below 200 Hz; `DIFF-E`/`DIFF-L` → crest factor in
+   their own window (T13); `MODRATE` → the modulation sideband spacing around
+   the 10th harmonic; `MODDEP` → the sideband *width*; `SIZE` → the measured
+   round trip (T14).
+2. **Click:** `max |out[n] - out[n-1]|` in the 2 ms **after** each step,
+   against the same quantity in the 10 ms **before** it.
+
+**Pass.**
+* The metric is monotone across the sweep with **at most one reversal**, and
+  any reversal is smaller than the metric's own standard deviation measured
+  over a 40 ms window at a fixed setting.
+* **No step produces a `max |Δ|` more than 2.0x the pre-step `max |Δ|`.** That
+  is the click threshold, and it is deliberately tight: a coefficient that
+  changes instantly inside a loop with gain 0.98 is heard as a tick that then
+  rings for the length of the tail.
+* The down-sweep's metric matches the up-sweep's at every setting to within
+  **0.5 dB or 2%** of the metric's range. Hysteresis here means a knob handler
+  with state in it.
+
+---
+
+#### T10 — BASS MULT changes the low decay and not the mid
+
+The test the control exists for.
+
+**Setup.** MIX = 127, DAMP = 0, DECAY fixed at 80, `BASSFRQ` at its default
+(500 Hz). Every room. `BASSMUL` at its minimum detent (0.5x), **centre
+(1.00)** and maximum (3.2x).
+
+**Signal.** Two bursts, measured in **separate runs** — the Schroeder
+integration of T4 is per band and cannot be run on a mixed signal. Each is
+500 ms at −6 dBFS followed by 20 s of silence: one at **110 Hz** (below the
+crossover), one at **1 kHz** (above it).
+
+**Measure.** T4's Schroeder backward integration and T30 fit on each tail,
+giving `RT60_low` and `RT60_mid`, and their ratio.
+
+**Pass.**
+* At **centre**: `RT60_low / RT60_mid = 1.00 ± 0.10`, and both within T4's own
+  ±15% of the published DECAY-80 figure. A centre detent that is not neutral is
+  a fault in the table, not a tuning choice.
+* At **maximum**: ratio **≥ 1.8**. At **minimum**: ratio **≤ 0.6**.
+* **`RT60_mid` must not move by more than ±10% across the whole `BASSMUL`
+  range.** This is the pass/fail that distinguishes a bass multiplier from a
+  second decay knob, and it is the one most likely to fail — a shelf
+  implemented as a lowpass will fail it by construction.
+* The fit's `r² ≥ 0.98` on both bands at every setting (T4's criterion). A low
+  `r²` on the 110 Hz tail at maximum means the low band is approaching unity
+  loop gain and the `FM1_RV_BASS` clamp is too loose.
+* **Crossover sanity:** repeat the 110 Hz burst with `BASSFRQ` at its minimum
+  (100 Hz), where the test tone is now *above* the crossover. The ratio must
+  return to **1.00 ± 0.10** at every `BASSMUL` setting. If it does not, the
+  shelf's corner is not where the knob says.
+
+---
+
+#### T11 — MOD DEPTH at centre is bit-identical to today
+
+`MODDEP` is bipolar with **centre = today's excursion**
+(`FX_RV_SMEAR[geo][1]` for LFO1 and the literal 100 for LFO2, after the
+Finding-2 re-derivation). "Depth 0 is today" is only achievable if the knob is
+centred there; a unipolar knob whose zero is today cannot also reach a static
+tank, and a static tank is a thing worth being able to hear. Build the
+reference capture from the current engine first.
+
+**Signal.** A single full-scale impulse, then 10 s of silence. Then repeat with
+the §3.0 saw. Both channels. ROOM × {ROOM, PLATE, HALL, SHIMMER} × DECAY ×
+{40, 80, 127}.
+
+**Pass — part A.**
+* `out[n] == ref[n]` **exactly**, every sample, every channel, every
+  combination. Integer equality, no tolerance, as T1.
+* The LFO phase accumulators must still advance at centre, or the state
+  diverges and this test will catch it on the second of the twelve
+  combinations rather than the first.
+
+**Part B — the knob reaches a real zero.** At `MODDEP` = minimum, with DECAY at
+127 and DAMP 0, T3's zero-crossing-rate measurement must show the failure §2.5
+describes: **ZCR standard deviation across windows below 5% of its mean**, i.e.
+a locked, modal tail. That is the control working, not a regression. A minimum
+setting that still produces a drifting ZCR means the LFO term is not actually
+reaching zero.
+
+**Part C — Finding 2 is fixed.** Log the del2 tap offset for one full LFO
+period at maximum depth. **No sample of it may equal `len - 2`.** The present
+engine fails this for 38.5% of each cycle in the hall and 37.1% in the plate
+and room.
+
+---
+
+#### T12 — Output EQ at neutral does not touch the wet
+
+**Setup.** MIX = 127, `HICUT` at maximum (11 kHz), `LOCUT` at minimum (20 Hz) —
+both neutral. Every room, three decays.
+
+**Signal.** The bin-aligned saw, settled per §3.0, plus a separate impulse run.
+
+**Measure.**
+1. `max |out[n] - ref[n]|` against a build with the EQ code compiled out.
+2. Per-harmonic response `R(n)` as in T2.
+3. Wet RMS over the measurement frame.
+
+**Pass.**
+* **Sample difference exactly 0.** Achieved by a compare-and-skip, not by a
+  unity coefficient; a one-pole at a nominally neutral corner is never unity in
+  Q12 and will fail this by a few LSBs per sample — which then recirculates.
+* Every harmonic **0.00 dB**; wet RMS difference **0.00 dB**.
+* And with MIX = 0, T1 still passes bit-exactly at every EQ setting — the EQ
+  must be incapable of reaching the dry.
+
+---
+
+#### T13 — EARLY and LATE diffusion are two controls, not one
+
+**Setup.** MIX = 127, DECAY long, DAMP 0. Every room.
+
+**Signal.** A single full-scale impulse, then 4 s (T3's signal).
+
+**Measure.** T3's crest factor, in two windows: **0–30 ms** (early) and
+**200–400 ms** (late), each as the mean of its 10 ms sub-windows.
+
+**Pass.**
+* Sweeping `DIFF-E` from minimum to maximum changes the **0–30 ms** crest by
+  **≥ 1.5** and the **200–400 ms** crest by **≤ 0.5**.
+* Sweeping `DIFF-L` does the reverse: **≥ 1.5** in the late window, **≤ 0.5**
+  in the early one.
+* If both knobs move both windows by similar amounts, they are one control
+  wearing two labels and the split has not been built.
+
+**Expected to fail its early half until gap 2 is closed**, and that is the
+point of writing it down now: with one output tap per half there is no early
+structure for `DIFF-E` to shape, so the 0–30 ms window will barely respond.
+Record the number, ship the control anyway (it is free and it does change the
+tank's input), and re-run when the taps land.
+
+---
+
+#### T14 — SIZE is monotone in round-trip time and neutral in level
+
+Only applicable if §6.5's continuous SIZE is built.
+
+**Setup.** MIX = 127, DECAY fixed at 80, DAMP 0. SIZE at 0, 32, 64, 96, 127.
+
+**Signal.** Impulse for the round trip; the §3.0 saw for the level.
+
+**Measure.**
+1. **Round trip:** autocorrelation of the impulse tail, first peak above 50 ms.
+2. **Level:** output RMS over a 4 s settled frame, per T5.
+3. T7's coprimality check does not apply (lengths are unchanged) but the
+   **effective** tap offsets must be logged, and the two long delays' tap ratio
+   must be constant across the sweep to within one sample.
+
+**Pass.**
+* Measured round trip within **±2%** of the value computed from the tap
+  positions, at every setting, and **monotonically increasing** with the knob.
+* **Level spread across the whole SIZE range ≤ 1.0 dB** at fixed DECAY — T5's
+  threshold, applied to the new axis. This is the criterion that decides
+  whether continuous SIZE ships at all (§6.5, point 4). A spread above 1.0 dB
+  means the size × decay calibration has not been done, not that SIZE needs
+  trimming.
+* T3's crest and ZCR criteria still pass at every SIZE setting. A shortened
+  loop that goes modal is the §2.1 failure arriving through the back door.
+
+---
+
+#### T15 — SHIMMER invariance: the regression guard
+
+**The most important test in this section**, and the cheapest.
+
+**Setup.** ROOM = SHIMMER. **Every new control at its default/centre.**
+SHIMMR × {0, 64, 127} × DECAY × {40, 80, 127} × DAMP × {0, 64}.
+
+**Signal.** A full-scale impulse, then **10 s** — long enough for the octave to
+climb through several generations and for the damping to stop it.
+
+**Pass.** `out[n] == ref[n]` **exactly**, both channels, every sample, against
+the pre-change build.
+
+**Any new control that cannot hold this at its default is not ready to ship.**
+Not "sounds close". Equal. §6.8 is the reason.
+
+---
+
+### 6.8 Warning: what each control does to the SHIMMER
+
+The shimmer is the part of this reverb that is better than the commercial units
+it gets compared to, and it is the part most easily destroyed by a control
+added for a different reason. The mechanism is in `fx_sh_tick` and the
+crossfade at `t1 = t1 + fx_rv_muls(fx_sh_tick(c, t1) - t1, c->rv_shim)`: the
+pitch shifter sits **inside the loop**, crossfading **one of the two
+figure-of-eight taps** (`t1`, the `RV_DEL1` tail). Its loop gain is therefore
+not `krt²` but `krt² x crossfade_loss x FM1_RV_SHMK` — measured at 0.858 and
+1.14 respectively — and `FM1_RV_DSTR` records the consequence: SHIMMER gives
+**3.5 dB of swing on the DECAY scan where the other rooms give 8.9**.
+
+**The one rule.** The shimmer is a **per-lap** process: each trip round the
+loop shifts the content up another octave, and what stops the climb is the
+damping eating content that has left the band. **Anything that changes the
+per-lap gain or the per-lap spectrum changes the shimmer.** To preserve it
+exactly, five things must be held constant: `krt`, SHIMMER's fixed `rv_klp`
+(`FM1_RV_KLPS`, 0.90), the tank allpass coefficient, the loop length, and
+`FM1_RV_SHMK`.
+
+| Control | Changes the shimmer? | What must be held, and why |
+| --- | --- | --- |
+| `MIX`, `PREDLY`, `ATTACK` | **No** | All outside the loop. Safe. |
+| `DIFF-E` | **No, meaningfully** | The input diffusers are outside the loop; the shifted content never passes them again. Safe. |
+| `DIFF-L` | **Yes, strongly** | The tank allpasses are what every generation of octave passes through on every lap. More late diffusion smears each octave's onset — that is the difference between *sheen* and *discrete octaves arriving*. The centre detent must reproduce today's `rv_kap` exactly for the SHIMMER room (the existing `fm1_rv_kap` already centres on the room's own figure; `DIFF-L` must keep that property) or the character moves the moment the control is added. |
+| `DAMP` / `DAMPFRQ` | **Yes, and they are already special-cased** | SHIMMER **ignores the DAMP knob today** — `fx_chan_set_slot_q8` case 3 skips it and case 1 forces `FM1_RV_KLPS = 0.90`, deliberately brighter than it looks like it should be "because the damping is what EVENTUALLY stops the octaves climbing — too much of it and the shifted content is eaten after two passes and there is no shimmer, only a dull reverb." **Keep the special case.** When DAMP becomes a shelf, SHIMMER must take a fixed (corner, amount) pair equivalent to today's 0.90 one-pole and continue to ignore both knobs. Exposing DAMP in SHIMMER would hand the player a knob whose top half deletes the effect. |
+| `BASSMUL` / `BASSFRQ` | **Yes, and it is the dangerous one** | The shimmer's loop gain is *already* lifted above `krt²` by `FM1_RV_SHMK`. At DECAY 127 the round trip is `0.96 x 0.858 x 1.14 = 0.939`; a bass multiplier of 1.5 on top of that is **1.41 — a runaway**, and the DC blocker caps 0 Hz only, not 60 Hz. The `FM1_RV_BASS` generator of §6.3 must take `FM1_RV_SHMK` and the crossfade loss into account for the SHIMMER room, or the clamp is computed for the wrong loop. **Recommendation: halve `BASSMUL`'s upward range in SHIMMER, or disable boost there entirely.** It is also the control the shimmer needs least — the effect ascends, and a knob that makes the *bottom* ring longer pulls against it. |
+| `MODRATE` / `MODDEP` | **Yes: indirectly today, directly after gap 3** | LFO2 moves the `RV_DEL2` tap — the half the shifter is **not** in — so today the shifted path is modulated only by LFO1's input smear. Closing gap 3 by moving LFO1 into the tank would put modulation on the shifted path **for the first time**. Do it on `RV_D2A/B` (the half without the shifter) first and measure with T15 before touching the `del1` half. Separately: the shifter has its own warble at `FX_SH_INC`, one window per 2,048 samples = **10.77 Hz**. `MODRATE`'s range must stay well below it and must not reach a small-integer ratio of it, or the two beat and the sheen pulses. The 0.05–3.0 Hz range of §6.1 is chosen for that. |
+| `SIZE` | **Yes, badly, and it also collides** | Two separate problems. (a) **Memory:** `FX_SH_B = 5062` sits immediately above where the plate's lines end, and SHIMMER *is* the plate geometry for exactly that reason. Any SIZE that scales the plate's lines **upward** walks into the shifter's buffer — the same class of fault as the AP1 smear that dropped a core. Scaling downward is safe. (b) **Character:** the octave-climb rate is laps per second, which is `fs / loop_length`. The plate's 8.7 laps/s *is* the rate at which the shimmer ascends, and that rate is the sound. **Clamp SIZE to ≤ 1.0x for SHIMMER**, and treat any change at all as a character change requiring a listen, not just a T15 run. |
+| `HICUT` | **Yes, in the worst way** | It is outside the loop, so it cannot stop the octaves climbing — it only removes them **after** the tank has spent cycles making them. A player reaching for HICUT to tame a bright shimmer is paying for sheen and then throwing it away. **The shimmer's brightness is set with DAMP, inside the loop, where it also limits the climb.** The panel should leave HICUT neutral in every SHIMMER factory patch, and the manual should say why. |
+| `LOCUT` | **No** | Outside the loop, below everything the shifter produces. Safe, and arguably useful — the shifter's crossfade is the one block in this tank that generates low-frequency content the input never had (§5.12), and T2 run on the SHIMMER room is the test for it. |
+
+**The standing instruction.** Before any change to `fx_rv1`, `fx_sh_tick`,
+`FM1_RV_SHMK`, `FM1_RV_KLPS`, the geometry tables or the diffusion
+coefficients: run **T15**. It costs one impulse and ten seconds of comparison,
+and it is the only thing standing between an incremental improvement to the
+reverb and the loss of the one effect on this instrument that nobody wants
+replaced.

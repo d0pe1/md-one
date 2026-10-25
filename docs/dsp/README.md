@@ -97,7 +97,9 @@ to test and catastrophic to get wrong:
 |---|---|---|
 | State-variable filter | [FILTER.md](FILTER.md) | saw per-harmonic response |
 | Reverb | [REVERB.md](REVERB.md) | saw spectrum, impulse density, decay |
+| Delay | [DELAY.md](DELAY.md) | saw on the comb peaks, tap position, per-lap decay |
 | Granular sprayer | [GRANULAR.md](GRANULAR.md) | saw per-harmonic transposition, constant-input OLA |
+| Chorus / flanger | [CHORUS.md](CHORUS.md) | saw per-harmonic comb against its closed form, constant-input identity |
 
 GRANULAR.md is the one specification here for a block that **does not exist
 yet** — written first, for once, rather than after a player found the fault.
@@ -105,7 +107,16 @@ It has no "current implementation" section; in its place it maps the shimmer's
 `fx_sh_tick`, which is already a frozen two-grain case of it, and states why
 the shimmer must stay a separate code path.
 
-Blocks not yet specified: delay, chorus, wavefolder, overdrive, bitcrusher,
+DELAY.md specifies a block that exists with five of its sixteen controls, and
+is the first here to cost every proposed control in cycles before any of them
+is written — §3 is a ranked table with an implementation order and a list of
+what does not fit.
+
+CHORUS.md is the third of that kind and the most extreme case of it: the block
+exists with **three** of its sixteen controls, and most of what separates a
+chorus from a flanger, a vibrato and an ensemble is a constant in the source.
+
+Blocks not yet specified: wavefolder, overdrive, bitcrusher,
 width, EQ, the comb and resonator inserts. They are in the instrument and
 they are not yet written down, which is exactly the condition this directory
 exists to end.
