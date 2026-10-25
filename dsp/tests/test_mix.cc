@@ -686,6 +686,210 @@ static void test_delay_mode(void)
     }
 }
 
+/* One DFT bin of the left channel of dt_long, by Goertzel. `k` must be a
+ * whole bin index, which is the entire reason the window below is a whole
+ * number of loop periods: the comb peaks then land dead centre and there is
+ * no leakage to correct for and no window to apologise for. Host-side, so
+ * double and libm are fine -- the integer rule is for the engine. */
+static double dt_long_bin(long n, long k)
+{
+    double w = 2.0 * M_PI * (double)k / (double)n;
+    double cw = cos(w), sw = sin(w), c = 2.0 * cw;
+    double s1 = 0.0, s2 = 0.0;
+    for (long i = 0; i < n; i++) {
+        double s0 = (double)dt_long[2 * i] + c * s1 - s2;
+        s2 = s1; s1 = s0;
+    }
+    double re = s1 - s2 * cw, im = s2 * sw;
+    return 2.0 * sqrt(re * re + im * im) / (double)n;
+}
+
+/* HICUT: THE KNOB THAT WAS DRAWN AND NEVER WIRED.
+ *
+ * Slot 3 of a delay is labelled DAMP in FM1_FX_PN and printed as a
+ * percentage, and until this was fixed it reached fx_chan_set_p3, which
+ * acts only for FX_LP and FX_HP. The damping one-pole in the feedback path
+ * stayed wherever fx_chan_init left it -- every repeat this instrument has
+ * ever made had the same tone, whatever the panel said.
+ *
+ * SO THIS MEASURES THE SPECTRUM AND NOT A STORED BYTE. The byte was always
+ * stored correctly; a test that read it back would have passed for the whole
+ * life of the bug. What has to move is the sound of the repeats.
+ *
+ * The setup is DELAY.md 5.0(1): TIME forced to 4096 samples at stage 0, so
+ * the 65536-sample capture is exactly 16 whole loop periods and comb peak m
+ * is bin 16*m. 4096 is not a table entry, so d_q8/d_tgt/d_sh are set
+ * directly -- the public setter is for test_delay_long, where the table is
+ * what is being tested. FEEDBACK 64 so the tail is 90 dB down well inside
+ * the window and nothing is truncated into leakage.
+ *
+ * The three bins: 107.7 Hz for the level the damping must NOT move (a
+ * one-pole's DC gain is 1, so if this walks with the knob the filter has
+ * been put on the output or it is normalising), and 1076.7 / 8074.9 Hz for
+ * the tilt it must. */
+#define DD_T    4096            /* the loop period, samples */
+#define DD_LAPS 8
+#define DD_N    (DD_T * (DD_LAPS + 1))
+
+/* Energy of one repeat above about 4 kHz.
+ *
+ * Three cascaded one-pole high-passes at 4 kHz -- 18 dB an octave, which is
+ * enough to make this a band measurement rather than a level measurement,
+ * and it is a reference filter in double so none of the engine's own
+ * arithmetic is in the answer. The whole response is filtered once and then
+ * cut into laps, so the filter's own settling is outside lap 1. */
+static double dd_hp[DD_N];
+
+static void dd_highpass(void)
+{
+    const double a = 1.0 / (1.0 + 2.0 * M_PI * 4000.0 / 44100.0);
+    double y[3] = { 0, 0, 0 }, px[3] = { 0, 0, 0 };
+    for (long i = 0; i < DD_N; i++) {
+        double x = (double)dt_long[2 * i];
+        for (int s = 0; s < 3; s++) {
+            double o = a * (y[s] + x - px[s]);
+            px[s] = x; y[s] = o; x = o;
+        }
+        dd_hp[i] = x;
+    }
+}
+
+static double dd_lap_db(int lap)
+{
+    double e = 0.0;
+    for (long i = (long)lap * DD_T; i < (long)(lap + 1) * DD_T; i++)
+        e += dd_hp[i] * dd_hp[i];
+    return 10.0 * log10(e / (double)DD_T + 1e-12);
+}
+
+static void test_delay_damp(void)
+{
+    static fm1::fx_rack_t r;
+    const uint8_t KNOB[] = { 0, 32, 64, 96, 127 };
+    const unsigned NK = sizeof KNOB / sizeof KNOB[0];
+    double lap[5][DD_LAPS + 1], fall[5], lo[5];
+    unsigned i;
+    int j, darken = 1, opens = 1, level = 1;
+
+    printf("\ndelay: HICUT moves the damping in the feedback path\n");
+    printf("    %-9s %9s %9s %9s %9s %9s  %10s\n", "knob",
+           "lap 1", "lap 2", "lap 4", "lap 6", "lap 8", "8 minus 1");
+
+    for (i = 0; i < NK; i++) {
+        fx_rack_init(&r);
+        fx_chan_set_slot_q8(&r.ch[0], 0, 127 << 8);              /* MIX: wet */
+        fx_chan_set_slot_q8(&r.ch[0], 2, 110 << 8);              /* FEEDBACK */
+        fx_chan_set_slot_q8(&r.ch[0], 3, (int32_t)KNOB[i] << 8); /* HICUT */
+        fx_chan_set_slot_q8(&r.ch[0], 4, 0);                     /* SINGLE */
+        fx_chan_set_type(&r.ch[0], FX_DELAY);
+        fx_chan_set_dest(&r.ch[0], DEST_OUT);
+        r.ch[0].d_tgt = r.ch[0].d_q8 = DD_T << 8;
+        r.ch[0].d_sh  = 0;
+
+        delay_impulse_long(&r, 20000, (uint32_t)DD_N);
+        /* The level the damping must NOT move, measured on a comb peak:
+         * DD_N is a whole number of loop periods, so bin DD_LAPS+1 per lap
+         * lands dead centre. A one-pole is unity at DC. */
+        lo[i] = 20.0 * log10(dt_long_bin(DD_N, (DD_LAPS + 1) * 10) + 1e-12);
+        dd_highpass();
+        for (j = 1; j <= DD_LAPS; j++) lap[i][j] = dd_lap_db(j);
+        fall[i] = lap[i][DD_LAPS] - lap[i][1];
+        printf("    HICUT %3u %+9.1f %+9.1f %+9.1f %+9.1f %+9.1f  %+10.1f dB\n",
+               KNOB[i], lap[i][1], lap[i][2], lap[i][4], lap[i][6],
+               lap[i][DD_LAPS], fall[i]);
+    }
+
+    /* D9. At EVERY setting, every repeat is darker than the one before it.
+     * A delay whose repeats brighten has its damping outside the loop, or
+     * inverted, or is feeding the loop something the input never had. */
+    for (i = 0; i < NK; i++)
+        for (j = 2; j <= DD_LAPS; j++)
+            if (lap[i][j] >= lap[i][j - 1]) darken = 0;
+    ok(darken,
+       "the repeats darken above 4 kHz, every lap, at every HICUT",
+       "the damping is bypassed, inverted, or outside the feedback loop");
+
+    /* And the knob is what sets how fast. Checked at every step, because a
+     * map with a plateau in it passes an end-to-end check. */
+    for (i = 1; i < NK; i++)
+        if (fall[i] <= fall[i - 1] + 3.0) opens = 0;
+    ok(opens,
+       "every step of HICUT slows that darkening, by 3 dB or more",
+       "slot 3 is not reaching c->damp: the knob is drawn and not wired");
+
+    printf("    HICUT 0 loses %+.1f dB over eight laps, HICUT 127 %+.1f dB:"
+           " a span of %.1f dB\n", fall[0], fall[4], fall[4] - fall[0]);
+    ok(fall[4] - fall[0] > 25.0,
+       "HICUT spans more than 25 dB of repeat brightness over eight laps",
+       "the knob moves something, but not enough of it to be the damping");
+
+    /* The thing it must not do: a one-pole's DC gain is 1, so the level down
+     * at the fundamental is none of this knob's business. If it walks, the
+     * filter has been put on the output or it is normalising. */
+    printf("    level at 107.7 Hz across the knob: ");
+    for (i = 0; i < NK; i++) {
+        printf("%+.2f ", lo[i]);
+        if (fabs(lo[i] - lo[NK - 1]) > 1.0) level = 0;
+    }
+    printf("dB\n");
+    ok(level,
+       "HICUT leaves the level at 108 Hz alone, within 1 dB",
+       "the damping is on the output or it is normalising, not in the loop");
+}
+
+/* THE TIME GLIDE, END TO END, IN SECONDS.
+ *
+ * FM1_FX_DSLEW was set when the line stopped at 16376 samples and a full
+ * sweep crossed in 2.9 s. The line now reaches 65504 and the same constant
+ * dragged the same sweep out to 11.8 s, which is not a glide, it is the
+ * knob being ignored for ten seconds.
+ *
+ * Measured the only way that means anything: put the knob at one end, snap
+ * the tap there with a type change, move the knob to the other end and run
+ * the per-sample path with silence until d_q8 reaches d_tgt. Both
+ * directions, because the stage hysteresis makes them different journeys. */
+static void test_delay_glide(void)
+{
+    static fm1::fx_rack_t r;
+    int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+    const long LIMIT = 44100L * 30;
+    int dir;
+
+    printf("\ndelay: TIME glides across the whole range in about three seconds\n");
+
+    for (dir = 0; dir < 2; dir++) {
+        int32_t from, to;
+        long n;
+
+        fx_rack_init(&r);
+        fx_chan_set_slot_q8(&r.ch[0], 1, dir ? (127 << 8) : 0);
+        fx_chan_set_type(&r.ch[0], FX_DELAY);
+        fx_chan_set_dest(&r.ch[0], DEST_OUT);
+        from = r.ch[0].d_q8;
+        fx_chan_set_slot_q8(&r.ch[0], 1, dir ? 0 : (127 << 8));
+        to = r.ch[0].d_tgt;
+
+        for (uint32_t i = 0; i < FM1_FX_CHANS; i++) in_l[i] = in_r[i] = 0;
+        for (n = 0; n < LIMIT && r.ch[0].d_q8 != to; n++) {
+            int32_t ol = 0, orr = 0;
+            uint8_t act[FM1_FX_CHANS];
+            uint32_t nact = fx_rack_active(&r, act);
+            fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
+            r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
+        }
+
+        printf("    %s: %6d -> %6d samples in %7ld samples = %6.3f s\n",
+               dir ? "127 -> 0" : "0 -> 127", from >> 8, to >> 8,
+               n, (double)n / 44100.0);
+        ok(r.ch[0].d_q8 == to && n <= 44100L * 4,
+           "a full TIME sweep finishes inside four seconds",
+           "FM1_FX_DSLEW is still set for the 371 ms line this used to be");
+        ok(n >= 44100L / 2,
+           "and it is still a glide, not a jump",
+           "the slew has been removed: a delay read at a new point clicks");
+    }
+}
+
 /* Where the biggest sample of one side sits, searching from `from`. */
 static uint32_t dt_peak_at(int side, uint32_t from, uint32_t to)
 {
@@ -3965,6 +4169,8 @@ int main(void)
     test_voice_independence();
     test_delay_long();
     test_delay_mode();
+    test_delay_damp();
+    test_delay_glide();
     test_env_curves();
     test_late_additions();
     test_fine();

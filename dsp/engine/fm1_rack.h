@@ -783,11 +783,87 @@ static inline int32_t fx_line_read(const int16_t *line, uint32_t w, int32_t d_q8
 static inline int32_t fx_half(int32_t x)
 { return x >= 0 ? (x + 1) >> 1 : -((-x + 1) >> 1); }
 
-/* How fast TIME glides, Q8 samples per sample. 32 is an eighth of a sample
- * per sample, so the repeats bend about two semitones while the knob is
- * moving and the whole range takes three seconds to cross. A full sample
- * per sample would be an octave. */
-#define FM1_FX_DSLEW  32
+/* How fast TIME glides, Q8 FULL-RATE samples per input sample.
+ *
+ * THE ARITHMETIC, at 44.1 kHz, against the range this delay actually has:
+ *
+ *     travel   = 65504 - 441          = 65063 samples
+ *              = 65063 << 8           = 16,656,128 in Q8
+ *     at 128   : 16,656,128 / 128     = 130,126 samples = 2.951 s
+ *     at  32   : 16,656,128 /  32     = 520,504 samples = 11.803 s
+ *
+ * 32 was right for the range that existed when it was written: the line only
+ * reached 16376 samples then, so a full sweep was 15935 << 8 = 4,079,360 Q8
+ * and crossed in 127,480 samples -- 2.891 s, which is the "three seconds"
+ * its old comment claimed. The line learned to run at FS >> d_sh and the
+ * maximum went to 65504 (fm1_route.h FM1_FX_DSPAN); the constant did not,
+ * and a full sweep has been taking 11.8 s ever since. Measured, both ways,
+ * by stepping the knob end to end and counting samples until d_q8 == d_tgt.
+ *
+ * WHY A CONSTANT RATE IN SAMPLES AND NOT IN TIME. The tap is read as
+ * `d_q8 >> sh`, so per LINE step the read offset moves by DSLEW/256 line
+ * samples whatever the stage is -- the line runs 1 << sh times slower and
+ * the step accumulates 1 << sh times longer, and the two cancel exactly.
+ * That is what makes the pitch bend a property of this constant alone:
+ *
+ *     lengthening   ratio 1 - 128/256 = 0.500   -12.00 semitones
+ *     shortening    ratio 1 + 128/256 = 1.500   + 7.02 semitones
+ *       (at 32 it was 0.875 / 1.125, i.e. -2.31 / +2.04 semitones)
+ *
+ * Scaling the step by the stage instead -- `DSLEW << sh` -- would cross the
+ * range in 2.95 s at EVERY stage and leave the short times exactly as they
+ * are, but it buys that by making the bend depend on which rate stage the
+ * knob happens to be sitting in: the same gesture would bend two semitones
+ * below 371 ms and an octave above 761 ms, and the stage boundary is already
+ * the one place in this effect where a discontinuity cannot be hidden
+ * (fx_chan_set_p1_q8, and docs/dsp/DELAY.md 1.7). The bend is the audible
+ * part of this control and it is kept the same everywhere; the traverse is
+ * what gets fixed. The price is that it IS a deeper bend than it was -- an
+ * octave down on a full sweep rather than two semitones -- and that is the
+ * trade a single constant makes, because the two are the same number. */
+#define FM1_FX_DSLEW  128
+
+/* HICUT: where the delay's feedback damping sits, from slot 3.
+ *
+ * 1 kHz at the bottom of the knob to 18 kHz at the top, exponential, which
+ * is docs/dsp/DELAY.md 2.3's range. The one-pole is already in the loop
+ * (fx_delay1, c->damp); this is only the map from the knob to its corner,
+ * so it costs nothing per sample -- it runs when the knob moves.
+ *
+ * THE UNITS ARE THE TUNING TABLE'S, NOT MIDI. fm1_tpt_g() is indexed in
+ * 1/128 semitone and its table is offset by FM1_TPT_CUT_OFFSET = 8
+ * semitones (fm1_tpt.h), so the argument for note `n` is (n - 8) * 128.
+ * This is worth stating because the line it replaces did not: fx_chan_init
+ * called fm1_tpt1_set_pitch(&c->damp, 108 * 128) under a comment reading
+ * "Note 108 is 4186 Hz", and the offset put the real corner at note 116 --
+ * 6645 Hz, measured, not 4186.
+ *
+ *     knob 0   -> note  83.21  ->  1000 Hz
+ *     knob 64  -> note 108.42  ->  4291 Hz   (DELAY.md 2.3's 4186 default,
+ *                                             which is 0.11 of a knob step
+ *                                             away, i.e. knob 63)
+ *     knob 127 -> note 133.25  -> 18000 Hz
+ *
+ * No branch at the top of the knob: 18 kHz is as transparent as a one-pole
+ * gets and it is reached by coefficient, because a conditional bypass would
+ * change the loop's group delay by a sample at one knob position and that
+ * is a click when the knob crosses it (DELAY.md 2.3).
+ *
+ * The endpoints are pre-solved rather than computed: pitch = (69 - 8 +
+ * 12*log2(f/440)) * 128, which is 9627 for 1 kHz and 16032 for 18 kHz. The
+ * interpolation between them is one 32-bit multiply and one 32-bit divide,
+ * both of which this file already allows at knob rate. */
+#define FM1_FX_DAMP_P0  9627       /*  1 kHz, in 1/128 semitone of table */
+#define FM1_FX_DAMP_P1  16032      /* 18 kHz */
+
+static inline int32_t fm1_fx_damp_pitch(int32_t q8)
+{
+    const int32_t span = 127 << 8;
+    if (q8 < 0)    q8 = 0;
+    if (q8 > span) q8 = span;
+    return FM1_FX_DAMP_P0
+         + (q8 * (FM1_FX_DAMP_P1 - FM1_FX_DAMP_P0) + (span >> 1)) / span;
+}
 
 /* The sample-and-hold increment for a Q8 knob position, interpolated inside
  * the step so SHIFT actually moves the rate rather than the byte. Same shape
@@ -1037,16 +1113,16 @@ static inline void fx_chan_init(fx_chan_t *c)
     c->d_q8 = c->d_tgt = fm1_fx_delay_q8(64 << 8);
     c->fb   = (64 * 122) / 127;
     fm1_tpt1_init(&c->damp);
-    /* The repeats darken, at a corner that is not a knob.
+    /* The repeats darken, and HOW MUCH is now slot 3 (HICUT).
      *
-     * TIME and FEEDBACK are the two controls a delay cannot do without and
-     * this channel only has two, so damping is a decision rather than a
-     * parameter. Note 108 is 4186 Hz: the first repeat is barely touched
-     * and the tenth is dark, which is the behaviour a long drone delay
-     * wants -- an undamped tail at 0.95 feedback just gets louder and
-     * grittier. A bright repeat is still reachable by pointing the channel
-     * at a second one in HIGHPASS. */
-    fm1_tpt1_set_pitch(&c->damp, 108 * 128);
+     * It used to be a decision rather than a parameter -- a fixed
+     * fm1_tpt1_set_pitch(&c->damp, 108 * 128) under a comment claiming
+     * 4186 Hz, which the tuning table's 8-semitone offset actually put at
+     * 6645 Hz, and which nothing could move even though the panel drew a
+     * knob labelled DAMP over it. The default here is the SAME map the
+     * knob uses, at the value an unset slot holds (64), so a channel that
+     * never gets a slot 3 and a channel set to 64 cannot disagree. */
+    fm1_tpt1_set_pitch(&c->damp, fm1_fx_damp_pitch(64 << 8));
 
     for (uint32_t i = 0; i < FM1_RV_NLINE; i++) c->rv_c[i] = 0;
     c->rv_lp[0] = c->rv_lp[1] = 0;
@@ -1229,6 +1305,13 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
          * on reading DUAL -- and fx_chan_set_slot_q8 cannot have applied it
          * on the way in either, since the type was not DELAY yet. */
         fx_chan_set_slot_q8(c, 4, (int32_t)c->p[4] << 8);
+        /* DAMP, replayed for exactly the reason MODE is: the slot survived
+         * the type change in psave[] but fx_chan_init has just put the
+         * one-pole back at the default corner. Without this, passing a
+         * channel through another type and back returns a dub-dark delay
+         * to the middle of the knob while the screen goes on reading what
+         * the player set. */
+        fx_chan_set_slot_q8(c, 3, (int32_t)c->p[3] << 8);
     }
     if (FX_IS_VERB(t)) {
         /* Which room, and what the second knob does in it. The geometry,
@@ -1467,7 +1550,19 @@ static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8)
     switch (k) {
     case 1: fx_chan_set_p1_q8(c, q8); break;
     case 2: fx_chan_set_p2_q8(c, q8); break;
-    case 3: fx_chan_set_p3(c, v);     break;
+    case 3:
+        /* DAMP on a delay, SLOPE on a filter. It reached fx_chan_set_p3
+         * alone until now, and that function acts only for FX_LP and
+         * FX_HP -- so the delay's damping one-pole stayed wherever
+         * fx_chan_init left it, for every patch ever dialled, while the
+         * panel printed a percentage for it. Q8 in, because the corner is
+         * exponential and SHIFT should reach between the knob's steps the
+         * way it does on every other tuned control. */
+        if (c->type == FX_DELAY)
+            fm1_tpt1_set_pitch(&c->damp, fm1_fx_damp_pitch(q8));
+        else
+            fx_chan_set_p3(c, v);
+        break;
     case 4:
         /* MODE, the delay's only slot past the first three. Spread over the
          * full 0..127 of a control so an encoder and a CC both reach all
