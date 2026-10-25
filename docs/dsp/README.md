@@ -97,6 +97,13 @@ to test and catastrophic to get wrong:
 |---|---|---|
 | State-variable filter | [FILTER.md](FILTER.md) | saw per-harmonic response |
 | Reverb | [REVERB.md](REVERB.md) | saw spectrum, impulse density, decay |
+| Granular sprayer | [GRANULAR.md](GRANULAR.md) | saw per-harmonic transposition, constant-input OLA |
+
+GRANULAR.md is the one specification here for a block that **does not exist
+yet** — written first, for once, rather than after a player found the fault.
+It has no "current implementation" section; in its place it maps the shimmer's
+`fx_sh_tick`, which is already a frozen two-grain case of it, and states why
+the shimmer must stay a separate code path.
 
 Blocks not yet specified: delay, chorus, wavefolder, overdrive, bitcrusher,
 width, EQ, the comb and resonator inserts. They are in the instrument and
