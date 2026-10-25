@@ -2641,6 +2641,176 @@ static void test_lfo(void)
     }
 }
 
+/* The RATE knob, moved while the LFO is already running.
+ *
+ * Reported from the bench: "if you change speeds, the lfo will finish it's
+ * current cycle at the previously set speed, which means i sometimes have to
+ * wait 30+s until the speed upgrades". It only happened with JITTER turned
+ * up, because the setter wrote the new rate into base_inc and then refused to
+ * put it into inc -- the increment the phase is actually advanced by -- until
+ * the next cycle boundary re-derived it. At 0.01 Hz that boundary is up to a
+ * hundred seconds away.
+ *
+ * The four things that have to be true at once, and the reason the obvious
+ * one-line fix is not enough on its own:
+ *
+ *   1. the new rate is audible within a block or two,
+ *   2. nothing steps at the moment of the change -- it is a phase
+ *      accumulator, so changing inc may change the FREQUENCY only,
+ *   3. JITTER still wanders the period afterwards, and
+ *   4. the bend the current cycle was already running with is CARRIED, not
+ *      flattened back to nominal.
+ */
+#define FM1_BLOCKS_PER_SEC 172.266
+
+static void test_lfo_rate_change(void)
+{
+    printf("\nLFO rate changes mid-cycle\n");
+
+    static fm1_lfo_t l;
+    int i;
+
+    /* 1. LATENCY. The owner's exact scenario: slowest rate, JITTER full, part
+     * way into a cycle, move RATE. A RAMP's output climbs by a fixed step per
+     * block, so "has the speed changed yet" is just "how big is the step" --
+     * about 3 at rate 0 and about 1600 at rate 100. */
+    {
+        int32_t prev, v;
+        int n = 0;
+
+        fm1_lfo_init(&l, 2024u);
+        fm1_lfo_set_mode(&l, LFO_RAMP);
+        fm1_lfo_set_amount(&l, 127);
+        fm1_lfo_set_jitter(&l, 127);
+        fm1_lfo_set_rate(&l, 0);            /* 0.01 Hz -- a 100 second cycle */
+
+        /* One full cycle so JITTER has really rolled, then part way into the
+         * next one. This is the state the knob gets moved in. */
+        for (i = 0; i < 20000; i++) (void)fm1_lfo_block(&l);
+        prev = fm1_lfo_block(&l);
+
+        fm1_lfo_set_rate(&l, 100);          /* 4.2 Hz */
+        for (i = 1; i <= 60000; i++) {
+            v = fm1_lfo_block(&l);
+            if (v - prev > 100) { n = i; break; }
+            prev = v;
+        }
+        if (!n) n = 60001;
+        printf("    rate 0 -> 100 with JITTER 127 took effect after "
+               "%d blocks (%.2f s)\n", n, (double)n / FM1_BLOCKS_PER_SEC);
+        ok(n <= 2, "a RATE change is audible within two blocks",
+           "the new rate is parked in base_inc until the cycle ends");
+    }
+
+    /* 2. NO DISCONTINUITY. A TRIANGLE moves by the same amount every block,
+     * so the step across the change can be compared directly with the steps
+     * either side of it. Same run and same JITTER state on both sides, which
+     * is the only way the comparison is fair. */
+    {
+        int32_t prev, v, d;
+        int32_t before_max = 0, at_change, after_max = 0;
+
+        fm1_lfo_init(&l, 55u);
+        fm1_lfo_set_mode(&l, LFO_TRI);
+        fm1_lfo_set_amount(&l, 127);
+        fm1_lfo_set_jitter(&l, 127);
+        fm1_lfo_set_rate(&l, 30);
+
+        prev = fm1_lfo_block(&l);
+        for (i = 0; i < 4000; i++) {
+            v = fm1_lfo_block(&l);
+            d = v > prev ? v - prev : prev - v;
+            if (d > before_max) before_max = d;
+            prev = v;
+        }
+
+        fm1_lfo_set_rate(&l, 80);
+        v = fm1_lfo_block(&l);
+        at_change = v > prev ? v - prev : prev - v;
+        prev = v;
+
+        for (i = 0; i < 4000; i++) {
+            v = fm1_lfo_block(&l);
+            d = v > prev ? v - prev : prev - v;
+            if (d > after_max) after_max = d;
+            prev = v;
+        }
+        printf("    largest block-to-block step: %d before, %d AT the rate "
+               "change, %d after\n", before_max, at_change, after_max);
+        ok(at_change <= after_max,
+           "the rate change itself is not a step in the output",
+           "the phase jumped -- that is a click in everything it modulates");
+    }
+
+    /* 3. JITTER SURVIVES. Cycle lengths measured AFTER a rate change: the
+     * fix must not have left the increment pinned to nominal. */
+    {
+        uint32_t prevp;
+        int len[8], nlen = 0, run = 0;
+        int lo = 1 << 30, hi = 0;
+
+        fm1_lfo_init(&l, 777u);
+        fm1_lfo_set_mode(&l, LFO_TRI);
+        fm1_lfo_set_amount(&l, 127);
+        fm1_lfo_set_jitter(&l, 127);
+        fm1_lfo_set_rate(&l, 70);
+        for (i = 0; i < 2000; i++) (void)fm1_lfo_block(&l);
+        fm1_lfo_set_rate(&l, 55);           /* the change under test */
+
+        prevp = l.phase;
+        for (i = 0; i < 40000 && nlen < 8; i++) {
+            (void)fm1_lfo_block(&l);
+            run++;
+            if (l.phase < prevp) { len[nlen++] = run; run = 0; }
+            prevp = l.phase;
+        }
+        for (i = 1; i < nlen; i++) {        /* skip [0]: a partial cycle */
+            if (len[i] < lo) lo = len[i];
+            if (len[i] > hi) hi = len[i];
+        }
+        printf("    cycle lengths after the change:");
+        for (i = 1; i < nlen; i++) printf(" %d", len[i]);
+        printf(" blocks (spread %d)\n", hi - lo);
+        ok(nlen == 8 && hi - lo > lo / 8,
+           "JITTER still wanders the period after a RATE change",
+           "the rate change flattened the jitter to nominal");
+    }
+
+    /* 4. THE BEND IS CARRIED. A cycle running slow should still be running
+     * slow at the new rate, not snap back to nominal half way through. inc
+     * over base_inc is that deviation, and it must survive the knob. */
+    {
+        uint32_t ratio_before, ratio_after;
+        int32_t diff;
+
+        fm1_lfo_init(&l, 31415u);
+        fm1_lfo_set_mode(&l, LFO_TRI);
+        fm1_lfo_set_amount(&l, 127);
+        fm1_lfo_set_jitter(&l, 127);
+        fm1_lfo_set_rate(&l, 60);
+
+        /* Run until the current cycle is bent by a clear margin, so the
+         * test is not measuring a deviation that happens to be nothing. */
+        for (i = 0; i < 40000; i++) {
+            (void)fm1_lfo_block(&l);
+            ratio_before = (uint32_t)(((uint64_t)l.inc << 15) / l.base_inc);
+            diff = (int32_t)ratio_before - 32768;
+            if (diff > 2000 || diff < -2000) break;
+        }
+        ratio_before = (uint32_t)(((uint64_t)l.inc << 15) / l.base_inc);
+        fm1_lfo_set_rate(&l, 90);
+        ratio_after  = (uint32_t)(((uint64_t)l.inc << 15) / l.base_inc);
+        diff = (int32_t)ratio_after - (int32_t)ratio_before;
+        if (diff < 0) diff = -diff;
+        printf("    jitter deviation across the change: %.1f%% -> %.1f%% "
+               "of nominal period\n",
+               32768.0 * 100.0 / ratio_before, 32768.0 * 100.0 / ratio_after);
+        ok(diff <= 64,
+           "the cycle's JITTER deviation is carried across a RATE change",
+           "the deviation was lost -- the cycle snapped back to nominal");
+    }
+}
+
 /* The modulation matrix.
  *
  * A screen can show a cable and a moving bar without one sample changing, so
@@ -4337,6 +4507,7 @@ int main(void)
     test_env();
     test_slew();
     test_lfo();
+    test_lfo_rate_change();
     test_mod_matrix();
     test_fx_does_not_modulate();
     test_matrix_reach();

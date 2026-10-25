@@ -59,6 +59,12 @@ typedef struct {
     uint8_t  mode;          /* the WAVE */
     uint8_t  amount;        /* 0..127 */
     uint32_t base_inc;      /* the rate asked for, before JITTER bends it */
+    /* This cycle's JITTER bend, as a Q15 multiplier on base_inc: 32768 is
+     * the nominal period, 16384 half, 49152 one and a half. Keeping the
+     * DEVIATION rather than the bent increment is what lets RATE and JITTER
+     * be set independently -- inc is always base_inc * jit_q15, so whichever
+     * of the two moves, the other survives. */
+    uint16_t jit_q15;
     uint8_t  jitter;        /* how far the period wanders, cycle to cycle */
     uint8_t  energy;        /* how far the random modes jump */
     uint8_t  pol;           /* LFP_* */
@@ -83,6 +89,7 @@ static inline void fm1_lfo_init(fm1_lfo_t *l, uint32_t seed)
     l->rng = seed ? seed : 0x9E3779B9u;
     l->mode = LFO_SINE;
     l->base_inc = l->inc;
+    l->jit_q15 = 32768u;        /* no bend yet: inc == base_inc */
     l->jitter = 0;
     l->energy = 127;
     l->pol = LFP_BI;
@@ -112,15 +119,49 @@ static inline uint32_t fm1_lfo_inc_q8(int32_t q8)
     return a + (uint32_t)(((uint64_t)(b - a) * (uint32_t)f) >> 8);
 }
 
+/* The increment actually in force: the rate asked for, bent by whatever
+ * JITTER rolled for this cycle.
+ *
+ * ONE expression, called from both the rate knob and the cycle boundary, so
+ * the two cannot drift apart. The multiply widens to 64 bits because
+ * base_inc reaches 4.99e8 at 20 Hz and jit_q15 reaches 49151, which is 2.4e13
+ * -- a 32-bit product would wrap and the LFO would jump to a random speed.
+ * It is a multiply and a shift, no divide: a 64/32 divide would not link
+ * (dsp/target/check.sh bans __udivdi3) and is not needed.
+ *
+ * Clamped above zero, because an increment of 0 is an LFO that stops. */
+static inline uint32_t fm1_lfo_cur_inc(const fm1_lfo_t *l)
+{
+    uint32_t i = (uint32_t)(((uint64_t)l->base_inc * l->jit_q15) >> 15);
+    return i ? i : 1u;
+}
+
+/* RATE takes effect NOW, mid-cycle, at any JITTER setting.
+ *
+ * It used to write base_inc and stop there whenever JITTER was on, leaving
+ * inc to pick the new rate up at the next cycle wrap -- which at 0.01 Hz is
+ * a hundred seconds away. Since phase advances by inc and nothing else, a
+ * change to inc changes the FREQUENCY and leaves the phase exactly where it
+ * was: no step, no click, no reason to defer it.
+ *
+ * The deferral was JITTER's rule ("bends the NEXT period, not this one")
+ * applied to the knob as well, and the two are not the same thing: the knob
+ * is someone asking for a different speed. Multiplying through jit_q15 keeps
+ * jitter's rule intact anyway -- a cycle running 30% slow goes on running
+ * 30% slow at the new rate rather than snapping back to nominal, so the
+ * wander survives the rate change instead of being flattened by it. */
 static inline void fm1_lfo_set_rate_q8(fm1_lfo_t *l, int32_t q8)
 {
     l->base_inc = fm1_lfo_inc_q8(q8);
-    if (!l->jitter) l->inc = l->base_inc;
+    l->inc = fm1_lfo_cur_inc(l);
 }
 static inline void fm1_lfo_set_jitter(fm1_lfo_t *l, uint8_t v)
 {
     l->jitter = v;
-    if (!v) l->inc = l->base_inc;       /* straight back to the asked rate */
+    if (!v) {                           /* straight back to the asked rate */
+        l->jit_q15 = 32768u;
+        l->inc = l->base_inc;
+    }
 }
 static inline void fm1_lfo_set_energy(fm1_lfo_t *l, uint8_t v) { l->energy = v; }
 static inline void fm1_lfo_set_pol(fm1_lfo_t *l, uint8_t v)
@@ -184,17 +225,19 @@ static inline q15_t fm1_lfo_block(fm1_lfo_t *l)
         if (l->energy < 127) nx = (nx * (int32_t)l->energy) / 127;
         l->nxt = (int16_t)nx;
 
-        /* JITTER bends the NEXT period, not this one -- a rate that changed
-         * mid-cycle would be a glitch rather than a wander. Chosen once per
-         * cycle, so a jittered LFO is still periodic, just not regular. */
+        /* JITTER bends the NEXT period, not this one -- a jitter value that
+         * changed mid-cycle would be a glitch rather than a wander. Chosen
+         * once per cycle, so a jittered LFO is still periodic, just not
+         * regular. (The RATE knob is a different matter and is not deferred:
+         * see fm1_lfo_set_rate_q8.)
+         *
+         * Stored as the DEVIATION, +-50% of the period at full jitter, and
+         * applied through the same expression the rate knob uses. */
         if (l->jitter) {
             uint32_t r = fm1_lfo_rand(l) >> 17;         /* 0..32767 */
             int32_t  d = ((int32_t)r - 16384) * (int32_t)l->jitter / 127;
-            /* +-50% of the period at full jitter. Clamped above zero: an
-             * increment of 0 is an LFO that stops. */
-            int32_t  inc = (int32_t)(l->base_inc
-                         + (int32_t)(((int64_t)l->base_inc * d) >> 15));
-            l->inc = (uint32_t)(inc < 1 ? 1 : inc);
+            l->jit_q15 = (uint16_t)(32768 + d);
+            l->inc = fm1_lfo_cur_inc(l);
         }
     }
 
