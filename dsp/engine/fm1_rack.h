@@ -173,10 +173,44 @@ static const uint16_t FX_RV_L[RV_G_NGEO][FM1_RV_NLINE] = {
     { 23, 31,  43,  67, 307,  379,  631, 353, 313,  887 },
 };
 /* Where del2 is tapped, short of its own length so the write head is never
- * overtaken -- and short by enough to leave room for the LFO's 50 on top.
- * Hall: 2320 + 50 against 2389. Plate: 1410 + 50 against 1481. */
-/* Room: 816 + 50 against 887. */
+ * overtaken -- and short by enough to leave room for the LFO on top.
+ *
+ * THE HEADROOM IS len - 2 - tap2, because that is where fx_rv_frac clamps,
+ * and the modulation depth is DERIVED from it rather than chosen: 67 in
+ * the hall (2389 - 2 - 2320), 69 in the plate (1481 - 2 - 1410), 69 in the
+ * room (887 - 2 - 816). The depth literal in fx_rv1 was 100 against those
+ * -- it was raised from 50 and the bases were not moved with it -- so the
+ * tap ran into the clamp and sat there for 38.3% of every cycle in the
+ * hall and 36.9% in the other two, measured. Flat-topped, and not even
+ * still: the clamp catches the integer part only, so the fraction kept
+ * cycling and the read saw-toothed between len-2 and len-1 instead of
+ * sweeping.
+ * Hall: 2320 + 66 against 2389. Plate: 1410 + 66 against 1481.
+ * Room: 816 + 66 against 887. */
 static const uint16_t FX_RV_TAP2[RV_G_NGEO] = { 2320, 1410, 816 };
+
+/* THE del2 MODULATION DEPTH, in samples, and the geometry above is what
+ * sets it.
+ *
+ * 67 is the hall's headroom, the smallest of the three, used in all three
+ * rooms so that there is one number rather than a table -- the plate and
+ * the room each give up two samples of excursion they could have had,
+ * which is 0.09 ms and below anything the ear resolves on a reverb tap.
+ *
+ * The depth was reduced to fit rather than the taps being moved down to
+ * make room for 100: the tap positions are part of the geometry, chosen
+ * with the prime lengths beside them, and moving del2's tap 33 samples
+ * earlier in every room would have retuned the loop to buy excursion the
+ * tail never had anyway -- the clamp meant everything above 67 was being
+ * thrown away. So this changes WHEN the tap is at a given offset, not WHICH
+ * offsets it visits: the swept range is the same 67 samples it always was,
+ * now swept continuously instead of for 62% of the cycle.
+ *
+ * At the LFO's peak: (32767 * 67) >> 7 = 17151 in Q8 = 66.99 samples, so
+ * the largest integer offset is tap2 + 66 -- one short of the clamp at
+ * len - 2, in every room. test_mix's test_verb_tap_sweep walks the whole
+ * cycle and asserts it. */
+#define FM1_RV_MD2 67
 
 /* The AP1 smear's three offsets -- read base, LFO depth, write point -- per
  * room, because they are a fraction of AP1 and AP1 is 113 samples in one
@@ -423,11 +457,39 @@ static inline int32_t fm1_rv_kap(uint8_t v, uint8_t room)
 #define FX_SH_N      2048u
 #define FX_SH_MASK  (FX_SH_N - 1u)
 #define FX_SH_INC   0x200000u   /* 2^32 / 2048: one window per N samples */
-/* 0.5 Hz and 0.3 Hz, as a 32-bit phase increment at the HALF rate the
- * network runs at -- twice what they would be at 44.1 kHz. Mutually
- * irrational enough that the two never settle into a pattern. */
-#define FM1_RV_INC1 97390u
-#define FM1_RV_INC2 58434u
+/* 0.50000 Hz and 0.30573 Hz, as a 32-bit phase increment at the HALF rate
+ * the network runs at -- twice what they would be at 44.1 kHz.
+ *
+ * THE PAIR MUST NOT LOCK, AND THE PAIR THAT WAS HERE DID. 97390 and 58434
+ * are 19478 x 5 and 19478 x 3: an exact 5:3, and the comment that used to
+ * sit here claimed the opposite ("mutually irrational enough that the two
+ * never settle into a pattern"). They settled into one every ten seconds
+ * -- measured at 9.99 s, after which both LFOs are back within a
+ * thousandth of a cycle of where they started, and stay that way for ever.
+ * On a short tail nobody hears it; on a held drone at a long DECAY it is
+ * the ten-second breathing in the texture.
+ *
+ * 97391 and 59551 instead, and the arithmetic for why:
+ *
+ *   gcd(97391, 59551) = 1. The ratio is already in lowest terms, so the
+ *   smallest n at which the pair comes back into phase EXACTLY is 97391
+ *   cycles of LFO1 = 2^32 samples = 194,783 s = 54.1 HOURS. Both
+ *   increments are odd, so 2^32 samples is also when the two 32-bit
+ *   accumulators are literally back at zero together: nothing about this
+ *   pair repeats before then.
+ *
+ *   The nearest APPROXIMATE return -- both LFOs within 1/256 of a cycle of
+ *   their start -- is at n = 6,923,567 samples = 314 s, five minutes and a
+ *   bit, against the old pair's 9.99 s. Loosen the window to 1/64 of a
+ *   cycle and the first near-coincidence is at 36 s; some near-coincidence
+ *   is unavoidable at these rates, by the pigeonhole principle. What is
+ *   avoidable is an exact one that recurs, and 5:3 was exactly that.
+ *
+ * All three figures come from advancing both accumulators sample by sample
+ * and looking (scripts are scratch; test_mix's test_verb_lfo_lock holds the
+ * property). The price is 1.9% on the second rate: 0.30573 Hz, not 0.3. */
+#define FM1_RV_INC1 97391u
+#define FM1_RV_INC2 59551u
 
 struct fx_chan_t {
     uint8_t  type;
@@ -1781,8 +1843,10 @@ static inline int32_t fx_rv_dc(fx_chan_t *c, uint32_t h, int32_t x)
 }
 
 /* A unipolar LFO, 0..32767. Unipolar because every tap it moves is an
- * offset that must stay positive -- del2 is read at 4680 of 4782, and a
- * bipolar swing of 100 would reach past the write head. */
+ * offset that must stay positive -- the AP1 smear is read at 5 of the
+ * hall's 59, and a bipolar swing of its depth of 30 would ask for an
+ * offset of -10. Both taps therefore sweep UP from their base: del2 from
+ * tap2 to tap2 + FM1_RV_MD2, and the smear from sm[0] to sm[0] + sm[1]. */
 static inline int32_t fx_rv_lfo(uint32_t ph)
 {
     uint32_t p16 = ph >> 16;
@@ -1874,7 +1938,7 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
      * tail are different slots. */
     t2 = fx_rv_frac(c, RV_DEL2,
                     ((int32_t)c->rv_tap2 << 8)
-                        + ((fx_rv_lfo(c->rv_ph[1]) * 100) >> 7));
+                        + ((fx_rv_lfo(c->rv_ph[1]) * FM1_RV_MD2) >> 7));
     t1 = FX_RV_TAIL(c, RV_DEL1);
 
     /* The smear inside AP1: a modulated tap of its own buffer, written back

@@ -1090,6 +1090,119 @@ static void test_verb_level(void)
     }
 }
 
+/* REVERB.md 6.0, FINDING 1: THE TWO TANK LFOs MUST NOT LOCK.
+ *
+ * FM1_RV_INC1 and FM1_RV_INC2 were 97390 and 58434, which are 19478 x 5 and
+ * 19478 x 3 -- an exact 5:3. Both LFOs came back to their starting phase
+ * every five cycles of the first, 9.99 s, for ever, while the comment above
+ * them claimed they were "mutually irrational enough that the two never
+ * settle into a pattern". On a held drone that is a ten-second cycle in the
+ * texture of the tail.
+ *
+ * Two assertions, because either alone can be satisfied by a bad pair:
+ *
+ *   the EXACT one -- reduce the two increments by their gcd and the
+ *   numerator is how many cycles of LFO1 pass before the pair repeats
+ *   exactly. 5 is a defect; the bound here is 1000 cycles, 2000 seconds.
+ *
+ *   the APPROXIMATE one -- advance both 32-bit accumulators sample by
+ *   sample for two minutes of network time and assert that no sample past
+ *   the first cycle of LFO1 brings BOTH back within 1/256 of a cycle of
+ *   zero. That is the test the old pair fails at 9.99 s and the new pair
+ *   survives: its first 1/256 re-phase is at 314 s.
+ *
+ * Integer only, deliberately: it is the same arithmetic fx_rv1 does. */
+static uint32_t rv_gcd(uint32_t a, uint32_t b)
+{ while (b) { uint32_t t = a % b; a = b; b = t; } return a; }
+
+static void test_verb_lfo_lock(void)
+{
+    const uint32_t i1 = FM1_RV_INC1, i2 = FM1_RV_INC2;
+    const uint32_t g  = rv_gcd(i1, i2);
+    const uint32_t eps = 0x01000000u;             /* 2^32 / 256 */
+    const long     nsec = 120;                    /* of network time */
+    const long     nmax = 22050L * nsec;
+    const long     kmin = (long)(4294967296.0 / (double)i1);  /* one LFO1 cycle */
+    uint32_t p1 = 0, p2 = 0;
+    long lock = 0;
+
+    printf("\nreverb: the two tank LFOs do not lock (REVERB.md 6.0, finding 1)\n");
+    printf("    INC1 %u  INC2 %u  gcd %u -> %u : %u in lowest terms\n",
+           i1, i2, g, i1 / g, i2 / g);
+    ok(i1 / g >= 1000u,
+       "the rate pair has no small-integer ratio",
+       "the two LFOs repeat their phase relationship within 1000 cycles of "
+       "LFO1 -- 97390:58434 was 5:3, a ten-second loop in the tail");
+
+    for (long k = 1; k <= nmax; k++) {
+        uint32_t d1, d2;
+        p1 += i1; p2 += i2;
+        if (k < kmin) continue;
+        d1 = p1 < 0x80000000u ? p1 : 0u - p1;
+        d2 = p2 < 0x80000000u ? p2 : 0u - p2;
+        if (d1 < eps && d2 < eps) { lock = k; break; }
+    }
+    if (lock) printf("    both LFOs back within 1/256 cycle after %.2f s\n",
+                     (double)lock / 22050.0);
+    else      printf("    no re-phase within 1/256 cycle in %ld s\n", nsec);
+    ok(lock == 0,
+       "no common period under two minutes",
+       "the pair comes back into phase within two minutes -- a tail long "
+       "enough to hear it will breathe at that rate (REVERB.md 6.0)");
+}
+
+/* REVERB.md 6.0, FINDING 2: THE del2 TAP MUST NEVER SIT ON THE CLAMP.
+ *
+ * fx_rv_frac clamps the integer offset to len - 2, so the LFO may ask for at
+ * most len - 2 - tap2 samples: 67 in the hall, 69 in the plate and the room.
+ * The literal in fx_rv1 was 100, so the tap ran into the clamp and stopped
+ * moving for 38.3% of every cycle in the hall and 36.9% in the other two --
+ * flat-topped, with only the fraction still cycling, so the read saw-toothed
+ * between len-2 and len-1 instead of sweeping.
+ *
+ * Walks a whole LFO cycle at 65,536 points per room and asserts the offset
+ * fx_rv1 computes is inside fx_rv_frac's range at every one of them -- and
+ * that the excursion is still nearly all of the headroom, so that the
+ * assertion above cannot be satisfied by turning the modulation off. */
+static void test_verb_tap_sweep(void)
+{
+    static const char *nm[fm1::RV_G_NGEO] = { "HALL ", "PLATE", "ROOM " };
+
+    printf("\nreverb: the del2 tap sweeps without clamping "
+           "(REVERB.md 6.0, finding 2)\n");
+    for (int g = 0; g < fm1::RV_G_NGEO; g++) {
+        const int32_t len = fm1::FX_RV_L[g][fm1::RV_DEL2];
+        const int32_t tap = fm1::FX_RV_TAP2[g];
+        const int32_t lim = len - 2;                 /* fx_rv_frac's clamp */
+        const long    n   = 65536;
+        int32_t omin = lim, omax = 0;
+        long pinned = 0;
+
+        for (long i = 0; i < n; i++) {
+            uint32_t ph = (uint32_t)(((uint64_t)i << 32) / (uint64_t)n);
+            /* EXACTLY the expression in fx_rv1. */
+            int32_t o_q8 = (tap << 8)
+                         + ((fm1::fx_rv_lfo(ph) * FM1_RV_MD2) >> 7);
+            int32_t o = o_q8 >> 8;
+            if (o > lim || o < 1) pinned++;
+            if (o < omin) omin = o;
+            if (o > omax) omax = o;
+        }
+        printf("    %s len %4d tap %4d headroom %3d: sweeps %d..%d, "
+               "clamp at %d, pinned %.1f%%\n",
+               nm[g], len, tap, lim - tap, omin, omax, lim,
+               100.0 * (double)pinned / (double)n);
+        ok(pinned == 0,
+           "the tap stays inside the line across the whole LFO cycle",
+           "the del2 tap is flat-topped against fx_rv_frac's clamp -- "
+           "FM1_RV_MD2 is bigger than len - 2 - tap2 (REVERB.md 6.0)");
+        ok(omax - omin >= (lim - tap) - 3,
+           "and still uses the excursion the geometry allows",
+           "the tap no longer sweeps what it could -- the clamp was fixed "
+           "by throwing the modulation away");
+    }
+}
+
 static void test_verb(void)
 {
     static fm1::fx_rack_t r;
@@ -3835,6 +3948,8 @@ int main(void)
     test_rack();
     test_delay();
     test_verb();
+    test_verb_lfo_lock();
+    test_verb_tap_sweep();
     test_verb_dc();
     test_verb_level();
     test_meters();
