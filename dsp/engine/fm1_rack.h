@@ -642,6 +642,8 @@ struct fx_chan_t {
     uint8_t  rv_dcy;                    /* the DECAY knob, for FM1_RV_DCOMP */
     uint16_t rv_dstr;                   /* how much of it this room wants */
     uint16_t rv_trim;                   /* and the room's own level trim */
+    uint16_t rv_out;                    /* room-to-room makeup, Q12, at the
+                                         * OUTPUT -- see FM1_RV_OTRIM */
     /* SHIMMER only. rv_shim is zero for the other two rooms, which is what
      * switches the pitch shifter off -- there is no second code path. */
     int32_t  rv_shim;                   /* how much octave is fed back, Q12 */
@@ -1065,6 +1067,71 @@ static const uint16_t FM1_RV_RTRIM[RV_NROOM] = {
     5500,       /* SHIMMER -- +2.6 dB, measured against the other three */
 };
 
+/* --- AND THE ROOMS AGAINST EACH OTHER -----------------------------------
+ *
+ * Everything above makes ONE room hold its level across the DECAY knob.
+ * Nothing above makes the four rooms hold the SAME level as each other, and
+ * on the same noise scan they do not:
+ *
+ *     DECAY       20     40     60     80    100    127     mean
+ *     ROOM     -11.4  -10.9  -10.5  -10.2  -10.1  -10.4   -10.58
+ *     PLATE     -9.8   -9.3   -9.0   -8.7   -8.7   -9.2    -9.12
+ *     HALL      -4.6   -3.8   -2.8   -1.6   -0.1    0.8    -2.02
+ *     SHIMMER  -11.4  -11.0  -10.8  -10.8  -11.1  -11.6   -11.12
+ *
+ * Eight to nine decibels, which is what "hall is a lot louder than the other
+ * verbs" means. The owner also reports HALL is the one closest to right, so
+ * the three quiet rooms come UP rather than HALL coming down.
+ *
+ * AT THE OUTPUT, NOT AT THE INPUT, and that is the whole decision.
+ *
+ * FM1_RV_GAIN feeds the tank. Raising it by 8 dB raises the level AND
+ * raises everything circulating inside the loop by the same 8 dB, against a
+ * saturation that two of these rooms are already touching -- `make verb`'s
+ * headroom table, the same level taken 20 dB down:
+ *
+ *                  DECAY 20 full/-20     DECAY 127 full/-20
+ *     ROOM          -4.5  -4.5            -1.9  -2.1
+ *     PLATE         -1.3  -1.3             0.6   4.4   <- 3.8 dB of limiter
+ *     HALL           0.0   1.3            -1.7  -1.7   <- 1.3 dB of limiter
+ *     SHIMMER       -2.8  -2.8            -0.0   0.1
+ *
+ * PLATE is already compressing 3.8 dB at the top of the decay knob. Another
+ * 7 dB into its input would not make PLATE louder, it would make PLATE a
+ * distortion pedal -- which is exactly the wall FM1_RV_DSTR's comment says
+ * HALL hit, and the reason HALL's constant there is a BOUND and not a fit.
+ *
+ * A trim on the way OUT changes nothing that circulates. The tank runs at
+ * the level it was tuned at, every saturator sees what it saw before, and
+ * the headroom table below is unchanged to a tenth of a decibel. What it
+ * costs instead is output SNR: the tank's own quantisation floor comes up
+ * with the signal. That floor is the int16 line at roughly 74 dB below the
+ * tail, so 9 dB of it is affordable and 9 dB of clipping is not.
+ *
+ * And it is the only option that is safe for SHIMMER, whose character is
+ * not up for negotiation: the pitch shifter sits IN the loop tap, so any
+ * change to what circulates changes what it shifts. Scaling the output
+ * cannot -- crest factor and decay envelope are invariant under a constant.
+ *
+ * Q12, applied to the Q4 accumulator after it is shifted down to the bus.
+ * Matched on the MEAN of the six-point noise sweep rather than at one DECAY
+ * setting, so no single knob position is privileged. SHIMMER's number is
+ * the largest because it starts the quietest -- it is NOT a second helping
+ * of FM1_RV_RTRIM, which stays where it was measured and goes on feeding
+ * the shifter the level it was tuned for.
+ *
+ * Bus headroom: the output is already x2 (`acc >> FX_RV_Q - 1`), so the
+ * hottest room now peaks at 2 x 2.85 = 5.7 of full scale against the
+ * FM1_FX_CEIL of 8.0. It fits, with the four voices' own 4.0 as the thing
+ * that ceiling was sized for. */
+static const uint16_t FM1_RV_OTRIM[RV_NROOM] = {
+    10980,      /* ROOM    -- +8.6 dB, to HALL's mean */
+     9276,      /* PLATE   -- +7.1 dB */
+     4096,      /* HALL    -- unity. HALL IS THE TARGET; it does not move. */
+    11678,      /* SHIMMER -- +9.1 dB, and at the output precisely so the
+                 * shifter in the loop tap sees no change at all */
+};
+
 /* The input gain is the room's figure, scaled by what the decay knob does
  * to that room. Recomputed whenever ANY of the three moves, which is why it
  * is a function rather than a line in each setter -- the fault this fixes
@@ -1171,6 +1238,7 @@ static inline void fx_chan_init(fx_chan_t *c)
     c->rv_dcy  = 64;
     c->rv_dstr = FM1_RV_DSTR[RV_HALL];   /* the geometry loaded below */
     c->rv_trim = FM1_RV_RTRIM[RV_HALL];
+    c->rv_out  = FM1_RV_OTRIM[RV_HALL];
     fx_rv_setgeo(c, RV_G_HALL);
     c->rv_kap  = FM1_RV_KAP;
     c->rv_pre  = 0;
@@ -1566,6 +1634,11 @@ static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8)
              * and wants two thirds of the plate's correction. */
             c->rv_dstr = FM1_RV_DSTR[room];
             c->rv_trim = FM1_RV_RTRIM[room];
+            /* Not before setgeo and not after -- it is not an input gain
+             * and fx_rv_regain never sees it. Keyed on the ROOM, like the
+             * two above: SHIMMER shares the plate's geometry and needs its
+             * own makeup. */
+            c->rv_out  = FM1_RV_OTRIM[room];
             /* SHIMMER is the plate plus the octave, so it shares that
              * geometry -- it is a character, not a fourth space. */
             fx_rv_setgeo(c, (uint8_t)(room == RV_ROOM  ? RV_G_ROOM  :
@@ -2227,8 +2300,19 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
     acc = fx_rv_ap(c, RV_D1B, acc,  kap);
     acc = fx_rv_sat(acc);
     c->line.s16[FX_RV_HEAD(c, RV_DEL1)] = fx_rv_pack(acc);
-    /* x2, as Clouds writes it, then back down out of Q4. */
-    *wl = acc >> (FX_RV_Q - 1);
+    /* x2, as Clouds writes it, then back down out of Q4 -- and THEN the
+     * room's makeup, which is why it is here and not in rv_gain.
+     *
+     * AFTER the line write and after the shift, both deliberately. After
+     * the write, because the loop must carry the level it was tuned at;
+     * this is a tap off the tank, not a stage in it. After the shift,
+     * because fx_rv_mul's product has to stay inside int32 and a Q4
+     * accumulator at FX_RV_ONE times a gain above unity does not -- shifted
+     * to the bus first, the argument is at most 65534 and the trim could go
+     * to 32767 in Q12 before it mattered. The three fractional bits dropped
+     * on the way are below the bus's own resolution, which is where this
+     * value is going. */
+    *wl = fx_rv_mul(acc >> (FX_RV_Q - 1), c->rv_out);
 
     /* Right half, the mirror of it, on del1's tap. */
     acc = fx_rv_sat(apout + fx_rv_mul(t1, krt));
@@ -2238,7 +2322,7 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
     acc = fx_rv_ap(c, RV_D2B, acc, -kap);
     acc = fx_rv_sat(acc);
     c->line.s16[FX_RV_HEAD(c, RV_DEL2)] = fx_rv_pack(acc);
-    *wr = acc >> (FX_RV_Q - 1);
+    *wr = fx_rv_mul(acc >> (FX_RV_Q - 1), c->rv_out);
 
     /* Every line advances together. They are read before they are written,
      * so this is the only place a cursor moves. */

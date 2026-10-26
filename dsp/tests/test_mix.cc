@@ -1468,6 +1468,118 @@ static void test_verb_level(void)
     }
 }
 
+/* AND THE FOUR ROOMS MUST AGREE WITH EACH OTHER.
+ *
+ * test_verb_level above asks whether ONE room holds its level across the
+ * DECAY knob. All four passed it comfortably and the instrument was still
+ * wrong, because every one of them was flat at a DIFFERENT level: the owner
+ * reported HALL "a lot louder than the other verbs", and said HALL was the
+ * one closest to right. Four internally-flat rooms eight decibels apart is
+ * a reverb whose ROOM knob is also a volume knob, and no per-room test can
+ * see it. This one compares them.
+ *
+ * DRIVEN WITH NOISE, for exactly the reason test_verb_level gives: on a
+ * steady 220 Hz sine the four rooms sit on different teeth of their own
+ * combs and the measurement is of the comb, not of the level. The tone
+ * figures and the noise figures disagree by ten decibels at DECAY 100 and
+ * the owner's ear agrees with the noise.
+ *
+ * Written by reverting FM1_RV_OTRIM to all-4096 and watching it fail. The
+ * six-point mean per room, and the bound on how far apart they may be:
+ *
+ *                   ROOM   PLATE    HALL  SHIMMER   spread of the means
+ *     all 4096    -10.58   -9.12   -2.02  -11.12          9.10 dB   FAIL
+ *     FM1_RV_OTRIM  -2.02   -2.02   -2.02   -2.02         0.00 dB   ok
+ *
+ * TWO BOUNDS, and the second is an admission like test_verb_level's.
+ *
+ * The MEANS are held to 1.0 dB. That is the number the fix is about and it
+ * clears it by a full decibel.
+ *
+ * The WORST SINGLE DECAY SETTING is held to 3.5 dB, which is looser than it
+ * looks like it should be, and all of the slack is HALL's: HALL alone still
+ * swings 5.4 dB across the knob (test_verb_level's own looser bound, and
+ * the measured table above FM1_RV_DSTR says why -- it runs out of headroom
+ * before it runs out of fault). Three rooms matched to HALL's MEAN
+ * therefore cannot also match HALL at its extremes. Worst case is DECAY
+ * 127, where HALL reads 0.8 against the other three at -1.8, -2.1 and -2.5:
+ * 3.3 dB. Reverted it is 12.4. Closing the rest is FM1_RV_DSTR[HALL]'s
+ * problem, not this table's.
+ */
+static void test_verb_match(void)
+{
+    static fm1::fx_rack_t r;
+    static const uint8_t D[] = { 20, 40, 60, 80, 100, 127 };
+    const uint32_t ND = (uint32_t)(sizeof D / sizeof D[0]);
+    const long n = 44100L * 5, meas = 44100L * 2;
+    double db[4][6];
+    double mlo = 1e9, mhi = -1e9, worst = 0.0;
+    uint32_t worst_at = 0;
+
+    printf("\nreverb: the four rooms sit at the SAME level as each other\n");
+    for (int k = 0; k < 4; k++) {
+        double mean = 0.0;
+        printf("    %-8s", rv_rooms[k].n);
+        for (uint32_t j = 0; j < ND; j++) {
+            int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+            double sq = 0.0, dsq = 0.0;
+            uint32_t seed = 12345u;
+
+            /* The same excitation and the same third slot as
+             * test_verb_level, so the two tables are comparable line for
+             * line: DAMP 0 for the plain rooms, and 0 is also the SHIMMER
+             * setting that leaves its loop comparable. */
+            rv_room(&r, rv_rooms[k].knob, D[j], 0);
+            for (uint32_t i = 0; i < FM1_FX_CHANS; i++) in_l[i] = in_r[i] = 0;
+
+            for (long i = 0; i < n; i++) {
+                int32_t ol = 0, orr = 0, s;
+                uint8_t act[FM1_FX_CHANS];
+                uint32_t nact;
+                seed = seed * 1664525u + 1013904223u;
+                s = (int32_t)(int16_t)(seed >> 16) / 4;   /* ~ -12 dBFS */
+                in_l[0] += s; in_r[0] += s;
+                nact = fx_rack_active(&r, act);
+                fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
+                r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
+                if (i < n - meas) continue;        /* let the tank fill */
+                sq  += (double)ol * (double)ol;
+                dsq += (double)s * (double)s;
+            }
+            db[k][j] = 20.0 * log10(sqrt(sq / dsq) + 1e-9);
+            mean += db[k][j];
+            printf(" %6.1f", db[k][j]);
+        }
+        mean /= (double)ND;
+        if (mean < mlo) mlo = mean;
+        if (mean > mhi) mhi = mean;
+        printf("   mean %5.1f dB\n", mean);
+    }
+
+    /* How far apart the four are at each single setting of the knob. */
+    for (uint32_t j = 0; j < ND; j++) {
+        double lo = db[0][j], hi = db[0][j];
+        for (int k = 1; k < 4; k++) {
+            if (db[k][j] < lo) lo = db[k][j];
+            if (db[k][j] > hi) hi = db[k][j];
+        }
+        if (hi - lo > worst) { worst = hi - lo; worst_at = j; }
+    }
+
+    printf("    room-to-room: means within %4.1f dB; worst single setting "
+           "%4.1f dB at DECAY %d\n", mhi - mlo, worst, D[worst_at]);
+
+    ok(mhi - mlo < 1.0,
+       "the four rooms are the same loudness as each other",
+       "the ROOM knob is also a volume knob -- FM1_RV_OTRIM no longer "
+       "matches the rooms to HALL (REVERB.md 2.3)");
+    /* The slack is HALL's own 5.4 dB swing across DECAY; see above. */
+    ok(worst < 3.5,
+       "and stay within HALL's own DECAY swing at every setting",
+       "a room has drifted from HALL at one end of the DECAY knob -- "
+       "check FM1_RV_DSTR before FM1_RV_OTRIM");
+}
+
 /* REVERB.md 6.0, FINDING 1: THE TWO TANK LFOs MUST NOT LOCK.
  *
  * FM1_RV_INC1 and FM1_RV_INC2 were 97390 and 58434, which are 19478 x 5 and
@@ -4500,6 +4612,7 @@ int main(void)
     test_verb_tap_sweep();
     test_verb_dc();
     test_verb_level();
+    test_verb_match();
     test_meters();
     test_eq();
     test_rack_filter();
