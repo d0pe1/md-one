@@ -768,6 +768,54 @@ static void test_matrix(void)
               "SHIFT on the target knob would select the wrong category");
     }
 
+    /* 3b. THE SHIFT LADDER. FM1_MTJUMP is a hand-written list of stops
+     *     standing in front of arithmetic bases, which is the one place in
+     *     this map a number is typed rather than derived. Three properties,
+     *     and each is a different way for it to be wrong:
+     *
+     *     - every stop is the FIRST target of an instance (sub == 0), or
+     *       SHIFT lands mid-run and routes to the wrong parameter;
+     *     - strictly increasing, or a turn goes backwards somewhere;
+     *     - no gap wider than the widest run, or the coarse control stops
+     *       being coarse exactly where the targets are densest. Sixteen FX
+     *       slots per channel is that width, and it is why the ladder lists
+     *       instances now instead of categories. */
+    {
+        int bad_sub = 0, bad_order = 0, widest = 0;
+        for (i = 1; i < FM1_MTJUMP_N; i++) {
+            fm1_modtgt_t d = fm1_modtgt_decode(FM1_MTJUMP[i]);
+            int gap = (int)FM1_MTJUMP[i] - (int)FM1_MTJUMP[i - 1];
+            if (d.cat == MTC_NONE || d.sub != 0) bad_sub++;
+            if (gap <= 0) bad_order++;
+            if (gap > widest) widest = gap;
+        }
+        if ((int)MT_NTARGET - (int)FM1_MTJUMP[FM1_MTJUMP_N - 1] > widest)
+            widest = (int)MT_NTARGET - (int)FM1_MTJUMP[FM1_MTJUMP_N - 1];
+        printf("    SHIFT ladder: %d stops, widest run %d targets\n",
+               FM1_MTJUMP_N, widest);
+        check(bad_sub == 0, "every SHIFT stop is the first target of a run",
+              "SHIFT lands part-way into a run and selects the wrong slot");
+        check(bad_order == 0, "the SHIFT ladder only ever goes up",
+              "a click of SHIFT would move the target backwards");
+        check(widest <= MT_FX_N,
+              "no run is wider than the widest instance",
+              "SHIFT skips a stop: some targets are a long scroll from any");
+        /* And the ladder has to find the knob wherever it was left, not
+         * only when it is already sitting on a stop. */
+        {
+            int lost = 0;
+            for (t = 0; t < MT_NTARGET; t++) {
+                uint8_t j = fm1_mtjump_at((uint8_t)t);
+                if (FM1_MTJUMP[j] > (uint8_t)t) lost++;
+                if (j + 1 < FM1_MTJUMP_N && FM1_MTJUMP[j + 1] <= (uint8_t)t)
+                    lost++;
+            }
+            check(lost == 0,
+                  "SHIFT finds the run the knob is in from any position",
+                  "a mid-run target jumps to the wrong neighbour");
+        }
+    }
+
     /* 4. THE PAGE GEOMETRY MATCHES THE PARAMETER BLOCK. The page walks rows
      *    at `rstride`; if that is not the parameter stride the second row
      *    edits half of slot 1 and half of slot 2. */

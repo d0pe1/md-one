@@ -118,18 +118,29 @@ extern "C" {
 #define FD_MD_SRC_EN1     7
 #define FD_MD_SRC_COUNT  11
 
-/* What a matrix slot can reach inside ONE voice. Nine of these, and the
- * target map below addresses them per voice and all at once. */
+/* What a matrix slot can reach inside ONE voice. Sixteen of these, and the
+ * target map below addresses them per voice and all at once.
+ *
+ * SL1/SL2 ARE NOW SL1P1/SL2P1. They always named a slot rather than a
+ * parameter and always reached only P1; the second half of each slot is
+ * reachable now, so each says which. */
 #define FD_MD_PITCH       0
 #define FD_MD_TIMBRE      1
 #define FD_MD_COLOR       2
 #define FD_MD_LEVEL       3
 #define FD_MD_F1CUT       4
 #define FD_MD_F2CUT       5
-#define FD_MD_SL1         6
-#define FD_MD_SL2         7
+#define FD_MD_SL1P1       6
+#define FD_MD_SL2P1       7
 #define FD_MD_PAN         8
-#define FD_MD_NDEST       9
+#define FD_MD_FM          9
+#define FD_MD_MOD        10
+#define FD_MD_F1RES      11
+#define FD_MD_F2RES      12
+#define FD_MD_DRIVE      13
+#define FD_MD_SL1P2      14
+#define FD_MD_SL2P2      15
+#define FD_MD_NDEST      16
 
 /* Appended at the end of the enum on purpose -- see fm1_params.h. */
 #define FD_P_ENV_MODE    59
@@ -214,16 +225,28 @@ extern "C" {
 #define FD_MD_SLOTS       32
 
 /* The target map, mirroring MT_* in fm1_params.h. A target is ONE byte:
- * zero is unrouted, then three voices of nine destinations, then one ALL
- * run of nine, then four effect channels of three, four mix buses of two,
- * and master and spread. */
+ * zero is unrouted, then three voices of SIXTEEN destinations, then one ALL
+ * run of sixteen, then four effect channels of SIXTEEN -- one per slot, so
+ * the matrix can reach a reverb's DECAY and a delay's SPREAD -- then four mix
+ * buses of two, and master, spread and gain.
+ *
+ * These moved twice, and both moves are unreleased. First when the FX run
+ * went from three slots to sixteen, then when the VOICE run went from nine
+ * destinations to sixteen -- FM, MOD, the two filter resonances, DRIVE and
+ * the two insert slots' P2. The second move is the wider one: it repoints
+ * every stored TARGET byte above 9, where the first only reached above 36.
+ * See the migration note on PATCH_MAGIC in firmware/src/drone.c.
+ *
+ * 139 is the largest target and the byte holds 255, so the map has room for
+ * another seven voice destinations or so before the TYPE is the limit. The
+ * SHIFT ladder is the nearer ceiling: see FM1_MTJUMP in fm1_params.h. */
 #define FD_MT_NONE         0
 #define FD_MT_VBASE        1
-#define FD_MT_ABASE       28
-#define FD_MT_FBASE       37
-#define FD_MT_MBASE       49
-#define FD_MT_GBASE       57
-#define FD_MT_NTARGET     60
+#define FD_MT_ABASE       49
+#define FD_MT_FBASE       65
+#define FD_MT_MBASE      129
+#define FD_MT_GBASE      137
+#define FD_MT_NTARGET    140
 
 /* Curves, mirroring MC_* in fm1_params.h. */
 #define FD_MC_LIN          0

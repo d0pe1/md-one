@@ -103,6 +103,16 @@ static_assert(FM1_MD_VOICES == FM1_VOICES,
               "fm1_params.h's voice count no longer matches the engine's");
 static_assert(FM1_GMOD_N == MT_NTARGET - MT_FBASE,
               "the global modulation accumulator does not span its targets");
+/* An FX target's sub is a SLOT INDEX -- ModPushGlobals reads
+ * G_FX(inst, G_FX_P1 + sub) and writes fx_chan_set_slot_q8(c, sub, ...) --
+ * so a count that is not the slot count is either targets pointing past the
+ * channel or slots with no target. */
+static_assert(MT_FX_N == FM1_FX_NPARM,
+              "an FX target's sub no longer indexes the channel's slots");
+/* The TARGET knob stores one byte and FM1_PDEF gives it MT_NTARGET - 1 as
+ * its maximum. Sixteen slots on four channels is the growth that gets
+ * anywhere near this; 256 is still more than double what is used. */
+static_assert(MT_NTARGET <= 256, "a matrix target no longer fits in a byte");
 static_assert(LFO_NMODES - 1 == 6,
               "LFO mode count changed -- update G_LFO*_MODE max in fm1_params.h");
 
@@ -1067,16 +1077,26 @@ void Drone::ModPushGlobals()
              * effect keeps the fine value it was tuned to instead of being
              * rounded to the nearest knob step every block. +-64 knob steps
              * of modulation is +-(64 << 8) here. */
+            /* THE SAME SLOT INDEX ON BOTH SIDES, which it was not.
+             *
+             * The read has always been G_FX_P1 + d.sub, so d.sub IS the slot
+             * number. The write was a three-case switch that ran one place
+             * along it -- sub 0 called fx_chan_set_p1_q8, which is SLOT 1 --
+             * so every FX row read one slot's knob and pushed it into the
+             * next slot's parameter. The target the screen called "P1" read
+             * MIX and moved the cutoff; "MIX" read the cutoff and moved the
+             * mix. Nothing could see it: the parameter did move, so every
+             * assertion that asked "did something change" passed.
+             *
+             * fx_chan_set_slot_q8 is the setter the patchbay already uses
+             * and the single place that knows a slot is DAMP on a delay and
+             * DECAY on a reverb, so it is also the only one that can reach
+             * the thirteen slots the switch had no case for. */
             fm1_gidx_t p = G_FX(d.inst, G_FX_P1 + d.sub);
             int32_t  x  = (int32_t)gacc_[p] + ((m * (64 << 8)) >> 15);
-            fx_chan_t *c = &rack_.ch[d.inst];
             if (x < 0)         x = 0;
             if (x > (127<<8))  x = 127 << 8;
-            switch (d.sub) {
-            case MT_FX_P1:  fx_chan_set_p1_q8(c, (int16_t)x); break;
-            case MT_FX_P2:  fx_chan_set_p2_q8(c, (int16_t)x); break;
-            default:        c->mix = (uint8_t)(x >> 8);       break;
-            }
+            fx_chan_set_slot_q8(&rack_.ch[d.inst], d.sub, x);
         } else if (d.cat == MTC_GLOBAL && d.sub == MT_GLO_SPREAD) {
             /* SPREAD is the one global target that is neither pushed through
              * a setter nor re-read every block: a voice's pitch is derived
@@ -1248,10 +1268,30 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
              * prologue with the LFOs and the modulation envelopes, where the
              * other shared modulators already were. */
             int32_t dr = d.drift_now;
-            /* FM and MOD are unchanged: Braids' own attenuverters, with
-             * their hardwired reach into pitch and timbre. */
+            /* FM and MOD: Braids' own attenuverters, with their hardwired
+             * reach into pitch and timbre.
+             *
+             * MODULATABLE, which they were not. They are the depth controls
+             * on the one routing the drift already had, so a matrix that
+             * could send drift to a filter but could not open or close the
+             * drift's own path to pitch was missing the cheapest destination
+             * in the voice: both of these are read out of d.p[] once a block
+             * regardless, so a row costs one array read and an add here and
+             * NOTHING per sample.
+             *
+             * Clamped to the knob's own range. The product below is
+             * (drift >> 9) * amt, and letting amt run past the detent's
+             * +-64 would deepen the drift beyond what the knob at its stop
+             * can reach -- a destination that exceeds its parameter is a
+             * screen that stops telling the truth. */
             int32_t fm_amt  = (int32_t)d.p[P_FM]  - 64;     /* -64..+63 */
             int32_t mod_amt = (int32_t)d.p[P_MOD] - 64;
+            fm_amt  += (ModOf(d, MD_FM)  * 64) >> 15;
+            mod_amt += (ModOf(d, MD_MOD) * 64) >> 15;
+            if (fm_amt  >  63) fm_amt  =  63;
+            if (fm_amt  < -64) fm_amt  = -64;
+            if (mod_amt >  63) mod_amt =  63;
+            if (mod_amt < -64) mod_amt = -64;
 
             /* Drift moves pitch AND timbre: the tuning wanders and the
              * spectrum breathes, which together read as "alive". Pitch is the
@@ -1363,18 +1403,80 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
                 if (ModOf(d, MD_F2CUT))
                     fm1_filter_set_cut_p(&d.f[1], EffCutP(d, P_F2_CUT, MD_F2CUT));
 
+                /* RESONANCE, the dearest destination in the voice and the
+                 * most strongly gated because of it: at 24 dB
+                 * fm1_filter_set_res re-solves the cascade correction, which
+                 * is five integer square roots and two reciprocals. That is a
+                 * real cost per voice per block -- and it is paid only by a
+                 * patch that asks for it.
+                 *
+                 * THE `else` IS NOT DECORATION. Every gate in this block
+                 * LATCHES: the setter is called while the row is live and
+                 * never again once it goes quiet, so unrouting leaves the
+                 * filter wherever the LFO happened to be. For a CUTOFF that
+                 * has always been so and is left alone here -- it is existing
+                 * behaviour with its own tests. For RESONANCE it would be
+                 * unrecoverable: P_F1_RES carries no fine fraction, so
+                 * ApplyParam short-circuits on an unchanged byte and putting
+                 * the knob back where it already reads would do nothing. The
+                 * player would have to move it away and back.
+                 *
+                 * So the base is restored the one block the modulation stops,
+                 * and f->res -- which fm1_filter_set_res stores -- is then
+                 * always "what the filter is running at" while d.p is always
+                 * "what the knob says". One load and one compare when
+                 * nothing is routed, which is the whole cost of the two
+                 * destinations on an empty matrix. */
+                if (ModOf(d, MD_F1RES))
+                    fm1_filter_set_res(&d.f[0], EffParam(d, P_F1_RES, MD_F1RES));
+                else if (d.f[0].res != d.p[P_F1_RES])
+                    fm1_filter_set_res(&d.f[0], d.p[P_F1_RES]);
+
+                if (ModOf(d, MD_F2RES))
+                    fm1_filter_set_res(&d.f[1], EffParam(d, P_F2_RES, MD_F2RES));
+                else if (d.f[1].res != d.p[P_F2_RES])
+                    fm1_filter_set_res(&d.f[1], d.p[P_F2_RES]);
+
                 {
-                    static const uint8_t SDEST[FM1_SLOTS] = { MD_SL1, MD_SL2 };
+                    static const uint8_t SDEST1[FM1_SLOTS] =
+                        { MD_SL1P1, MD_SL2P1 };
+                    static const uint8_t SDEST2[FM1_SLOTS] =
+                        { MD_SL1P2, MD_SL2P2 };
                     int retune = 0;
                     for (uint8_t k = 0; k < FM1_SLOTS; k++) {
-                        if (ModOf(d, SDEST[k]) == 0) continue;
+                        /* P2 -- a comb's FEEDBACK, a resonator's RES, a
+                         * drive's or a fold's BIAS. Gated like everything
+                         * else here and for the same reason: COMB's setter
+                         * carries a divide and RESO's re-solves the SVF's
+                         * damping, so an unrouted slot pays one compare.
+                         *
+                         * Not Q8. P2 has no fine fraction anywhere -- it is
+                         * stored as a byte in fm1_slot_t and HasFine does not
+                         * list it -- so EffParam's 0..127 is the full width
+                         * the parameter has, and inventing a Q8 path would
+                         * carry precision nothing downstream can read.
+                         *
+                         * The `else` restores the base for the reason the
+                         * resonance gate above has one: fm1_slot_set_p2
+                         * writes s->p2, which is what fm1_slot_set_type
+                         * reapplies on a type change, and P_SL_P2 is not
+                         * fine -- so without this, unrouting would leave a
+                         * comb's feedback stuck wherever the LFO stopped and
+                         * the knob could not put it back. */
+                        if (ModOf(d, SDEST2[k]))
+                            fm1_slot_set_p2(&d.sl[k],
+                                EffParam(d, P_SL(k, P_SL_P2), SDEST2[k]));
+                        else if (d.sl[k].p2 != d.p[P_SL(k, P_SL_P2)])
+                            fm1_slot_set_p2(&d.sl[k], d.p[P_SL(k, P_SL_P2)]);
+
+                        if (ModOf(d, SDEST1[k]) == 0) continue;
                         /* Q8 throughout, so a modulated slot keeps the fine
                          * base it was tuned to instead of being rounded to
                          * the nearest knob step every block. +-64 steps of
                          * modulation is +-(64 << 8) here. */
                         {
                             int32_t x = (int32_t)d.acc[P_SL(k, P_SL_P1)]
-                                      + ((ModOf(d, SDEST[k]) * (64 << 8)) >> 15);
+                                      + ((ModOf(d, SDEST1[k]) * (64 << 8)) >> 15);
                             fm1_slot_set_p1_q8(&d.sl[k], x);
                         }
                         retune = 1;
@@ -1509,7 +1611,28 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
              * flat on most voices most of the time, and testing inside the
              * loop made them cost real cycles for doing nothing. */
             const bool eq_on    = !fm1_eq_idle(&d.eq);
-            const bool drive_on = d.drive_q12 > Q12_ONE;
+
+            /* DRIVE is the one destination whose parameter is DERIVED. The
+             * other setters here push a value into an object that holds it;
+             * drive_q12 is a gain COMPUTED from the knob (fm1_drive_gain),
+             * and d.drive_q12 is where ApplyParam leaves the unmodulated
+             * answer.
+             *
+             * So the base/accumulator split the filters have is a LOCAL here
+             * rather than a second field: the modulated gain is wanted for
+             * exactly this block and storing it would add four bytes a voice
+             * and a second place for the two to disagree. d.drive_q12 stays
+             * the base, which is what makes unrouting restore itself with no
+             * `else` branch -- the latch the resonance gate needs cannot form
+             * when nothing was overwritten.
+             *
+             * Gated: one compare when no row is aimed here. */
+            int32_t drive_q12 = d.drive_q12;
+            if (ModOf(d, MD_DRIVE)) {
+                uint8_t dv = EffParam(d, P_DRIVE, MD_DRIVE);
+                drive_q12 = dv ? fm1_drive_gain(dv) : Q12_ONE;
+            }
+            const bool drive_on = drive_q12 > Q12_ONE;
 
             /* Block-rate, like eq_on and drive_on: whether a slot does
              * anything only changes when a knob moves. */
@@ -1547,7 +1670,7 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
                  * saturated -- lift the mid and the drive bites there --
                  * rather than correcting afterwards for what the drive did. */
                 if (eq_on)    s = fm1_eq_tick(&d.eq, (q15_t)s);
-                if (drive_on) s = fm1_saturate((s * d.drive_q12) >> Q12_BITS);
+                if (drive_on) s = fm1_saturate((s * drive_q12) >> Q12_BITS);
 
                 int32_t a = s < 0 ? -s : s;
                 if (a > pk) pk = a;

@@ -43,7 +43,7 @@ static_assert(FD_SL_NTYPES    == SL_NTYPES,     "slot type mirror drifted");
 static_assert(FD_P_F1_POLE    == P_F1_POLE,     "param mirror drifted");
 static_assert(FD_P_F2_POLE    == P_F2_POLE,     "param mirror drifted");
 static_assert(FD_FP_24        == FP_24,         "filter slope mirror drifted");
-static_assert(FD_MD_SL2       == MD_SL2,        "mod destination mirror drifted");
+static_assert(FD_MD_SL2P1     == MD_SL2P1,      "mod destination mirror drifted");
 static_assert(FD_F_NMODES     == F_NMODES,      "filter mode mirror drifted");
 static_assert(FD_P_EQ_BASE    == P_EQ_BASE,     "EQ base mirror drifted");
 static_assert(FD_P_EQ_STRIDE  == P_EQ_STRIDE,   "EQ stride mirror drifted");
@@ -98,6 +98,19 @@ static_assert(FD_LFO_SMOOTH   == LFO_SMOOTH,    "LFO mode mirror drifted");
 static_assert(FD_LFO_NMODES   == LFO_NMODES,    "LFO mode mirror drifted");
 static_assert(FD_MD_NDEST     == MD_NDEST,      "mod destination mirror drifted");
 static_assert(FD_MD_PAN       == MD_PAN,        "mod destination mirror drifted");
+/* The seven added when the voice side of the matrix was widened. Each is a
+ * literal on the C side, so each needs its own assertion -- FD_MD_NDEST
+ * agreeing proves only that the COUNT matches, not that the entries line up,
+ * and an enum reordered under a mirror that still counts right is exactly the
+ * silent repoint these asserts exist for. */
+static_assert(FD_MD_SL1P1     == MD_SL1P1,      "mod destination mirror drifted");
+static_assert(FD_MD_FM        == MD_FM,         "mod destination mirror drifted");
+static_assert(FD_MD_MOD       == MD_MOD,        "mod destination mirror drifted");
+static_assert(FD_MD_F1RES     == MD_F1RES,      "mod destination mirror drifted");
+static_assert(FD_MD_F2RES     == MD_F2RES,      "mod destination mirror drifted");
+static_assert(FD_MD_DRIVE     == MD_DRIVE,      "mod destination mirror drifted");
+static_assert(FD_MD_SL1P2     == MD_SL1P2,      "mod destination mirror drifted");
+static_assert(FD_MD_SL2P2     == MD_SL2P2,      "mod destination mirror drifted");
 static_assert(FD_MD_SRC_NONE  == MD_SRC_NONE,   "mod source mirror drifted");
 static_assert(FD_MD_SRC_DRIFT == MD_SRC_DRIFT,  "mod source mirror drifted");
 static_assert(FD_MD_SRC_ENV   == MD_SRC_ENV,    "mod source mirror drifted");

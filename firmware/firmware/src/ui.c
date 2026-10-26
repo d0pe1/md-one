@@ -286,13 +286,34 @@ static void ui_spread(uint8_t knob, char *s)
     ui_dec1(d10 / 10u, d10 % 10u, "", s + 2);
 }
 
-/* A MATRIX TARGET -- "V2 F1CUT", "ALL PITCH", "FX3 P1", "MIX2 LVL",
+/* WHAT IS LOADED IN AN EFFECT CHANNEL.
+ *
+ * Three places have to resolve a slot's meaning from the channel's TYPE --
+ * the FX page's label, the FX page's display kind, and now a matrix target
+ * that names an FX slot -- and they were three copies of the same two-line
+ * read. One function, so a target and the knob it points at can never
+ * disagree about what is loaded. */
+static uint8_t ui_fx_type(uint8_t n)
+{
+    return (uint8_t)(fm1_drone_get_global((uint16_t)FD_G_FX(n, FD_G_FX_TYPE))
+                     % FX_NTYPES);
+}
+
+/* A MATRIX TARGET -- "V2 F1CUT", "ALL PITCH", "FX3 DECAY", "MIX2 LVL",
  * "MASTER".
  *
- * Composed from fm1_modtgt_decode rather than read out of a table of
- * fifty-nine strings, because that table would be fifty-nine chances to get
+ * Composed from fm1_modtgt_decode rather than read out of a table of a
+ * hundred strings, because that table would be a hundred chances to get
  * out of step with the enum beside it. The engine owns the layout; this only
  * knows how to spell what the decoder returns.
+ *
+ * AN FX TARGET NAMES ITS PARAMETER, not its position. There is no fixed
+ * name for slot 2 -- it is DECAY on a reverb, FEEDBK on a delay, BITS on a
+ * crusher -- so the only label that is true is the one the FX page already
+ * draws, FM1_FX_PN indexed by the CHANNEL'S OWN TYPE. The suffix list that
+ * used to sit in fm1_params.h read "P1"/"P2"/"MIX" for every type and every
+ * channel, which told the player nothing and, while ModPushGlobals was off
+ * by one slot, was not even describing the right parameter.
  *
  * Short on purpose. It shares a knob column with three other values and a
  * row of a thirty-two line table, and "VOICE 2 FILTER 1 CUTOFF" fits
@@ -304,12 +325,55 @@ static void ui_modtgt(uint8_t t, char *s)
     uint32_t i = 0;
 
     switch (d.cat) {
-    case MTC_VOICE:
+    case MTC_VOICE: {
         s[i++] = 'V';
         s[i++] = (char)('1' + d.inst);
         s[i++] = ' ';
-        ui_str(s, &i, FM1_MDEST_NAME[d.sub]);
+        /* A SLOT DESTINATION NAMES THE PARAMETER, NOT THE SLOT -- the same
+         * complaint as "FX1 P2", one level in. The fallbacks in
+         * FM1_MDEST_NAME can only say "S1P1" and "S1P2", because the ALL row
+         * spans three voices that may hold three different slot types; a
+         * VOICE row knows which type is loaded, so it spells what that slot's
+         * knob is actually called.
+         *
+         * "V2 S1TUNE", "V2 S1FEEDBK" -- the unit number then the parameter,
+         * which is how F1CUT and F2CUT already read. Resolved from THAT
+         * VOICE'S slot type, the way the slot's own knob label is, out of
+         * FM1_SLOT_P1 or FM1_SLOT_P2 according to which half the row moves.
+         * An empty slot keeps the dashes rather than borrowing a name from
+         * nothing. */
+        if (d.sub == MD_SL1P1 || d.sub == MD_SL2P1 ||
+            d.sub == MD_SL1P2 || d.sub == MD_SL2P2) {
+            int p2 = (d.sub == MD_SL1P2 || d.sub == MD_SL2P2);
+            uint8_t sn = (uint8_t)((d.sub == MD_SL1P1 ||
+                                    d.sub == MD_SL1P2) ? 0 : 1);
+            uint8_t st = (uint8_t)(fm1_drone_get_param(
+                             d.inst, (uint8_t)P_SL(sn, P_SL_TYPE))
+                         % SL_NTYPES);
+            const char *nm = p2 ? FM1_SLOT_P2[st] : FM1_SLOT_P1[st];
+            s[i++] = 'S';
+            s[i++] = (char)('1' + sn);
+            /* AN EMPTY SLOT, handled the way an unused FX slot is below and
+             * for the reason that only arrived with P2: FM1_SLOT_P1[SL_OFF]
+             * and FM1_SLOT_P2[SL_OFF] are both "----", so while a slot had
+             * one destination the dashes were unambiguous and now they are
+             * two different targets spelled identically -- and the player is
+             * CHOOSING between them here. "S1-P1-" and "S1-P2-" keep which
+             * half it is while still saying the slot holds nothing. Load a
+             * type and the row renames itself. */
+            if (nm[0] == '-') {
+                s[i++] = '-';
+                s[i++] = 'P';
+                s[i++] = p2 ? '2' : '1';
+                s[i++] = '-';
+            } else {
+                ui_str(s, &i, nm);
+            }
+        } else {
+            ui_str(s, &i, FM1_MDEST_NAME[d.sub]);
+        }
         break;
+    }
     /* ALL spelled out, not "V*". It is the one target that does something
      * no other row can, and a row that reaches the whole instrument should
      * not look like a typo for a voice number. */
@@ -317,12 +381,29 @@ static void ui_modtgt(uint8_t t, char *s)
         ui_str(s, &i, "ALL ");
         ui_str(s, &i, FM1_MDEST_NAME[d.sub]);
         break;
-    case MTC_FX:
+    case MTC_FX: {
+        const char *nm = FM1_FX_PN[ui_fx_type(d.inst)][d.sub];
         ui_str(s, &i, "FX");
         s[i++] = (char)('1' + d.inst);
         s[i++] = ' ';
-        ui_str(s, &i, FM1_MTFX_NAME[d.sub]);
+        /* A SLOT THE LOADED TYPE DOES NOT USE. FM1_FX_PN spells those
+         * "----" and the FX page greys them; a target cannot borrow that
+         * exactly, because the player is CHOOSING one here and four
+         * identical rows of dashes would be unpickable. So the same
+         * dashes, with the slot number kept between them: "FX1 -P7-" says
+         * which slot it is and that the effect in that channel has nothing
+         * on it. Load a type that does and the row renames itself. */
+        if (nm[0] == '-') {
+            s[i++] = '-';
+            s[i++] = 'P';
+            if (d.sub + 1 >= 10) s[i++] = (char)('0' + (d.sub + 1) / 10);
+            s[i++] = (char)('0' + (d.sub + 1) % 10);
+            s[i++] = '-';
+        } else {
+            ui_str(s, &i, nm);
+        }
         break;
+    }
     case MTC_MIX:
         ui_str(s, &i, "MIX");
         s[i++] = (char)('1' + d.inst);
@@ -481,8 +562,7 @@ static uint8_t ui_kind(int id, const fm1_pdef_t *d)
         }
     } else {
         for (n = 0; n < FM1_FX_CHANS; n++) {
-            uint8_t t = fm1_drone_get_global(
-                            (uint16_t)FD_G_FX(n, FD_G_FX_TYPE)) % FX_NTYPES;
+            uint8_t t = ui_fx_type(n);
             /* The whole kind, not just "is it bipolar". An effect's CUTOFF
              * is a MIDI note like every other cutoff in the instrument and
              * is now printed in hertz; CRUSH's two knobs are a sample rate
@@ -734,8 +814,7 @@ static const char *ui_label(int id)
     if (fm1_page_scope(&ui_nav) == SCOPE_GLOBAL) {
         uint8_t fn;
         for (fn = 0; fn < FM1_FX_CHANS; fn++) {
-            uint8_t t = fm1_drone_get_global(
-                            (uint16_t)FD_G_FX(fn, FD_G_FX_TYPE)) % FX_NTYPES;
+            uint8_t t = ui_fx_type(fn);
             {
 
                 int off = id - G_FX(fn, 0);
@@ -2497,12 +2576,25 @@ static int ui_encoders(void)
             if (id == PG_NONE) {
                 id = fm1_page_knob(&ui_nav, k);
 
-                /* SHIFT JUMPS A WHOLE TARGET CATEGORY, the same gesture
-                 * that makes 48 shapes navigable: five detents to cross
-                 * fifty-nine targets instead of fifty-nine.
+                /* SHIFT JUMPS A WHOLE TARGET RUN, the same gesture that
+                 * makes 48 shapes navigable.
+                 *
+                 * ONE STOP PER INSTANCE -- V1, V2, V3, ALL, FX1..FX4,
+                 * MIX1..MIX4, GLOBAL -- and not one per CATEGORY, which is
+                 * what it was. Six stops were right while an effect channel
+                 * had three targets: the FX category was twelve wide and
+                 * every target in it was within eleven clicks of a stop.
+                 * Each channel has sixteen now, so the category is
+                 * sixty-four wide and a stop at FX1 leaves FX4's ATTACK
+                 * sixty-three clicks away -- which is the coarse control
+                 * failing precisely where the extra targets are.
+                 *
+                 * Thirteen stops instead of five puts every one of the 111
+                 * targets within fifteen clicks, the width of the widest
+                 * run. FM1_MTJUMP is the ladder and the engine owns it.
                  *
                  * Here rather than on ALGORITHM because ALGORITHM is moving
-                 * the ROW on this page, and the thing with categories is the
+                 * the ROW on this page, and the thing with runs is the
                  * target under knob 2. SHIFT is still only ever SHIFT --
                  * a coarser version of the same control, not a second one.
                  *
@@ -2512,11 +2604,11 @@ static int ui_encoders(void)
                 if (ui_shift && id != PG_NONE) {
                     const fm1_pdef_t *td = fm1_page_def(&ui_nav, id);
                     if (td && td->kind == K_MODTGT) {
-                        fm1_modtgt_t cur = fm1_modtgt_decode(ui_get(id));
-                        int32_t c = (int32_t)cur.cat + (e > 0 ? 1 : -1);
-                        if (c < 0) c = 0;
-                        if (c >= MTC_NCAT) c = MTC_NCAT - 1;
-                        ui_set(id, FM1_MTCAT_BASE[c]);
+                        int32_t j = (int32_t)fm1_mtjump_at(ui_get(id))
+                                  + (e > 0 ? 1 : -1);
+                        if (j < 0) j = 0;
+                        if (j >= FM1_MTJUMP_N) j = FM1_MTJUMP_N - 1;
+                        ui_set(id, FM1_MTJUMP[j]);
                         changed |= UI_CH_DRAW | UI_CH_PATCH;
                         continue;
                     }

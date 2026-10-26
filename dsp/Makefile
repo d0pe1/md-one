@@ -5,6 +5,7 @@
 #   make            build render, bench and the tests
 #   make test       run the deterministic tests
 #   make bench      run the budget benchmark
+#   make modbench   per-block cost of the voice modulation destinations
 #   make demo       render a sine and an FM tone into build/
 #   make target     compile dsp/shared/ for pi32v2 and check the target rules
 #   make clean
@@ -39,7 +40,7 @@ ENG_DIR := engine
 ENG_SRC := $(ENG_DIR)/fm1_drone.cc
 ENG_HDR := $(wildcard $(ENG_DIR)/*.h) $(wildcard shared/*.h)
 
-.PHONY: all test bench demo target clean table braids braids-all braids-bench braids-ram drone drone-all gain fresp envshape verb sawprobe
+.PHONY: all test bench modbench demo target clean table braids braids-all braids-bench braids-ram drone drone-all gain fresp envshape verb sawprobe
 all: $(BUILD)/render $(BUILD)/bench $(BUILD)/test_osc $(BUILD)/render_braids
 
 $(BUILD):
@@ -189,6 +190,23 @@ braids-all: $(BUILD)/render_braids
 	    ./$(BUILD)/render_braids --shape $$s --note 36 --timbre 20000 --sec 3 \
 	        --out $(BUILD)/braids-$$s.wav; \
 	done
+
+# What a VOICE MODULATION DESTINATION costs per block, empty and routed.
+#
+# Two numbers, because it is two questions. An unrouted destination must cost
+# a compare -- an empty matrix is what a new patch is, and sixteen
+# destinations a voice may not stay cheap by assumption. A routed one costs
+# whatever its setter costs, and the resonances are the ones worth knowing
+# about: at 24 dB a resonance change re-solves the cascade correction.
+#
+# The slope is the argument, FP_12 (1) or FP_24 (2), because the two differ by
+# a factor of five on exactly that destination.
+modbench: $(BUILD)/modbench
+	./$(BUILD)/modbench 1
+	./$(BUILD)/modbench 2
+
+$(BUILD)/modbench: host/modbench.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ host/modbench.cc $(ENG_SRC) $(MI_SRC)
 
 target:
 	./target/check.sh

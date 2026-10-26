@@ -438,7 +438,52 @@ typedef struct {
  * unchanged, so nothing would have caught this: the patch would load
  * cleanly and just sound wrong, which is the quiet loss this magic exists
  * to prevent. */
-#define PATCH_MAGIC 0xE6
+/* ===> E6 -> E7 IS OWED AND HAS NOT BEEN TAKEN. <===
+ *
+ * NOT BUMPED HERE because the change that needs it was made under an
+ * instruction not to touch this constant. The owner has to choose; this
+ * note is so the choice is made knowingly rather than discovered later.
+ *
+ * THREE INDEPENDENT REASONS, any one of which alone would earn a bump:
+ *
+ * 1. THE TARGET MAP MOVED. An effect channel has sixteen matrix targets now
+ *    instead of three, so MT_MBASE went 49 -> 101, MT_GBASE 57 -> 109 and
+ *    MT_NTARGET 60 -> 112. Every stored TARGET byte above 36 means a
+ *    different destination than it did: a row saved as "MIX1 LVL" (49) now
+ *    reads as FX1 slot 12, and one saved as MASTER (57) reads as FX2 slot 4.
+ *    Thirty-two rows of a patch can silently repoint.
+ *
+ * 1b. AND THEN IT MOVED AGAIN, further, for the same kind of reason one level
+ *    down: a VOICE has sixteen matrix destinations now instead of nine. FM,
+ *    MOD, F1RES, F2RES, DRIVE and the two insert slots' P2 were added, so the
+ *    bases moved a second time -- MT_ABASE 28 -> 49, MT_FBASE 37 -> 65,
+ *    MT_MBASE 101 -> 129, MT_GBASE 109 -> 137, MT_NTARGET 112 -> 140. This
+ *    one repoints every stored TARGET byte above 9, not above 36, so it
+ *    reaches patches that reason 1 alone would have left alone: a row saved
+ *    as "V2 PITCH" (10) now reads as "V1 MOD".
+ *
+ *    The two SLOT destinations also changed NAME -- MD_SL1 and MD_SL2 became
+ *    MD_SL1P1 and MD_SL2P1 -- but not value, so that part costs nothing.
+ *    Everything from MD_PITCH to MD_PAN still means what it meant; it is the
+ *    per-voice STRIDE that moved under them.
+ *
+ *    One bump covers both moves. There is no ordering in which a patch is
+ *    valid between them.
+ *
+ * 2. THE FX ROWS WERE ON THE WRONG PARAMETER ANYWAY. ModPushGlobals read
+ *    slot `sub` and wrote slot `sub + 1`: the target the screen called "P1"
+ *    moved the first real parameter from the MIX knob's base, "P2" moved
+ *    the second, and "MIX" moved the mix from the second parameter's base.
+ *    So even an exact remap of the byte would not reproduce an old patch --
+ *    there is no byte that means what the old "FX1 P1" did, because what it
+ *    did was not a destination anybody could have chosen. Any FX row in a
+ *    saved patch was modulating something other than its label.
+ *
+ * Reason 2 is why a MIGRATION is not obviously worth writing: the arithmetic
+ * for reasons 1 and 1b is trivial on its own, but it would faithfully restore
+ * rows that were already pointing at the wrong parameter. Refusing the patch
+ * is the honest outcome, which is exactly what a bump does. */
+#define PATCH_MAGIC 0xE7
 
 static void patch_store(patch_t *q)
 {

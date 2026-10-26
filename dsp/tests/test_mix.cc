@@ -3066,7 +3066,7 @@ static void test_mod_matrix(void)
         d.SetGlobal(G_LFO(1, G_LFO_MODE), LFO_TRI);
         d.SetGlobal(G_LFO(1, G_LFO_RATE), 70);
         d.SetGlobal(G_LFO(1, G_LFO_AMT), 127);
-        mod_slot(d, 1, 2 /* LFO2 */, mt_voice(0, MD_SL1), MC_LIN, 127);
+        mod_slot(d, 1, 2 /* LFO2 */, mt_voice(0, MD_SL1P1), MC_LIN, 127);
         d.SnapParams();
 
         plo = 1 << 30; phi = 0;
@@ -3354,6 +3354,472 @@ static void test_matrix_reach(void)
         ok(uni > lin + lin / 8,
            "UNI lifts a bipolar source so it only ever opens",
            "the curve is applied after the amount, or not at all");
+    }
+}
+
+/* --- WHICH VOICE PARAMETER A MATRIX ROW ACTUALLY MOVES --------------------
+ *
+ * The voice-side twin of test_fx_target_slots below, and it exists for the
+ * same reason: every other matrix test asks "did something move", and
+ * something moving is what an off-by-one looks like from outside. A voice has
+ * sixteen destinations now where it had nine, and seven of them were written
+ * in one go -- which is exactly the shape of change that lands a setter on
+ * the neighbouring parameter and still sounds plausible.
+ *
+ * EIGHT OBSERVABLES, one per destination that reaches a setter, each in its
+ * own field of the voice (Drone::VoiceState). Distinct bases, so "which one
+ * moved" is read rather than inferred, and a row is required to move its own
+ * and NO other. The two cutoffs are in the list although they are not new:
+ * they are the nearest neighbours of the two resonances, and "F1RES moved the
+ * cutoff" is the single most likely way to get this wrong. */
+#define VOBS_N 8
+static const char *const VOBS_NAME[VOBS_N] = {
+    "F1RES", "F2RES", "F1CUT", "F2CUT", "S1P1", "S1P2", "S2P1", "S2P2"
+};
+static const uint8_t VOBS_DEST[VOBS_N] = {
+    MD_F1RES, MD_F2RES, MD_F1CUT, MD_F2CUT,
+    MD_SL1P1, MD_SL1P2, MD_SL2P1, MD_SL2P2
+};
+
+static void voice_obs(const fm1::DroneVoice &v, int32_t *o)
+{
+    o[0] = v.f[0].res;      o[1] = v.f[1].res;
+    o[2] = v.f[0].cut_p;    o[3] = v.f[1].cut_p;
+    o[4] = v.sl[0].p1_q8;   o[5] = v.sl[0].p2;
+    o[6] = v.sl[1].p1_q8;   o[7] = v.sl[1].p2;
+}
+
+/* Voice 0 with everything the eight observables live in switched on, every
+ * one of them parked mid-range so modulation has room to move either way.
+ * COMB and RESO specifically: their P2 setters are the ones that do work
+ * (a divide into fm1_comb_set_feedback, the SVF's damping), so a row that
+ * reaches P2 but drops it on the floor would still show here. */
+static void voice_dest_scene(fm1::Drone &d)
+{
+    d.Init();
+    d.SetGlobal(G_SPREAD, 0);
+    for (uint8_t v = 0; v < FM1_VOICES; v++) d.SetGate(v, v == 0);
+    d.SetParam(0, P_SHAPE, 3);
+    d.SetParam(0, P_F1_TYPE, F_LP);
+    d.SetParam(0, P_F1_CUT, 64);
+    d.SetParam(0, P_F1_RES, 64);
+    d.SetParam(0, P_F2_TYPE, F_LP);
+    d.SetParam(0, P_F2_CUT, 64);
+    d.SetParam(0, P_F2_RES, 64);
+    d.SetParam(0, P_SL(0, P_SL_TYPE), SL_COMB);
+    d.SetParam(0, P_SL(0, P_SL_P1), 64);
+    d.SetParam(0, P_SL(0, P_SL_P2), 64);
+    d.SetParam(0, P_SL(0, P_SL_MIX), 127);
+    d.SetParam(0, P_SL(1, P_SL_TYPE), SL_RESO);
+    d.SetParam(0, P_SL(1, P_SL_P1), 64);
+    d.SetParam(0, P_SL(1, P_SL_P2), 64);
+    d.SetParam(0, P_SL(1, P_SL_MIX), 127);
+    d.NoteOn(0, 45);
+    d.SetGlobal(G_LFO(0, G_LFO_MODE), LFO_TRI);
+    d.SetGlobal(G_LFO(0, G_LFO_RATE), 90);
+    d.SetGlobal(G_LFO(0, G_LFO_AMT), 127);
+    d.SnapParams();
+}
+
+/* Render `blocks` blocks and return the mean of the per-block peak. The
+ * destinations without a state field of their own -- FM, MOD, DRIVE -- are
+ * judged on this. */
+static int32_t mean_peak_of(fm1::Drone &d, int16_t *buf, int blocks)
+{
+    int64_t s = 0;
+    for (int b = 0; b < blocks; b++) {
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+        s += peak_of(buf, FM1_BLOCK);
+    }
+    return (int32_t)(s / blocks);
+}
+
+/* Render `blocks` blocks into a rolling checksum. Two scenes that differ only
+ * in one matrix row must produce different audio, and a row at the CENTRE
+ * DETENT must produce identical audio -- the second half is what stops this
+ * passing on a row that happens to disturb the voice by existing. */
+static uint32_t audio_sum(fm1::Drone &d, int16_t *buf, int blocks)
+{
+    uint32_t h = 2166136261u;
+    for (int b = 0; b < blocks; b++) {
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++)
+            h = (h ^ (uint32_t)(uint16_t)buf[i]) * 16777619u;
+    }
+    return h;
+}
+
+static void test_voice_dest_reach(void)
+{
+    printf("\nwhich voice parameter a matrix target moves\n");
+
+    static fm1::Drone d;
+    static int16_t buf[FM1_BLOCK * 2];
+    int j, k, b;
+
+    for (j = 0; j < VOBS_N; j++) {
+        int32_t base[VOBS_N], now[VOBS_N];
+        int mask = 0;
+
+        voice_dest_scene(d);
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+        voice_obs(d.VoiceState(0), base);
+
+        mod_slot(d, 0, MD_SRC_LFO1, mt_voice(0, VOBS_DEST[j]), MC_LIN, 127);
+        d.SnapParams();
+        for (b = 0; b < 240; b++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+            voice_obs(d.VoiceState(0), now);
+            for (k = 0; k < VOBS_N; k++) if (now[k] != base[k]) mask |= 1 << k;
+        }
+        printf("    V1 %-5s moved:", VOBS_NAME[j]);
+        for (k = 0; k < VOBS_N; k++)
+            if (mask & (1 << k)) printf(" %s", VOBS_NAME[k]);
+        if (!mask) printf(" nothing");
+        printf("\n");
+        ok(mask == (1 << j),
+           "the row moves its own parameter and only that one",
+           "a voice destination lands on the wrong setter, or on none");
+    }
+
+    /* --- UNROUTING PUTS THE BASE BACK -----------------------------------
+     *
+     * Every gate in the render block LATCHES: the setter runs while the row
+     * is live and never again once it goes quiet. For a RESONANCE or a slot
+     * P2 that would be unrecoverable -- neither carries a fine fraction, so
+     * ApplyParam short-circuits on an unchanged byte and putting the knob
+     * back where it already reads would do nothing. The player would be left
+     * with a comb stuck on whatever feedback the LFO happened to stop at and
+     * no way to fix it except to move the knob away and back. */
+    {
+        int32_t base[VOBS_N], now[VOBS_N];
+        int stuck = 0;
+
+        voice_dest_scene(d);
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+        voice_obs(d.VoiceState(0), base);
+
+        mod_slot(d, 0, MD_SRC_LFO1, mt_voice(0, MD_F1RES), MC_LIN, 127);
+        mod_slot(d, 1, MD_SRC_LFO1, mt_voice(0, MD_SL1P2), MC_LIN, 127);
+        d.SnapParams();
+        for (b = 0; b < 60; b++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+        }
+        mod_slot(d, 0, MD_SRC_NONE, mt_voice(0, MD_F1RES), MC_LIN, 127);
+        mod_slot(d, 1, MD_SRC_NONE, mt_voice(0, MD_SL1P2), MC_LIN, 127);
+        d.SnapParams();
+        for (b = 0; b < 4; b++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+        }
+        voice_obs(d.VoiceState(0), now);
+        for (k = 0; k < VOBS_N; k++) if (now[k] != base[k]) stuck++;
+        printf("    after unrouting F1RES and S1P2: %d of %d observables "
+               "still off their base\n", stuck, VOBS_N);
+        ok(stuck == 0, "unrouting restores the knob's own value",
+           "a latched setter leaves the parameter where the LFO stopped");
+    }
+
+    /* --- FM: the drift's reach into PITCH --------------------------------
+     *
+     * An attenuverter, so what it modulates is a DEPTH. With the knob at its
+     * centre detent the drift reaches pitch not at all and the voice holds
+     * its tuning; a row into FM opens that path and the pitch starts to
+     * wander.
+     *
+     * MEASURED OVER A WINDOW OF BLOCKS AND HIGH UP THE KEYBOARD, neither of
+     * which is arbitrary. The drift's whole reach is +-50 cents by design
+     * (see the render) -- 2.9 % of the frequency -- and count_crossings has a
+     * granularity of one crossing per block whatever the note is. At note 45
+     * a block holds about 0.64 crossings, so the signal is 0.02 per block and
+     * invisible: measured, the detent and the routed row both read a spread
+     * of 5 to 7 and the test proved nothing either way.
+     *
+     * Both halves of the fix pull in the same direction. Summing a window of
+     * 64 blocks grows the SIGNAL by 64 and the counting jitter only by 8,
+     * because jitter is a random walk and the pitch deviation is not. Note
+     * 100 is 2.6 kHz, which puts about 31 crossings in a block and 1960 in a
+     * window, so +-2.9 % is +-57 against a jitter of about 8. */
+    {
+        int steady, swung, w;
+        auto window_spread = [&](int windows) {
+            int lo = 1 << 30, hi = 0;
+            for (w = 0; w < windows; w++) {
+                int c = 0, b2;
+                for (b2 = 0; b2 < 64; b2++) {
+                    for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+                    d.Render(buf, FM1_BLOCK);
+                    c += count_crossings(buf, FM1_BLOCK);
+                }
+                if (c < lo) lo = c;
+                if (c > hi) hi = c;
+            }
+            return hi - lo;
+        };
+
+        voice_dest_scene(d);
+        d.SetParam(0, P_F1_TYPE, F_OFF);     /* a clean waveform to count */
+        d.SetParam(0, P_F2_TYPE, F_OFF);
+        d.SetParam(0, P_SL(0, P_SL_MIX), 0);
+        d.SetParam(0, P_SL(1, P_SL_MIX), 0);
+        d.SetParam(0, P_FM, 64);             /* the detent: drift reaches 0 */
+        d.SetParam(0, P_DRIFT_RATE, 127);
+        d.NoteOn(0, 100);                    /* 2.6 kHz: see above */
+        d.SnapParams();
+        (void)window_spread(2);
+        steady = window_spread(20);
+
+        mod_slot(d, 0, MD_SRC_LFO1, mt_voice(0, MD_FM), MC_LIN, 127);
+        d.SnapParams();
+        (void)window_spread(2);
+        swung = window_spread(20);
+        printf("    FM:    detent spread %d crossings/window, "
+               "LFO1 -> FM %d\n", steady, swung);
+        ok(swung > steady * 2 && swung >= 4,
+           "a row into FM opens the drift's path to pitch",
+           "FM is read from the byte, so the attenuverter cannot be moved");
+    }
+
+    /* --- MOD: the same knob into TIMBRE ----------------------------------
+     *
+     * Timbre has no field to read -- it is pushed into the oscillator -- so
+     * this is judged on the audio, two-sidedly: a row at full depth must
+     * CHANGE the rendered samples, and the same row at the centre detent must
+     * leave them bit-identical. Either half alone proves nothing. The first
+     * passes for a row that merely disturbs the voice by existing; the second
+     * passes for a destination that is not wired at all. */
+    {
+        uint32_t off, centre, deep;
+
+        /* ONE SCENE BURNED FIRST, and it is not superstition: Drone::Init
+         * does not reset DroneVoice::pitch_now, so the first scene an engine
+         * renders after construction is not bit-identical to the next one
+         * built the same way. Everything from the second on is stable. A
+         * checksum comparison is the one kind of test that can see that, so
+         * it is the one that has to step around it. */
+        voice_dest_scene(d);
+        d.SetParam(0, P_MOD, 64);
+        d.SetParam(0, P_DRIFT_RATE, 127);
+        d.SnapParams();
+        (void)audio_sum(d, buf, 4);
+
+        voice_dest_scene(d);
+        d.SetParam(0, P_MOD, 64);
+        d.SetParam(0, P_DRIFT_RATE, 127);
+        d.SnapParams();
+        off = audio_sum(d, buf, 60);
+
+        voice_dest_scene(d);
+        d.SetParam(0, P_MOD, 64);
+        d.SetParam(0, P_DRIFT_RATE, 127);
+        mod_slot(d, 0, MD_SRC_LFO1, mt_voice(0, MD_MOD), MC_LIN, 64);
+        d.SnapParams();
+        centre = audio_sum(d, buf, 60);
+
+        voice_dest_scene(d);
+        d.SetParam(0, P_MOD, 64);
+        d.SetParam(0, P_DRIFT_RATE, 127);
+        mod_slot(d, 0, MD_SRC_LFO1, mt_voice(0, MD_MOD), MC_LIN, 127);
+        d.SnapParams();
+        deep = audio_sum(d, buf, 60);
+
+        printf("    MOD:   unrouted %08x, at detent %08x, full %08x\n",
+               off, centre, deep);
+        ok(centre == off, "a row at the centre detent changes nothing",
+           "an unrouted destination is not silent");
+        ok(deep != off, "a row into MOD reaches the audio",
+           "MOD is read from the byte, so the attenuverter cannot be moved");
+    }
+
+    /* --- DRIVE: derived, so the one with no stored value to push ---------
+     *
+     * drive_q12 is computed from the knob rather than held, which is why the
+     * render recomputes it per block instead of writing it back. With the
+     * knob at 0 the saturator is BYPASSED, so a UNI row -- which only ever
+     * adds -- must make the voice measurably louder and dirtier. LIN would
+     * spend half its swing below zero where there is nothing to reach. */
+    {
+        int32_t clean, driven;
+
+        voice_dest_scene(d);
+        d.SetParam(0, P_F1_TYPE, F_OFF);
+        d.SetParam(0, P_F2_TYPE, F_OFF);
+        d.SetParam(0, P_SL(0, P_SL_MIX), 0);
+        d.SetParam(0, P_SL(1, P_SL_MIX), 0);
+        d.SetParam(0, P_DRIVE, 0);
+        d.SetParam(0, P_LEVEL, 64);
+        d.SnapParams();
+        (void)mean_peak_of(d, buf, 8);
+        clean = mean_peak_of(d, buf, 200);
+
+        mod_slot(d, 0, MD_SRC_LFO1, mt_voice(0, MD_DRIVE), MC_UNI, 127);
+        d.SnapParams();
+        (void)mean_peak_of(d, buf, 8);
+        driven = mean_peak_of(d, buf, 200);
+        printf("    DRIVE: clean mean peak %d, LFO1 -> DRIVE %d\n",
+               clean, driven);
+        ok(driven > clean + clean / 8,
+           "a row into DRIVE drives the voice",
+           "drive_q12 is read from the base, so the matrix cannot reach it");
+    }
+}
+
+/* --- WHICH EFFECT SLOT A MATRIX ROW ACTUALLY MOVES ------------------------
+ *
+ * Every other global-matrix test asks "did something move", and something
+ * moving is exactly what an off-by-one looks like from the outside. This one
+ * asks WHICH.
+ *
+ * It is written against the NAMES, not against the slot numbers: a row
+ * pointed at the target the screen calls FX1 CUTOFF must move the cutoff and
+ * nothing else. The engine resolves an FX target as
+ *
+ *     p = G_FX(d.inst, G_FX_P1 + d.sub)
+ *
+ * so d.sub IS the slot index, and slot 0 is MIX for every type (FM1_FX_PN).
+ * Before this was fixed the read used d.sub and the WRITE used a three-case
+ * switch one place along it -- sub 0 read MIX's knob and pushed it into the
+ * cutoff -- which no audio-level assertion could have told apart from a
+ * working routing.
+ *
+ * The three observables below are where a LOWPASS keeps its first three
+ * slots: fx_chan_set_slot_q8 puts slot 0 in `mix`, slot 1 through
+ * fx_chan_set_p1_q8 into `p1`, slot 2 through fx_chan_set_p2_q8 into `p2`.
+ * Distinct bases, so "which one moved" is readable rather than inferred. */
+static const char *const FXSLOT_WHERE[3] = { "mix", "p1", "p2" };
+
+static void fx_slot_state(const fm1::fx_chan_t &c, int32_t *o)
+{
+    o[0] = c.mix; o[1] = c.p1; o[2] = c.p2;
+}
+
+/* Route slot 0 at LFO1, full amount, to FX channel 0 slot `sub`; run long
+ * enough for the LFO to be somewhere other than its start; return a bitmask
+ * of which of the three observables left the base it was set to. */
+static int fx_target_moves(fm1::Drone &d, int16_t *buf, int type, int sub,
+                           const uint8_t *base)
+{
+    int32_t was[3], now[3];
+    int mask = 0, k, b;
+
+    d.Init();
+    d.SetGlobal(G_SPREAD, 0);
+    for (uint8_t v = 0; v < FM1_VOICES; v++) d.SetGate(v, v == 0);
+    d.SetParam(0, P_SHAPE, 3);
+    d.NoteOn(0, 45);
+    d.SetGlobal(G_FX(0, G_FX_TYPE), (uint8_t)type);
+    for (k = 0; k < 3; k++)
+        d.SetGlobal(G_FX(0, G_FX_P1 + k), base[k]);
+    d.SetGlobal(G_LFO(0, G_LFO_MODE), LFO_TRI);
+    d.SetGlobal(G_LFO(0, G_LFO_RATE), 90);
+    d.SetGlobal(G_LFO(0, G_LFO_AMT), 127);
+    d.SnapParams();
+
+    /* One block with the row unplugged: the base the engine settled on,
+     * which is what a moved parameter has to differ from. */
+    for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+    d.Render(buf, FM1_BLOCK);
+    fx_slot_state(d.FxChan(0), was);
+
+    mod_slot(d, 0, MD_SRC_LFO1, MT_FBASE + 0 * MT_FX_N + sub, MC_LIN, 127);
+    d.SnapParams();
+    for (b = 0; b < 240; b++) {
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+        fx_slot_state(d.FxChan(0), now);
+        for (k = 0; k < 3; k++) if (now[k] != was[k]) mask |= 1 << k;
+    }
+    return mask;
+}
+
+static void test_fx_target_slots(void)
+{
+    printf("\nwhich effect slot a matrix target moves\n");
+
+    static fm1::Drone d;
+    static int16_t buf[FM1_BLOCK * 2];
+    /* Three distinct bases away from the rails, so a push that lands on the
+     * wrong slot cannot coincidentally equal what was already there. */
+    static const uint8_t BASE[3] = { 30, 70, 100 };
+    int sub, wrong = 0;
+
+    for (sub = 0; sub < 3; sub++) {
+        int mask = fx_target_moves(d, buf, FX_LP, sub, BASE);
+        int k, listed = 0;
+        printf("    target FX1 %-7s moved:", FM1_FX_PN[FX_LP][sub]);
+        for (k = 0; k < 3; k++)
+            if (mask & (1 << k)) { printf(" %s", FXSLOT_WHERE[k]); listed++; }
+        if (!listed) printf(" nothing");
+        printf("   (wanted %s)\n", FXSLOT_WHERE[sub]);
+        if (mask != (1 << sub)) wrong++;
+    }
+    ok(!wrong, "an FX target moves the slot it is named after, and only it",
+       "ModPushGlobals reads one slot and writes another: every FX "
+       "modulation in every patch is on the wrong parameter");
+
+    /* THE SLOTS THAT WERE OUT OF REACH ENTIRELY. A reverb keeps DECAY in
+     * slot 2 and nothing but fx_chan_set_slot_q8 can set it, so with three
+     * FX targets and a switch that ended at `c->mix` the matrix could not
+     * touch a reverb's tail at all. rv_krt is the coefficient the tail
+     * actually runs on -- the proof the push reached the DSP and not just
+     * the patch table. */
+    {
+        static const uint8_t RB[3] = { 64, 64, 40 };
+        int32_t was, lo = 1 << 30, hi = -(1 << 30);
+        int b;
+
+        d.Init();
+        d.SetGlobal(G_SPREAD, 0);
+        for (uint8_t v = 0; v < FM1_VOICES; v++) d.SetGate(v, v == 0);
+        d.SetParam(0, P_SHAPE, 3);
+        d.NoteOn(0, 45);
+        d.SetGlobal(G_FX(0, G_FX_TYPE), FX_VERB);
+        for (int k = 0; k < 3; k++) d.SetGlobal(G_FX(0, G_FX_P1 + k), RB[k]);
+        d.SetGlobal(G_LFO(0, G_LFO_MODE), LFO_TRI);
+        d.SetGlobal(G_LFO(0, G_LFO_RATE), 90);
+        d.SetGlobal(G_LFO(0, G_LFO_AMT), 127);
+        d.SnapParams();
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+        was = d.FxChan(0).rv_krt;
+
+        mod_slot(d, 0, MD_SRC_LFO1, MT_FBASE + 0 * MT_FX_N + 2, MC_LIN, 127);
+        d.SnapParams();
+        for (b = 0; b < 240; b++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+            if (d.FxChan(0).rv_krt < lo) lo = d.FxChan(0).rv_krt;
+            if (d.FxChan(0).rv_krt > hi) hi = d.FxChan(0).rv_krt;
+        }
+        printf("    reverb DECAY: base krt %d, under LFO %d..%d\n",
+               (int)was, (int)lo, (int)hi);
+        ok(hi > lo && lo <= was && hi >= was,
+           "the matrix reaches a reverb's DECAY coefficient",
+           "the reverb's tail is unreachable from the matrix");
+    }
+
+    /* EVERY SLOT, not three. The sixteenth slot is unused by every type
+     * today and that is the point: the target has to EXIST so a type that
+     * grows into it is reachable without another target-map migration. */
+    {
+        int reach = 0, sub2;
+        for (sub2 = 0; sub2 < MT_FX_N; sub2++) {
+            fm1_modtgt_t t = fm1_modtgt_decode(
+                (uint8_t)(MT_FBASE + (FM1_FX_CHANS - 1) * MT_FX_N + sub2));
+            if (t.cat == MTC_FX && t.inst == FM1_FX_CHANS - 1 &&
+                t.sub == (uint8_t)sub2) reach++;
+        }
+        printf("    %d of %d slots of the last FX channel are addressable\n",
+               reach, FM1_FX_NPARM);
+        ok(reach == FM1_FX_NPARM,
+           "every one of the sixteen effect slots is a matrix target",
+           "the FX run is shorter than the slot block it addresses");
     }
 }
 
@@ -4624,6 +5090,8 @@ int main(void)
     test_mod_matrix();
     test_fx_does_not_modulate();
     test_matrix_reach();
+    test_voice_dest_reach();
+    test_fx_target_slots();
     test_voice_independence();
     test_delay_long();
     test_delay_spread();

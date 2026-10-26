@@ -148,19 +148,51 @@ enum {
 #define P_SL_MIX     3
 #define FM1_SLOTS    2
 
-/* What a voice exposes to the matrix: nine inputs, and the index of the
- * per-voice accumulator the matrix sums into. */
-/* The two filter RESONANCE destinations became the two SLOT destinations
- * when the comb and the resonator moved out of the filter. They had to: the
- * thing worth modulating on a comb is its TUNE, and after the move that
- * parameter was no longer reachable from the matrix at all -- which would
- * have silently broken the one scenario Phase 2 was declared done on, a slow
- * LFO sweeping a comb. Resonance is a character setting you place once;
- * tune is the one that wants to move. */
+/* What a voice exposes to the matrix: sixteen inputs, and the index of the
+ * per-voice accumulator the matrix sums into.
+ *
+ * IT WAS NINE, out of a voice's sixty-two parameters, and the seven added
+ * here are the ones whose absence was a hole rather than a judgement:
+ *
+ *   FM, MOD     the two attenuverters. They scale how far the voice's own
+ *               DRIFT reaches pitch and timbre, and a matrix that can route
+ *               drift to a filter but cannot move the depth of the one
+ *               routing drift already had is an odd gap. Both are read from
+ *               d.p[] once a block anyway, so each costs an add.
+ *   F1RES F2RES see the note below.
+ *   DRIVE       the voice's saturator. Unlike the rest this one is DERIVED
+ *               -- drive_q12 is a gain computed from the knob -- so it takes
+ *               the same base/accumulator split the filters have.
+ *   S1P2 S2P2   the insert slots' SECOND parameter: a comb's FEEDBACK, a
+ *               resonator's RES, a drive's or a fold's BIAS. The slots have
+ *               been reachable since they existed, but only through P1, so
+ *               half of each was addressable and half was not. That
+ *               asymmetry is the one worth closing: "an LFO growing a comb's
+ *               feedback" is as ordinary a patch as sweeping its tune.
+ *
+ * THE RESONANCE DESTINATIONS ARE BACK, and the note they replaced is worth
+ * keeping because it was right about the priority and wrong about the
+ * exclusion. The two filter RESONANCE destinations BECAME the two SLOT
+ * destinations when the comb and the resonator moved out of the filter, on
+ * the grounds that "resonance is a character setting you place once; tune is
+ * the one that wants to move". The first half of that still holds -- a
+ * resonance sweep is a rarer gesture than a cutoff sweep, and
+ * docs/dsp/FILTER.md says so -- but rarer is not the same as wrong, and the
+ * trade was only ever forced because the destination list had no room. It
+ * has room now. A slow swell into F1RES as a pad opens is a real patch, and
+ * it was unbuildable for no reason except that two slots had been spent. */
 enum {
     MD_PITCH = 0, MD_TIMBRE, MD_COLOR, MD_LEVEL,
-    MD_F1CUT, MD_F2CUT, MD_SL1, MD_SL2,
+    MD_F1CUT, MD_F2CUT, MD_SL1P1, MD_SL2P1,
     MD_PAN,
+    /* Appended rather than grouped with their families, for the reason every
+     * late addition in this file is appended: fm1_drone_c.h mirrors these as
+     * literals and the ordering buys nothing a player can see. The screen
+     * order is the TARGET knob's, and that is this order. */
+    MD_FM, MD_MOD,
+    MD_F1RES, MD_F2RES,
+    MD_DRIVE,
+    MD_SL1P2, MD_SL2P2,
     MD_NDEST
 };
 
@@ -208,15 +240,18 @@ static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
  * wide with no special cases.
  *
  * Flat, but GROUPED: the categories below are contiguous runs, which is what
- * lets SHIFT jump the encoder a whole category at a time the way it already
- * jumps the shape list. Fifty-nine entries is too many to scroll one step at
- * a time and exactly right to scroll six groups at a time.
+ * lets SHIFT jump the encoder a whole run at a time the way it already
+ * jumps the shape list. A hundred and thirty-nine entries is far too many to
+ * scroll one step at a time; FM1_MTCAT_BASE below is the ladder SHIFT walks,
+ * and it lists every INSTANCE, not only every category, because one stop per
+ * category would put fifteen clicks between FX1 and FX2.
  *
  * There is no name TABLE. A target's name is composed -- "V2 F1CUT",
- * "ALL PITCH", "FX3 P1" -- because fifty-nine strings that are all a prefix
- * plus one of four suffix lists is a table that exists to be got out of step
- * with the enum beside it. fm1_modtgt_decode() below is the single place
- * that knows the layout; the UI formats what it returns.
+ * "ALL PITCH", "FX3 DECAY" -- because a hundred strings that are all a
+ * prefix plus one of four suffix lists is a table that exists to be got out
+ * of step with the enum beside it. fm1_modtgt_decode() below is the single
+ * place that knows the layout; the UI formats what it returns, and for an FX
+ * target it asks the CHANNEL what its slot is called.
  *
  * ALL is here because it is the COMMON case and a matrix that makes the
  * common case cost three slots is a matrix nobody fills in. One row,
@@ -238,11 +273,25 @@ static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
 #define FM1_FX_CHANS   4
 #define FM1_MIX_CHANS  4
 
-/* The three sub-lists the composed name draws its suffix from. */
-#define MT_FX_P1   0
-#define MT_FX_P2   1
-#define MT_FX_MIX  2
-#define MT_FX_N    3
+/* The sub-lists the composed name draws its suffix from.
+ *
+ * AN FX TARGET'S SUB IS THE SLOT INDEX, all sixteen of them, and it has to
+ * be: ModPushGlobals resolves the global parameter as G_FX(inst, G_FX_P1 +
+ * sub), so any count short of FM1_FX_NPARM is not a smaller menu, it is a
+ * block of slots the matrix cannot address. It was three, which left a
+ * reverb's DECAY, DAMP, DIFFUS, SHIMMR, PREDLY and ATTACK and a delay's DAMP
+ * and SPREAD with no target at all.
+ *
+ * There is no name list beside it either. Slot 2 is DECAY on a reverb,
+ * FEEDBK on a delay and BITS on a crusher, so the only honest label comes
+ * from FM1_FX_PN[type][slot] with the CHANNEL'S CURRENT TYPE -- which is
+ * what the FX page already does. The three strings that used to live here
+ * ("P1", "P2", "MIX") were wrong twice over: they named a position rather
+ * than a parameter, and the position they named was not the one the engine
+ * moved. The literal 16 rather than FM1_FX_NPARM because that macro is
+ * declared with the patchbay further down this file; fm1_drone.cc asserts
+ * the two agree. */
+#define MT_FX_N    16
 #define MT_MIX_LVL 0
 #define MT_MIX_PAN 1
 #define MT_MIX_N   2
@@ -253,9 +302,9 @@ static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
 
 enum {
     MT_NONE  = 0,
-    MT_VBASE = 1,                                        /* V1..V3, 9 each */
-    MT_ABASE = MT_VBASE + FM1_MD_VOICES * MD_NDEST,      /* ALL,     9     */
-    MT_FBASE = MT_ABASE + MD_NDEST,                      /* FX1..4,  3each */
+    MT_VBASE = 1,                                       /* V1..V3, 16 each */
+    MT_ABASE = MT_VBASE + FM1_MD_VOICES * MD_NDEST,     /* ALL,     16     */
+    MT_FBASE = MT_ABASE + MD_NDEST,                      /* FX1..4, 16each */
     MT_MBASE = MT_FBASE + FM1_FX_CHANS * MT_FX_N,        /* MIX1..4, 2each */
     MT_GBASE = MT_MBASE + FM1_MIX_CHANS * MT_MIX_N,      /* MASTER, SPREAD */
     MT_NTARGET = MT_GBASE + MT_GLO_N
@@ -267,7 +316,7 @@ enum {
 #define FM1_GMOD_BASE  MT_FBASE
 #define FM1_GMOD_N     (MT_NTARGET - MT_FBASE)
 
-/* The categories, in enum order. SHIFT + ALGORITHM lands on each base. */
+/* The categories, in enum order. */
 enum { MTC_NONE, MTC_VOICE, MTC_ALL, MTC_FX, MTC_MIX, MTC_GLOBAL, MTC_NCAT };
 static const char *const FM1_MTCAT_NAME[MTC_NCAT] = {
     "---", "VOICE", "ALL", "FX", "MIX", "GLOBAL"
@@ -276,11 +325,85 @@ static const uint8_t FM1_MTCAT_BASE[MTC_NCAT] = {
     MT_NONE, MT_VBASE, MT_ABASE, MT_FBASE, MT_MBASE, MT_GBASE
 };
 
-/* The per-voice destinations, named. Used for V1..V3 and for ALL. */
-static const char *const FM1_MDEST_NAME[MD_NDEST] = {
-    "PITCH", "TIMBRE", "COLOR", "LEVEL", "F1CUT", "F2CUT", "SL1", "SL2", "PAN"
+/* WHERE SHIFT STOPS ON THE TARGET KNOB.
+ *
+ * One stop per INSTANCE, not per category, and that is the whole of what
+ * sixteen FX slots cost the navigation. Six category stops were right for
+ * fifty-nine targets: the widest run was nine. The FX run is sixty-four now,
+ * so a ladder of categories would put sixty-three clicks between FX1 and
+ * FX2 and make the coarse control useless exactly where the new targets
+ * live. Fourteen stops put at most fifteen clicks between any target and the
+ * nearest one, which is what the run WIDTH is -- the same distance the voice
+ * destinations have always been from their own base.
+ *
+ * Strictly increasing, every entry the first target of its instance, and no
+ * gap wider than the widest run. test_pages.c asserts all three, because
+ * this is a hand-written list standing in front of arithmetic bases and the
+ * failure mode is a stop that lands mid-run and routes to the wrong thing. */
+#define FM1_MTJUMP_N (1 + FM1_MD_VOICES + 1 + FM1_FX_CHANS + FM1_MIX_CHANS + 1)
+static const uint8_t FM1_MTJUMP[FM1_MTJUMP_N] = {
+    MT_NONE,
+    MT_VBASE + 0 * MD_NDEST, MT_VBASE + 1 * MD_NDEST, MT_VBASE + 2 * MD_NDEST,
+    MT_ABASE,
+    MT_FBASE + 0 * MT_FX_N,  MT_FBASE + 1 * MT_FX_N,
+    MT_FBASE + 2 * MT_FX_N,  MT_FBASE + 3 * MT_FX_N,
+    MT_MBASE + 0 * MT_MIX_N, MT_MBASE + 1 * MT_MIX_N,
+    MT_MBASE + 2 * MT_MIX_N, MT_MBASE + 3 * MT_MIX_N,
+    MT_GBASE
 };
-static const char *const FM1_MTFX_NAME[MT_FX_N]   = { "P1", "P2", "MIX" };
+
+/* THE VOICE RUN IS NOW EXACTLY AS WIDE AS THE WIDEST FX RUN, and that is the
+ * ceiling. test_pages.c asserts no gap in this ladder is wider than MT_FX_N,
+ * which is what keeps SHIFT coarse; a seventeenth voice destination would
+ * make the voice runs the widest thing in the map and fire that assertion --
+ * correctly, because it would mean seventeen clicks between a voice's first
+ * target and its last with no coarse way across. The next destination after
+ * that needs a stop here, not just an enum entry. */
+typedef char fm1_voice_dests_fit_the_ladder[MD_NDEST <= MT_FX_N ? 1 : -1];
+
+/* The stop at or below `t`, as an index into FM1_MTJUMP. The knob is not
+ * always sitting on a stop -- a fine turn leaves it anywhere -- so SHIFT has
+ * to find where it IS before it can move a whole run. */
+static inline uint8_t fm1_mtjump_at(uint8_t t)
+{
+    uint8_t i = FM1_MTJUMP_N - 1u;
+    while (i > 0u && FM1_MTJUMP[i] > t) i--;
+    return i;
+}
+
+/* The per-voice destinations, named. Used for V1..V3 and for ALL.
+ *
+ * EVERY NAME HERE IS A PARAMETER, NOT A UNIT. Two of them used to be "SL1"
+ * and "SL2", which named the slot and left the player to guess which of its
+ * two knobs a row moved -- and the answer was P1, always, because P2 had no
+ * destination. Now both do, so each says which: S1P1 and S1P2. The UI
+ * relabels them per voice from FM1_SLOT_P1 / FM1_SLOT_P2 -- "V2 S1TUNE",
+ * "V2 S1FEEDBK" -- exactly as it relabels an FX target from FM1_FX_PN.
+ * These four strings are the fallback the ALL row prints, because ALL spans
+ * three voices that may hold three different slot types and no single
+ * parameter name is true of all of them.
+ *
+ * The rest are the names the voice's own pages use, so a target and the knob
+ * it points at are spelled the same: F1RES sits beside F1CUT the way the
+ * filter page has them, DRIVE is the DRIVE knob, and FM and MOD are the two
+ * attenuverters under those exact labels on the SHAPE page.
+ *
+ * FM AND MOD KEEP THE PANEL'S WORDS rather than being expanded to something
+ * like "FM DEPTH". They are attenuverters: the knob called FM scales drift
+ * into pitch, and a destination called anything else would be a second name
+ * for one control. Six characters is also the column (fm1_pages.h), and the
+ * composed form is "V2 FM" -- unambiguous because a voice has exactly one
+ * knob by that name. */
+static const char *const FM1_MDEST_NAME[MD_NDEST] = {
+    "PITCH", "TIMBRE", "COLOR", "LEVEL", "F1CUT", "F2CUT", "S1P1", "S2P1",
+    "PAN",
+    "FM", "MOD", "F1RES", "F2RES", "DRIVE", "S1P2", "S2P2"
+};
+/* NO FM1_MTFX_NAME. An effect slot has no fixed name -- see MT_FX_N above.
+ * The UI spells an FX target from FM1_FX_PN[type][sub] in fm1_route.h,
+ * reading the channel's own TYPE, exactly as the FX page labels the same
+ * slot. A slot the loaded type does not use reads "----" there, and the
+ * target display says so rather than inventing a name for it. */
 static const char *const FM1_MTMIX_NAME[MT_MIX_N] = { "LVL", "PAN" };
 static const char *const FM1_MTGLO_NAME[MT_GLO_N] = { "MASTER", "SPREAD", "GAIN" };
 

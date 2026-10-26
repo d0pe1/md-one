@@ -273,6 +273,39 @@ class Drone {
     uint8_t ModEnvStage(uint8_t n) const
     { return n < FM1_MOD_ENVS ? menv_[n].stage : (uint8_t)ENV_IDLE; }
 
+    /* AN EFFECT CHANNEL AS THE DSP IS ACTUALLY HOLDING IT, read only.
+     *
+     * GetGlobal returns the TARGET -- what the player asked for -- which is
+     * exactly what a modulated parameter is not. The matrix pushes its sum
+     * into the channel through a setter every block, and until this existed
+     * there was no way to ask which slot the push LANDED on: every test of
+     * a global modulation had to infer it from the audio, which cannot
+     * distinguish "moved the wrong parameter" from "moved the right one by
+     * the wrong amount".
+     *
+     * That blind spot is what let ModPushGlobals read one slot and write a
+     * different one for as long as it did. test_fx_target_slots in
+     * dsp/tests/test_mix.cc is the assertion it was missing. */
+    const fx_chan_t &FxChan(uint8_t n) const
+    { return rack_.ch[n < FM1_FX_CHANS ? n : 0]; }
+
+    /* A VOICE AS THE DSP IS ACTUALLY HOLDING IT, read only -- the same window
+     * FxChan opens on an effect channel, and for the same reason.
+     *
+     * GetParam returns the TARGET: what the player asked for. A modulated
+     * parameter is precisely what that is not, and the voice destinations
+     * that cost a setter -- the cutoffs, the resonances, the slots -- land
+     * inside f[] and sl[] where nothing outside could see them. Without this
+     * every test of a voice modulation has to infer which parameter moved
+     * from the audio, and audio cannot tell "moved the wrong one" apart from
+     * "moved the right one by the wrong amount". That blind spot is what let
+     * an FX row read one slot and write another for as long as it did, one
+     * level up; this is the voice-level answer to it.
+     *
+     * test_voice_dest_reach in dsp/tests/test_mix.cc is what it is for. */
+    const DroneVoice &VoiceState(uint8_t n) const
+    { return v_[n < FM1_VOICES ? n : 0]; }
+
     q15_t LfoValue(uint8_t n) const
     { return n < FM1_LFOS ? lfo_out_[n] : 0; }
 
