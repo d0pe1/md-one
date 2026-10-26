@@ -32,8 +32,13 @@ using namespace fm1;
 
 #define SR 44100
 
+/* Long enough for T4: the tail has to fall 35 dB inside the window or the
+ * fit has nothing to fit, and at the top of the DECAY knob that takes tens
+ * of seconds. 30 s at 44.1 kHz is 5.3 MB of int32 and this is host code. */
+#define RT_SECS 70
+
 static fx_rack_t r;
-static int32_t out_l[SR * 12];
+static int32_t out_l[SR * RT_SECS];
 
 /* Drive one FX channel for n samples and keep the left output.
  *
@@ -58,7 +63,8 @@ static int32_t out_l[SR * 12];
 #define RVK_HALL   75
 #define RVK_SHIM  110
 
-static void excite(uint8_t room, uint8_t p1, uint8_t p2, long n, long burst)
+static void excite_amp(uint8_t room, uint8_t p1, uint8_t p2, long n,
+                       long burst, double amp, uint8_t shim)
 {
     int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
 
@@ -66,7 +72,10 @@ static void excite(uint8_t room, uint8_t p1, uint8_t p2, long n, long burst)
     fx_chan_set_type(&r.ch[0], FX_VERB);
     fx_chan_set_slot_q8(&r.ch[0], 1, (int32_t)room << 8);   /* ROOM  */
     fx_chan_set_slot_q8(&r.ch[0], 2, (int32_t)p1   << 8);   /* DECAY */
-    fx_chan_set_slot_q8(&r.ch[0], 3, (int32_t)p2   << 8);   /* DAMP or SHIMMER */
+    fx_chan_set_slot_q8(&r.ch[0], 3, (int32_t)p2   << 8);   /* DAMP  */
+    /* SHIMMER is slot 5, not slot 3 -- slot 3 is DAMP and the dispatcher
+     * ignores it in the SHIMMER room, where klp is pinned to FM1_RV_KLPS. */
+    fx_chan_set_slot_q8(&r.ch[0], 5, (int32_t)shim << 8);
     fx_chan_set_dest(&r.ch[0], DEST_OUT);
     for (uint32_t i = 0; i < FM1_FX_CHANS; i++) in_l[i] = in_r[i] = 0;
 
@@ -77,7 +86,7 @@ static void excite(uint8_t room, uint8_t p1, uint8_t p2, long n, long burst)
         if (burst == 0) {
             if (i == 0) { in_l[0] += 20000; in_r[0] += 20000; }
         } else if (i < burst) {
-            int32_t s = (int32_t)(26000.0 *
+            int32_t s = (int32_t)(amp *
                                   sin(2.0 * M_PI * 220.0 * (double)i / SR));
             in_l[0] += s; in_r[0] += s;
         }
@@ -87,6 +96,9 @@ static void excite(uint8_t room, uint8_t p1, uint8_t p2, long n, long burst)
         out_l[i] = ol;
     }
 }
+
+static void excite(uint8_t room, uint8_t p1, uint8_t p2, long n, long burst)
+{ excite_amp(room, p1, p2, n, burst, 26000.0, 64); }
 
 static void impulse(uint8_t room, uint8_t p1, uint8_t p2, long n)
 { excite(room, p1, p2, n, 0); }
@@ -135,6 +147,91 @@ static void envelope(const char *label, uint8_t room,
         printf("%6.1f ", s / (double)step);
     }
     printf("\n");
+}
+
+/* --- RT60, properly ------------------------------------------------------
+ *
+ * envelope() above prints twelve numbers and lets a human squint at them.
+ * That is how gap 6 in docs/dsp/REVERB.md came to say "the arithmetic does
+ * not obviously agree with the probe": nothing here ever produced a TIME,
+ * so nothing could be compared with the 59 s the loop gain predicts.
+ *
+ * This is REVERB.md T4. Schroeder backward integration of the post-burst
+ * tail, a least-squares line through the decibel curve between -5 and -35 dB
+ * of its own start, and RT60 = 60 / slope. T30 doubled, not a measurement to
+ * -60 dB: the bottom of this tail is quantisation in fx_rv_pack and fitting
+ * into it measures the packer, not the room.
+ *
+ * Two fits are reported, T20 (-5..-25) and T30 (-5..-35), because the
+ * interesting question is whether the tail IS a straight line in dB. If the
+ * loop were a pure gain it would be, and T20 would equal T30. Where they
+ * part company the decay has two rates in it, and r2 says how badly.
+ */
+typedef struct { double t20, t30, r2, floor_db; int ok; } rt_t;
+
+/* Least squares of the Schroeder curve over [lo_db, hi_db], returning the
+ * RT60 the slope implies. `e` is the backward-integrated energy in dB
+ * relative to its own first sample. */
+static double rt_fit(const double *e, long n, double lo, double hi, double *r2)
+{
+    double sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0, cnt = 0, b, num, den;
+    long i;
+    for (i = 0; i < n; i++) {
+        double y = e[i], x;
+        if (y > lo || y < hi) continue;
+        x = (double)i / (double)SR;
+        sx += x; sy += y; sxx += x * x; sxy += x * y; syy += y * y; cnt += 1.0;
+    }
+    if (cnt < 100.0) { if (r2) *r2 = 0.0; return -1.0; }
+    den = cnt * sxx - sx * sx;
+    if (den <= 0.0) { if (r2) *r2 = 0.0; return -1.0; }
+    b = (cnt * sxy - sx * sy) / den;            /* slope, dB per second */
+    num = cnt * sxy - sx * sy;
+    if (r2) {
+        double d2 = (cnt * sxx - sx * sx) * (cnt * syy - sy * sy);
+        *r2 = d2 > 0.0 ? (num * num) / d2 : 0.0;
+    }
+    if (b >= -1e-9) return -1.0;
+    return -60.0 / b;
+}
+
+static rt_t rt60(uint8_t room, uint8_t decay, uint8_t damp, uint8_t shim,
+                 double amp)
+{
+    static double e[SR * RT_SECS];
+    const long burst = SR / 2;                  /* T4: 500 ms of 220 Hz */
+    const long n = (long)SR * RT_SECS;
+    long i, m;
+    double tot = 0.0, e0, peak = 0.0;
+    rt_t out;
+
+    excite_amp(room, decay, damp, n, burst, amp, shim);
+
+    /* The tail starts where the burst stops. */
+    m = n - burst;
+    for (i = n - 1; i >= burst; i--) {
+        double v = (double)out_l[i];
+        double a = v < 0 ? -v : v;
+        if (a > peak) peak = a;
+        tot += v * v;
+        e[i - burst] = tot;                     /* backward integral */
+    }
+    e0 = e[0];
+    out.ok = 0; out.t20 = out.t30 = -1.0; out.r2 = 0.0;
+    out.floor_db = e0 > 0.0 ? 20.0 * log10(peak / 32767.0 + 1e-12) : -999.0;
+    if (e0 <= 0.0) return out;
+    for (i = 0; i < m; i++) e[i] = 10.0 * log10(e[i] / e0 + 1e-30);
+
+    out.t20 = rt_fit(e, m, -5.0, -25.0, 0);
+    out.t30 = rt_fit(e, m, -5.0, -35.0, &out.r2);
+
+    /* THE TRUNCATION GUARD. A backward integral over a FINITE window runs
+     * to zero at the end of it whatever the tail is doing, so a curve that
+     * has not already fallen 35 dB by the time the window is half gone is
+     * measuring the end of the buffer rather than the end of the tail. */
+    for (i = 0; i < m; i++) if (e[i] <= -35.0) break;
+    out.ok = (out.t30 > 0.0) && (i < m / 2);
+    return out;
 }
 
 /* ATTACK: the wet envelope over the first 50 ms after a short burst.
@@ -337,6 +434,102 @@ static void headroom(void)
                wet_db_at(R[i].room, 127, R[i].p2, 0.1));
 }
 
+/* REVERB.md T4 across every room and the whole DECAY knob, plus the number
+ * the display is going to print, plus the error between them. */
+static void rt60_sweep(void)
+{
+    static const uint8_t D[] = { 20, 40, 60, 80, 100, 127 };
+    static const struct { const char *n; uint8_t room, shim; } R[] = {
+        { "ROOM   ", RVK_ROOM,  0  },
+        { "PLATE  ", RVK_PLATE, 0  },
+        { "HALL   ", RVK_HALL,  0  },
+        { "SHIMMER", RVK_SHIM,  64 },
+    };
+    uint32_t i, j;
+
+    printf("\n\nT4 -- RT60 by Schroeder backward integration, DAMP 0,\n"
+           "500 ms of 220 Hz at -6 dBFS then silence. T30 is the figure;\n"
+           "T20 beside it says whether the tail is one straight line.\n");
+    printf("              DECAY     T30     T20      r2   printed    err\n");
+    for (i = 0; i < sizeof R / sizeof R[0]; i++)
+        for (j = 0; j < sizeof D / sizeof D[0]; j++) {
+            rt_t a = rt60(R[i].room, D[j], 0, R[i].shim, 16400.0);
+            uint32_t room = fm1_fx_room(R[i].room);
+            uint32_t cs   = fm1_rv_rt60_cs((uint8_t)room, D[j]);
+            double shown  = (double)cs / 100.0;
+            if (j == 0) printf("    %s   ", R[i].n);
+            else        printf("                 ");
+            printf("%3d  ", D[j]);
+            if (a.ok) printf("%6.2f  %6.2f  %6.4f", a.t30, a.t20, a.r2);
+            else      printf("  >win  %6.2f  %6.4f", a.t20, a.r2);
+            printf("   %6.2f", shown);
+            if (a.ok) printf("  %+6.1f%%\n", 100.0 * (shown - a.t30) / a.t30);
+            else      printf("       --\n");
+        }
+}
+
+/* Is the decay rate level-dependent? fx_rv_pack truncates TOWARD ZERO, so
+ * every line write loses up to one LSB of magnitude -- a loss that is a
+ * fixed number of LSBs per lap and therefore a GROWING fraction as the tail
+ * falls. If that is what is shortening the tail, the same room measured
+ * 20 dB quieter must come back with a shorter RT60; if it is the loop gain,
+ * the two agree. */
+static void rt60_level(void)
+{
+    static const struct { const char *n; uint8_t room, shim; } R[] = {
+        { "ROOM   ", RVK_ROOM,  0  },
+        { "PLATE  ", RVK_PLATE, 0  },
+        { "HALL   ", RVK_HALL,  0  },
+        { "SHIMMER", RVK_SHIM,  64 },
+    };
+    uint32_t i;
+    printf("\n\nThe same T30 taken from a burst 20 dB down. A decay set by\n"
+           "the loop gain reads the same; one set by the packer's truncation\n"
+           "reads SHORTER quiet, because the lost LSB is a bigger fraction.\n");
+    printf("              DECAY 60  loud / -20dB     DECAY 127 loud / -20dB\n");
+    for (i = 0; i < sizeof R / sizeof R[0]; i++) {
+        rt_t a = rt60(R[i].room, 60,  0, R[i].shim, 16400.0);
+        rt_t b = rt60(R[i].room, 60,  0, R[i].shim, 1640.0);
+        rt_t c = rt60(R[i].room, 127, 0, R[i].shim, 16400.0);
+        rt_t d = rt60(R[i].room, 127, 0, R[i].shim, 1640.0);
+        printf("    %s       %6.2f %6.2f           %6.2f %6.2f\n", R[i].n,
+               a.t30, b.t30, c.t30, d.t30);
+    }
+}
+
+/* THE TABLE THE SCREEN PRINTS FROM, regenerated.
+ *
+ * FM1_RV_RT60CS in fm1_route.h is these numbers and nothing else, so this is
+ * its generator in the same sense scripts/gen_rv_dcomp.py is FM1_RV_DCOMP's
+ * -- paste the rows. Seventeen anchors, every eighth knob step plus the top,
+ * because the curve moves at most 38% between adjacent anchors and linear
+ * interpolation across that costs under 1.5%.
+ *
+ * A trailing '!' is the truncation guard firing: the tail did not fall 35 dB
+ * inside RT_SECS and the figure beside it is measuring the end of the buffer.
+ * Raise RT_SECS rather than writing the number down. */
+static void rt60_cal(void)
+{
+    static const struct { const char *n; uint8_t room, shim; } R[] = {
+        { "ROOM   ", RVK_ROOM,  0  },
+        { "PLATE  ", RVK_PLATE, 0  },
+        { "HALL   ", RVK_HALL,  0  },
+        { "SHIMMER", RVK_SHIM,  64 },
+    };
+    uint32_t i, k;
+    printf("\n\nFM1_RV_RT60CS, regenerated: RT60 in CENTISECONDS at knob\n"
+           "0, 8, 16 ... 120, 127, per room. Paste into fm1_route.h.\n");
+    for (i = 0; i < 4u; i++) {
+        printf("    /* %s */ {", R[i].n);
+        for (k = 0; k <= 16u; k++) {
+            uint8_t p = (uint8_t)(k == 16u ? 127u : k * 8u);
+            rt_t a = rt60(R[i].room, p, 0, R[i].shim, 16400.0);
+            printf("%s%5.0f%s", k ? "," : "", a.t30 * 100.0, a.ok ? "" : "!");
+        }
+        printf(" },\n");
+    }
+}
+
 static void level_sweep(void)
 {
     static const uint8_t D[] = { 20, 40, 60, 80, 100, 127 };
@@ -524,6 +717,9 @@ int main(void)
     attack("ATTACK  64", 64);
     attack("ATTACK 127", 127);
 
+    rt60_cal();
+    rt60_sweep();
+    rt60_level();
     level_sweep();
     headroom();
     lowend();

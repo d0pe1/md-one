@@ -774,7 +774,12 @@ enum {
      * patch to buy a tidier audit. Naming the direction sidesteps the whole
      * question and is better reading on a curve besides: "EXP 63" says what
      * the segment DOES, where "+63" only says which way the knob went. */
-    K_CURVE
+    K_CURVE,
+    /* THE REVERB'S DECAY, AS A TIME. fm1_rv_rt60_cs() in fm1_route.h, which
+     * needs the CHANNEL'S ROOM as well as the knob -- the four rooms' loop
+     * lengths differ by a factor of 2.7 and their RT60s by sixteen. Resolved
+     * the way FM1_FX_PN's labels are resolved, from the sibling slot. */
+    K_RVSEC
 };
 
 typedef struct {

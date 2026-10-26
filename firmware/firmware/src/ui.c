@@ -505,6 +505,29 @@ static uint8_t ui_kind(int id, const fm1_pdef_t *d)
     return d->kind;
 }
 
+/* The ROOM knob of whichever effect channel owns `id`, as a raw 0..127.
+ *
+ * K_RVSEC is the first display kind whose value depends on a SIBLING slot
+ * rather than only on its own knob, and the reason is physical: the rooms
+ * are different loop lengths, so the same DECAY is a different time in each
+ * of them. The lookup is the same walk ui_kind and ui_label already do to
+ * find the channel's TYPE -- a slot's meaning has always come from its
+ * neighbours here, and this is one more neighbour.
+ *
+ * 64 is the fallback for the same reason fx_chan_init uses it: it is what an
+ * unset slot holds, and it lands on HALL. */
+static uint8_t ui_fx_room_of(int id)
+{
+    uint8_t n;
+    for (n = 0; n < FM1_FX_CHANS; n++) {
+        int off = id - G_FX(n, 0);
+        if (off >= G_FX_P1 && off < G_FX_P1 + FM1_FX_NPARM)
+            return (uint8_t)fm1_drone_get_global(
+                       (uint16_t)G_FX(n, G_FX_P(2)));
+    }
+    return 64;
+}
+
 static void ui_fmt(int id, char *out)
 {
     const fm1_pdef_t *d = fm1_page_def(&ui_nav, id);
@@ -642,6 +665,18 @@ static void ui_fmt(int id, char *out)
         break;
     case K_RVMS:
         ui_ms_val(FM1_RV_PRE_MS(v), out);
+        break;
+    /* DECAY, AS A TIME. The one slot on the panel whose value depends on
+     * ANOTHER slot: a room is a loop length, and the same krt in a 127 ms
+     * loop and a 347 ms one is 12.7 s of tail against 45.5. So the room is
+     * fetched from the same channel, exactly the way FM1_FX_PN already
+     * fetches the type to decide what this slot is CALLED.
+     *
+     * Centiseconds times ten, so ui_ms_val's own threshold does the
+     * formatting: "540ms" at the bottom of the knob, "45.5s" at the top. */
+    case K_RVSEC:
+        ui_ms_val(fm1_rv_rt60_cs(fm1_fx_room(ui_fx_room_of(id)), v) * 10u,
+                  out);
         break;
     case K_DMODE:
         ui_spread(v, out);

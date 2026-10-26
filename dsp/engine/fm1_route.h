@@ -85,6 +85,84 @@ static const char *const FM1_RVROOM_NAME[RV_NROOM] = {
  * out by exactly a factor of two. */
 #define FM1_RV_PRE_MS(v)  (((uint32_t)(v) * ((8192u / 2u - 8u) * 2000u / 44100u)) / 127u)
 
+/* --- DECAY, IN SECONDS ----------------------------------------------------
+ *
+ * THE KNOB HAS TO CLAIM A TIME. REVERB.md T4 cannot be run against a control
+ * that publishes nothing, and "63%" is not a number anyone can check: it is
+ * the knob repeating its own position back. This is the published table that
+ * test asks for -- knob position to RT60, per room, in CENTISECONDS.
+ *
+ * MEASURED, NOT DERIVED, and that distinction is the whole of §5 gap 6.
+ * The arithmetic there is right as far as it goes: the tank is a figure of
+ * eight so the round trip multiplies by krt twice, HALL's round trip is
+ * 7,657 half-rate samples (827+1019+1709 through one half, 953+829+2320 --
+ * del2's TAP, not its length -- through the other) = 347 ms at 22.05 kHz,
+ * and at krt = 0.98 that is 0.351 dB a lap and RT60 = 59.3 s. Every step of
+ * that is sound and HALL measures 45.5 s, which is 23% under it, not the
+ * order of magnitude the gap implies. What was missing was a measurement:
+ * envelope() printed twelve means of |L| and never a time, so there was
+ * nothing to disagree WITH.
+ *
+ * WHERE THE REMAINING 23% GOES, and why it is not the same in every room:
+ * fx_rv_pack truncates TOWARD ZERO. That is deliberate and right -- a
+ * symmetric rounding mode is what stops the loop manufacturing DC -- but it
+ * costs up to one LSB of MAGNITUDE on every line write, and there are six
+ * of them in a round trip. A fixed loss per lap is a growing FRACTION as the
+ * tail falls, so it shortens the tail, and it does so in proportion to laps
+ * per second: ROOM recirculates 7.9 times a second against HALL's 2.9 and so
+ * pays nearly three times as often. ROOM measures 12.7 s at DECAY 127
+ * against the loop gain's 21.7 -- 42% under -- where HALL is 23% under and
+ * PLATE 26%. `rt60_level()` in the probe is the proof: the same tail excited
+ * 20 dB quieter reads 26.1 s in HALL instead of 45.5, which a decay set by
+ * the loop gain alone could not do.
+ *
+ * SHIMMER is a different story again and is not krt at all above the middle
+ * of the knob. Its damping is pinned to FM1_RV_KLPS = 0.90 whatever DAMP
+ * says, and the octave shifter sits in the loop tap with its own crossfade
+ * loss, so the tail saturates: 1.5 s at DECAY 48 and 2.8 s at 127, against
+ * the plate's 36.5 s of loop gain. The table says 2.8 s because that is what
+ * it does.
+ *
+ * SEVENTEEN ANCHORS, every eight knob steps plus the top, interpolated.
+ * A full 128 entries per room is 1 KB of ROM to resolve a curve that moves
+ * at most 38% between adjacent anchors; linear interpolation across that is
+ * under 1.5% of error, which is a tenth of T4's tolerance. 136 bytes.
+ *
+ * Produced by `make -C dsp verb` -- rt60_cal(), Schroeder backward
+ * integration of a 500 ms 220 Hz burst at -6 dBFS, T30 fitted between -5 and
+ * -35 dB and doubled. Because the decay is level-dependent (above), the
+ * excitation level is part of the specification of this table and not an
+ * incidental of the probe.
+ */
+static const uint16_t FM1_RV_RT60CS[RV_NROOM][17] = {
+/* ROOM    */ {  54,   59,   62,   69,   80,   91,  108,  132,  168,
+                218,  288,  385,  515,  689,  942, 1181, 1267 },
+/* PLATE   */ {  83,  100,  119,  140,  166,  199,  240,  295,  375,
+                488,  656,  867, 1163, 1568, 2078, 2551, 2706 },
+/* HALL    */ { 110,  131,  163,  195,  238,  285,  352,  436,  552,
+                708,  920, 1234, 1694, 2362, 3257, 4188, 4546 },
+/* SHIMMER */ {  70,   80,   91,  104,  118,  133,  151,  167,  182,
+                199,  217,  234,  250,  263,  272,  278,  280 },
+};
+
+/* RT60 in CENTISECONDS for a room and a DECAY knob position.
+ *
+ * Integer throughout and no 64-bit divide: the firmware compiles this for
+ * pi32v2, where both are a link error rather than a slow path. The largest
+ * product is 895 * 7. */
+static inline uint32_t fm1_rv_rt60_cs(uint8_t room, uint8_t knob)
+{
+    uint32_t r = room < (uint32_t)RV_NROOM ? (uint32_t)room : 0u;
+    uint32_t v = (uint32_t)knob & 127u;
+    uint32_t i = v >> 3;                        /* 0..15 */
+    uint32_t f = v & 7u;
+    uint32_t a = FM1_RV_RT60CS[r][i];
+    uint32_t b = FM1_RV_RT60CS[r][i + 1u];
+    /* The last anchor sits at knob 127, not at 128, so its span is seven. */
+    if (i == 15u) return a + ((b - a) * f + 3u) / 7u;
+    return a + ((b - a) * f + 4u) / 8u;
+}
+
 static inline uint8_t fm1_fx_room(uint8_t v)
 {
     uint32_t n = ((uint32_t)v * (uint32_t)RV_NROOM) / 128u;
@@ -149,7 +227,7 @@ static const uint8_t FM1_FX_PKIND[FX_NTYPES][FM1_FX_NPARM] = {
                  K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
 /* DELAY  */ FXP(K_PCT,K_DMS,K_PCT,K_PCT,K_DMODE,K_NUM,K_NUM,K_NUM,
                  K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
-/* REVERB */ FXP(K_PCT,K_ROOM,K_PCT,K_PCT,K_PCT,K_PCT,K_RVMS,K_RVMS,
+/* REVERB */ FXP(K_PCT,K_ROOM,K_RVSEC,K_PCT,K_PCT,K_PCT,K_RVMS,K_RVMS,
                  K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
 };
 #undef FXP

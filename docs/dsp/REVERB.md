@@ -898,16 +898,94 @@ and testable rather than implicit.
    result (needs *none* of the correction) is what you would expect if the
    correction were simply the wrong curve.
 
-6. **DECAY claims no time.** `fm1_rv_krt` maps the knob to `0.33 … 0.98` by a
-   squared curve. There is no published knob → RT60 table, so T4 cannot be run
-   as specified. Worse, the arithmetic does not obviously agree with the
-   probe: the HALL loop is 7,657 samples at 22.05 kHz = 347 ms, so at
-   `krt = 0.98` with DAMP at 0 the round-trip loss is 0.35 dB and §1.6 gives
-   **RT60 ≈ 59 s**, far longer than anything the probe has reported. Either
-   something else is dominating the decay (quantisation in `fx_rv_pack`? the
-   `klp` floor? the probe's own threshold?) or the measurement method differs
-   from T4's. **Nobody currently knows which, and that is the point of this
-   document.** Settle it with T4 before touching any coefficient.
+6. **DECAY now claims a time, and the 59 s arithmetic was never the problem
+   — the absence of a measurement was.** This gap used to read "the
+   arithmetic does not obviously agree with the probe … nobody currently
+   knows which". T4 has now been run. `rt60()` and `rt60_cal()` in
+   `dsp/host/verb_probe.cc` do Schroeder backward integration of a 500 ms
+   220 Hz burst at −6 dBFS, fit T30 between −5 and −35 dB and double it;
+   `fm1_rv_rt60_cs()` in `dsp/engine/fm1_route.h` is the published knob →
+   RT60 table T4 demands, and the reverb's DECAY slot displays through it as
+   `K_RVSEC`.
+
+   **Measured RT60, seconds, DAMP 0** (`r²` ≥ 0.984 everywhere, against
+   T4's 0.98 bar):
+
+   | DECAY | 20 | 40 | 60 | 80 | 100 | 127 |
+   | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+   | ROOM | 0.65 | 0.91 | 1.48 | 2.88 | 5.94 | 12.67 |
+   | PLATE | 1.28 | 1.99 | 3.32 | 6.56 | 13.64 | 27.06 |
+   | HALL | 1.78 | 2.85 | 4.90 | 9.20 | 19.95 | 45.46 |
+   | SHIMMER | 0.98 | 1.33 | 1.74 | 2.17 | 2.57 | 2.80 |
+
+   **What the 59 s got right.** All of its arithmetic. The round trip does
+   multiply by `krt` twice (§1.1), the figure quoted *was* `krt²`, HALL's
+   round trip *is* 7,657 half-rate samples — 827+1019+1709 through one half
+   and 953+829+2320 through the other, del2's **tap** rather than its length
+   — which is 347 ms at 22.05 kHz, and §1.6 on those numbers does give
+   59.3 s. HALL measures **45.5 s**. That is 23% under the prediction, not
+   the order of magnitude "far longer than anything the probe has reported"
+   implies. The probe had simply never printed a time: `envelope()` printed
+   twelve means of `|L|` over a 12 s window, which at a 45 s tail is a row
+   of barely-falling numbers, and there was nothing for the arithmetic to
+   disagree *with*.
+
+   **Where the missing 23% goes, and why it is not 23% in every room.**
+   `fx_rv_pack` truncates toward zero. That is correct and must stay —
+   symmetric rounding is what stops the loop manufacturing DC (gap 1) — but
+   it costs up to one LSB of *magnitude* per line write, and a round trip
+   makes six of them. A fixed loss per lap is a growing *fraction* as the
+   tail falls, so it shortens the tail in proportion to **laps per second**,
+   not to loop gain. ROOM recirculates 7.9 times a second (2,799 samples),
+   PLATE 4.7 (4,715) and HALL 2.9 (7,657), and the shortfall against the
+   loop-gain prediction at DECAY 127 follows exactly that order:
+
+   | at DECAY 127 | predicted | measured | under by |
+   | --- | ---: | ---: | ---: |
+   | ROOM | 21.68 s | 12.67 s | 42% |
+   | PLATE | 36.53 s | 27.06 s | 26% |
+   | HALL | 59.31 s | 45.46 s | 23% |
+
+   The proof that this is level-dependent loss and not loop gain is
+   `rt60_level()`: the same tail excited **20 dB quieter** reads shorter,
+   which a decay set by a gain cannot do. HALL 45.46 s → 26.08 s, PLATE
+   27.06 → 10.49, ROOM 12.67 → 6.37, SHIMMER 2.80 → 2.33. At DECAY 60,
+   where the tail spends less time near the floor, the same comparison is
+   4.90 → 4.23, 3.32 → 2.71, 1.48 → 1.25, 1.74 → 1.59.
+
+   The other two candidates are *not* implicated. The damping lowpass is a
+   wire at DAMP 0 (`fm1_rv_klp(0) = 4096`), so a broadband RT60 and the
+   loop's own time constant are the same thing there. The half-rate
+   division was already in the 347 ms.
+
+   **SHIMMER is a different mechanism and is not `krt` at all above the
+   middle of the knob.** Its damping is pinned to `FM1_RV_KLPS = 0.90`
+   whatever DAMP says, and the octave shifter sits in the loop tap with its
+   own crossfade loss and makeup. The tail saturates: 1.74 s at DECAY 60 and
+   2.80 s at 127, against the plate geometry's 36.5 s of bare loop gain. The
+   published table says 2.80 s because that is what the instrument does.
+
+   **What the table is accurate to, and what it is not.** Printed against
+   measured at all 24 points above, the worst error is **+1.6%** against
+   T4's ±15%. Two honest limits:
+
+   * **It is calibrated for a −6 dBFS excitation** and the decay is
+     level-dependent, so a tail started 20 dB quieter runs up to 43% short
+     of the figure (HALL at 127). The excitation level is part of the
+     table's specification, not an incidental of the probe. Closing that
+     would mean more fractional bits in the loop, not a different table.
+   * **T4's "no step larger than 2× between adjacent test points" is
+     marginally missed at the top** — ROOM 80→100 is 2.06× and 100→127 is
+     2.13×, HALL 100→127 is 2.28×. That is `fm1_rv_krt`'s squared curve, not
+     the display; it is recorded here because the table now makes it
+     visible, and it is a knob-mapping change rather than a labelling one.
+
+   The remaining T4 clause that is still open: RT60 at the top of HALL and
+   PLATE is longer than any musical use and longer than the 30 s the probe
+   originally windowed, which is why `RT_SECS` is 70 and why `rt60()` carries
+   a truncation guard — a Schroeder integral over a finite window falls to
+   zero at the end of it whatever the tail is doing, and fitting into that
+   measures the buffer.
 
 7. **The damping coefficient was rate-scaled by hand and lands a quarter
    octave low.** `fm1_rv_klp` returns `1.0 … 0.45`, with the floor moved from
