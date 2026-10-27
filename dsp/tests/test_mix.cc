@@ -6384,6 +6384,209 @@ static void test_voice_filter_passband(void)
     }
 }
 
+/* --- THE FILTER MUST BE CLEAN AT RESONANCE AND FULL DRIVE ----------------
+ *
+ * The report: "resonance on the filters starts to crackle once above ~35,
+ * like resonance specifically makes it stronger... little sharp artifacts in
+ * the higher frequencies". Reproduced at the owner's exact settings -- F1,
+ * 24 dB, 369 Hz, RES 83, MIX 100, no FX and no modulation.
+ *
+ * WHAT EVERY OTHER FILTER TEST IN THIS FILE MISSES. They drive at 16000 or at
+ * the QUIET 512, because that is what a RESPONSE measurement wants -- 3.2
+ * says in so many words that a saturated reading is not evidence, and
+ * svf_gain and svf_saw_db both set a `sat` flag and throw the result away.
+ * Every one of them is therefore blind by construction to what happens at the
+ * one drive level the instrument actually runs at. A full-scale oscillator
+ * into a filter with +6 dB of resonant peak produced 4,609 hard-clipped
+ * samples a second and not one assertion here moved.
+ *
+ * SO THIS ONE ASSERTS CLEANLINESS, NOT PLACEMENT. The excitation is a saw
+ * whose harmonics ALL lie below the corner -- six of them, 55 to 330 Hz,
+ * against a 369 Hz cutoff -- so a linear filter of this shape puts NOTHING
+ * above 330 Hz, whatever its resonance and whatever its slope. Every count
+ * the probe reads at 1.1 kHz and above was manufactured by the block, and
+ * the reference it is scored against is zero rather than a curve. That is
+ * what makes the bar meaningful at a resonance where a transfer function
+ * cannot be measured at this level at all.
+ *
+ * Two bands, because the two halves of the complaint are different sizes.
+ * 1.1-5.5 kHz is distortion of any kind; 5.5-15 kHz is the "sharp artifacts
+ * in the higher frequencies" specifically, and it is where a corner in the
+ * waveform shows and a smooth knee does not. Measured at the owner's exact
+ * settings, before and after:
+ *
+ *                    1.1-5.5 kHz      5.5-15 kHz    samples pinned at the rail
+ *     hard clip        -35.5 dB         -57.8 dB         272 in 8820
+ *     soft knee        -43.0 dB         -79.1 dB           0
+ *
+ * FULL DRIVE IS THE POINT and 16000 is not a weaker version of it. At half
+ * scale the same grid reads -98 dB or better at every resonance below 127,
+ * before AND after: the fault does not exist there. Nothing is gained by
+ * adding a quiet case to this test, and a quiet case is what let it ship.
+ *
+ * WHERE THE BAR STOPS, AND WHY IT STOPS THERE. RES 30..83 is barred; RES 90
+ * and up is measured and printed and NOT barred. That is the word length
+ * speaking, not a convenience. The limiter is transparent to full scale and
+ * bounded at full scale, so its soft range is finite -- +3.52 dB here -- and
+ * it absorbs an overshoot only while the overshoot fits. This excitation
+ * overshoots by +3.32 dB at RES 83 and more above it, so past RES 83 the
+ * waveform reaches the flat top again. Nothing fixes that: the peak gain at
+ * RES 127 is 40x, the output is Q15, and 40x does not fit in 1x. A bar there
+ * would be a bar on arithmetic.
+ *
+ * AND THE PRICE, which is recorded rather than hidden. A knee that starts
+ * below full scale bends material that would not have clipped. At HALF scale
+ * the hard clip was clean to RES 110 and the knee is clean only to RES 90;
+ * at RES 100 the 1.1-5.5 kHz figure goes from -100.5 dB to -54.4. That is
+ * the trade, in one line: smooth low-order distortion on loud-but-unclipped
+ * material, in exchange for the corner going out of ALL full-scale material
+ * from RES 30 up. It is bounded by the last group below so it cannot grow,
+ * which is how FILTER.md 5 gap 5 treats a known floor. */
+#define CLN_WIN   8820L             /* 11 periods of 55 Hz, exactly */
+#define CLN_PER   11L
+#define CLN_SRCH  6                 /* harmonics 1..6: 55..330 Hz */
+#define CLN_CUT   58                /* 369.99 Hz -- the owner's 369 */
+#define CLN_LO1   20                /* 1.1 kHz */
+#define CLN_LO2   100               /* 5.5 kHz */
+#define CLN_HI2   272               /* 14.96 kHz */
+
+static double cln_src[CLN_WIN];
+static double cln_out[CLN_WIN];
+
+/* The two band powers and the peak, in dB below the output fundamental.
+ * `pinned` comes back with the number of samples sitting exactly on the Q15
+ * rail -- the hard clip itself, counted rather than inferred. */
+static void cln_run(uint8_t res, uint8_t poles, uint8_t mix, double amp,
+                    double *lo_db, double *hi_db, long *pinned)
+{
+    fm1::fm1_filter_t f;
+    double f0 = 44100.0 * (double)CLN_PER / (double)CLN_WIN, pk = 0.0;
+    double fund, lo = 0.0, hi = 0.0, ref;
+
+    for (long i = 0; i < CLN_WIN; i++) {
+        double t = (double)i / 44100.0, s = 0.0;
+        for (int n = 1; n <= CLN_SRCH; n++)
+            s += sin(2.0 * M_PI * (double)n * f0 * t) / (double)n;
+        cln_src[i] = s;
+        if (fabs(s) > pk) pk = fabs(s);
+    }
+    for (long i = 0; i < CLN_WIN; i++) cln_src[i] *= amp / pk;
+
+    svf_setup(&f, F_LP, CLN_CUT, res, poles);
+    fm1_filter_set_mix(&f, mix);
+    *pinned = 0;
+    for (int p = 0; p < 3; p++)
+        for (long i = 0; i < CLN_WIN; i++) {
+            long q = lround(cln_src[i]);
+            if (q >  32767) q =  32767;
+            if (q < -32768) q = -32768;
+            int32_t y = fm1_filter_tick(&f, (q15_t)q);
+            if (p == 2) {
+                cln_out[i] = (double)y;
+                if (y >= 32767 || y <= -32768) (*pinned)++;
+            }
+        }
+
+    fund = svf_goertzel(cln_out, CLN_WIN, CLN_PER);
+    for (int n = CLN_LO1; n <  CLN_LO2; n++)
+        { double m = svf_goertzel(cln_out, CLN_WIN, (long)n * CLN_PER); lo += m * m; }
+    for (int n = CLN_LO2; n <= CLN_HI2; n++)
+        { double m = svf_goertzel(cln_out, CLN_WIN, (long)n * CLN_PER); hi += m * m; }
+    ref = fund * fund;
+    *lo_db = 10.0 * log10((lo + 1e-30) / (ref + 1e-30));
+    *hi_db = 10.0 * log10((hi + 1e-30) / (ref + 1e-30));
+}
+
+/* The barred band, the reported band: "above ~35", and the patch at 83. */
+static const uint8_t CLN_RES[6]  = { 30, 35, 50, 60, 70, 83 };
+/* Beyond the soft range. Measured and printed; only the half-scale cost of
+ * the knee is bounded up here, and that bound is a recorded floor. */
+static const uint8_t CLN_OVER[3] = { 90, 110, 127 };
+
+/* Worst of a resonance set, with the resonance the worst came from. */
+static void cln_worst(const uint8_t *res, int n, uint8_t poles, double amp,
+                      double *wlo, double *whi, long *wpin, int *at)
+{
+    *wlo = *whi = -999.0; *wpin = 0; *at = res[0];
+    for (int i = 0; i < n; i++) {
+        double lo, hi; long pin;
+        cln_run(res[i], poles, 127, amp, &lo, &hi, &pin);
+        if (hi > *whi) { *whi = hi; *at = res[i]; }
+        if (lo > *wlo) *wlo = lo;
+        if (pin > *wpin) *wpin = pin;
+    }
+}
+
+static void test_voice_filter_clean(void)
+{
+    static const uint8_t SLOPE[2] = { FP_12, FP_24 };
+    static const char   *SNAME[2] = { "12 dB", "24 dB" };
+    char what[96], why[220];
+    double lo, hi; long pin; int at;
+
+    printf("\nvoice filter: no splatter at resonance and full drive "
+           "(docs/dsp/FILTER.md 4.5)\n");
+
+    for (int s = 0; s < 2; s++) {
+        cln_worst(CLN_RES, 6, SLOPE[s], 32767.0, &lo, &hi, &pin, &at);
+        printf("    %-5s RES 30..83 at FULL drive: worst 1.1-5.5 kHz %+.1f dB, "
+               "5.5-15 kHz %+.1f dB (RES %d), %ld on the rail\n",
+               SNAME[s], lo, hi, at, pin);
+        snprintf(what, sizeof what,
+                 "%s: a full-scale saw gains no highs the filter removed", SNAME[s]);
+        snprintf(why, sizeof why,
+                 "worst %+.1f dB at 5.5-15 kHz and %+.1f dB at 1.1-5.5 kHz "
+                 "(bars -70 and -36), %ld samples pinned at the Q15 rail: the "
+                 "output is clipping, and a corner in the waveform is broadband",
+                 hi, lo, pin);
+        ok(hi <= -70.0 && lo <= -36.0 && pin == 0, what, why);
+    }
+
+    /* The owner's patch, named: 24 dB, 369 Hz, RES 83, MIX 100. MIX is half
+     * of why this one is worth naming -- the wet used to be clipped BEFORE it
+     * was blended, so a MIX that brought the result back inside full scale
+     * could not undo what had already been done to it. */
+    cln_run(83, FP_24, 100, 32767.0, &lo, &hi, &pin);
+    printf("    the reported patch (24 dB, 369 Hz, RES 83, MIX 100): "
+           "1.1-5.5 kHz %+.1f dB, 5.5-15 kHz %+.1f dB, %ld on the rail\n",
+           lo, hi, pin);
+    snprintf(why, sizeof why,
+             "%+.1f dB at 5.5-15 kHz against a -70 dB bar, %ld samples "
+             "pinned: this is the patch the crackle was reported on", hi, pin);
+    ok(hi <= -70.0 && lo <= -40.0 && pin == 0,
+       "the patch the crackle was reported on is clean", why);
+
+    /* HALF SCALE, RES 30..83: untouched. A limiter that cures full drive by
+     * compressing everything below it has moved the fault rather than removed
+     * it -- which is exactly what a knee floored at half scale did here,
+     * taking RES 83 at amplitude 16000 from -101 dB to -55. */
+    cln_worst(CLN_RES, 6, FP_24, 16000.0, &lo, &hi, &pin, &at);
+    printf("    half scale, RES 30..83, where the fault never existed: worst "
+           "1.1-5.5 kHz %+.1f dB, 5.5-15 kHz %+.1f dB (RES %d)\n", lo, hi, at);
+    snprintf(why, sizeof why,
+             "worst %+.1f / %+.1f dB against -90 dB bars: the knee has started "
+             "bending material that was never going to clip", lo, hi);
+    ok(hi <= -90.0 && lo <= -90.0 && pin == 0,
+       "and it has not started distorting half-scale material", why);
+
+    /* ABOVE THE SOFT RANGE. Not a bar on the filter -- a CEILING on the price
+     * of the knee, in the one place the knee costs anything the hard clip did
+     * not: half scale above RES 90, where the old exit was still under the
+     * rail. Measured -54.4 dB (RES 100) and -27.3 dB (RES 127) in the low
+     * band against -100.5 and -23.5 for the clip. Recorded so it cannot
+     * grow, the way FILTER.md 5 gap 5 treats the limit-cycle floor. */
+    cln_worst(CLN_OVER, 3, FP_24, 16000.0, &lo, &hi, &pin, &at);
+    printf("    half scale, RES 90..127, the price of the knee: worst "
+           "1.1-5.5 kHz %+.1f dB, 5.5-15 kHz %+.1f dB (RES %d)\n", lo, hi, at);
+    snprintf(why, sizeof why,
+             "worst %+.1f / %+.1f dB against the recorded -24 / -55 dB "
+             "ceiling: the knee is costing more than it did when this was "
+             "measured, and the floor it replaced is not that far below",
+             lo, hi);
+    ok(hi <= -55.0 && lo <= -24.0,
+       "and what it costs above the soft range has not grown", why);
+}
+
 /* --- THE DRY PATH IS AN IDENTITY -----------------------------------------
  *
  * docs/dsp/README.md states it without qualification: "A dry path is an
@@ -7574,6 +7777,7 @@ int main(void)
     test_chorus_stable();
     test_chorus_equiv();
     test_voice_filter_passband();
+    test_voice_filter_clean();
     test_reso_tracks_the_note();
     test_change_cost();
 

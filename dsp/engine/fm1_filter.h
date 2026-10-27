@@ -70,7 +70,22 @@ struct fm1_filter_t {
      * modulated CUTOFF re-tunes every block and must not pay for them. */
     int32_t     casc_k;             /* Q12 damping for BOTH stages */
     int32_t     casc_g;             /* Q24 multiplier on g for BOTH stages */
+
+    /* The output limiter's two cached constants (fm1_tpt.h). Derived from
+     * RES, beside the cascade's, because the knee is 1/P(k) and P(k) is the
+     * peak gain the resonance is asking the Q15 bus to carry. At RES 0 knee
+     * is Q15_ONE and the limiter is the hard saturate it replaced, exactly. */
+    int32_t     knee;               /* Q15 threshold */
+    int32_t     knee_r;             /* 2^30 / (4*(Q15_ONE - knee)) */
 };
+
+/* How far past full scale the wet signal is carried before the limiter sees
+ * it. Only the dry/wet blend needs a bound at all -- (w - x) * mix must stay
+ * inside int32 -- and 32x full scale leaves (1048544 + 32768) * 127 = 1.37e8,
+ * an order of magnitude inside it. Anything this clamp could touch is already
+ * far above h = 2*Q15_ONE - knee and limits to Q15_ONE regardless, so the
+ * bound is a guard on the arithmetic and never on the sound. */
+#define FM1_FILTER_WMAX  (Q15_ONE << 5)
 
 
 
@@ -140,6 +155,20 @@ static inline void fm1_filter_apply_cut(fm1_filter_t *f)
 static inline void fm1_filter_set_res_raw(fm1_filter_t *f, uint8_t res)
 {
     int32_t k1 = fm1_tpt_res_k(res);
+
+    /* From k1 at BOTH slopes, and that is the equal-peak identity in
+     * fm1_tpt_cascade_k paying out: P(kc)^2 = P(k1), so the cascade overshoots
+     * full scale by exactly the factor the single section does and wants
+     * exactly the same knee. Using casc_k here would put the 24 dB knee a
+     * square root too high and the two slopes would limit differently -- the
+     * same fault, in the limiter, that the derating exists to remove in the
+     * response. The resonant modes are the only ones with gain to spare:
+     * F_BP is the normalised k*v1 tap and peaks at 1.000 by construction,
+     * the notch is |1 - x^2| / ... and cannot exceed 1, and the one-pole has
+     * no peak -- all three keep the plain saturate. */
+    f->knee   = (f->mode == F_LP || f->mode == F_HP) && f->poles != FP_6
+                ? fm1_tpt_knee(k1) : Q15_ONE;
+    f->knee_r = fm1_tpt_knee_r(f->knee);
 
     if (fm1_filter_cascade(f)) {
         /* Five integer square roots and two reciprocals. Derived only when
@@ -324,7 +353,7 @@ static inline q15_t fm1_filter_tick(fm1_filter_t *f, q15_t x)
          * pass keeps is what the notch removes. Always 12 dB -- cascading a
          * notch deepens it rather than steepening it. */
         fm1_tpt_out_t o = fm1_tpt_tick(&f->t1, x);
-        w = fm1_q31_to_q15_sat(o.lp + o.hp);
+        w = o.lp + o.hp;
         break;
     }
     case F_BP: {
@@ -340,7 +369,7 @@ static inline q15_t fm1_filter_tick(fm1_filter_t *f, q15_t x)
          * slot resonator and the rack's filters should not have to carry an
          * output in their signature to get one here. (It cost them nothing in
          * practice -- see fm1_tpt_tick_bpn, where that was measured.) */
-        w = fm1_q31_to_q15_sat(fm1_tpt_tick_bpn(&f->t1, x));
+        w = fm1_tpt_tick_bpn(&f->t1, x);
         break;
     }
     case F_LP: case F_HP:
@@ -361,7 +390,6 @@ static inline q15_t fm1_filter_tick(fm1_filter_t *f, q15_t x)
              * inside fm1_tpt1_lp for the same reason. */
             int32_t lp = fm1_tpt1_lp(&f->t0, x);
             w = (f->mode == F_LP) ? lp : ((int32_t)x - lp);
-            w = fm1_q31_to_q15_sat(w);
             break;
         }
         {
@@ -386,15 +414,28 @@ static inline q15_t fm1_filter_tick(fm1_filter_t *f, q15_t x)
                 o = fm1_tpt_tick_hot(&f->t2, fm1_tpt_hot_clamp(y));
                 y = (f->mode == F_LP) ? o.lp : o.hp;
             }
-            w = fm1_q31_to_q15_sat(fm1_tpt_cool(y));
+            w = fm1_tpt_cool(y);
         }
         break;
     default:
         return x;
     }
 
-    if (f->mix >= 127) return (q15_t)w;
-    return fm1_q31_to_q15_sat((int32_t)x + (((w - (int32_t)x) * f->mix) >> 7));
+    /* ONE nonlinearity, and it is the LAST thing that happens.
+     *
+     * Every branch above now hands back a raw, unsaturated Q15-scaled value.
+     * Each of them used to saturate first and the blend below then mixed dry
+     * with an ALREADY-CLIPPED wet, so a MIX that would have brought the
+     * result back inside full scale could not: at the owner's settings
+     * (369 Hz, RES 83, 24 dB, MIX 100) the blend lands at 29167 -- comfortably
+     * in range -- while carrying 11,921 LSB of damage done upstream of it by a
+     * clip that the mix then made permanent. Saturating once, at the end, is
+     * the only ordering in which MIX can do what it looks like it does. */
+    if (w >  FM1_FILTER_WMAX) w =  FM1_FILTER_WMAX;
+    if (w < -FM1_FILTER_WMAX) w = -FM1_FILTER_WMAX;
+    if (f->mix < 127)
+        w = (int32_t)x + (((w - (int32_t)x) * f->mix) >> 7);
+    return fm1_tpt_limit(w, f->knee, f->knee_r);
 }
 
 }  // namespace fm1

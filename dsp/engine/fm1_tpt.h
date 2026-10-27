@@ -350,6 +350,167 @@ static inline int32_t fm1_tpt_cascade_g(int32_t k1, int32_t kc)
     return fm1_tpt_recip((uint32_t)x);                          /* Q24: comp */
 }
 
+/* --- the output limiter, and the arithmetic that forces one ---------------
+ *
+ * THE REPORT: "resonance on the filters starts to crackle once above ~35,
+ * like resonance specifically makes it stronger... little sharp artifacts in
+ * the higher frequencies". Measured, with a full-scale 55 Hz saw whose
+ * harmonics ALL sit below a 369 Hz corner, so that any energy at 1.1-5.5 kHz
+ * is energy the filter MADE:
+ *
+ *     RES    0     30     35     60     83    127     (24 dB, full scale)
+ *          -107   -41    -41    -39    -33    -11  dB below the fundamental
+ *
+ * At half scale -- which is what every test in the tree drove at -- the same
+ * grid reads -99 dB or better everywhere below RES 127, which is why nothing
+ * caught it.
+ *
+ * It is NOT the state clamp and NOT the hot hand-off. Instrumented over the
+ * whole grid, FM1_TPT_SMAX and fm1_tpt_hot_clamp fire ZERO times; the largest
+ * integrator excursion ever seen is 1,171,922, which is 0.004 of the clamp.
+ * It is not the cascade either: the 12 dB slope, which has no inter-stage at
+ * all, splatters identically, and re-running the owner's settings through the
+ * OLD Q15 inter-stage requantisation gives 10.09 % clipped samples against the
+ * hot hand-off's 10.50 %. This predates the cascade work.
+ *
+ * What it is: a resonant lowpass has gain. P(k) = 1/sqrt(k^2 - k^4/4) is 2.04
+ * at RES 83, and the voice bus is Q15 and the oscillator uses all of it, so
+ * the filter's own peak lifts a full-scale input to 1.465x full scale and the
+ * Q15 exit HARD-clipped it -- 4,609 samples a second at the owner's settings,
+ * a corner in the waveform each time, and a corner is broadband.
+ *
+ * THE ARITHMETIC, since it decides the shape of the fix. The output of this
+ * block is Q15 because the voice bus is Q15 (fm1_drone.cc casts it back to
+ * q15_t two statements later), and the passband must be unity to 0.10 dB
+ * (FILTER.md A1) at FULL drive. A limiter that is EXACTLY transparent up to
+ * full scale and bounded at full scale must drop from slope 1 to slope <= 0
+ * at the rail -- that IS a hard clip, and no word length removes it. The only
+ * way to buy a smooth ceiling is to start bending BELOW the rail, and the only
+ * budget for that is the headroom the resonance is itself consuming. So the
+ * knee is placed exactly there:
+ *
+ *     t = Q15_ONE * sqrt(D),   D = k^2 - k^4/4,   i.e. t = Q15_ONE / P(k)
+ *
+ * -- the largest input that the filter's own peak can still deliver inside
+ * full scale. At RES 0, P = 1 and t = Q15_ONE: the knee vanishes and this is
+ * BIT-IDENTICAL to the fm1_q31_to_q15_sat it replaced, which is what keeps
+ * A1, A2, A3, A5, A6, A7, A11 and A14 -- all RES 0 claims -- untouched. The
+ * knee only ever opens as RES opens it.
+ *
+ * For the 24 dB cascade the threshold is the SAME number, and that is the
+ * equal-peak identity fm1_tpt_cascade_k is built on paying out: P(kc)^2 =
+ * P(k1), so both slopes overshoot by the same factor and want the same knee.
+ * Derived from k1, the UNCASCADED damping, at both slopes.
+ *
+ * FLOORED, and the floor is the one number here that was chosen by
+ * measurement rather than derived. 1/P keeps falling -- 0.49 at RES 83, 0.025
+ * at RES 127 -- and a threshold that low is no longer a limiter, it is a
+ * compressor: with the floor at fm1_soft_clip's own 16384 the HALF-SCALE
+ * RES 83 case, which the unfixed filter passed at -101 dB, came back at
+ * -55 dB. That is trading one artefact for another, and the half-scale case
+ * is the one a player is in most of the time. 3/4 of full scale is where the
+ * Q15 bus has 2.5 dB of headroom left, which is the last point at which
+ * bending the signal is cheaper than clipping it; above RES ~56 the knee
+ * sits there and the limiter stops following the resonance down.
+ *
+ * THE CURVE IS C1 EVERYWHERE, which is the whole point. Where the old exit
+ * went from slope 1 to slope 0 between two adjacent samples, this never
+ * changes slope discontinuously at all -- not at the knee, and not where it
+ * meets its own flat top.
+ *
+ * Its slope falls as (1 - s)^2 across the knee rather than linearly, and that
+ * is not decoration. A LINEAR slope fall is the quadratic fm1_soft_clip uses,
+ * and it spends its whole soft range reaching the ceiling: the area under the
+ * slope fixes h at 2*Q15_ONE - t, which with the 3/4 floor is only +1.96 dB
+ * of soft range -- less than the +3.32 dB the owner's own settings overshoot
+ * by, so the waveform still flat-topped and the measurement only moved from
+ * -33 dB to -39. Dropping the slope as (1 - s)^2 puts a third of the area in
+ * the same interval, so h = t + 3*(Q15_ONE - t) and the soft range is
+ * +3.51 dB for the same ceiling and the same threshold. That covers the case
+ * the report was actually about, with both ends still C1.
+ *
+ *     y = t + d*(1 - s + s^2/3),   d = |x| - t,   s = d / (h - t)
+ *
+ * at s = 1 that is t + (h - t)/3 = Q15_ONE, exactly. */
+
+#define FM1_TPT_KNEE_MIN  ((3 * Q15_ONE) / 4)   /* 24575: 2.5 dB of headroom */
+
+/* The knee threshold for a two-pole section at damping k (Q12), in Q15.
+ * Block rate: one integer square root, alongside the five the cascade already
+ * costs. k >= sqrt(2) has no resonant peak at all and returns Q15_ONE. */
+static inline int32_t fm1_tpt_knee(int32_t k)
+{
+    int32_t a = k * k;                                          /* Q24: u */
+    int32_t d, s;
+
+    if (a >= (2 << 24)) return Q15_ONE;         /* k >= sqrt(2): no peak */
+    d = a - (int32_t)(((int64_t)a * a) >> 26);                  /* Q24: D(u) */
+    if (d <= 0) return FM1_TPT_KNEE_MIN;
+    s = (int32_t)fm1_tpt_isqrt((uint64_t)d << 24);              /* Q24: sqrt D */
+    d = (int32_t)(((int64_t)Q15_ONE * s) >> 24);
+    return d < FM1_TPT_KNEE_MIN ? FM1_TPT_KNEE_MIN : d;
+}
+
+/* The knee's one reciprocal, 2^30 / (h - t) with h - t = 3*(Q15_ONE - t),
+ * rounded. Block rate, and a 32-BIT divide -- the ban is on 64-bit division
+ * (fm1_fixed.h), which this is not, and fm1_tpt_res_k above already divides
+ * by 127 the same way. Returns 0 for the degenerate t == Q15_ONE, where no
+ * knee exists and nothing reads it. */
+static inline int32_t fm1_tpt_knee_r(int32_t t)
+{
+    uint32_t w = 3u * (uint32_t)(Q15_ONE - t);
+
+    if (!w) return 0;
+    return (int32_t)(((1u << 30) + w / 2u) / w);
+}
+
+/* The exit. One nonlinearity, applied once, after the dry/wet mix.
+ *
+ * t == Q15_ONE short-circuits to the plain saturate rather than falling
+ * through the knee arithmetic, and that is deliberate rather than an
+ * optimisation: it makes "RES 0 is bit-identical to before" a property
+ * anybody can read off the first line, including the asymmetric -32768 rail
+ * that fm1_q31_to_q15_sat has always used. Once a knee exists the negative
+ * rail is -Q15_ONE instead, so the curve meets its own flat section without a
+ * one-LSB step -- the same choice, for the same reason, as fm1_soft_clip. */
+static inline q15_t fm1_tpt_limit(int32_t x, int32_t t, int32_t r)
+{
+    int32_t a, d, s, p, q, y;
+
+    if (t >= Q15_ONE) return fm1_q31_to_q15_sat(x);
+    a = x < 0 ? -x : x;
+    if (a <= t) return (q15_t)x;
+    if (a >= 3 * Q15_ONE - 2 * t)       /* h = t + 3*(Q15_ONE - t) */
+        return (q15_t)(x < 0 ? -Q15_ONE : Q15_ONE);
+    /* ROUNDED at every step, not truncated -- the usual reason, that a floor
+     * biases every sample one way.
+     *
+     * It does NOT make the staircase monotonic, and that was checked rather
+     * than assumed. Across the knee the curve rises by (Q15_ONE - t) over
+     * three times that in d, so two steps in three are flat and the slope
+     * reaches zero at h; half an LSB of evaluation error is then enough to
+     * step BACKWARDS, and with rounding in place 1,381 of the knee's 24,576
+     * steps still do, each by exactly one count. Rounding is here for the
+     * bias, not for the monotonicity -- nothing cheap fixes the second.
+     *
+     * What settles whether it matters is measuring the SAME curve evaluated
+     * in double against this one, through the whole filter: 1.1-5.5 kHz and
+     * 5.5-15 kHz splatter agree to 0.03 dB at every resonance and both mix
+     * settings. The 1 LSB is two decades below the thing being fixed, and
+     * buying exact monotonicity costs an int64 x int64 multiply per sample
+     * (y = t + N(d)*R >> 49 with N exact) for no measurable return. Recorded
+     * so the next person does not re-derive it. */
+    d = a - t;                                          /* <= 3*(Q15_ONE - t) */
+    s = (int32_t)(((int64_t)d * r + (1 << 14)) >> 15);  /* Q15: d / (h - t) */
+    p = (int32_t)(((int64_t)d * s + (1 << 14)) >> 15);  /* d * s */
+    q = (int32_t)(((int64_t)p * s + (1 << 14)) >> 15);  /* d * s^2 */
+    /* 21846/65536 is 1/3 to 1.5e-5 -- a multiply rather than a divide, so no
+     * question of what the target does with an integer division here. */
+    y = t + d - p + (int32_t)(((int64_t)q * 21846 + (1 << 15)) >> 16);
+    if (y > Q15_ONE) y = Q15_ONE;       /* only reachable at the very top */
+    return (q15_t)(x < 0 ? -y : y);
+}
+
 /* One sample. `in` is Q15; the three outputs come back Q15.
  *
  * The trapezoidal update solves the zero-delay feedback loop directly rather
