@@ -806,7 +806,9 @@ static void ui_fmt(int id, char *out)
      * fetches the type to decide what this slot is CALLED.
      *
      * Centiseconds times ten, so ui_ms_val's own threshold does the
-     * formatting: "540ms" at the bottom of the knob, "45.5s" at the top. */
+     * formatting: "560ms" at the bottom of the knob, "54.9s" at the top.
+     * Both moved when the loop stopped losing an LSB a write and the
+     * tails got longer -- see FM1_RV_RT60CS. */
     case K_RVSEC:
         ui_ms_val(fm1_rv_rt60_cs(fm1_fx_room(ui_fx_room_of(id)), v) * 10u,
                   out);

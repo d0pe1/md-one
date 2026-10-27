@@ -434,8 +434,55 @@ static void headroom(void)
                wet_db_at(R[i].room, 127, R[i].p2, 0.1));
 }
 
-/* REVERB.md T4 across every room and the whole DECAY knob, plus the number
- * the display is going to print, plus the error between them. */
+/* WHAT THE LOOP GAIN SAYS THE TAIL SHOULD BE.
+ *
+ * REVERB.md 5.6 compares against this number and the probe never printed
+ * it, so the measurement and the prediction were never on the same line and
+ * the gap between them -- which was the packer's truncation -- could only
+ * be worked out by hand.
+ *
+ * The tank is a figure of eight, so a signal is back where it started only
+ * after BOTH halves, and the round trip is
+ *
+ *     d1a + d1b + del1  +  d2a + d2b + TAP2 of del2
+ *
+ * -- del2's TAP and not its length, because the tap is the delay the loop
+ * actually sees. At half rate that is n/22050 seconds, a round trip
+ * multiplies by krt twice, and RT60 is 60 / (-40 log10 krt) round trips.
+ * HALL at DECAY 127: 7,657 samples is 347 ms, krt is 0.97998, 0.3513 dB a
+ * lap, 59.3 s -- the figure REVERB.md quotes.
+ *
+ * IT IS A LOWER BOUND, not an equality, and the room that shows it is
+ * PLATE: it reads 13-15% LONGER than this at every setting of the knob
+ * including DECAY 20, where the tail is one second and quantisation cannot
+ * be the reason. An allpass is not a delay of its own length -- its group
+ * delay at low frequency is L(1+g)/(1-g), which at the plate's denser
+ * FM1_RV_KAPP is 5.7L against the hall's 4.3L -- and the excitation here is
+ * 220 Hz, which is low. So read the COLUMN as a reference the gap is
+ * measured against, and read each room's gap against its own value at
+ * DECAY 20, where nothing but geometry is in it.
+ *
+ * It is not a prediction for SHIMMER at all: that room's loop gain is not
+ * krt^2, because the octave shifter sits in the loop tap with its own
+ * crossfade loss and makeup and its damping is pinned to FM1_RV_KLPS. The
+ * column is printed for it as the thing it is not. */
+static double rt60_pred(uint8_t roomknob, uint8_t decay)
+{
+    uint32_t room = fm1_fx_room(roomknob);
+    uint32_t g = room == RV_ROOM ? RV_G_ROOM
+               : room == RV_HALL ? RV_G_HALL : RV_G_PLATE;
+    uint32_t n = (uint32_t)FX_RV_L[g][RV_D1A] + FX_RV_L[g][RV_D1B]
+               + FX_RV_L[g][RV_DEL1] + FX_RV_L[g][RV_D2A]
+               + FX_RV_L[g][RV_D2B] + FX_RV_TAP2[g];
+    double krt = (double)fm1_rv_krt(decay) / 4096.0;
+    double per_lap = -40.0 * log10(krt);            /* dB per round trip */
+    double t_lap = (double)n / ((double)SR / 2.0);  /* the network is half rate */
+
+    return per_lap > 0.0 ? 60.0 / per_lap * t_lap : -1.0;
+}
+
+/* REVERB.md T4 across every room and the whole DECAY knob, plus what the
+ * loop gain predicts, plus the number the display is going to print. */
 static void rt60_sweep(void)
 {
     static const uint8_t D[] = { 20, 40, 60, 80, 100, 127 };
@@ -449,31 +496,50 @@ static void rt60_sweep(void)
 
     printf("\n\nT4 -- RT60 by Schroeder backward integration, DAMP 0,\n"
            "500 ms of 220 Hz at -6 dBFS then silence. T30 is the figure;\n"
-           "T20 beside it says whether the tail is one straight line.\n");
-    printf("              DECAY     T30     T20      r2   printed    err\n");
+           "T20 beside it says whether the tail is one straight line.\n"
+           "`pred` is what the loop gain alone says and `vs` is T30 against\n"
+           "it -- that gap was the packer's truncation. REVERB.md 5.6 has\n"
+           "what it used to be, and why PLATE's own offset is not it.\n");
+    printf("              DECAY     T30     T20      r2     pred     vs"
+           "   printed    err\n");
     for (i = 0; i < sizeof R / sizeof R[0]; i++)
         for (j = 0; j < sizeof D / sizeof D[0]; j++) {
             rt_t a = rt60(R[i].room, D[j], 0, R[i].shim, 16400.0);
             uint32_t room = fm1_fx_room(R[i].room);
             uint32_t cs   = fm1_rv_rt60_cs((uint8_t)room, D[j]);
             double shown  = (double)cs / 100.0;
+            double pred   = rt60_pred(R[i].room, D[j]);
             if (j == 0) printf("    %s   ", R[i].n);
             else        printf("                 ");
             printf("%3d  ", D[j]);
             if (a.ok) printf("%6.2f  %6.2f  %6.4f", a.t30, a.t20, a.r2);
             else      printf("  >win  %6.2f  %6.4f", a.t20, a.r2);
+            printf("  %7.2f", pred);
+            if (a.ok && pred > 0.0) printf(" %+5.0f%%",
+                                           100.0 * (a.t30 - pred) / pred);
+            else                    printf("     --");
             printf("   %6.2f", shown);
             if (a.ok) printf("  %+6.1f%%\n", 100.0 * (shown - a.t30) / a.t30);
             else      printf("       --\n");
         }
 }
 
-/* Is the decay rate level-dependent? fx_rv_pack truncates TOWARD ZERO, so
- * every line write loses up to one LSB of magnitude -- a loss that is a
- * fixed number of LSBs per lap and therefore a GROWING fraction as the tail
- * falls. If that is what is shortening the tail, the same room measured
- * 20 dB quieter must come back with a shorter RT60; if it is the loop gain,
- * the two agree. */
+/* Is the decay rate level-dependent? This is the measurement that found the
+ * fault and it is the one that has to stay.
+ *
+ * fx_rv_pack truncated TOWARD ZERO, so every line write lost up to one LSB
+ * of MAGNITUDE -- a fixed number of LSBs per lap and therefore a GROWING
+ * fraction as the tail falls. A decay set by a loop gain cannot do that, so
+ * the same room coming back SHORTER when excited 20 dB quieter is the
+ * proof. It read HALL 45.46 s against 26.08 and PLATE 27.06 against 10.49.
+ *
+ * fx_rv_packe and fx_rv_mule now carry each quantiser's residue into the
+ * next value through the same point, so the error is differentiated and its
+ * running sum is bounded rather than accumulating. The two columns must
+ * CONVERGE. They do not meet: 20 dB down, the fit's -35 dB point is 20 dB
+ * nearer the line's own 1-LSB floor, and no rounding rule moves that. If
+ * they ever part FURTHER, something in the loop has gone back to dropping
+ * its fraction on the floor. */
 static void rt60_level(void)
 {
     static const struct { const char *n; uint8_t room, shim; } R[] = {

@@ -134,22 +134,29 @@ static const char *const FM1_RVROOM_NAME[RV_NROOM] = {
  * excitation level is part of the specification of this table and not an
  * incidental of the probe.
  */
+/* REGENERATED after fx_rv_packe and fx_rv_mule stopped the loop losing an
+ * LSB of magnitude at every quantiser (fm1_rack.h). The tails got LONGER --
+ * ROOM's top went 12.67 s to 17.81, PLATE's 27.06 to 41.47, HALL's 45.46 to
+ * 54.88 -- so these numbers moved with them. Leaving the old ones would
+ * have put the display 35% under what the instrument does, where T4 allows
+ * 15%. The values are rt60_cal()'s output pasted, nothing else. */
 static const uint16_t FM1_RV_RT60CS[RV_NROOM][17] = {
-/* ROOM    */ {  54,   59,   62,   69,   80,   91,  108,  132,  168,
-                218,  288,  385,  515,  689,  942, 1181, 1267 },
-/* PLATE   */ {  83,  100,  119,  140,  166,  199,  240,  295,  375,
-                488,  656,  867, 1163, 1568, 2078, 2551, 2706 },
-/* HALL    */ { 110,  131,  163,  195,  238,  285,  352,  436,  552,
-                708,  920, 1234, 1694, 2362, 3257, 4188, 4546 },
-/* SHIMMER */ {  70,   80,   91,  104,  118,  133,  151,  167,  182,
-                199,  217,  234,  250,  263,  272,  278,  280 },
+/* ROOM    */ {  56,   60,   65,   71,   82,   95,  111,  137,  174,
+                227,  307,  417,  575,  830, 1203, 1620, 1781 },
+/* PLATE   */ {  84,  101,  121,  142,  168,  203,  246,  305,  394,
+                524,  721,  971, 1391, 1996, 2851, 3773, 4147 },
+/* HALL    */ { 110,  132,  165,  197,  241,  291,  359,  445,  567,
+                730,  959, 1305, 1831, 2622, 3754, 4992, 5488 },
+/* SHIMMER */ {  71,   81,   93,  106,  120,  135,  153,  169,  186,
+                203,  222,  240,  256,  270,  281,  289,  291 },
 };
 
 /* RT60 in CENTISECONDS for a room and a DECAY knob position.
  *
  * Integer throughout and no 64-bit divide: the firmware compiles this for
  * pi32v2, where both are a link error rather than a slow path. The largest
- * product is 895 * 7. */
+ * product is 1,238 * 7 -- HALL's 3754 to 4992 is the steepest step in the
+ * table. */
 static inline uint32_t fm1_rv_rt60_cs(uint8_t room, uint8_t knob)
 {
     uint32_t r = room < (uint32_t)RV_NROOM ? (uint32_t)room : 0u;

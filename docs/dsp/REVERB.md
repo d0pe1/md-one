@@ -850,9 +850,11 @@ is what gets reported; the test column is what settles it.
 ## 5. Current implementation: known gaps
 
 Measured against §1–§3. `dsp/engine/fm1_rack.h`, the `fx_rv_*` functions and
-the `FX_RV_*` / `FM1_RV_*` tables. **Recorded, not fixed.** Several of these
-are deliberate and defensible; what matters is that they are now written down
-and testable rather than implicit.
+the `FX_RV_*` / `FM1_RV_*` tables. **Recorded first, fixed where a test
+demanded it.** Several of these are deliberate and defensible; what matters
+is that they are written down and testable rather than implicit. Gaps 5 and
+6 are now closed and say so in place, with the before-and-after measurement
+kept — a gap that is closed by deleting what it said cannot be checked.
 
 1. **No DC blocker anywhere.** There is none on the input, none in the loop,
    none on the output. The damping filter and all six tank allpasses are
@@ -886,17 +888,59 @@ and testable rather than implicit.
    it, but it is fixed, it is not a control, and it is about −10 dB at 15 kHz
    where §1.2's filter would be set by ear.
 
-5. **The level compensation uses `sqrt(1-krt²)` where the topology implies
-   `sqrt(1-krt⁴)`.** `FM1_RV_DCOMP` is documented as
-   `sqrt(1-krt²)/sqrt(1-krt(100)²)`, but a signal passes the `krt` scalar
-   twice per lap in the figure of eight (`acc = apout + t2·krt` in one half,
-   `apout + t1·krt` in the other), so the round-trip gain is `krt²` and the
-   correct law is `sqrt(1 - krt⁴)` (§2.3). The difference is 2.9 dB of
-   over-correction at DECAY 127. It is worth testing whether the per-room
-   `FM1_RV_DSTR` fractions (4096 / 3200 / 0 / 1800) are measuring room
-   physics or are absorbing this modelling error — the shape of the HALL
-   result (needs *none* of the correction) is what you would expect if the
-   correction were simply the wrong curve.
+5. **The level compensation needed the right law AND the right shape, and
+   the second took longer to find. CLOSED.** The first half of this gap was
+   that `FM1_RV_DCOMP` used `sqrt(1-krt²)` where the figure of eight passes
+   the `krt` scalar twice per lap and so implies `sqrt(1-krt⁴)` (§2.3).
+   `scripts/gen_rv_dcomp.py` now derives the table and that part is settled.
+
+   The second half is new and is what this gap should have said. The gap
+   also asked “whether the per-room `FM1_RV_DSTR` fractions are measuring
+   room physics or are absorbing this modelling error”, and guessed at HALL
+   needing *none* of the correction. Both answers are now measured and both
+   are no.
+
+   * **There is no per-room physics on the boost side.** With the correct
+     law and the packer fixed, ROOM, PLATE and HALL want 4096, 4032 and 3904
+     — the model as written, to within a scan step. HALL's old 1024 was
+     never a fit: it was the most correction HALL's *headroom* could take,
+     and once the input gain is cut at the input and given back at the
+     output (`FM1_RV_RTRIM` against `FM1_RV_OTRIM`) the bound disappears.
+   * **One fraction cannot fit the knob, and the residual is a BOW.** Back
+     the compensation out of the measurement and ask what fraction of the
+     model each setting actually wants:
+
+     | DECAY | 20 | 40 | 60 | 80 | 100 | 127 |
+     | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+     | wanted | 0.97 | 0.90 | 0.85 | 0.76 | — | 0.46 |
+
+     The best single constant left ROOM 0.93 dB, PLATE 1.00 and HALL 1.10 of
+     spread against T5's 1.0. **That residual is not headroom**, which was
+     the old explanation: cutting HALL's input by 6, 9 and 12 dB returns
+     1.10 dB every time.
+   * **The reason is that `1/sqrt(1-G²)` is the SETTLED level and above
+     DECAY 100 the tank never settles.** RT60 is 21.8 s at DECAY 100 and
+     54.9 s at 127; no note is 55 seconds long and T5's own excitation is
+     five. A correction taken from an asymptote the signal never reaches
+     over-corrects by the amount the signal falls short. Below DECAY 100 the
+     tail is seconds, the asymptote *is* reached, and the model is right.
+   * **So the strength is split at the table's own normalisation point**,
+     DECAY 100, where `FM1_RV_DCOMP` is exactly 4096 and the correction is
+     zero — the two halves meet on the same value, so the gain stays
+     continuous in the knob and only its slope changes. `FM1_RV_DSTR` is the
+     boost side, `FM1_RV_DSTC` the cut side, and it costs one `uint16` a
+     room, one compare in `fx_rv_regain`, and nothing per sample.
+
+     | spread across DECAY | one strength | two strengths |
+     | --- | ---: | ---: |
+     | ROOM | 0.93 dB | 0.66 dB |
+     | PLATE | 1.00 | 0.61 |
+     | HALL | 1.10 | 0.62 |
+     | SHIMMER | 0.80 | 0.80 (unchanged by choice) |
+
+   SHIMMER takes the same number on both sides, so its input gain is
+   bit-for-bit what it was: the pitch shifter sits in its loop tap and
+   nothing is allowed to change what circulates there (gap 12, T15).
 
 6. **DECAY now claims a time, and the 59 s arithmetic was never the problem
    — the absence of a measurement was.** This gap used to read "the
@@ -908,15 +952,22 @@ and testable rather than implicit.
    RT60 table T4 demands, and the reverb's DECAY slot displays through it as
    `K_RVSEC`.
 
-   **Measured RT60, seconds, DAMP 0** (`r²` ≥ 0.984 everywhere, against
-   T4's 0.98 bar):
+   **Measured RT60, seconds, DAMP 0**, after the quantiser fix below
+   (`r²` ≥ 0.979 everywhere, against T4's 0.98 bar — the one point that
+   misses is ROOM at DECAY 20, by 0.001, on the shortest tail in the table):
 
    | DECAY | 20 | 40 | 60 | 80 | 100 | 127 |
    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-   | ROOM | 0.65 | 0.91 | 1.48 | 2.88 | 5.94 | 12.67 |
-   | PLATE | 1.28 | 1.99 | 3.32 | 6.56 | 13.64 | 27.06 |
-   | HALL | 1.78 | 2.85 | 4.90 | 9.20 | 19.95 | 45.46 |
-   | SHIMMER | 0.98 | 1.33 | 1.74 | 2.17 | 2.57 | 2.80 |
+   | ROOM | 0.68 | 0.95 | 1.53 | 3.07 | 6.84 | 17.81 |
+   | PLATE | 1.30 | 2.03 | 3.45 | 7.21 | 16.54 | 41.47 |
+   | HALL | 1.79 | 2.91 | 5.01 | 9.59 | 21.83 | 54.88 |
+   | SHIMMER | 0.99 | 1.35 | 1.77 | 2.22 | 2.64 | 2.91 |
+
+   What it was before, same conditions: ROOM 0.65 / 0.91 / 1.48 / 2.88 /
+   5.94 / 12.67, PLATE 1.28 / 1.99 / 3.32 / 6.56 / 13.64 / 27.06, HALL 1.78
+   / 2.85 / 4.90 / 9.20 / 19.95 / 45.46, SHIMMER 0.98 / 1.33 / 1.74 / 2.17 /
+   2.57 / 2.80. `FM1_RV_RT60CS` in `fm1_route.h` was regenerated to match;
+   leaving it would have put the display 35% under the instrument.
 
    **What the 59 s got right.** All of its arithmetic. The round trip does
    multiply by `krt` twice (§1.1), the figure quoted *was* `krt²`, HALL's
@@ -930,28 +981,90 @@ and testable rather than implicit.
    of barely-falling numbers, and there was nothing for the arithmetic to
    disagree *with*.
 
-   **Where the missing 23% goes, and why it is not 23% in every room.**
-   `fx_rv_pack` truncates toward zero. That is correct and must stay —
-   symmetric rounding is what stops the loop manufacturing DC (gap 1) — but
-   it costs up to one LSB of *magnitude* per line write, and a round trip
-   makes six of them. A fixed loss per lap is a growing *fraction* as the
-   tail falls, so it shortens the tail in proportion to **laps per second**,
-   not to loop gain. ROOM recirculates 7.9 times a second (2,799 samples),
-   PLATE 4.7 (4,715) and HALL 2.9 (7,657), and the shortfall against the
-   loop-gain prediction at DECAY 127 follows exactly that order:
+   **Where the missing 23% went: the quantisers, and the fix is noise
+   shaping. CLOSED, mostly.** `fx_rv_pack` truncated toward zero. That is
+   the one rounding rule that cannot make the loop grow and it has to stay —
+   round-to-nearest in a feedback loop is a limit cycle, measured — but it
+   is also, for the same reason, a systematic loss of *magnitude*: up to one
+   LSB per line write and six line writes a round trip. A fixed loss per lap
+   is a growing *fraction* as the tail falls, so it shortened the tail in
+   proportion to **laps per second**, not to loop gain. ROOM recirculates
+   7.9 times a second (2,799 samples), PLATE 4.7 (4,715) and HALL 2.9
+   (7,657).
 
-   | at DECAY 127 | predicted | measured | under by |
+   **`fx_rv_packe` and `fx_rv_mule` keep the residue** — one state word per
+   quantiser — and add it into the next value through the same point, so
+   `16·q[n] = v[n] + e[n-1] − e[n]`: the error is *differentiated*, its
+   running sum is bounded by one unit for ever instead of accumulating at
+   0.47 a write, and the quantiser itself still truncates toward zero and
+   still never rounds up. Three quantisers were shaped, in this order of
+   size: the six line writes a lap (≈ 3.0 units), the twelve Q12 multiplies
+   a lap (≈ 0.37 units, which only *became* the floor once the packs were
+   fixed), and the input gain — `fx_rv_mulq` now scales straight into Q4
+   rather than dropping the four fractional bits and shifting them back in,
+   which at −46 dBFS was 0.8 dB on a PLATE input nine line units tall. The
+   DC blocker's own multiply is deliberately **not** shaped: its truncation
+   is what makes it strictly contracting, and shaping it measured worse on
+   both DC and the floor.
+
+   Against the loop-gain prediction at DECAY 127 — `rt60_pred()` in
+   `verb_probe.cc` now prints it beside the measurement:
+
+   | at DECAY 127 | predicted | before | after |
    | --- | ---: | ---: | ---: |
-   | ROOM | 21.68 s | 12.67 s | 42% |
-   | PLATE | 36.53 s | 27.06 s | 26% |
-   | HALL | 59.31 s | 45.46 s | 23% |
+   | ROOM | 21.68 s | 12.67 s (−42%) | 17.81 s (−18%) |
+   | PLATE | 36.52 s | 27.06 s (−26%) | 41.47 s (**+14%**) |
+   | HALL | 59.31 s | 45.46 s (−23%) | 54.88 s (−7%) |
 
-   The proof that this is level-dependent loss and not loop gain is
-   `rt60_level()`: the same tail excited **20 dB quieter** reads shorter,
-   which a decay set by a gain cannot do. HALL 45.46 s → 26.08 s, PLATE
-   27.06 → 10.49, ROOM 12.67 → 6.37, SHIMMER 2.80 → 2.33. At DECAY 60,
-   where the tail spends less time near the floor, the same comparison is
-   4.90 → 4.23, 3.32 → 2.71, 1.48 → 1.25, 1.74 → 1.59.
+   **PLATE's +14% is not the fix overshooting, and it is why the prediction
+   is a reference rather than a target.** Each room has a fixed offset
+   against this formula that is visible at DECAY 20, where the tail is one
+   second and quantisation cannot be in it: ROOM −3% → +2%, PLATE **+13% →
+   +15%**, HALL −3% → −2% — unchanged by the fix, because it is geometry.
+   An allpass is not a delay of its own length; its group delay at low
+   frequency is `L(1+g)/(1-g)`, which at the plate's denser `FM1_RV_KAPP` is
+   5.7·L against the hall's 4.3·L, and the probe excites at 220 Hz.
+   Measured against each room's own DECAY-20 offset, the knob-dependent
+   shortfall — which is the fault — goes:
+
+   | | before | after |
+   | --- | ---: | ---: |
+   | ROOM | −40% | −19% |
+   | PLATE | −35% | −1% |
+   | HALL | −21% | −5% |
+
+   ROOM is the room with the most laps per second and it keeps the most
+   residual, which is the same ordering the fault always had.
+
+   The proof it is level-dependent loss and not loop gain is `rt60_level()`:
+   the same tail excited **20 dB quieter** read shorter, which a decay set
+   by a gain cannot do. The two must now converge, and they do — loud
+   against quiet at DECAY 127, before → after:
+
+   | | before | after |
+   | --- | --- | --- |
+   | ROOM | 12.67 / 6.37 (−50%) | 17.81 / 14.63 (−18%) |
+   | PLATE | 27.06 / 10.49 (−61%) | 41.47 / 27.06 (−35%) |
+   | HALL | 45.46 / 26.08 (−43%) | 54.88 / 46.50 (−15%) |
+   | SHIMMER | 2.80 / 2.33 (−17%) | 2.91 / 2.78 (−4%) |
+
+   At DECAY 60, where the tail spends far less time near the floor, they are
+   within 6% everywhere and within 2.5% in three rooms of four: 1.48 / 1.25
+   → 1.53 / 1.51, 3.32 / 2.71 → 3.45 / 3.25, 4.90 / 4.23 → 5.01 / 4.89,
+   1.74 / 1.59 → 1.77 / 1.75.
+
+   **What is left of it, and why no rounding rule removes it.** Twenty
+   decibels down, the T30 fit's −35 dB point sits twenty decibels nearer the
+   int16 line's own one-LSB floor — for a −26 dBFS burst into PLATE that is
+   a tail of about five line units where the fit ends. Noise shaping makes
+   the error unbiased; it cannot make the line wider. **More fractional bits
+   in the line is the only thing that would, and it does not fit**:
+   `FM1_FX_LINE` is 16,384 int16 = 32 KiB a channel, four channels is 128
+   KiB of a 336 KiB `.pool` that already holds 191 KiB of engine, leaving 48
+   KiB against the 128 KiB that doubling the width costs. The `s32` view
+   that already exists in the union does not help either — HALL's geometry
+   ends at word 8,180 and the pre-delay occupies 8,192 … 16,383, so the
+   reverb needs all 16,384 words and the `s32` view has 8,192.
 
    The other two candidates are *not* implicated. The damping lowpass is a
    wire at DAMP 0 (`fm1_rv_klp(0) = 4096`), so a broadband RT60 and the
@@ -965,15 +1078,18 @@ and testable rather than implicit.
    2.80 s at 127, against the plate geometry's 36.5 s of bare loop gain. The
    published table says 2.80 s because that is what the instrument does.
 
-   **What the table is accurate to, and what it is not.** Printed against
-   measured at all 24 points above, the worst error is **+1.6%** against
-   T4's ±15%. Two honest limits:
+   **What the table is accurate to, and what it is not.** Regenerated and
+   printed against measured at all 24 points above, the worst error is
+   **+2.8%** against T4's ±15%. Two honest limits:
 
-   * **It is calibrated for a −6 dBFS excitation** and the decay is
-     level-dependent, so a tail started 20 dB quieter runs up to 43% short
-     of the figure (HALL at 127). The excitation level is part of the
-     table's specification, not an incidental of the probe. Closing that
-     would mean more fractional bits in the loop, not a different table.
+   * **It is still calibrated for a −6 dBFS excitation, but the caveat is
+     now a third of what it was.** A tail started 20 dB quieter used to run
+     up to **43%** short of the figure (HALL at DECAY 127); it now runs up
+     to **15%** short there, and at DECAY 60 the worst room is 6% against
+     18%. The caveat is reduced, not removed, and what is left is the int16
+     line's own floor rather than a rounding rule — see the quantiser
+     section above. The excitation level therefore remains part of the
+     table's specification rather than an incidental of the probe.
    * **T4's "no step larger than 2× between adjacent test points" is
      marginally missed at the top** — ROOM 80→100 is 2.06× and 100→127 is
      2.13×, HALL 100→127 is 2.28×. That is `fm1_rv_krt`'s squared curve, not
@@ -1193,6 +1309,30 @@ emulator — **690 cycles per network sample**, 345 per frame, **6.3% of
 budget**. Measured device cost has run about **2x** the emulator's instruction
 count (`docs/ROADMAP.md` records 1.92x for the whole engine), so the honest
 device figure for the channel as it stands is **~12.7%**.
+
+> **That 88,327 is now 110,215, and the noise shaping of §5.6 is all of the
+> difference.** Measured the same way —
+> `scripts/measure-drone-cycles.sh TRIPLE_SAW FX_VERB` against the same
+> script on the previous `fm1_rack.h`, one voice — the block went 216,838
+> to 238,726 cycles: **+21,888 a block, +171 per network sample, +86 per
+> audio frame**, for a channel now at **861 cycles per network sample, 431
+> per frame, 7.9% of budget, ~15.8% on the device**. It is a **+24.8%** rise
+> on the most expensive FX block there is, and against the 104,500 emulator
+> cycles §6.2 calls "the total for everything", four reverb channels of it
+> is 87,552 — so **four simultaneous reverbs no longer leave room for any
+> control on this list.** One, two or three do.
+>
+> Where it goes: thirty quantisers a network sample now carry a residue —
+> twelve line writes (`fx_rv_packe`) and eighteen Q12 multiplies
+> (`fx_rv_mule`) — at a load, an add, a subtract and a store each, about 5.7
+> cycles apiece. Two cheaper variants were measured and both were rejected
+> by the tests rather than by taste: leaving the four INPUT diffusers
+> unshaped saves 5,800 cycles a block and puts T6's −46 dBFS bound back
+> over at PLATE 1.08 dB and HALL 0.65 against 0.5, because those eight
+> truncations are the input path's own floor; sharing one error word between
+> an allpass's two multiplies instead of two saves 5,100 and costs 2.4 dB of
+> DC margin at PLATE, which is the one thing the truncation was there to
+> protect.
 
 **The headroom.** The device sits at 85% with 3 voices and 4 FX. The remaining
 15% is **209,000 device cycles per block ≈ 104,500 emulator cycles ≈ 408
@@ -1544,7 +1684,7 @@ is a proposed control and the §5 gap it waits on.
 | `BASSMUL` / `BASSFRQ` | **gap 6**, hard | A multiplier on the decay time cannot be calibrated against a decay time nobody has measured. §5.6 records that the arithmetic predicts RT60 ≈ 59 s at DECAY 127 and the probe reports nothing like it, and that **nobody currently knows which is wrong**. The `FM1_RV_BASS` table of §6.3 is generated from `log(krt)`; if `krt` is not what sets the decay time, the table is generated from the wrong variable. **Run T4 before writing the generator.** |
 | `BASSMUL` | gap 1 — **already closed** | Verified: `fx_rv_dc` is present, inside the loop, after the damping filter. §5's gap 1 is stale. Without it this control would be unbuildable at any setting above 1.0. |
 | `HICUT` / `LOCUT` | **nothing** | But see gap 11: neither is the fix for fold-down. |
-| `SIZE`, continuous | **gaps 5 and 6**, hard | Needs the level model to be a *function* rather than a per-room measured constant. Gap 5 (the `sqrt(1-krt^2)` vs `sqrt(1-krt^4)` question, now fixed in `FM1_RV_DCOMP` per the generated comment) and the per-room `FM1_RV_DSTR` fractions must be shown to be measuring room physics before a continuous size can interpolate between them. |
+| `SIZE`, continuous | **gaps 5 and 6**, hard | Needs the level model to be a *function* rather than a per-room measured constant. Gap 5 is now closed and answers half of this: the `sqrt(1-krt^2)` vs `sqrt(1-krt^4)` question is fixed in `FM1_RV_DCOMP`, and the per-room `FM1_RV_DSTR` fractions are measured NOT to be room physics -- the boost side is 4096 / 4032 / 3904 across three very different geometries, which is one number. What is per-room is the CUT side (`FM1_RV_DSTC`, 2368 / 2176 / 1408), and that tracks RT60 rather than size, so a continuous SIZE would need it as a function of the resulting decay time. |
 | `DIFF-E`, as an *early reflection* control | **gap 2** | The input-diffusion coefficient works today and will change the sound today. What it cannot do today is behave like Valhalla's Early, because there is **no early-reflection structure at all** — §5.2 and §1.7. Early vs Late only becomes two audibly separate controls once there are short output taps for the early energy to arrive on. **T13 is the test that decides whether the split is real, and it will fail on the present single-tap output.** |
 | Multi-tap output (gap 2 itself) | nothing, but 2.57% device for the full fourteen | The enabler for `DIFF-E`-as-early, for SIZE's size cue, and for the L/R decorrelation T3 measures. Build the reduced 3-taps-per-side version at 1.10%. |
 

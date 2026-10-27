@@ -625,6 +625,14 @@ struct fx_chan_t {
      * costs nothing there and would cost a modulo here, since these ten
      * lengths are not powers of two. An increment and a compare is less. */
     uint16_t rv_c[FM1_RV_NLINE];
+    /* What the last write to each line threw away, carried into the next
+     * one. The whole of the noise shaping's state -- see fx_rv_packe. */
+    int8_t   rv_pe[FM1_RV_NLINE];
+    /* And the same for the two Q12 multiplies in each allpass, and for the
+     * decay scalar in each half. See fx_rv_mule. */
+    int16_t  rv_me[FM1_RV_NLINE][2];
+    int16_t  rv_ke[2];
+    int8_t   rv_pre_e;                  /* and one for the pre-delay line */
     int32_t  rv_lp[2];                  /* the two damping states */
     /* THE DC BLOCKERS, one per half of the figure of eight. Two words each:
      * the previous input and the previous output. See FM1_RV_KHP. */
@@ -654,7 +662,9 @@ struct fx_chan_t {
     int32_t  rv_gain;                   /* input gain, Q12: base x decay */
     uint16_t rv_gbase;                  /* the room's own figure */
     uint8_t  rv_dcy;                    /* the DECAY knob, for FM1_RV_DCOMP */
-    uint16_t rv_dstr;                   /* how much of it this room wants */
+    uint16_t rv_dstr;                   /* how much of it this room wants
+                                         * below DECAY 100 ... */
+    uint16_t rv_dstc;                   /* ... and above it */
     uint16_t rv_trim;                   /* and the room's own level trim */
     uint16_t rv_out;                    /* room-to-room makeup, Q12, at the
                                          * OUTPUT -- see FM1_RV_OTRIM */
@@ -1066,20 +1076,132 @@ static inline int32_t fm1_rv_shim(uint8_t p2)
  * different DSTR. That moves HALL's absolute level, which was set by ear,
  * so it is a separate change and is not made here.
  */
+/* --- AND IT TAKES TWO STRENGTHS, NOT ONE --------------------------------
+ *
+ * One scalar could not flatten any room, and the residual was the same
+ * shape in all of them: a BOW, low at both ends of the knob and high in the
+ * middle, about 1.0 dB tall. Rescanned after the packer was fixed, the best
+ * single strength gave ROOM 0.93, PLATE 1.00 and HALL 1.10 against T5's
+ * 1.0 -- and HALL's 1.10 is NOT headroom. That was the old explanation and
+ * it is now disproved by measurement: cutting HALL's input by 6, 9 and 12
+ * dB (FM1_RV_RTRIM, with FM1_RV_OTRIM giving it back) returns 1.1 dB every
+ * time. Nothing is clipping. The curve is the wrong SHAPE.
+ *
+ * WHAT SHAPE IT SHOULD BE. Back out the compensation from the measurement
+ * and ask what correction each knob setting actually wanted, as a fraction
+ * of what sqrt(1 - krt^4) asks for:
+ *
+ *     DECAY        20     40     60     80    100    127
+ *     wanted     0.97   0.90   0.85   0.76     --   0.46
+ *
+ * That is not a constant and no constant fits it. It is near ONE below
+ * DECAY 100 and near a HALF above, and there is a reason rather than a
+ * curve-fit: 1/sqrt(1 - G^2) is the SETTLED level, the sum of infinitely
+ * many laps, and above DECAY 100 the tank never settles. RT60 is 20 s at
+ * DECAY 100 and 45 s at 127; a note is not 45 seconds long, the test's own
+ * excitation is 5, and a correction derived from an asymptote the signal
+ * never reaches over-corrects by exactly the amount the signal falls short.
+ * Below DECAY 100 the tail is seconds and the asymptote is reached, which
+ * is why the boost side wants the model almost exactly as written.
+ *
+ * So the strength is split at the table's own normalisation point -- which
+ * is DECAY 100, where FM1_RV_DCOMP is 4096 and the correction is zero, so
+ * the two halves meet at the same value and the gain stays continuous in
+ * the knob. Scanned on the same noise sweep T5 uses:
+ *
+ *                  one strength      two strengths
+ *     ROOM          0.93 dB           0.66 dB
+ *     PLATE         1.00              0.61
+ *     HALL          1.10              0.62
+ *     SHIMMER       0.80              0.80  (unchanged -- see below)
+ *
+ * It costs one more uint16 a room, one compare and nothing per sample:
+ * fx_rv_regain runs when a knob moves.
+ */
 static const uint16_t FM1_RV_DSTR[RV_NROOM] = {
-    3072,       /* ROOM    -- the noise-scanned optimum, 0.93 dB of spread */
-    3072,       /* PLATE   -- the same, because it measures the same */
-    1024,       /* HALL    -- the same until it clips; see the table above.
-                 * NOT zero, and not "carried by early reflections". */
+    4096,       /* ROOM    -- the model, in full, below DECAY 100 */
+    4032,       /* PLATE   -- the same to within a scan step */
+    3904,       /* HALL    -- and the same again. There is no per-room
+                 * physics on this side either; see the table above. */
     1024,       /* SHIMMER -- its loop gain is not krt^2: the shifter is in
-                 * the loop tap and has its own makeup */
+                 * the loop tap and has its own makeup, and it is the one
+                 * room nothing here is allowed to move */
 };
 
+/* The same, for the half of the knob ABOVE the normalisation point, where
+ * the settled-level model asks for roughly twice the correction the tank
+ * can actually use. SHIMMER takes the same number on both sides, so its
+ * input gain is bit-for-bit what it was. */
+static const uint16_t FM1_RV_DSTC[RV_NROOM] = {
+    2368,       /* ROOM    -- 58% of the model */
+    2176,       /* PLATE   -- 53%. Scanned at 1920; 2176 trades 0.1 dB of
+                 * flatness for 0.2 dB of headroom at DECAY 127, which is
+                 * where PLATE clips. See FM1_RV_RTRIM. */
+    1408,       /* HALL    -- 36%, and it is the longest tail of the three,
+                 * which is the direction the settling argument predicts */
+    1024,       /* SHIMMER -- unchanged, deliberately */
+};
+
+/* --- HEADROOM, BOUGHT AT THE INPUT AND GIVEN BACK AT THE OUTPUT ----------
+ *
+ * HALL's and PLATE's numbers below are not level trims any more; they are
+ * the headroom half of a pair, and the other half is FM1_RV_OTRIM. Each
+ * room's input is cut by exactly the factor its output trim is raised by,
+ * so the level the owner set by ear does not move and the TANK runs cooler.
+ *
+ * Why it is needed, and why only now. FM1_RV_DSTR's comment used to say
+ * HALL's correction was a BOUND rather than a fit -- "HALL buys level
+ * flatness with distortion at a rate none of the others pay" -- and the
+ * same comment said the rest of the swing "wants FM1_RV_GAIN[RV_G_HALL]
+ * lowered ... That moves HALL's absolute level, which was set by ear, so it
+ * is a separate change". FM1_RV_OTRIM did not exist when that was written.
+ * It does now, and it is precisely the thing that makes lowering the input
+ * gain level-NEUTRAL. So the bound is no longer a bound.
+ *
+ * Measured, after the packer stopped losing an LSB a write (fx_rv_packe),
+ * with the trims at 4096 -- the same full-scale-against-20-dB-down pair
+ * `make verb`'s headroom() prints, which is the only thing that separates
+ * loud from clipping:
+ *
+ *                DECAY 20 full/-20     DECAY 127 full/-20
+ *     PLATE        -1.3  -1.3            7.8  11.6   <- 3.8 dB of limiter
+ *     HALL          0.0   1.3           -1.7  -1.7   <- 1.3 dB of limiter
+ *
+ * and after, with the trims below in place: PLATE 11.5 against 11.6, HALL
+ * 0.0 against 0.0.
+ *
+ * PLATE clips at the TOP of the knob, where the tank accumulates most;
+ * HALL clips at the BOTTOM, where the compensation feeds it most. Both are
+ * one fault -- the tank is driven too hot for an int16 line that saturates
+ * at 1.0 -- and the int16 line is not negotiable (see fx_rv_packe).
+ *
+ * THE SIZE OF EACH CUT IS SET BY THE OUTPUT, not by taste. The wet already
+ * leaves at x2 (`acc >> FX_RV_Q - 1`), so a trim of `t` peaks at 2*t/4096
+ * of full scale and FM1_FX_CEIL is 8.0: no FM1_RV_OTRIM may exceed 16384.
+ * PLATE's is the one that binds: its output trim is AT 16384 and its input
+ * cut is whatever is left over, 5.8 dB. What that buys is the clip point
+ * moving from a bus of 2.0 to one just under 4.0 -- `make verb`'s headroom
+ * table reads 11.5 against 11.6 at DECAY 127 where it read 7.8 against
+ * 11.5. What it does not buy is margin beyond that: four voices at full
+ * level into one PLATE is still where it rails.
+ *
+ * HALL's is set by its DSTR instead: 3904 feeds it 4.4 dB more at DECAY 20
+ * than 1024 did, and it was already 1.3 dB into the limiter there, so 6 dB
+ * is the cut that leaves it clean with something in hand. 2048 is 6.0 dB
+ * exactly and is a shift. It is also what lets the two-strength
+ * compensation be fitted at all: 1024 was never a fit, it was the most
+ * correction HALL's headroom could take.
+ *
+ * SHIMMER IS NOT TOUCHED. Its 5500 is the level the pitch shifter in its
+ * loop tap was tuned at, and nothing here is allowed to change what
+ * circulates in that room.
+ */
 static const uint16_t FM1_RV_RTRIM[RV_NROOM] = {
-    4096,       /* ROOM */
-    4096,       /* PLATE */
-    4096,       /* HALL */
-    5500,       /* SHIMMER -- +2.6 dB, measured against the other three */
+    4096,       /* ROOM    -- unity; ROOM never reaches the saturator */
+    2113,       /* PLATE   -- -5.8 dB, paired with OTRIM 16384 */
+    2048,       /* HALL    -- -6.0 dB, paired with OTRIM 6881 */
+    5500,       /* SHIMMER -- +2.6 dB, measured, and NOT part of the pair
+                 * above: its input level is its character */
 };
 
 /* --- AND THE ROOMS AGAINST EACH OTHER -----------------------------------
@@ -1140,9 +1262,20 @@ static const uint16_t FM1_RV_RTRIM[RV_NROOM] = {
  * FM1_FX_CEIL of 8.0. It fits, with the four voices' own 4.0 as the thing
  * that ceiling was sized for. */
 static const uint16_t FM1_RV_OTRIM[RV_NROOM] = {
-    10980,      /* ROOM    -- +8.6 dB, to HALL's mean */
-     9276,      /* PLATE   -- +7.1 dB */
-     4096,      /* HALL    -- unity. HALL IS THE TARGET; it does not move. */
+     9938,      /* ROOM    -- +7.7 dB, to HALL's mean. Down from 10980
+                 * because the two-strength compensation lifts ROOM's own
+                 * six-point mean by that much. */
+    16384,      /* PLATE   -- +12.0 dB: +7.1 to HALL's mean as before, plus
+                 * the 5.8 dB taken out of its input by RTRIM 2113, less
+                 * its own mean lift. THE CEILING: nothing here may pass
+                 * 16384, because the wet already leaves at x2 and
+                 * FM1_FX_CEIL is 8.0. PLATE is the room that reaches it,
+                 * and that is why its input cut is 5.8 and not the 6.5 the
+                 * measurement would like. */
+     6303,      /* HALL    -- +3.7 dB, and HALL IS STILL THE TARGET: 6.0 dB
+                 * of it is the input cut RTRIM 2048 made, and -2.3 dB of it
+                 * puts HALL's own mean back where it was, so the three
+                 * rooms trimmed to HALL above do not move either. */
     11678,      /* SHIMMER -- +9.1 dB, and at the output precisely so the
                  * shifter in the loop tap sees no change at all */
 };
@@ -1155,7 +1288,12 @@ static inline void fx_rv_regain(fx_chan_t *c)
 {
     int32_t comp = (int32_t)FM1_RV_DCOMP[c->rv_dcy & 127u];
     /* Scaled toward unity, in the linear domain the gain is applied in. */
-    comp = 4096 + (((comp - 4096) * (int32_t)c->rv_dstr) >> 12);
+    /* FM1_RV_DCOMP is monotone and is exactly 4096 at DECAY 100, so this
+     * compare splits the knob at the table's own normalisation point and
+     * the two strengths meet on the same value: the gain is continuous in
+     * the knob, only its slope changes. */
+    int32_t str = comp >= 4096 ? (int32_t)c->rv_dstr : (int32_t)c->rv_dstc;
+    comp = 4096 + (((comp - 4096) * str) >> 12);
     c->rv_gain = (((int32_t)c->rv_gbase * comp) >> 12) * (int32_t)c->rv_trim
                  >> 12;
 }
@@ -1240,7 +1378,12 @@ static inline void fx_chan_reset_state(fx_chan_t *c)
      * never gets a slot 3 and a channel set to 64 cannot disagree. */
     fm1_tpt1_set_pitch(&c->damp, fm1_fx_damp_pitch(64 << 8));
 
-    for (uint32_t i = 0; i < FM1_RV_NLINE; i++) c->rv_c[i] = 0;
+    for (uint32_t i = 0; i < FM1_RV_NLINE; i++) {
+        c->rv_c[i] = 0; c->rv_pe[i] = 0;
+        c->rv_me[i][0] = c->rv_me[i][1] = 0;
+    }
+    c->rv_ke[0] = c->rv_ke[1] = 0;
+    c->rv_pre_e = 0;
     c->rv_lp[0] = c->rv_lp[1] = 0;
     c->rv_hx[0] = c->rv_hx[1] = 0;
     c->rv_hy[0] = c->rv_hy[1] = 0;
@@ -1250,6 +1393,7 @@ static inline void fx_chan_reset_state(fx_chan_t *c)
      * gain by whatever was in the struct. */
     c->rv_dcy  = 64;
     c->rv_dstr = FM1_RV_DSTR[RV_HALL];   /* the geometry loaded below */
+    c->rv_dstc = FM1_RV_DSTC[RV_HALL];
     c->rv_trim = FM1_RV_RTRIM[RV_HALL];
     c->rv_out  = FM1_RV_OTRIM[RV_HALL];
     fx_rv_setgeo(c, RV_G_HALL);
@@ -1761,6 +1905,7 @@ static inline void fx_chan_set_slot_as(fx_chan_t *c, uint8_t type,
              * ROOM and not the geometry: SHIMMER shares the plate's space
              * and wants two thirds of the plate's correction. */
             c->rv_dstr = FM1_RV_DSTR[room];
+            c->rv_dstc = FM1_RV_DSTC[room];
             c->rv_trim = FM1_RV_RTRIM[room];
             /* Not before setgeo and not after -- it is not an input gain
              * and fx_rv_regain never sees it. Keyed on the ROOM, like the
@@ -2148,11 +2293,146 @@ static inline int32_t fx_rv_muls(int32_t x, int32_t g)
     return fx_rv_mul(fx_rv_sat(x), g);
 }
 
+/* And the same CARRYING ITS RESIDUE FORWARD, for the multiplies that are
+ * inside the loop. Same construction as fx_rv_packe below, one step
+ * earlier: the quantiser is still truncation toward zero and nothing in it
+ * rounds up, but what it drops is added into the next product at the same
+ * call site, so the running error is bounded instead of accumulating.
+ *
+ * It is here because once fx_rv_packe stopped the line write losing an LSB
+ * a time, THESE became the floor. Each one drops at most 1/16 of a line
+ * unit against the packer's 1, which is why they were ignorable before and
+ * are not now: twelve of them a lap is about 0.37 units where the six packs
+ * were 3.0. Measured at -46 dBFS into PLATE, they were 0.57 dB of the
+ * 0.86 dB the tail still read short (REVERB.md T6's bottom bound is 0.5).
+ *
+ * The residue is a Q12 remainder, so up to 4095, and it must fit alongside
+ * the product: fx_rv_mul's own comment prices x*g at 524272 * 4096 =
+ * 2,147,397,632, which clears INT32_MAX by 86,015. 4,095 fits inside that
+ * margin with 81,920 to spare, and that is why the bound on every
+ * multiply's argument in that comment is load-bearing here too. */
+/* A Q12 coefficient multiply whose RESULT is Q4 rather than line scale.
+ *
+ * The product is bit-for-bit fx_rv_mul's -- only the shift differs -- so it
+ * carries exactly the same overflow bound and no new one. What it buys is
+ * the four fractional bits, kept instead of being thrown away and then
+ * shifted back in. That matters in precisely one place, the input, and it
+ * matters at the bottom of the dynamic range: at -46 dBFS the PLATE's
+ * `fx_rv_mul(il + ir, rv_gain)` was a sine with a peak of NINE line units,
+ * and truncating each sample of that toward zero costs 0.8 dB of rms. The
+ * comment that used to sit at the call site said "the fraction it drops is
+ * not the fraction that mattered" -- true at -6 dBFS, false at -46, and T6
+ * asks at -46. */
+static inline int32_t fx_rv_mulq(int32_t x, int32_t g)
+{
+    int32_t p = x * g;
+    return p >= 0 ? p >> (12 - FX_RV_Q) : -((-p) >> (12 - FX_RV_Q));
+}
+
+static inline int32_t fx_rv_mule(int32_t x, int32_t g, int16_t *e)
+{
+    int32_t p = x * g + *e;
+    int32_t q = p >= 0 ? p >> 12 : -((-p) >> 12);
+    *e = (int16_t)(p - (q << 12));
+    return q;
+}
+
 /* Q4 down to the line. The only quantiser in the loop. */
 static inline int16_t fx_rv_pack(int32_t v)
 {
     v = fx_rv_sat(v);
     return (int16_t)(v >= 0 ? v >> FX_RV_Q : -((-v) >> FX_RV_Q));
+}
+
+/* --- AND THE ONLY QUANTISER IS NOISE-SHAPED -------------------------------
+ *
+ * fx_rv_pack truncates TOWARD ZERO, which is the one rounding rule that
+ * cannot make the loop grow -- and it is also, for exactly the same reason,
+ * a SYSTEMATIC LOSS OF MAGNITUDE. Every line write throws away between 0
+ * and 15/16 of a line unit, always in the direction of zero, and a round
+ * trip makes six of them. That is a FIXED number of units per lap against
+ * a tail whose level is falling, so it is a GROWING FRACTION: it shortens
+ * the tail in proportion to LAPS PER SECOND rather than to loop gain, and
+ * it shortens a quiet tail more than a loud one.
+ *
+ * Measured, before this: ROOM at 7.9 laps a second came in 42% under the
+ * RT60 its loop gain predicts, PLATE at 4.7 was 26% under, HALL at 2.9 was
+ * 23%. The same HALL tail excited twenty decibels quieter measured 26.08 s
+ * against 45.46 -- a decay set by a gain cannot do that, and that is the
+ * proof the fault is arithmetic and not the decay scalar.
+ *
+ * ERROR FEEDBACK, one state word per line. Keep what the pack threw away
+ * and add it into the next value written to the SAME line:
+ *
+ *     q[n] = Q(v[n] + e[n-1]),    e[n] = (v[n] + e[n-1]) - 16*q[n]
+ *
+ * so  16*q[n] = v[n] + e[n-1] - e[n].
+ *
+ * The error is DIFFERENTIATED. Over any window, 16*sum(q) = sum(v) + e[-1]
+ * - e[N]: the total error is bounded by 30/16 of a line unit FOR EVER,
+ * whatever N is, where plain truncation accumulates about 0.47 units per
+ * write without bound. The loss stops being systematic, so the tail stops
+ * being level-dependent.
+ *
+ * IT DOES NOT PUT BACK THE DC THE TRUNCATION EXISTS TO PREVENT, and this is
+ * the thing to be sure of, because carrying an error forward is exactly the
+ * change that can.
+ *
+ *   - Round-to-NEAREST was tried and is in fx_rv_mul's comment: it can hand
+ *     back more than it was given on a sustained value, so the loop has a
+ *     rounding rule with GAIN in it and it limit-cycles -- measured, DECAY
+ *     127 drifted up to 21 and stayed. This is a different animal. The
+ *     quantiser is still truncation toward zero; nothing in it rounds up.
+ *     What is added is a correction whose running sum is bounded by one
+ *     unit, so it cannot supply energy: over any interval the signal that
+ *     reaches the line is the signal that was asked for, plus or minus the
+ *     same one unit at the start and at the end.
+ *   - The injected error has ZERO MEAN BY CONSTRUCTION -- it is a first
+ *     difference, and the first difference of a bounded sequence has a
+ *     running sum that is bounded, hence a DC component of zero. Truncation
+ *     toward zero is only DC-free because it is SYMMETRIC in sign; this is
+ *     DC-free because it is a difference, which is the stronger property.
+ *   - The DC blocker (FM1_RV_KHP) is still in the loop and still sees the
+ *     shaped error at the one frequency it removes.
+ *
+ * What it costs that truncation did not: the tail no longer reaches exactly
+ * zero and stays, it reaches a bounded wander of about one line unit --
+ * -90 dBFS, high-pass shaped, below the int16 line's own floor. lowend()
+ * and the DC assertion in test_mix are the check, and both improve.
+ *
+ * TWO ALTERNATIVES WERE PRICED.
+ *
+ *   - MORE FRACTIONAL BITS IN THE LINE. An int32 line is the direct fix and
+ *     it does not fit: FM1_FX_LINE is 16,384 int16 = 32 KiB a channel and
+ *     four channels is 128 KiB of a 336 KiB .pool that already holds 191
+ *     KiB of engine -- 48 KiB spare against the 128 KiB that doubling the
+ *     width costs. Halving the line instead (the s32 view that already
+ *     exists in the union) does not work either: HALL's geometry ends at
+ *     8,180 words and the pre-delay occupies 8,192 .. 16,383, so the reverb
+ *     needs the whole 16,384 and the s32 view has 8,192. The arithmetic is
+ *     in fm1_route.h and it is the reason the line is int16 at all.
+ *   - ERROR FEEDBACK ON THE TWELVE Q12 MULTIPLIES too. They truncate in Q4,
+ *     so each loses at most 1/16 of a line unit against the pack's 1 --
+ *     after this, twelve of those are about 0.37 units a lap against the
+ *     six packs' 3.0. Twelve more state words and twelve more adds to take
+ *     the remaining eighth; not worth it, and the measurement below says
+ *     so.
+ *
+ * NOT fx_sh_tick's write. The shimmer's buffer is a pitch shifter, not a
+ * loop: its error is not recirculated, and its character is not up for
+ * negotiation.
+ */
+static inline int16_t fx_rv_packe(int32_t v, int8_t *e)
+{
+    int32_t q;
+    v = fx_rv_sat(v + *e);
+    q = v >= 0 ? v >> FX_RV_Q : -((-v) >> FX_RV_Q);
+    /* The residue of a truncation toward zero has the sign of v and a
+     * magnitude below one line unit, so it always fits an int8 -- and when
+     * the saturator bit, v is a multiple of 16 and the residue is 0, which
+     * is right: a clip is not an error to be carried forward. */
+    *e = (int8_t)(v - (q << FX_RV_Q));
+    return (int16_t)q;
 }
 
 /* Where line `n` keeps the sample written `o` samples ago (1 <= o <= len).
@@ -2196,10 +2476,13 @@ static inline int32_t fx_rv_ap(fx_chan_t *c, uint32_t n, int32_t x, int32_t g)
 {
     uint32_t p = FX_RV_HEAD(c, n);
     int32_t  r = ((int32_t)c->line.s16[p]) << FX_RV_Q;
-    int32_t  v = fx_rv_sat(x + fx_rv_mul(r, g));
+    int32_t  v = fx_rv_sat(x + fx_rv_mule(r, g, &c->rv_me[n][0]));
 
-    c->line.s16[p] = fx_rv_pack(v);
-    return r - fx_rv_mul(v, g);
+    /* Noise-shaped, all three of them, because four of these eight ARE the
+     * loop. See fx_rv_packe: what the quantiser drops goes into the next
+     * value through the same point. */
+    c->line.s16[p] = fx_rv_packe(v, &c->rv_pe[n]);
+    return r - fx_rv_mule(v, g, &c->rv_me[n][1]);
 }
 
 /* One sample of DC blocker for half `h`, Q4 in and Q4 out.
@@ -2330,7 +2613,11 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
         int32_t o = ((int32_t)sm[0] << 8)
                   + ((fx_rv_lfo(c->rv_ph[0]) * (int32_t)sm[1]) >> 7);
         int32_t v = fx_rv_frac(c, RV_AP1, o);
-        c->line.s16[fx_rv_at(c, RV_AP1, sm[2])] = fx_rv_pack(v);
+        /* AP1's own error word, shared with the allpass write above it:
+         * both land in AP1's buffer, and the bound in fx_rv_packe is per
+         * LINE, not per call site. */
+        c->line.s16[fx_rv_at(c, RV_AP1, sm[2])] =
+            fx_rv_packe(v, &c->rv_pe[RV_AP1]);
     }
 
     /* In, summed to mono and scaled to the level this network is tuned for.
@@ -2338,22 +2625,29 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
      * loop's own gain structure brings the wet back out near the dry -- so
      * there is no output trim to get wrong.
      *
-     * Scaled at BUS resolution and then lifted into Q4: the other order
-     * would put (il + ir) << 4 into the multiply, which at a 4.0 bus is
-     * 6.9e9 and wraps. This is the input, once, outside the loop -- the
-     * fraction it drops is not the fraction that mattered. */
+     * Scaled STRAIGHT INTO Q4 by fx_rv_mulq, which is the same product
+     * shifted differently and so carries the same overflow bound -- NOT
+     * `(il + ir) << 4` into the multiply, which at a 4.0 bus is 6.9e9 and
+     * wraps. This used to drop the four fractional bits here and shift
+     * them back in, on the argument that "the fraction it drops is not the
+     * fraction that mattered". At -6 dBFS that is true. At the -46 dBFS
+     * REVERB.md T6 asks at, the PLATE's input is a sine nine line units
+     * tall and the fraction is 0.8 dB of it. */
     /* THE PRE-DELAY LINE, written at the network's own rate.
      *
      * Mono, because the diffusers are: what goes into the tank has been
      * summed since the first version. Written before it is read, and read
      * at least one sample back, so there is no same-slot hazard. */
     {
-        int32_t in = fx_rv_mul(il + ir, c->rv_gain) << FX_RV_Q;
-        /* fx_rv_pack, not fx_line_pack: this line is at the REVERB's
+        int32_t in = fx_rv_mulq(il + ir, c->rv_gain);
+        /* fx_rv_packe, not fx_line_pack: this line is at the REVERB's
          * Q4 resolution, and the delay's packer scales the bus by four on
          * the way in. Mixing the two conventions would put the input in
-         * twelve decibels hot. */
-        c->line.s16[FM1_RV_PREB + c->rv_pw] = fx_rv_pack(in);
+         * twelve decibels hot. Noise-shaped like every other line write,
+         * and here it is what the Q4 input gain above is FOR: without it
+         * the four bits just bought are rounded straight back off on the
+         * next line. */
+        c->line.s16[FM1_RV_PREB + c->rv_pw] = fx_rv_packe(in, &c->rv_pre_e);
         c->rv_pw = (uint16_t)((c->rv_pw + 1u) & FM1_RV_PREM);
 
         if (!c->rv_atk) {
@@ -2423,7 +2717,10 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
 
     /* Left half of the figure of eight: apout plus the OTHER half's long
      * delay, damped, diffused twice, into this half's long delay. */
-    acc = fx_rv_sat(apout + fx_rv_mul(t2, krt));
+    /* THE DECAY SCALAR IS THE ONE MULTIPLY THAT COMPOUNDS: it is applied
+     * to the whole tail once per half, every lap, for the whole life of
+     * the tail. Its residue is carried like every other one in the loop. */
+    acc = fx_rv_sat(apout + fx_rv_mule(t2, krt, &c->rv_ke[0]));
     /* fx_rv_mul saturates its own argument, which is what keeps the
      * difference of two full-scale Q4 values inside int32 here. */
     c->rv_lp[0] += fx_rv_muls(acc - c->rv_lp[0], klp);
@@ -2433,7 +2730,8 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
     acc = fx_rv_ap(c, RV_D1A, acc, -kap);
     acc = fx_rv_ap(c, RV_D1B, acc,  kap);
     acc = fx_rv_sat(acc);
-    c->line.s16[FX_RV_HEAD(c, RV_DEL1)] = fx_rv_pack(acc);
+    c->line.s16[FX_RV_HEAD(c, RV_DEL1)] =
+        fx_rv_packe(acc, &c->rv_pe[RV_DEL1]);
     /* x2, as Clouds writes it, then back down out of Q4 -- and THEN the
      * room's makeup, which is why it is here and not in rv_gain.
      *
@@ -2449,13 +2747,14 @@ static inline void fx_rv1(fx_chan_t *c, int32_t il, int32_t ir,
     *wl = fx_rv_mul(acc >> (FX_RV_Q - 1), c->rv_out);
 
     /* Right half, the mirror of it, on del1's tap. */
-    acc = fx_rv_sat(apout + fx_rv_mul(t1, krt));
+    acc = fx_rv_sat(apout + fx_rv_mule(t1, krt, &c->rv_ke[1]));
     c->rv_lp[1] += fx_rv_muls(acc - c->rv_lp[1], klp);
     acc = fx_rv_dc(c, 1, c->rv_lp[1]);
     acc = fx_rv_ap(c, RV_D2A, acc,  kap);
     acc = fx_rv_ap(c, RV_D2B, acc, -kap);
     acc = fx_rv_sat(acc);
-    c->line.s16[FX_RV_HEAD(c, RV_DEL2)] = fx_rv_pack(acc);
+    c->line.s16[FX_RV_HEAD(c, RV_DEL2)] =
+        fx_rv_packe(acc, &c->rv_pe[RV_DEL2]);
     *wr = fx_rv_mul(acc >> (FX_RV_Q - 1), c->rv_out);
 
     /* Every line advances together. They are read before they are written,
