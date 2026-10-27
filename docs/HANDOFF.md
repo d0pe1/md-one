@@ -232,6 +232,36 @@ So the worst case anyone can build fits, with four points to spare, and the
 four effect channels cost 21 of it. Nothing played by accident is that
 heavy on every axis at once.
 
+> **EVERY ROW ABOVE IS A PEAK, AND A PEAK IS A MAX-HOLD.** It keeps the
+> highest block since the last clear, so one transient sticks to it for ever
+> — including the transient of *setting the measurement up*. Turning
+> ALGORITHM to load a bench configuration rebuilds the patch, and that
+> rebuild lands in the number the rebuild was meant to measure.
+>
+> Measured on `FM-1_971` over the bridge, `3V +4FX` bench patch loaded,
+> three voices sounding, **nothing touched for eight seconds**:
+>
+> | | ticks | of budget |
+> |---|---|---|
+> | last block | 84,215 | 60.4% |
+> | peak | 84,486 | **60.6%** |
+>
+> **Peak and steady 0.2 points apart, 0 late in 4,207 blocks.** The audio
+> path is flat. Reading telemetry over SysEx 6.7 times a second does not
+> move it either — the peak stayed 60.6%. What *does* move it is control
+> writes: a patch load, a bench-level change, a knob. The owner read **91%**
+> on this same patch while changing bench settings, and watched it settle
+> to 60.
+>
+> So the honest split is **~60% DSP with up to ~30 points of control-path
+> transient on top**, and the rows above cannot tell them apart. That also
+> makes any two of these figures non-comparable unless the peak was cleared
+> *after* the configuration was applied. **Clear, then measure.**
+>
+> The transient is the same mechanism behind pops when editing while
+> playing: the apply path, including `fx_chan_clear_line`'s 32 KiB scrub on
+> a type change. That is where to attack it — not in the DSP.
+
 **The matrix costs about 0.7 of a point on top of that**, measured rather
 than assumed — `probe_drone.cc` takes `-DMOD_SLOTS_ON=n` and the heavy
 config above was run at 0 and at 32:
