@@ -108,7 +108,7 @@ echo
 # up. Printing the configuration means no table can be quoted without the
 # conditions it was taken under.
 echo "probe defaults:"
-sed -n 's/^#define \(BLOCKS\|VOICES_ON\|F2_MODE\|SLOT1\|F1_MODE\|SLOPE\|EQ_BANDS_ON\|DRIVE_ON\|COMB_MIX\|MOD_SLOTS_ON\|RACK[1-4]\|FX_PARALLEL\) /  \1 = /p' \
+sed -n 's/^#define \(BLOCKS\|VOICES_ON\|F2_MODE\|SLOT1\|F1_MODE\|SLOPE\|EQ_BANDS_ON\|DRIVE_ON\|COMB_MIX\|MOD_SLOTS_ON\|MENV_ON\|RACK[1-4]\|FX_PARALLEL\) /  \1 = /p' \
     "$ROOT/dsp/target/probe_drone.cc" | sed 's/$//'
 [ -n "$EXTRA" ] && echo "  OVERRIDDEN BY: $EXTRA"
 echo

@@ -2335,8 +2335,20 @@ void Drone::Render(int16_t *out, uint32_t n)
 
             if (fm1_env_idle(e) && !menv_loop_[n]) { menv_out_[n] = 0; continue; }
             {
-                int32_t lv = 0;
-                for (uint32_t i = 0; i < chunk; i++) lv = fm1_env_tick(e);
+                /* ONE CALL, not `chunk` of them, and the same numbers out of
+                 * it: fm1_env_block short-circuits only the stages whose
+                 * per-sample work is a constant, and dsp/tests/test_env.cc
+                 * holds it against the tick loop sample for sample.
+                 *
+                 * The loop that was here cost 15,564 cycles a block for the
+                 * four envelopes at the SUSTAIN they default to -- 39% of
+                 * the engine's whole fixed per-block overhead, spent
+                 * re-assigning four constants nothing had to be reading. It
+                 * was also most of what a dense MIDI stream appeared to
+                 * cost: a note restarts every envelope bound to its voice,
+                 * and an envelope that sustains at zero is skipped between
+                 * notes and awake during them. */
+                int32_t lv = fm1_env_block(e, chunk);
                 /* CLAMPED. A full envelope is exactly FM1_ENV_ONE, and
                  * FM1_ENV_ONE >> 9 is 32768 -- one past Q15, which lands on
                  * -32768 in an int16 and inverts the modulation at the top

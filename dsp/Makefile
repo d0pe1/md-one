@@ -64,6 +64,12 @@ $(BUILD)/test_osc: tests/test_osc.c $(SHARED) host/ref_osc.c shared/fm1_sine_tab
 $(BUILD)/test_comb: tests/test_comb.c $(ENG_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_comb.c $(LDLIBS)
 
+# The envelope's block step against its own per-sample form. Header only: the
+# claim is an equivalence inside fm1_env.h and linking the engine would only
+# put Braids between the question and the answer.
+$(BUILD)/test_env: tests/test_env.cc $(ENG_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) -o $@ tests/test_env.cc
+
 # Unlike the two C tests, this one links the whole engine: the bus and the
 # limiter exist only inside Drone::Render, and having no test that went
 # through it is what let the per-voice saturation defect survive this long.
@@ -120,10 +126,12 @@ test-race: $(BUILD)/test_par_tsan $(BUILD)/test_split_tsan
 	@echo
 	./$(BUILD)/test_split_tsan
 
-test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_mix $(BUILD)/test_level $(BUILD)/test_pages $(BUILD)/test_ccmap $(BUILD)/test_par $(BUILD)/test_split
+test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_env $(BUILD)/test_mix $(BUILD)/test_level $(BUILD)/test_pages $(BUILD)/test_ccmap $(BUILD)/test_par $(BUILD)/test_split
 	./$(BUILD)/test_osc
 	@echo
 	./$(BUILD)/test_comb
+	@echo
+	./$(BUILD)/test_env
 	@echo
 	./$(BUILD)/test_mix
 	@echo

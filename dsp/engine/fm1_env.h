@@ -443,4 +443,93 @@ static inline int32_t fm1_env_tick(fm1_env_t *e)
     return e->level;
 }
 
+/* ADVANCE BY A WHOLE BLOCK, and return exactly what the last of n calls to
+ * fm1_env_tick would have returned.
+ *
+ * This is a speed change and nothing else. dsp/tests/test_env.cc holds the
+ * two forms against each other sample for sample -- level, stage, hold
+ * counter, segment origin -- across every stage, both curves, both modes and
+ * block sizes that divide nothing. If it ever stops being an identity the
+ * build says so.
+ *
+ * WHY IT IS WORTH HAVING. A modulation envelope's output is read ONCE a
+ * block: Drone::Render advances it 256 times and keeps the last number. Two
+ * of the five stages do the SAME THING on every one of those samples --
+ * SUSTAIN re-assigns a constant, IDLE returns zero -- and SUSTAIN is where
+ * an envelope spends nearly all of its life, including from boot, because
+ * G_EN*_SUS defaults to 127 and G_EN*_TRIG to FREE. Measured on pi32v2 with
+ * scripts/measure-drone-cycles.sh, the four modulation envelopes at their
+ * default sustain cost 15,564 cycles a block: 39% of the engine's entire
+ * fixed per-block overhead, to recompute four numbers that have not changed
+ * and that an empty matrix does not read.
+ *
+ * WHAT IS NOT SHORT-CIRCUITED, and why. ATTACK, DECAY and RELEASE move on
+ * every sample -- the step is a fraction of what is left (or of what has
+ * been travelled), so the trajectory is not a closed form a block step could
+ * jump along without changing the curve. Those still tick one at a time.
+ * HOLD is a counter rather than a curve and so CAN be jumped, but only to
+ * the exact sample it would have ended on: landing the handover to DECAY on
+ * a block boundary instead would retime every envelope with a HOLD by up to
+ * 5.8 ms, which is a change to the sound and not a change to its cost.
+ *
+ * The VCA envelope keeps calling fm1_env_tick per sample. Its value IS read
+ * per sample -- that is the whole point of it -- so there is nothing here
+ * for it to save. */
+static inline int32_t fm1_env_block(fm1_env_t *e, uint32_t n)
+{
+    /* The tick loop it replaces starts its accumulator at zero, so a block
+     * of nothing returns zero rather than the level. */
+    if (!n) return 0;
+
+    for (;;) {
+        switch (e->stage) {
+        case ENV_IDLE:
+            /* Every one of the n ticks would have returned 0 and written
+             * nothing. IDLE is only left through fm1_env_gate. */
+            return 0;
+
+        case ENV_SUSTAIN:
+            /* Re-read once instead of n times. The knob cannot move inside a
+             * block -- SlewBlock runs in the prologue -- so the n
+             * assignments are n copies of the same one, and SUSTAIN is left
+             * only through fm1_env_gate. */
+            e->level = e->sustain;
+            return e->level;
+
+        case ENV_HOLD: {
+            /* `if (++e->held >= e->hold_len) e->stage = ENV_DECAY;` n times.
+             * `left` is how many of those it takes to reach the handover --
+             * at least one, because the counter is incremented before it is
+             * tested, so a counter already at or past the end still spends a
+             * sample noticing. */
+            uint32_t left = e->held < e->hold_len ? e->hold_len - e->held : 1u;
+            if (left > n) { e->held += n; return e->level; }
+            e->held += left;
+            e->stage = ENV_DECAY;
+            n -= left;
+            /* The sample that flipped the stage returned the HELD level, so
+             * if that was the last one the block ends here with it. */
+            if (!n) return e->level;
+            break;
+        }
+
+        default: {
+            /* ATTACK, DECAY, RELEASE: a curve, one sample at a time. The
+             * stage may end part way through, which is what the loop above
+             * is for -- an attack that arrives mid-block hands over to HOLD
+             * or DECAY and the rest of the block is spent there, exactly as
+             * the tick loop did. */
+            uint8_t stage = e->stage;
+            int32_t v;
+            do {
+                v = fm1_env_tick(e);
+                n--;
+            } while (n && e->stage == stage);
+            if (!n) return v;
+            break;
+        }
+        }
+    }
+}
+
 #endif /* FM1_ENV_H */

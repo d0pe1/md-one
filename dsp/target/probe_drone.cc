@@ -107,6 +107,23 @@
 #ifndef SLOPE
 #define SLOPE FP_12
 #endif
+/* HOW MANY OF THE FOUR MODULATION ENVELOPES ARE AWAKE.
+ *
+ * FM1_MOD_ENVS by default, which is not a choice this knob makes -- it is
+ * what the ENGINE defaults to. G_EN*_SUS defaults to 127 and G_EN*_TRIG to
+ * FREE, so all four are gated on at Init and sustain forever, and Render
+ * advances each of them 256 times a block for as long as the instrument is
+ * switched on. MOD_SLOTS_ON=0 therefore does NOT mean "no modulation": it
+ * means four envelopes are being advanced for a matrix that reads none of
+ * them, and every figure in docs/ already includes that.
+ *
+ * Lowering this drops the rest to SUSTAIN 0 with an instant attack and
+ * decay, so they reach fm1_env_idle() within two samples and Render skips
+ * them. The difference between MENV_ON=4 and MENV_ON=0 is what the four
+ * cost. */
+#ifndef MENV_ON
+#define MENV_ON FM1_MOD_ENVS
+#endif
 
 static fm1::Drone drone;
 static int16_t out[FM1_BLOCK * 2];      /* stereo */
@@ -244,6 +261,14 @@ extern "C" int main(void)
         drone.SetGlobal(G_MD(s, G_MD_AMT), (uint8_t)(100 + (s & 7u)));
     }
 #endif
+    /* Put the envelopes this run does not want to the sleep the engine's
+     * defaults never let them reach. */
+    for (uint8_t n = MENV_ON; n < FM1_MOD_ENVS; n++) {
+        drone.SetGlobal(G_EN(n, G_EN_ATK), 0);
+        drone.SetGlobal(G_EN(n, G_EN_DEC), 0);
+        drone.SetGlobal(G_EN(n, G_EN_SUS), 0);
+    }
+
     drone.SnapParams();
 
     int32_t acc = 0;

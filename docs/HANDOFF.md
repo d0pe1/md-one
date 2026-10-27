@@ -248,19 +248,51 @@ heavy on every axis at once.
 >
 > **Peak and steady 0.2 points apart, 0 late in 4,207 blocks.** The audio
 > path is flat. Reading telemetry over SysEx 6.7 times a second does not
-> move it either — the peak stayed 60.6%. What *does* move it is control
-> writes: a patch load, a bench-level change, a knob. The owner read **91%**
-> on this same patch while changing bench settings, and watched it settle
-> to 60.
+> move it either — the peak stayed 60.6%. Clearing after the configuration
+> is applied is still the rule: **clear, then measure**, or a rebuild's
+> transient is in the number the rebuild was meant to take.
+
+> ### THE 60% ROW IS A TWO-VOICE FIGURE. ⚠️
 >
-> So the honest split is **~60% DSP with up to ~30 points of control-path
-> transient on top**, and the rows above cannot tell them apart. That also
-> makes any two of these figures non-comparable unless the peak was cleared
-> *after* the configuration was applied. **Clear, then measure.**
+> **"Three voices sounding" was not three voices sounding.** The 60.4% above
+> and the 91% the owner reads under 16th notes are the same engine with a
+> different number of voices *awake*, and the gap is almost entirely the
+> third one.
 >
-> The transient is the same mechanism behind pops when editing while
-> playing: the apply path, including `fx_chan_clear_line`'s 32 KiB scrub on
-> a type change. That is where to attack it — not in the DSP.
+> `Drone::RenderVoiceRange` skips a voice outright when `fm1_env_idle()` —
+> level zero and not attacking. The patch on `FM-1_971` sustains voice 1 at
+> **zero** with a 2.4 s decay, so between notes that voice is silent and
+> skipped, and the only thing a note does is wake it up. The bench loader
+> sets LEVEL, DEST, SHAPE and the chain but **not SUSTAIN**, so loading
+> `3V +4FX` does not change this.
+>
+> Measured on `FM-1_971` over the bridge, same patch, same `3V +4FX` chain
+> built over MIDI, `last` sampled four times a second through each window so
+> a sustained cost separates from a transient:
+>
+> | | held | 16ths at 145 BPM | delta |
+> |---|---|---|---|
+> | voice SUSTAIN as the patch has it (voice 1 asleep) | 60.4% | 91.2% | **+30.8** |
+> | every voice SUSTAIN 127 — **the engine's own default** | 83.4% | 87.7% | **+4.3** |
+> | bare voices, SUSTAIN as the patch has it | 15.6% | 29.7% | +14.1 |
+> | bare voices, SUSTAIN 127 | 22.1% | 26.3% | **+4.2** |
+>
+> With nothing asleep the dense-note cost is **4.3 points**, and it is the
+> *same number* bare and with the full rack — so what is left is a prologue
+> cost, not anything in the voice or FX path. Three controls close the other
+> readings off: note-ons on a channel no voice listens to cost **nothing**
+> (so it is not USB, the ring or `midi_service`), note-*offs* cost nothing,
+> and striking at a fixed pitch and a fixed velocity costs exactly as much
+> as a walking melody (so it is not `ApplyPitch`, not the cascade, and not
+> `MD_SRC_KEY` / `MD_SRC_VEL`, neither of which is implicated at all).
+>
+> So the honest reading of the table above is **~91% for three sounding
+> voices of `3V +4FX`**, and 60% for two of them. There is no 30-point
+> control-path transient; there was a sleeping voice.
+>
+> A real transient does exist and is much smaller — a type change, including
+> `fx_chan_clear_line`'s 32 KiB scrub, moved the peak ~3.6 points and an
+> ordinary parameter write ~0.1.
 
 **The matrix costs about 0.7 of a point on top of that**, measured rather
 than assumed — `probe_drone.cc` takes `-DMOD_SLOTS_ON=n` and the heavy
@@ -275,6 +307,30 @@ config above was run at 0 and at 32:
 EMPTY matrix is 2,368 cycles **cheaper** than the per-voice block it
 replaced: that one called `ModOf` twice at several sites to decide whether
 it wanted the answer, and each call was a table lookup.
+
+**The four modulation envelopes were not free, and an empty matrix did not
+make them so.** `G_EN*_SUS` defaults to 127 and `G_EN*_TRIG` to FREE, so all
+four are gated open at `Init` and sustain for ever, and the prologue
+advanced each of them 256 times a block to re-assign a constant that nothing
+need be reading. `probe_drone.cc` takes `-DMENV_ON=n` and prices them:
+
+| 3 voices, TRIPLE SAW, no rack | emu cycles/block |
+|---|---|
+| per-sample tick loop (what shipped) | 260,956 |
+| `fm1_env_block`, the stage short-circuit | 243,761 |
+
+**17,195 cycles a block, 1.23% of the emulator's budget**, and it was 43% of
+the engine's *entire fixed per-block overhead* (39,672 → 22,476 with the
+per-voice cost taken out). On the device the same quantity reads larger:
+switching two envelopes between asleep and awake-at-sustain moved the meter
+**2.9 points**, so four is ~5.8. Bit-identical output —
+`dsp/tests/test_env.cc` holds the block form against the tick loop sample
+for sample across every stage, both curves, both modes and block sizes that
+divide nothing, and a deliberately wrong HOLD short-circuit fails 7 of its
+12 assertions.
+
+Every emulator figure in the rest of this document was taken with the tick
+loop and so is ~17,200 cycles high for three voices.
 
 So the real ceiling is about **96.7%** and the margin is three points, not
 four.
