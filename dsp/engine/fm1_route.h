@@ -232,6 +232,29 @@ static const uint8_t FM1_FX_PKIND[FX_NTYPES][FM1_FX_NPARM] = {
 };
 #undef FXP
 
+/* MAY THIS SLOT BE SLEWED, ON THIS TYPE?
+ *
+ * The question fm1_gparam_is_smoothed cannot answer. FM1_GDEF declares every
+ * G_FX_P slot K_NUM -- it has to, because one index is ROOM on a reverb,
+ * SLOPE on a filter and a plain amount on a wavefolder -- so the smoothing
+ * predicate saw a continuous control and walked it. One write of REVERB ROOM
+ * 0 -> 127 stepped the geometry three times, re-pointing the line bases and
+ * lengths under a sounding tail; LP SLOPE walked the pole count, and
+ * changing poles CLEARS the stages the new count does not use.
+ *
+ * FM1_FX_PKIND above is where a slot's real kind has always lived. This is
+ * the one place that reads it for this purpose, so the kind table and the
+ * smoothing rule cannot drift apart.
+ *
+ * An out-of-range type or slot answers "slew": a slot nothing reads cannot
+ * click, and the conservative answer for an index that should not exist is
+ * the one that changes no behaviour. */
+static inline int fm1_fx_slot_is_smoothed(uint8_t type, uint8_t slot)
+{
+    if (type >= FX_NTYPES || slot >= FM1_FX_NPARM) return 1;
+    return fm1_kind_is_smoothed(FM1_FX_PKIND[type][slot]);
+}
+
 static inline uint8_t fm1_fx_poles(uint8_t p3)
 {
     uint32_t n = ((uint32_t)p3 * (uint32_t)FP_NPOLES) / 128u;

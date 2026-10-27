@@ -143,10 +143,18 @@ extern "C" int main(void)
             fm1::fm1_filter_set_cut_p(&f, (int32_t)v << 7);
 #elif EVENT == 23 || EVENT == 24     /* the rack filter's resonance solve */
             fm1::fx_lphp_set_res(&fc, v);
-#elif EVENT == 25                    /* a whole channel reset, clear included */
+#elif EVENT == 25                    /* loading a type that reads no line */
             fc.type = FX_NONE; fm1::fx_chan_set_type(&fc, FX_LP);
 #elif EVENT == 26                    /* THE 32 KiB LINE CLEAR, on its own */
             for (uint32_t i = 0; i < FM1_FX_LINE; i++) fc.line.s16[i] = 0;
+#elif EVENT == 27                    /* loading a DELAY onto a dirty line */
+            fc.type = FX_NONE; fc.line_dirty = 1;
+            fm1::fx_chan_set_type(&fc, FX_DELAY);
+#elif EVENT == 28                    /* loading a REVERB onto a dirty line */
+            fc.type = FX_NONE; fc.line_dirty = 1;
+            fm1::fx_chan_set_type(&fc, FX_VERB);
+#elif EVENT == 29                    /* the same clear through the int32 view */
+            for (uint32_t i = 0; i < FM1_FX_LINE / 2u; i++) fc.line.s32[i] = 0;
 #endif
         }
         RESULTS[6] = (uint32_t)f.casc_k + (uint32_t)fc.casc_g

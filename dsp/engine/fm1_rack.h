@@ -1291,7 +1291,7 @@ static inline void fx_chan_reset_state(fx_chan_t *c)
  * union exists because the reverb reads the buffer as 8192 words
  * (fx_chan_t::line), so writing zeros through it needs no new type punning
  * and no new assumption. Measured on pi32v2, the int16 loop was 49,155
- * instructions; this is the same scrub in half the iterations.
+ * instructions and this one is 24,580 -- the same scrub, half the stores.
  *
  * It is still the most expensive single thing a knob can cause, and the
  * instruction count is the smaller half of the cost: 32 KiB written through
@@ -1437,12 +1437,22 @@ static inline void fx_lphp_set_res(fx_chan_t *c, uint8_t res)
 /* THE ONE EXPENSIVE GESTURE IN THE INSTRUMENT, and the shape of it is what
  * the owner hears as a pop: steady state is fine, changing something is not.
  *
- * Measured on pi32v2 (scripts/measure-change-cycles.sh), the old form cost
- * 71,456 instructions to load a delay and 98,686 to load a reverb, against a
- * block budget of 1,393,152 -- 5% to 7% of a block at one instruction per
- * cycle, and the device has measured about twice the emulator's count. Of
- * that, 49,155 was one line: a 16384-iteration int16 clear of a 32 KiB
- * buffer, run on EVERY type whether or not the incoming effect reads it.
+ * Measured on pi32v2 (scripts/measure-change-cycles.sh), against a block
+ * budget of 1,393,152 instructions at one per cycle -- and the device has
+ * measured about TWICE the emulator's count, against a steady-state peak
+ * that docs/HANDOFF.md puts at 96% for three voices and four effects. The
+ * margin a type change has to fit inside is four points, not ninety-six.
+ *
+ *     loading a type that reads no line    68,822  ->   2,925   (23.5x)
+ *     loading a DELAY onto a used line    ~71,000  ->  26,178
+ *     loading a REVERB onto a used line   ~98,000  ->  26,274
+ *     of which, the 32 KiB clear itself    49,155  ->  24,580
+ *
+ * The old figure was dominated by one line: a 16384-iteration int16 clear of
+ * the shared buffer, run on EVERY type whether or not the incoming effect
+ * reads it. At twice the emulator's count that single statement was 7% of a
+ * device block on its own -- larger than the whole margin -- and the ALGORITHM
+ * knob fired it at every detent.
  *
  * Three things changed, in descending order of what they were costing:
  *

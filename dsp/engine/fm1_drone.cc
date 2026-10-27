@@ -465,15 +465,37 @@ void Drone::SetParam(uint8_t voice, uint8_t param, uint8_t value)
     if (value > FM1_PDEF[param].max) value = FM1_PDEF[param].max;
 
     DroneVoice &d = v_[voice];
-    if (d.tgt[param] == (int16_t)(value << 8)) return;
-    d.tgt[param] = (int16_t)(value << 8);
+    /* THE COARSE BYTE, not the whole Q8 word, and the FRACTION SURVIVES.
+     *
+     * This arrives from a 7-bit CC, which carries no fraction -- so writing
+     * `value << 8` DESTROYED whatever sub-step the player had dialled in
+     * with SHIFT. Worse, the old guard compared the full Q8 target, so a
+     * CC equal to the coarse byte already in force did not even look
+     * unchanged: it fell through and wiped the fraction. A DAW re-emitting
+     * its state on transport start, or a flat automation lane, silently
+     * erased every fine edit in the patch.
+     *
+     * Comparing the BYTE makes a re-sent identical CC a true no-op, and
+     * carrying the fraction across a real change means a controller sweep
+     * moves the knob without quantising the player's offset away -- the
+     * coarse gesture and the fine one are independent, which is the whole
+     * premise of having both. Clamped, because max<<8 plus a fraction is
+     * past the top of the range. */
+    if ((uint8_t)(d.tgt[param] >> 8) == value) return;
+    {
+        int32_t out = ((int32_t)value << 8) | (d.tgt[param] & 255);
+        if (out > (int32_t)FM1_PDEF[param].max << 8)
+            out = (int32_t)FM1_PDEF[param].max << 8;
+        d.tgt[param] = (int16_t)out;
 
-    /* A slewed parameter only gets a new destination here; SlewBlock walks
-     * it there. Everything else lands now -- an enum has nowhere to slide
-     * to, and waiting a block to change filter mode would just be lag. */
-    if (!fm1_param_is_smoothed(param)) {
-        d.acc[param] = (int16_t)(value << 8);
-        ApplyParam(voice, param, value);
+        /* A slewed parameter only gets a new destination here; SlewBlock
+         * walks it there. Everything else lands now -- an enum has nowhere
+         * to slide to, and waiting a block to change filter mode would just
+         * be lag. */
+        if (!fm1_param_is_smoothed(param)) {
+            d.acc[param] = (int16_t)out;
+            ApplyParam(voice, param, (uint8_t)(out >> 8));
+        }
     }
 }
 
@@ -574,16 +596,38 @@ void Drone::ApplyParam(uint8_t voice, uint8_t param, uint8_t value)
     }
 }
 
+/* fm1_gparam_is_smoothed with the patchbay's slots resolved against the
+ * channel's LIVE type. See the declaration in fm1_drone.h. */
+int Drone::GSmoothed(fm1_gidx_t param) const
+{
+    if (param >= G_FX_BASE && param < G_LFO_BASE) {
+        uint32_t off = (uint32_t)(param - G_FX_BASE) % G_FX_STRIDE;
+        if (off >= (uint32_t)G_FX_P1) {
+            uint8_t ch = (uint8_t)((param - G_FX_BASE) / G_FX_STRIDE);
+            return fm1_fx_slot_is_smoothed(rack_.ch[ch].type,
+                                           (uint8_t)(off - G_FX_P1));
+        }
+    }
+    return fm1_gparam_is_smoothed(param);
+}
+
 void Drone::SetGlobal(fm1_gidx_t param, uint8_t value)
 {
     if (param >= NGPARAM) return;
     if (value > FM1_GDEF[param].max) value = FM1_GDEF[param].max;
-    if (gtgt_[param] == (int16_t)(value << 8)) return;
-    gtgt_[param] = (int16_t)(value << 8);
+    /* The coarse byte and a surviving fraction, exactly as SetParam above --
+     * the globals reach the same 7-bit CCs and lost the same fine edits. */
+    if ((uint8_t)(gtgt_[param] >> 8) == value) return;
+    {
+        int32_t out = ((int32_t)value << 8) | (gtgt_[param] & 255);
+        if (out > (int32_t)FM1_GDEF[param].max << 8)
+            out = (int32_t)FM1_GDEF[param].max << 8;
+        gtgt_[param] = (int16_t)out;
 
-    if (!fm1_gparam_is_smoothed(param)) {
-        gacc_[param] = (int16_t)(value << 8);
-        ApplyGlobal(param, value);
+        if (!GSmoothed(param)) {
+            gacc_[param] = (int16_t)out;
+            ApplyGlobal(param, (uint8_t)(out >> 8));
+        }
     }
 }
 
@@ -646,6 +690,23 @@ void Drone::ApplyGlobal(fm1_gidx_t param, uint8_t value)
         uint8_t what = (uint8_t)((param - G_FX_BASE) % G_FX_STRIDE);
         fx_chan_t *c = &rack_.ch[slot];
         if (what == G_FX_TYPE) {
+            /* LAND ANYTHING STILL IN FLIGHT FIRST, on the type it was
+             * dialled under. A slot that is a continuous control on the old
+             * effect may be an enum on the new one -- slot 1 is a cutoff on
+             * LOWPASS and ROOM on the reverb -- and GSmoothed is only asked
+             * when the knob moves, not every block. Without this, a type
+             * change mid-sweep leaves an accumulator walking through the new
+             * effect's enum positions with nothing left to stop it.
+             *
+             * Before fx_rack_set_type, which replays c->p[] onto the new
+             * type: landing afterwards would derive the new effect from a
+             * half-slewed byte. */
+            for (uint8_t k = 0; k < FM1_FX_NPARM; k++) {
+                fm1_gidx_t q = (fm1_gidx_t)G_FX(slot, G_FX_P1 + k);
+                if (gacc_[q] == gtgt_[q]) continue;
+                gacc_[q] = gtgt_[q];
+                ApplyGlobal(q, (uint8_t)(gtgt_[q] >> 8));
+            }
             fx_rack_set_type(&rack_, slot, value);
         } else if (what >= G_FX_P1) {
             /* ONE OF THE SIXTEEN SLOTS. What it MEANS is the type's
@@ -781,7 +842,7 @@ uint8_t Drone::NudgeGlobal(fm1_gidx_t param, int32_t delta, int snap)
     {
         int32_t out = NudgeQ8(gtgt_[param], delta, snap, FM1_GDEF[param].max);
         gtgt_[param] = (int16_t)out;
-        if (!fm1_gparam_is_smoothed(param)) {
+        if (!GSmoothed(param)) {
             gacc_[param] = (int16_t)out;
             ApplyGlobal(param, (uint8_t)(out >> 8));
         }
@@ -791,27 +852,62 @@ uint8_t Drone::NudgeGlobal(fm1_gidx_t param, int32_t delta, int snap)
 
 /* Globals that carry a fraction, by the same rule as HasFine: only where
  * something reads gacc_ rather than the byte. */
+/* EVERY BLOCK BOUNDED ABOVE AS WELL AS BELOW, which is the fix here.
+ *
+ * This used to end at `if (param >= G_LFO_BASE)` and apply the LFO's
+ * eight-wide stride to EVERYTHING above it -- the envelopes, the mix buses,
+ * all thirty-two matrix rows and OUT GAIN. Thirty-four globals claimed a
+ * fraction and most were nonsense: G_EN1_LOOP, G_EN2_RCRV, G_MIX3_LEVEL and
+ * sixteen matrix SOURCES, every one of them an enum or a byte-only level,
+ * all offering SHIFT a sub-step on a control with whole positions only. The
+ * stride was never wrong; it was just never stopped.
+ *
+ * Each block now ends where the next begins, so an index can only be
+ * answered by the table it actually belongs to. */
 int Drone::HasFineGlobal(fm1_gidx_t param)
 {
     if (param < G_FX_BASE) return 0;
-    if (param >= G_LFO_BASE) {
+
+    if (param < G_LFO_BASE) {
+        /* ONE SLOT, not two. Slot 1 is the type's first real control -- a
+         * cutoff on the filters, a time on the delay, a rate on the chorus
+         * -- and every setter it reaches takes Q8.
+         *
+         * Slot 2 was listed beside it and should not have been: BOTH its
+         * consumers take the byte and nothing else. fx_lphp_set_res(c, v)
+         * is handed the byte, and the delay's feedback is `p2 * 122 / 127`
+         * off the byte, so the fraction was a gesture that moved nothing --
+         * the exact failure the rule above this function names.
+         *
+         * Slot 0 is MIX and the rest are enums or coarse amounts. */
+        uint32_t off = (uint32_t)(param - G_FX_BASE) % G_FX_STRIDE;
+        return off == G_FX_P(2);
+    }
+    if (param < G_EN_BASE) {
         /* An LFO's RATE, from the same interpolated table the drift uses.
          * PHASE wraps and MODE is an enum; neither has a between. */
         uint32_t off = (uint32_t)(param - G_LFO_BASE) % G_LFO_STRIDE;
         return off == G_LFO_RATE;
     }
-    {
-        /* The slots that carry a FRACTION: the type's first two
-         * parameters, which are a cutoff and a resonance on the filters, a
-         * time and a feedback on the delay, a rate and a depth on the
-         * chorus -- all continuous, all worth more than 128 steps.
+    if (param < G_MIX_BASE) {
+        /* The modulation envelope's four TIMES, which ApplyGlobal pushes
+         * through fm1_env_set_*_q8 from gacc_ -- the same reason the voice
+         * envelope's times are in HasFine. Seven bits over 0.4 ms to 32 s
+         * is genuinely coarse: one click near the top moves a swell by
+         * seconds. SUSTAIN is a level, the curves are shaped by byte, and
+         * TRIG and LOOP are switches.
          *
-         * Slot 0 is MIX and the rest are enums or coarse amounts, so they
-         * are not offered fine editing: a 1/256 step of ROOM would be a
-         * knob that moves nothing. */
-        uint32_t off = (uint32_t)(param - G_FX_BASE) % G_FX_STRIDE;
-        return off == G_FX_P(2) || off == G_FX_P(3);
+         * Fifteen of these sixteen were NOT offered a fraction before, even
+         * though the engine has always read their accumulator: the LFO
+         * stride happened to land on G_EN1_ATK and on nothing else useful. */
+        uint32_t off = (uint32_t)(param - G_EN_BASE) % G_EN_STRIDE;
+        return off == G_EN_ATK || off == G_EN_HOLD ||
+               off == G_EN_DEC || off == G_EN_REL;
     }
+    /* The mix buses, the matrix and OUT GAIN. Every one of them is read as
+     * a byte at the point it is used, so there is nothing for a fraction to
+     * reach. */
+    return 0;
 }
 
 uint8_t Drone::GetFineGlobal(fm1_gidx_t param) const

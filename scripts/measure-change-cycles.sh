@@ -97,6 +97,14 @@ echo
 printf '  %-38s %12s %9s\n' EVENT INSTR/EVENT '%BLOCK'
 printf '  %-38s %12s %9s\n' -------------------------------------- ------------ ---------
 
+# THE FIRST FOUR ROWS AND voice_SLOPE ARE NOT ISOLATED, and the table says so
+# rather than pretending: those events change what the channel IS, so the
+# blocks rendered after them cost a different amount per sample, and that
+# difference lands in the subtraction alongside the setter. FX_DELAY alone is
+# about 42,000 instructions a block more than FX_NONE (docs/HANDOFF.md), and
+# half the repetitions render it. The DIRECT_ rows at the bottom render
+# nothing and are the figures to quote for a setter's own cost.
+#
 # name            event scene vslope
 TABLE="
 FX_type_NONE<->DELAY|1|0|FP_24
@@ -119,7 +127,10 @@ DIRECT_voice_set_cut_p|22|0|FP_24
 DIRECT_rack_lphp_set_res_24dB|23|0|FP_24
 DIRECT_rack_lphp_set_res_12dB|24|0|FP_24
 DIRECT_fx_chan_set_type|25|0|FP_24
-DIRECT_line_clear_32KiB|26|0|FP_24
+DIRECT_line_clear_32KiB_s16|26|0|FP_24
+DIRECT_line_clear_32KiB_s32|29|0|FP_24
+DIRECT_load_DELAY_dirty_line|27|0|FP_24
+DIRECT_load_REVERB_dirty_line|28|0|FP_24
 "
 
 declare -A BASE

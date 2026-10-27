@@ -330,6 +330,15 @@ class Drone {
     uint8_t CurrentParam(uint8_t voice, uint8_t param) const
     { return (voice < FM1_VOICES && param < NPARAM) ? v_[voice].p[param] : 0; }
 
+    /* The same window on a GLOBAL: the value in force, not the target.
+     *
+     * The difference is the whole question for anything enum-valued -- an
+     * LFO's POLARITY that is slewed reads NEG from GetGlobal the instant it
+     * is set and spends 45 ms actually inverted through POS. Only this can
+     * tell those apart, which is why the TRIG and POL walk went unnoticed. */
+    uint8_t CurrentGlobal(fm1_gidx_t param) const
+    { return param < NGPARAM ? g_[param] : 0; }
+
     /* Land every slewed parameter on its target at once.
      *
      * A patch load is not a knob turn: restoring 42 parameters and then
@@ -346,6 +355,15 @@ class Drone {
      * parameter anyone added. */
     void ApplyParam(uint8_t voice, uint8_t param, uint8_t value);
     void ApplyGlobal(fm1_gidx_t param, uint8_t value);
+
+    /* fm1_gparam_is_smoothed, with the patchbay's slots RESOLVED.
+     *
+     * An FX slot is declared K_NUM in FM1_GDEF -- it must be, since one
+     * index is ROOM on a reverb and SLOPE on a filter -- so the free
+     * function cannot tell an enum from a level there and walked all of
+     * them. Only something holding the rack can, which is why this is a
+     * member and why every caller inside the engine uses it instead. */
+    int GSmoothed(fm1_gidx_t param) const;
 
     /* One slew step for everything in flight. Called once per block. */
     void SlewBlock();

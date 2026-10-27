@@ -1365,6 +1365,50 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
  *   DRIFT RATE   the drift wanders continuously anyway; a step in its speed
  *                is inaudible because the output is already smooth.
  */
+
+/* IS THIS KIND SOMETHING YOU CAN SLIDE THROUGH?
+ *
+ * ONE list, shared by the voice predicate and the global one. It was two,
+ * and the duplication is exactly how K_ENTRIG and K_LFOPOL came to be
+ * missing: they are global-only kinds, so there was nothing on the voice
+ * side to notice the omission and nothing on the global side that had to
+ * stay in step with it. Twelve globals -- LFO1-4 TRIG, LFO1-4 POL, EN1-4
+ * TRIG -- were slewed, so moving an envelope's trigger from FREE to V3
+ * spent 45 ms following V1 and V2 in turn.
+ *
+ * The FX kinds at the bottom (K_FXPOLE, K_ROOM, K_DMODE, K_BITS) never
+ * appear in FM1_PDEF or FM1_GDEF at all -- a slot is declared K_NUM there
+ * because its meaning depends on the channel's TYPE. They are reached only
+ * through fm1_fx_slot_is_smoothed (fm1_route.h), which resolves a slot
+ * against FM1_FX_PKIND. Listing them here is what makes that resolution a
+ * lookup rather than a second opinion. */
+static inline int fm1_kind_is_smoothed(uint8_t kind)
+{
+    switch (kind) {
+    case K_SHAPE: case K_ONOFF: case K_FTYPE:
+    case K_FXTYPE: case K_DEST: case K_EQMODE: case K_MODSRC: case K_SLOT:
+    case K_POLES: case K_LFOMODE: case K_ENVMODE:
+    /* A matrix SOURCE, TARGET or CURVE is an enum, and slewing one would
+     * WALK IT. Moving a slot from LFO1 to EN3 would spend 45 ms routed to
+     * LFO2, LFO3, LFO4, DRIFT, VCA, EN1 and EN2 in turn -- every one of them
+     * audible, on a destination you are listening to while you edit. The
+     * AMOUNT is a gain and is slewed like any other. */
+    case K_MODTGT: case K_MODCRV:
+    /* An envelope's or an LFO's TRIGGER, and an LFO's POLARITY. Positions on
+     * a switch: FREE, V1, V2, V3 and BI, POS, NEG. Walking POL from BI to
+     * NEG passes through POS, so the swing inverts twice on the way. */
+    case K_ENTRIG: case K_LFOPOL:
+    /* And the four the FX slots resolve to. SLOPE re-points a cascade and
+     * CLEARS the stages the new count does not use; ROOM re-points the
+     * reverb's line bases and lengths under a sounding tail; SPREAD moves
+     * the delay's right tap; BITS is a word length. None has a between. */
+    case K_FXPOLE: case K_ROOM: case K_DMODE: case K_BITS:
+        return 0;
+    default:
+        return 1;
+    }
+}
+
 static inline int fm1_param_is_smoothed(uint8_t p)
 {
     if (p >= NPARAM) return 0;
@@ -1376,14 +1420,7 @@ static inline int fm1_param_is_smoothed(uint8_t p)
     default:
         break;
     }
-    switch (FM1_PDEF[p].kind) {
-    case K_SHAPE: case K_ONOFF: case K_FTYPE:
-    case K_FXTYPE: case K_DEST: case K_EQMODE: case K_MODSRC: case K_SLOT:
-    case K_POLES:
-        return 0;
-    default:
-        return 1;
-    }
+    return fm1_kind_is_smoothed(FM1_PDEF[p].kind);
 }
 
 static inline int fm1_gparam_is_smoothed(fm1_gidx_t p)
@@ -1402,19 +1439,13 @@ static inline int fm1_gparam_is_smoothed(fm1_gidx_t p)
     default:
         break;
     }
-    switch (FM1_GDEF[p].kind) {
-    case K_SHAPE: case K_ONOFF: case K_FTYPE:
-    case K_FXTYPE: case K_DEST: case K_EQMODE: case K_LFOMODE:
-    /* A matrix SOURCE, TARGET or CURVE is an enum, and slewing one would
-     * WALK IT. Moving a slot from LFO1 to EN3 would spend 45 ms routed to
-     * LFO2, LFO3, LFO4, DRIFT, VCA, EN1 and EN2 in turn -- every one of them
-     * audible, on a destination you are listening to while you edit. The
-     * AMOUNT is a gain and is slewed like any other. */
-    case K_MODSRC: case K_MODTGT: case K_MODCRV:
-        return 0;
-    default:
-        return 1;
-    }
+    /* THE DECLARED KIND ONLY. Every FX slot is declared K_NUM here because
+     * what it means depends on the channel's TYPE, so this answer is WRONG
+     * for the enum-valued slots -- it is the caller holding the rack that
+     * has to resolve them, through fm1_fx_slot_is_smoothed (fm1_route.h).
+     * Drone::GSmoothed is that caller; nothing else may use this predicate
+     * on a G_FX_P slot. */
+    return fm1_kind_is_smoothed(FM1_GDEF[p].kind);
 }
 
 /* How fast. The slew is a one-pole at block rate -- 172 blocks a second --

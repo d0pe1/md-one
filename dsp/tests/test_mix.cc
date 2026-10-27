@@ -4941,9 +4941,17 @@ static void test_fine_global(void)
     printf("\nfine editing reaches the globals\n");
 
     ok(fm1::Drone::HasFineGlobal(G_FX(0, G_FX_P(2))) &&
-       fm1::Drone::HasFineGlobal(G_FX(3, G_FX_P(3))),
-       "an effect's first two type parameters carry a fraction",
-       "they do not -- slot 1 is MIX, so the fine ones are 2 and 3");
+       fm1::Drone::HasFineGlobal(G_FX(3, G_FX_P(2))),
+       "an effect's first type parameter carries a fraction",
+       "it does not -- slot 0 is MIX, so the fine one is slot 1");
+    /* NOT the second. Both its consumers take the byte: fx_lphp_set_res is
+     * handed `v`, and the delay's feedback is p2 * 122 / 127 off the byte.
+     * It was listed here, which is the rule above HasFine broken a third
+     * time -- a SHIFT gesture that moves nothing. */
+    ok(!fm1::Drone::HasFineGlobal(G_FX(0, G_FX_P(3))) &&
+       !fm1::Drone::HasFineGlobal(G_FX(3, G_FX_P(3))),
+       "but the second does NOT -- both its setters take the byte",
+       "SHIFT is offered on a control with no sub-step to reach");
     ok(fm1::Drone::HasFineGlobal(G_LFO(2, G_LFO_RATE)),
        "and an LFO's rate", "it does not");
     ok(!fm1::Drone::HasFineGlobal(G_FX(0, G_FX_TYPE)) &&
@@ -4971,6 +4979,259 @@ static void test_fine_global(void)
         fm1_lfo_set_rate_q8(&b, (64 << 8) + 128);
         ok(a.inc != b.inc, "and half a step of LFO rate changes the rate",
            "the fraction is being discarded");
+    }
+}
+
+
+/* --- what an ENUM may do between two values: nothing ----------------------
+ *
+ * A control with whole positions must reach its new one in ONE step. Walking
+ * it is not a smooth transition, it is a tour of every wrong answer between
+ * here and there, taken while the instrument is sounding.
+ *
+ * The patchbay is where this was lost. FM1_GDEF declares every G_FX_P slot
+ * K_NUM, because a slot's meaning depends on the channel's TYPE, and the
+ * smoothing predicate read that declaration and believed it. The real kinds
+ * are in FM1_FX_PKIND and nothing consulted them, so REVERB ROOM, LP SLOPE,
+ * DELAY SPREAD and CRUSH BITS were all slewed.
+ *
+ * ASSERTED ON THE DERIVED STATE, not on the knob. The knob's accumulator is
+ * allowed to do whatever it likes; what must not happen is the reverb's
+ * geometry, the cascade's pole count, the delay's tap ratio or the
+ * quantiser's step visiting a value nobody asked for. A test written against
+ * the knob would have passed throughout.
+ */
+static int walk_probe(uint8_t type, uint8_t slot, uint8_t from, uint8_t to,
+                      int tag, int *first_step)
+{
+    static fm1::Drone d;
+    static int16_t buf[FM1_BLOCK * 2];
+    int prev, extra = 0;
+
+    d.Init();
+    d.SetGate(0, 1);
+    d.NoteOn(0, 45);
+    d.SetGlobal(G_FX(0, G_FX_TYPE), type);
+    d.SetGlobal(G_FX(0, G_FX_P1 + slot), from);
+    d.SnapParams();
+
+#define WP_READ (tag == 0 ? (int)d.FxChan(0).rv_geo :                        \
+                 tag == 1 ? (int)d.FxChan(0).poles  :                        \
+                 tag == 2 ? (int)d.FxChan(0).d_rmul : (int)d.FxChan(0).cr_step)
+
+    prev = WP_READ;
+    d.SetGlobal(G_FX(0, G_FX_P1 + slot), to);
+    *first_step = WP_READ;              /* where ONE write put it */
+
+    /* And nothing may move afterwards: a change that lands and then keeps
+     * going is the same walk with a head start. */
+    for (int b = 0; b < 120; b++) {
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+        if (WP_READ != *first_step) extra++;
+    }
+    (void)prev;
+#undef WP_READ
+    return extra;
+}
+
+static void test_fx_enum_slots_do_not_walk(void)
+{
+    struct { const char *name; uint8_t type, slot, from, to; int tag;
+             const char *state; } C[] = {
+        { "REVERB ROOM",  FX_VERB,  1, 0,   127, 0, "rv_geo"  },
+        { "REVERB ROOM",  FX_VERB,  1, 127, 0,   0, "rv_geo"  },
+        { "LP SLOPE",     FX_LP,    3, 0,   127, 1, "poles"   },
+        { "DELAY SPREAD", FX_DELAY, 4, 0,   127, 2, "d_rmul"  },
+        { "CRUSH BITS",   FX_CRUSH, 2, 127, 0,   3, "cr_step" },
+    };
+
+    printf("\nan enum-valued FX slot lands in one step\n");
+
+    for (unsigned i = 0; i < sizeof C / sizeof C[0]; i++) {
+        int landed = 0;
+        int extra = walk_probe(C[i].type, C[i].slot, C[i].from, C[i].to,
+                               C[i].tag, &landed);
+        int want;
+        {   /* What the slot's own setter gives for the target, reached
+             * directly -- the one value the walk is allowed to visit. */
+            static fm1::fx_chan_t q;
+            fm1::fx_chan_init(&q);
+            fm1::fx_chan_set_type(&q, C[i].type);
+            fm1::fx_chan_set_slot_q8(&q, C[i].slot, (int32_t)C[i].to << 8);
+            want = C[i].tag == 0 ? (int)q.rv_geo :
+                   C[i].tag == 1 ? (int)q.poles  :
+                   C[i].tag == 2 ? (int)q.d_rmul : (int)q.cr_step;
+        }
+        printf("    %-13s %3u -> %-3u  %s %d after one write, %d later move%s\n",
+               C[i].name, C[i].from, C[i].to, C[i].state, landed, extra,
+               extra == 1 ? "" : "s");
+        ok(landed == want,
+           "one write puts the derived state exactly on target",
+           "it landed somewhere between, so the enum is being slewed");
+        ok(extra == 0, "    and nothing moves it afterwards",
+           "the accumulator is still walking it block by block");
+    }
+}
+
+
+/* --- a trigger and a polarity are switches, not levels --------------------
+ *
+ * K_ENTRIG and K_LFOPOL were missing from the smoothing predicate's kind
+ * list, so twelve globals -- four LFO TRIGs, four LFO POLs, four envelope
+ * TRIGs -- were slewed. Moving an envelope's trigger from FREE to V3 spent
+ * 45 ms following V1 and then V2, and an LFO going BI -> NEG inverted twice
+ * on the way through POS.
+ */
+static void test_trigger_enums_land(void)
+{
+    static fm1::Drone d;
+    static int16_t buf[FM1_BLOCK * 2];
+
+    printf("\na trigger and a polarity land in one step\n");
+
+    d.Init();
+    d.SnapParams();
+
+    d.SetGlobal(G_EN(0, G_EN_TRIG), ENT_V3);
+    ok(d.CurrentGlobal(G_EN(0, G_EN_TRIG)) == ENT_V3,
+       "an envelope's TRIG reaches V3 without passing V1 and V2",
+       "it was slewed through the voices in between");
+
+    d.SetGlobal(G_LFO(0, G_LFO_POL), LFP_NEG);
+    ok(d.CurrentGlobal(G_LFO(0, G_LFO_POL)) == LFP_NEG,
+       "and an LFO's POL reaches NEG without inverting through POS",
+       "it was slewed");
+
+    d.SetGlobal(G_LFO(2, G_LFO_TRIG), ENT_V3);
+    ok(d.CurrentGlobal(G_LFO(2, G_LFO_TRIG)) == ENT_V3,
+       "and an LFO's TRIG likewise", "it was slewed");
+
+    /* And they stay put: a value that lands and then drifts is the same
+     * walk with a head start. */
+    {
+        int moved = 0;
+        for (int b = 0; b < 80; b++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+            if (d.CurrentGlobal(G_EN(0, G_EN_TRIG)) != ENT_V3 ||
+                d.CurrentGlobal(G_LFO(0, G_LFO_POL)) != LFP_NEG) moved = 1;
+        }
+        ok(!moved, "    and none of them moves again afterwards",
+           "an accumulator is still walking toward them");
+    }
+}
+
+
+/* --- a 7-bit CC must not destroy a fine edit ------------------------------
+ *
+ * SetParam stored `value << 8`, which is a coarse byte and a ZERO fraction,
+ * and its early-return compared the FULL Q8 target. So a CC carrying the
+ * value already in force did not look unchanged -- it fell through and wiped
+ * the sub-step the player had dialled in with SHIFT. A DAW re-emitting its
+ * state on transport start, or a flat automation lane, erased every fine
+ * edit in the patch and nothing reported it.
+ */
+static void test_cc_keeps_the_fraction(void)
+{
+    static fm1::Drone d;
+
+    printf("\na MIDI CC does not erase a fine edit\n");
+
+    d.Init();
+    d.SetParam(0, P_TIMBRE, 64);
+    d.SetFine(0, P_TIMBRE, 200);
+    d.SnapParams();
+
+    /* The identical coarse value, exactly as a transport-start resend. */
+    d.SetParam(0, P_TIMBRE, 64);
+    printf("    TIMBRE 64 + 200/256, CC 64 re-sent -> %u + %u/256\n",
+           d.GetParam(0, P_TIMBRE), d.GetFine(0, P_TIMBRE));
+    ok(d.GetFine(0, P_TIMBRE) == 200,
+       "a re-sent identical CC is a true no-op",
+       "it wiped the fraction the player set with SHIFT");
+
+    /* And a genuine move keeps it: the coarse gesture and the fine one are
+     * independent controls, so a controller sweep must not quantise the
+     * player's offset away. */
+    d.SetParam(0, P_TIMBRE, 70);
+    ok(d.GetParam(0, P_TIMBRE) == 70 && d.GetFine(0, P_TIMBRE) == 200,
+       "and a real CC change moves the byte, not the fraction",
+       "the fraction was discarded on a genuine move");
+
+    /* Clamped at the top rather than wrapping past max. */
+    d.SetParam(0, P_TIMBRE, 127);
+    ok(d.GetParam(0, P_TIMBRE) == 127 && d.GetFine(0, P_TIMBRE) == 0,
+       "and max plus a fraction clamps to max",
+       "it ran past the top of the range");
+
+    /* THE SAME ON A GLOBAL, which reaches the same CCs. */
+    d.SetGlobal(G_FX(0, G_FX_TYPE), FX_LP);
+    d.SetGlobal(G_FX(0, G_FX_P(2)), 80);
+    d.NudgeGlobal(G_FX(0, G_FX_P(2)), 120, 0);     /* a fine edit */
+    {
+        uint8_t frac = d.GetFineGlobal(G_FX(0, G_FX_P(2)));
+        d.SetGlobal(G_FX(0, G_FX_P(2)), 80);
+        printf("    FX cutoff 80 + %u/256, CC 80 re-sent -> %u + %u/256\n",
+               frac, d.GetGlobal(G_FX(0, G_FX_P(2))),
+               d.GetFineGlobal(G_FX(0, G_FX_P(2))));
+        ok(frac != 0 && d.GetFineGlobal(G_FX(0, G_FX_P(2))) == frac,
+           "a global's fraction survives a re-sent CC too",
+           "the global half still wipes it");
+    }
+}
+
+
+/* --- HasFineGlobal is bounded above as well as below ----------------------
+ *
+ * It ended at `if (param >= G_LFO_BASE)` and applied the LFO's eight-wide
+ * stride to every global above it. Thirty-four claimed a fraction; most were
+ * enums or byte-only levels reached by that stride landing on them.
+ */
+static void test_fine_global_bounds(void)
+{
+    int claimed = 0;
+
+    printf("\nfine resolution is claimed only where it is read\n");
+
+    for (fm1_gidx_t p = 0; p < NGPARAM; p++)
+        if (fm1::Drone::HasFineGlobal(p)) claimed++;
+    printf("    %d of %d globals claim a fraction\n", claimed, (int)NGPARAM);
+
+    ok(!fm1::Drone::HasFineGlobal(G_EN(0, G_EN_LOOP)) &&
+       !fm1::Drone::HasFineGlobal(G_EN(1, G_EN_RCRV)) &&
+       !fm1::Drone::HasFineGlobal(G_EN(2, G_EN_TRIG)),
+       "an envelope's switches and curves do not",
+       "the LFO stride is still running past its block");
+    ok(!fm1::Drone::HasFineGlobal(G_MIX(2, G_MIX_LEVEL)) &&
+       !fm1::Drone::HasFineGlobal(G_MD(0, G_MD_SRC)) &&
+       !fm1::Drone::HasFineGlobal(G_MD(16, G_MD_SRC)) &&
+       !fm1::Drone::HasFineGlobal(G_GAIN),
+       "nor a mix bus, a matrix SOURCE or OUT GAIN",
+       "a fraction is offered where only a byte is read");
+
+    /* The four envelope TIMES do, because ApplyGlobal pushes them through
+     * fm1_env_set_*_q8 from the accumulator -- and fifteen of the sixteen
+     * were NOT offered it before, which is the same bound being wrong in
+     * the other direction. */
+    ok(fm1::Drone::HasFineGlobal(G_EN(0, G_EN_ATK)) &&
+       fm1::Drone::HasFineGlobal(G_EN(3, G_EN_HOLD)) &&
+       fm1::Drone::HasFineGlobal(G_EN(2, G_EN_DEC)) &&
+       fm1::Drone::HasFineGlobal(G_EN(1, G_EN_REL)),
+       "but a modulation envelope's four times do",
+       "the engine reads their accumulator and SHIFT cannot reach it");
+    ok(!fm1::Drone::HasFineGlobal(G_EN(0, G_EN_SUS)),
+       "    and SUSTAIN, a level, does not", "offered where it does nothing");
+
+    /* And it MOVES something, the rule this list keeps breaking. */
+    {
+        fm1_env_t a, b;
+        fm1_env_init(&a); fm1_env_init(&b);
+        fm1_env_set_decay_q8(&a, 40 << 8);
+        fm1_env_set_decay_q8(&b, (40 << 8) + 128);
+        ok(a.a_decay != b.a_decay,
+           "    half a step of a mod envelope's DECAY changes the rate",
+           "the fraction reaches nothing");
     }
 }
 
@@ -6811,13 +7072,16 @@ static void test_reso_tracks_the_note(void)
  * The figures that motivated each one, from scripts/measure-change-cycles.sh
  * against a 1,393,152-instruction block:
  *
- *     the 32 KiB line clear          49,155   3.53% of a block
- *     loading a delay (whole)        71,456   5.13%
- *     loading a reverb (whole)       98,686   7.08%
- *     a rack cascade resonance solve  4,883   0.35%, and it ran per block
- *     a voice cascade resonance solve 3,970   0.28% x 6 filters = 1.45%
+ *     the 32 KiB line clear          49,155  ->  24,580   3.53% -> 1.76%
+ *     loading a line-less type       68,822  ->   2,925   4.94% -> 0.21%
+ *     loading a DELAY on a used line ~71,000 ->  26,178   ~5.1% -> 1.88%
+ *     loading a REVERB on a used line ~98,000 -> 26,274   ~7.0% -> 1.89%
+ *     a rack cascade resonance solve  4,883  ->       0   when RES has not moved
+ *     a voice cascade resonance solve 3,970  ->       0   likewise, x6 filters
  *
- * and the device has measured about twice the emulator's instruction count.
+ * and the device has measured about twice the emulator's instruction count,
+ * against a steady-state peak of 96% (docs/HANDOFF.md). The margin a gesture
+ * has to fit inside is four points.
  */
 static void test_change_cost(void)
 {
@@ -7037,6 +7301,10 @@ int main(void)
     test_fine();
     test_fine_moves_something();
     test_fine_global();
+    test_fine_global_bounds();
+    test_fx_enum_slots_do_not_walk();
+    test_trigger_enums_land();
+    test_cc_keeps_the_fraction();
     test_detune_symmetry();
     test_voice_filter();
     test_chorus_identity();
