@@ -159,6 +159,44 @@ static volatile uint32_t so_w, so_r;
 #define MQ 64u
 static uint32_t midi_in_q[MQ], midi_out_q[MQ];
 static volatile uint32_t mi_w, mi_r, mo_w, mo_r;
+
+/* WHAT WENT IN, AND WHAT DID NOT. The in-ring had no way of saying it had
+ * overflowed: a full ring returned from the enqueue and the event was gone
+ * with no counter, no flag and nothing on the wire. "The device handles MIDI
+ * slower than it comes in" is a report about this path, and it could not be
+ * confirmed or refuted from the other end of the cable.
+ *
+ * Three words, all increments, no division and nothing that can block --
+ * these run inside midi_in_event, which runs from the 10 kHz timer ISR.
+ *
+ *   midi_rx_cnt   events ACCEPTED into the ring
+ *   midi_drop_cnt events refused because the ring was full. Read it against
+ *                 usb.rx_held (below): a drop is data LOST, a held packet is
+ *                 data merely LATE, and they want opposite fixes.
+ *   midi_hw       the deepest the ring has been since the clear, out of MQ.
+ *                 A high-water well under MQ with rx_held climbing says the
+ *                 EP1_ROOM guard is doing its job and the host is being
+ *                 back-pressured, not overrunning us.
+ *
+ * Cleared from the main loop by telemetry_clear while the ISR may increment,
+ * so a clear can lose one count. That is the right trade for a diagnostic:
+ * a lock here would cost every event to make a counter exact. */
+static uint32_t midi_rx_cnt, midi_drop_cnt, midi_hw;
+
+static void midi_in_push(uint32_t pkt)
+{
+    uint32_t used = mi_w - mi_r;
+    if (used >= MQ) {
+        midi_drop_cnt++;
+        return;
+    }
+    midi_in_q[mi_w % MQ] = pkt;
+    RING_PUBLISH();
+    mi_w++;
+    midi_rx_cnt++;
+    if (used + 1u > midi_hw)
+        midi_hw = used + 1u;
+}
 static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
 {
     if (usb.config && mo_w - mo_r < MQ) {
@@ -760,20 +798,12 @@ static void midi_in_event(uint32_t pkt)
 #endif
     }
     if (cin == 0xFu && (st == 0xF8u || st == 0xFAu || st == 0xFBu || st == 0xFCu)) {   /* clock, transport */
-        if (mi_w - mi_r < MQ) {
-            midi_in_q[mi_w % MQ] = 0xFu | st << 8;
-            RING_PUBLISH();
-            mi_w++;
-        }
+        midi_in_push(0xFu | st << 8);
         return;
     }
     if (cin >= 8u && cin <= 0xEu && (st >> 4) == cin && !((pkt >> 16) & 0x80u) &&
         (cin == 0xCu || cin == 0xDu || !(pkt & 0x80000000u))) {
-        if (mi_w - mi_r < MQ) {
-            midi_in_q[mi_w % MQ] = pkt;
-            RING_PUBLISH();
-            mi_w++;
-        }
+        midi_in_push(pkt);
         return;
     }
     if (cin >= 8u)
@@ -784,7 +814,17 @@ static void midi_in_event(uint32_t pkt)
  * packet stays (the host is NAKed) and is taken on a later poll: a burst from a DAW never drops a
  * note-off (0.9 dropped what did not fit: hanging notes), and 8 slots stay for the TRS input, which
  * shares the ring and cannot wait. The update loader never drains the ring: no back-pressure there.
- * (After Felucca 1.0.) */
+ * (After Felucca 1.0.)
+ *
+ * SO midi_drop_cnt CANNOT MOVE ON THE USB PATH, and that is a result rather than an oversight. A
+ * 64-byte EP1 packet is at most 16 events; this refuses the packet unless 24 slots are free; 24 - 16
+ * = 8 slots remain free after the largest possible packet, so the full-ring branch inside
+ * midi_in_push is unreachable from here, and midi_in_event has no other caller in this firmware.
+ * A NON-ZERO midi_drop_cnt therefore means a second producer was added without the room guard --
+ * which is the regression the counter exists to catch. What a host streaming faster than the main
+ * loop drains gets instead is usb.rx_held: the packet stays in the SIE buffer, the host is NAKed,
+ * and its events arrive LATE AND BUNCHED rather than going missing. Late and lost want opposite
+ * fixes, which is why the frame carries both numbers and not a single "MIDI is struggling" flag. */
 #define EP1_ROOM (16u + 8u)
 static int ep1_take(const uint8_t *b, uint32_t n)
 {

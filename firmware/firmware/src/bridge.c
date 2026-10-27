@@ -326,8 +326,87 @@ static void br_subscribe(const uint8_t *b, uint32_t n)
  * retry loop in the main loop is a worse failure than a stale sample, and
  * three misses in a row means the ISR is firing faster than fifteen loads
  * can run, which it is not.
+ *
+ * THE INPUT PATH, added at rev 2. The figures above describe what the
+ * instrument SPENDS; these describe what it is ASKED TO ABSORB, which is a
+ * question none of them could answer. The reported fault -- "the device
+ * handles MIDI slower than it's coming in" -- is a throughput claim, and
+ * throughput needs a numerator and a denominator from the same window:
+ * RX against PROCESSED, and both against the two ways the path can fail.
+ *
+ * It can fail in exactly two ways and they are NOT the same fault:
+ *
+ *   DROPPED   the ring was full and an event was thrown away. Data lost,
+ *             silently, which until rev 2 nothing counted. The fix would be
+ *             a deeper ring or a faster drain.
+ *   HELD      the EP1 guard refused the packet for want of room and the host
+ *             was NAKed. Data kept, but LATE -- and delivered in a bunch when
+ *             room appears, so a steady CC lane reaches the engine as steps.
+ *             The fix is a faster drain or a cheaper per-event cost; a deeper
+ *             ring only buys a longer queue to be late in.
+ *
+ * Given EP1_ROOM, the first of those is currently unreachable on the USB path
+ * (the argument is at ep1_take in usb.c), so a zero DROPPED is the expected
+ * reading and a non-zero one is news. Both are shipped anyway: a counter that
+ * is only added once the bug is suspected is a counter that is missing on the
+ * day it would have settled the question.
+ *
+ * SERVICE PEAK and BURST PEAK separate the two things a slow drain can mean.
+ * The gap figure already above says how long events waited; it cannot say
+ * whether they waited because the main loop was painting or because applying
+ * them is expensive. Service peak is the cost of the work alone, burst peak
+ * the count it was spread over, and the host divides for a cost per event.
+ * HIGH-WATER is the ring's own verdict: a depth that never approaches MQ
+ * while HELD climbs is the guard working as designed, not an overrun.
+ *
+ * THE SCHEDULE, added at rev 3. Rev 2 answered "what is the instrument asked
+ * to absorb"; this answers "what is the audio render competing with", which
+ * is the question behind the only fault report that was never reproducible
+ * from a counter: single samples dropping out, worse while menus and knobs
+ * are moving, with every effect switched off.
+ *
+ * It needed four numbers that did not exist, and one that did and was never
+ * sent:
+ *
+ *   LATE BLOCKS   the DMA overtook the writer. This is a dropout, counted,
+ *                 and until now the only evidence of one was a person
+ *                 saying they heard it. Everything else in this group is
+ *                 diagnosis; this is the symptom.
+ *   ISR ENTRY LAG how long the audio ISR waited once the hardware said a
+ *                 half was free -- the price of the 10 kHz timer outranking
+ *                 it, and nothing else. It is the number the priority
+ *                 question turns on, and it is FALSIFIABLE: invert the two
+ *                 priorities and it must go to zero.
+ *   T5 PEAK       the worst single 10 kHz tick. The LED glow pulse busy-waits
+ *                 inside that handler (fm1_input.h, FM1_GLOW_NS ~4 us of
+ *                 every 100), so this is where a cost that has only ever been
+ *                 argued from the source becomes a measurement.
+ *   T5 IN AUDIO   how many of those ticks landed inside a render. Multiply by
+ *                 the peak for an upper bound on what the timer takes out of
+ *                 a block, which is the "about 4%" claim with a number under
+ *                 it.
+ *   C1 WAIT MAX   the longest core 0 ever waited for core 1 on a block.
+ *                 fm1_cpu1.h has maintained it since the second core was
+ *                 brought up and nothing has ever read it -- so the split's
+ *                 worst case has never been reported, only its average
+ *                 effect on the load figure.
+ *
+ * And two that bound the cost of changing any of it:
+ *
+ *   T5 GAP PEAK   the worst interval between two 10 kHz ticks. It is here
+ *                 because it is the number that would CONDEMN the obvious
+ *                 fix. A pending interrupt is one bit: put the timer below
+ *                 audio and the ticks lost during a 5 ms render coalesce
+ *                 into one, so the key matrix -- whose debounce is counted
+ *                 in scan frames, not milliseconds -- slows by whatever this
+ *                 reads. At ~2400 ticks it is costing nothing; at a block's
+ *                 worth it has stopped the panel for a block.
+ *   UAC MISSED    an IN token that found no packet queued. The USB-audio
+ *                 endpoint holds exactly one packet and the host asks every
+ *                 millisecond, so this is what goes wrong if the timer ever
+ *                 stops being able to run inside a render.
  */
-#define BR_TELE_REV  1u
+#define BR_TELE_REV  3u
 #define BR_T_CLEAR   0x01u          /* zero the peaks AFTER sampling them */
 
 static uint32_t br_tele_ticks;      /* what the last TELEMETRY call cost */
@@ -387,12 +466,33 @@ static void br_telemetry(const uint8_t *b, uint32_t n)
     w = br_w32(br_body, w, fm1_ms);         /* uptime, for "is this the same run" */
     br_body[w++] = (uint8_t)(patch_dirty ? 1u : 0u);
 
+    /* The input path (rev 2), sampled before the clear below like everything
+     * else in this frame. Raw counts and raw ticks: the host divides. */
+    w = br_w32(br_body, w, midi_rx_cnt);     /* events accepted into the ring */
+    w = br_w32(br_body, w, midi_proc);       /* events applied by midi_service */
+    w = br_w32(br_body, w, midi_drop_cnt);   /* LOST: the ring was full */
+    w = br_w32(br_body, w, usb.rx_held);     /* LATE: EP1 packets NAKed for room */
+    w = br_w32(br_body, w, midi_svc_peak);   /* worst single drain, ticks */
+    w = br_w16(br_body, w, midi_burst_peak > 0xFFFFu ? 0xFFFFu : midi_burst_peak);
+    br_body[w++] = (uint8_t)midi_hw;         /* deepest the ring has been ... */
+    br_body[w++] = (uint8_t)MQ;              /* ... out of this, so a resize is visible */
+
+    /* The schedule (rev 3): what the render competes with, and whether it
+     * ever lost. Raw ticks and raw counts, like everything above. */
+    w = br_w32(br_body, w, late_blocks);     /* THE DROPOUT: the DMA overtook the fill */
+    w = br_w32(br_body, w, isr_entry_lag);   /* worst ALNK0 pending -> audio ISR entry */
+    w = br_w32(br_body, w, t5_peak);         /* worst single 10 kHz tick */
+    w = br_w32(br_body, w, t5_in_audio);     /* ticks that landed inside a render */
+    w = br_w32(br_body, w, t5_gap_peak);     /* worst gap between two ticks */
+    w = br_w32(br_body, w, fm1_c1_wait_max); /* longest core 0 waited for core 1 */
+    w = br_w32(br_body, w, uac.missed);      /* IN tokens that found nothing queued */
+
     /* CLEARED AFTER SAMPLING, never instead of it. One round trip is then
      * both "what did the last window cost" and "start a new window", which
      * is what a watch loop wants and what keeps the clear from needing a
      * second frame of its own in the middle of a measurement. */
     if (flags & BR_T_CLEAR)
-        telemetry_clear();
+        telemetry_clear();      /* which now also clears the schedule counters */
 
     br_send(BR_R_TELE, br_body, w);
 

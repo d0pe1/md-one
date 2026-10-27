@@ -202,14 +202,75 @@ static void midi_send(uint32_t st, uint32_t d1, uint32_t d2)   /* from the main 
     midi_out_event((st >> 4) | st << 8 | (d1 & 0x7Fu) << 16 | (d2 & 0x7Fu) << 24);
 }
 
+/* ---- WHAT THE AUDIO ISR IS ACTUALLY COMPETING WITH, counted ---------------
+ *
+ * The owner's question is an architecture question -- "shouldn't audio have
+ * the power to interrupt everything else?" -- and until these five counters
+ * existed there was no number anywhere in the firmware that could answer it.
+ * The load figures say what the RENDER costs; none of them said what the
+ * render is INTERRUPTED BY, how late it therefore starts, or whether the DMA
+ * ever overtook it. Each of these is one word and each settles one of those.
+ *
+ *   late_blocks    the only direct evidence of a real dropout. The half the
+ *                  DMA is free to read is latched before the fill and again
+ *                  after it; if it moved, the DMA reached this buffer while
+ *                  we were still writing it. Nothing counted this before, so
+ *                  "tiny dropouts" was a report with no counter behind it.
+ *   isr_entry_lag  worst ticks from the moment a 10 kHz tick SAW the ALNK0
+ *                  half-pending flag set to the moment the audio ISR actually
+ *                  ran. This is exactly the price of the inverted priority
+ *                  and nothing else: with TIMER5 above audio it is the tail
+ *                  of one tick; swap the two and it must fall to zero. A
+ *                  reading that does NOT fall is a swap that did not take.
+ *   t5_peak        the worst single fm1_timer5_irq, ticks. The LED glow pulse
+ *                  (fm1_input.h, FM1_GLOW_NS) busy-waits inside this, so this
+ *                  is where that cost becomes visible rather than argued.
+ *   t5_in_audio    ticks taken while a render was in progress. t5_peak times
+ *                  this is an upper bound on what the 10 kHz timer takes OUT
+ *                  of a block -- the 4% claim, measured instead of estimated.
+ *   t5_gap_peak    the worst interval between two 10 kHz ticks. Today that is
+ *                  ~2400 ticks because TIMER5 outranks audio and never waits.
+ *                  It is in the frame because it is the number that would
+ *                  CONDEMN the swap: TIMER5 pending coalesces in one bit, so
+ *                  below audio the key matrix stops dead for the length of a
+ *                  render and this reads a whole block instead of a tick.
+ *
+ * All five are plain uint32_t written only in an ISR and read only from the
+ * main loop, on drone.c's argument that a torn 32-bit read is not a thing on
+ * this chip. They are not part of the load seqlock: none of them is paired
+ * with another, so a stale one is stale on its own and says so.
+ */
+static uint32_t late_blocks;            /* fills the DMA overtook */
+static uint32_t isr_entry_lag;          /* worst ALNK0 pending -> ISR entry, ticks */
+static uint32_t t5_peak;                /* worst fm1_timer5_irq, ticks */
+static uint32_t t5_in_audio;            /* 10 kHz ticks taken inside a render */
+static uint32_t t5_gap_peak;            /* worst gap between two ticks, ticks */
+static volatile uint8_t t5_pend_seen;   /* a tick saw audio waiting ... */
+static volatile uint32_t t5_pend_t0;    /* ... at this TIMER4 reading */
+
 /* ---- the timer: 10 kHz key scan, milliseconds, USB at 2 kHz. It outranks the audio ISR; nested in a
  * render it only scans, counts and feeds the USB audio stream (as sloopDX main.c) */
 static volatile uint8_t in_audio;
 void fm1_timer5_irq(void)
 {
     static uint32_t sub, owed, last, acc;
-    uint32_t t0 = fm1_ticks(), usb_due = sub % 5u == 0u;
+    static uint8_t have_last;
+    uint32_t t0 = fm1_ticks(), usb_due = sub % 5u == 0u, dt;
     fm1_timer5_ack();
+    /* The gap is measured from the SECOND tick on. `last` starts at zero and
+     * t0 does not, so the first difference is "since the timer began", which
+     * is a number about boot and not about scheduling. (acc keeps the old
+     * behaviour deliberately: fm1_ms has always counted from TIMER4's start
+     * and every timeout in the firmware is relative, so changing it here
+     * would be an unrelated change to every one of them.) */
+    if (have_last) {
+        dt = t0 - last;
+        if (dt > t5_gap_peak)
+            t5_gap_peak = dt;
+    }
+    have_last = 1;
+    if (in_audio)
+        t5_in_audio++;
     fm1_input_tick();
     acc += t0 - last;
     last = t0;
@@ -224,16 +285,62 @@ void fm1_timer5_irq(void)
     if (in_audio) {
         if (usb_due)
             uac_service();
-        return;
+    } else {
+        if (owed)
+            usb_poll();
+        owed = 0;
+        /* IS AUDIO WAITING ON US? Only asked outside a render, because the
+         * half-pending bit stays set for the whole of one -- it is cleared by
+         * fm1_audio_ack_half at the very end -- so inside one it would answer
+         * "yes" every time and measure the render, not the delay. Outside
+         * one, a set bit means the audio ISR is ready and something above it
+         * is running: this tick. Stamped once per pending; the audio ISR
+         * clears the flag when it finally gets in. */
+        if (!t5_pend_seen && (fm1_audio_pending() & FM1_AUDIO_HALF)) {
+            t5_pend_t0 = fm1_ticks();
+            t5_pend_seen = 1;
+        }
     }
-    if (owed)
-        usb_poll();
-    owed = 0;
+    dt = fm1_ticks() - t0;
+    if (dt > t5_peak)
+        t5_peak = dt;
 }
 extern void isr_timer5(void);
 
-/* ---- the sound: ALNK0 I2S, two halves; the app renders, the MASTER knob scales, Q15 -> 24 bit (-6 dBFS ceiling) */
+/* ---- the sound: ALNK0 I2S, two halves; the app renders, the MASTER knob scales, Q15 -> 24 bit (-6 dBFS ceiling)
+ *
+ * THE DMA BUFFER IS WRITTEN ONCE PER BLOCK, AND THAT IS THE WHOLE POINT.
+ *
+ * It used to be written four times: zeroed, accumulated into by the engine,
+ * scaled and clipped, and finally shifted up seven places into the 24-bit
+ * left-justified form the codec reads. Between the engine's last store and
+ * that last pass -- two full sweeps of 512 words -- every word in the buffer
+ * held a value 128 TIMES TOO QUIET. The DMA is free-running and there is no
+ * page flip; a block that overruns its deadline by d therefore hands the
+ * codec roughly d / 11.3 us words of near-silence before the writer catches
+ * up again (the shift runs ~190x faster than the DMA reads, so it only ever
+ * loses the first few). A handful of near-silent samples, several times a
+ * second, is precisely the reported fault: "literally only single samples
+ * here and there", worse when the screen is repainting -- which is when a
+ * block is most likely to overrun.
+ *
+ * So the engine renders into rbuf and ONE pass turns a block into the final
+ * words of abuf. Two things follow, and the second is the one that matters:
+ *
+ *   the ISR's tail is two sweeps shorter, so an overrun is two sweeps
+ *   smaller -- the shift now begins where the master pass used to; and
+ *
+ *   abuf NEVER HOLDS A VALUE THAT IS NOT FINAL. At every instant each word
+ *   is either this block's audio or the last one's. An overrun that used to
+ *   cost a full-depth drop to 1/128 now costs a few stale samples, and
+ *   stale audio is CLOSE to current audio whenever the signal is slower than
+ *   the sample rate, which is nearly always. The failure stops being an
+ *   audible hole and becomes a small discontinuity.
+ *
+ * 2 KiB of .bss for rbuf, in a 64 KiB region that uses about 21.
+ */
 static int32_t abuf[2u * HALF_WORDS] __attribute__((aligned(4)));
+static int32_t rbuf[HALF_WORDS] __attribute__((aligned(4)));
 static volatile int32_t master_q12 = 2048;
 static void app_audio(int32_t *out, uint32_t n);
 static void app_main(void);
@@ -246,28 +353,89 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
 {
     uint8_t p;
     in_audio = 1;
+    /* How long audio waited for whatever outranks it. Read first, before any
+     * work of ours can be charged to the delay. */
+    if (t5_pend_seen) {
+        uint32_t lag = fm1_ticks() - t5_pend_t0;
+        t5_pend_seen = 0;
+        if (lag > isr_entry_lag)
+            isr_entry_lag = lag;
+    }
     p = fm1_audio_pending();
     fm1_audio_ack_aux(p);
     if (p & FM1_AUDIO_HALF) {
-        int32_t *o = &abuf[fm1_audio_free_half() * HALF_WORDS];
+        uint32_t half = fm1_audio_free_half();
+        int32_t *o = &abuf[half * HALF_WORDS];
+        int32_t m = master_q12;                 /* once a block, not once a word: the
+                                                 * knob cannot change mid-buffer and
+                                                 * zip the two halves of one block */
         uint32_t i, b;
         for (i = 0; i < HALF_WORDS; i++)
-            o[i] = 0;
+            rbuf[i] = 0;
         uac_render_start();
-        app_audio(o, HALF_FRAMES);
-        for (i = 0; i < HALF_WORDS; i++) {
-            int32_t v = (o[i] * master_q12) >> 12;
-            o[i] = v > 32767 ? 32767 : v < -32767 ? -32767 : v;
+        app_audio(rbuf, HALF_FRAMES);
+        /* ONE PASS: master, clip, the computer's copy, and the shift to
+         * 24-bit left-justified -- in that order, per word, so no word in
+         * abuf is ever seen part-way through it. (The old code was three
+         * sweeps and the shift was last; see the buffer's comment above.)
+         *
+         * WHAT uac_tap NEEDS, and why the Q15 goes back into rbuf. It takes
+         * Q15 and clamps with uac_s16 to +-32768; handed the shifted words it
+         * would clamp every one of them to full scale, so it cannot read
+         * abuf. It must also see the value AFTER the master scale and the
+         * clip -- "the computer records what the speaker plays" -- so it
+         * cannot read what the engine left either. The scaled, clipped Q15 is
+         * therefore written back over rbuf, which the engine is finished with
+         * by now and which nothing else reads.
+         *
+         * STILL IN 32-FRAME CHUNKS. uac_tap publishes ua_w at the end of each
+         * call, so chunking is what lets a uac_service nested in this render
+         * see the block arrive in eight steps instead of all at once at the
+         * end; it is also the granularity of uac_tap's own overrun check. One
+         * call for the whole block would change both. */
+        for (b = 0; b < HALF_FRAMES; b += 32u) {
+            int32_t *s = rbuf + 2u * b, *d = o + 2u * b;
+            uint32_t j;
+            for (j = 0; j < 64u; j++) {
+                int32_t v = (s[j] * m) >> 12;
+                v = v > 32767 ? 32767 : v < -32767 ? -32767 : v;
+                s[j] = v;
+                d[j] = v << 7;
+            }
+            uac_tap(s, 32u);                    /* the computer records what the speaker plays */
         }
-        for (b = 0; b < HALF_FRAMES; b += 32u)
-            uac_tap(o + 2u * b, 32u);           /* the computer records what the speaker plays */
-        for (i = 0; i < HALF_WORDS; i++)
-            o[i] <<= 7;
+        /* DID THE DMA OVERTAKE US? The half it is free to read was latched
+         * before the fill; if it has moved, it reached this buffer while we
+         * were still writing it and some of what went out was not this
+         * block. This is the dropout counter -- the one number that says
+         * whether any of the rest of this worked. */
+        if (fm1_audio_free_half() != half)
+            late_blocks++;
         fm1_audio_ack_half();
     }
     in_audio = 0;
 }
 extern void isr_alnk0(void);
+
+/* The ISR counters' half of telemetry_clear. It lives here rather than in
+ * drone.c's telemetry_clear because everything it zeroes is written by an
+ * interrupt handler in this file, and a counter cleared a long way from
+ * where it is set is a counter that gets forgotten when one of the two
+ * moves. bridge.c calls both, side by side, so one window is one window.
+ *
+ * uac.missed comes too: it is the only counter that says whether the USB
+ * audio endpoint went unfed, which is the one thing a change to the 10 kHz
+ * timer's priority could break without touching the speaker at all. */
+static void platform_tele_clear(void)
+{
+    late_blocks = 0;
+    isr_entry_lag = 0;
+    t5_peak = 0;
+    t5_in_audio = 0;
+    t5_gap_peak = 0;
+    fm1_c1_wait_max = 0;
+    uac.missed = 0;
+}
 
 /* ---- the main loop's duties: watchdog, USB, the installer's update request, the MASTER knob */
 static void platform_poll(void)

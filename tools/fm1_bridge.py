@@ -372,7 +372,7 @@ def where(off, nfo, state=None):
 # written down here, so this tool cannot drift away from the firmware the way
 # a mirrored constant does.
 
-TELE_LEN = 52                    # BR_TELE_REV 1; a longer frame is a newer one
+TELE_LEN = 104                   # BR_TELE_REV 3; a longer frame is a newer one
 
 TELE_FIELDS = (
     # (name, offset, width) -- br_telemetry writes them in this order, LE.
@@ -386,6 +386,22 @@ TELE_FIELDS = (
     ("split",           40, 1), ("voices",         41, 1),
     ("cpu1",            42, 1), ("c1_trace",       43, 4),
     ("uptime_ms",       47, 4), ("dirty",          51, 1),
+    # rev 2: the input path. What was ASKED of the instrument, against what
+    # it absorbed -- the numbers the throughput complaint needs and which
+    # rev 1 had no field for.
+    ("midi_rx",         52, 4), ("midi_proc",      56, 4),
+    ("midi_drop",       60, 4), ("midi_held",      64, 4),
+    ("midi_svc_peak",   68, 4), ("midi_burst_peak", 72, 2),
+    ("midi_hw",         74, 1), ("midi_q",         75, 1),
+    # rev 3: the schedule. What the audio render competes with, and the one
+    # counter that says whether it ever lost -- late_blocks. The rest are the
+    # diagnosis: how long audio waited to start, what the 10 kHz timer costs
+    # per tick and how many of its ticks land inside a render, how long the
+    # panel ever went unscanned, and what the second core's worst wait was.
+    ("late_blocks",     76, 4), ("isr_entry_lag",  80, 4),
+    ("t5_peak",         84, 4), ("t5_in_audio",    88, 4),
+    ("t5_gap_peak",     92, 4), ("c1_wait_max",    96, 4),
+    ("uac_missed",     100, 4),
 )
 
 CPU1 = {0: "never started", 1: "up", 2: "bad job", 3: "timed out"}
@@ -476,9 +492,119 @@ def bench_table(t, bench_names=None):
     out.append("    this command       %8d   %8s   (so polling fast inflates"
                " the gap above)" % (t["tele_ticks"], fmt_ms(t["tele_ticks"], t)))
     out.append("")
+    out.append(midi_block(t))
+    out.append("")
+    out.append(sched_block(t))
+    out.append("")
     out.append("  measured CPU: mixed loop %s MIPS, ALU loop %s MIPS "
                "(no clock assumed)"
                % (fmt_x10(t["mips_x10"]), fmt_x10(t["alu_mips_x10"])))
+    return "\n".join(out)
+
+
+def midi_block(t):
+    """THE INPUT PATH: what arrived, what was applied, and how it failed.
+
+    The whole point of these is that LOST and LATE are different faults and
+    print as different lines. A reading is only meaningful over a window, so
+    everything here is since the last --clear.
+    """
+    if "midi_rx" not in t:
+        return "  MIDI input: not reported (firmware older than telemetry rev 2)"
+
+    rx, proc = t["midi_rx"], t["midi_proc"]
+    drop, held = t["midi_drop"], t["midi_held"]
+    burst, peak = t["midi_burst_peak"], t["midi_svc_peak"]
+    out = ["  MIDI input            count     note"]
+    out.append("    received         %8d   events accepted into the ring" % rx)
+    out.append("    processed        %8d   handed to the engine%s"
+               % (proc, "" if proc == rx else "   (%+d outstanding)" % (rx - proc)))
+    # DROPPED is data gone. Given EP1_ROOM it should be zero; if it is not,
+    # a producer is bypassing the room guard and that is the headline.
+    out.append("    DROPPED          %8d   %s"
+               % (drop, "ring full -- EVENTS LOST" if drop
+                  else "none (the EP1 room guard makes this unreachable)"))
+    # HELD is data late. This is the one a DAW's dense lane actually hits.
+    out.append("    held (NAKed)     %8d   %s"
+               % (held, "host back-pressured -- events arrive LATE AND BUNCHED"
+                  if held else "none -- the host was never back-pressured"))
+    out.append("    ring high-water  %8d   of %d slots" % (t["midi_hw"], t["midi_q"]))
+    out.append("    worst drain      %8d   ticks = %s ms, over %d event%s"
+               % (peak, fmt_ms(peak, t), burst, "" if burst == 1 else "s"))
+    # Cost per event, divided here rather than on the device, and only when
+    # there is something to divide. This is the figure that says whether a
+    # slow drain is expensive WORK or merely a main loop busy elsewhere.
+    if burst:
+        out.append("    per event        %8s   us at the worst burst"
+                   % ("%d.%02d" % (ms_x1000(peak, t) // burst // 1000,
+                                   ms_x1000(peak, t) // burst % 1000 // 10)))
+    return "\n".join(out)
+
+
+def sched_block(t):
+    """THE SCHEDULE: what the render competes with, and whether it ever lost.
+
+    LATE BLOCKS is the headline and everything else explains it. The rest are
+    deliberately printed as raw ticks beside their microseconds, because the
+    only clock this firmware can honestly name is the 24 MHz crystal -- the
+    same argument the load figures are built on.
+    """
+    if "late_blocks" not in t:
+        return "  schedule: not reported (firmware older than telemetry rev 3)"
+
+    rate = t["ticks_per_us"] * 1000000
+    n = t["load_frames"] or 1
+    budget = n * rate // t["fs"] if t["fs"] else 0
+    blocks = t["load_blocks"]
+    late = t["late_blocks"]
+
+    def row(label, ticks, note, us=True):
+        return ("    %-17s %7d %8s   %s"
+                % (label, ticks,
+                   ms_x1000(ticks, t) // 1000 if us else "", note))
+
+    out = ["  schedule              ticks       us   note"]
+    # THE ONE THAT MATTERS. Any non-zero reading is audio that went out of the
+    # codec before it was written -- a dropout, not a risk of one.
+    out.append(row("LATE BLOCKS", late,
+                   "the DMA overtook the fill, in %d block%s"
+                   % (blocks, "" if blocks == 1 else "s") if late
+                   else "none in %d blocks -- the fill always won" % blocks,
+                   us=False))
+    # The price of whatever outranks the audio ISR, measured from the moment a
+    # 10 kHz tick saw the half-pending flag set. Invert the two priorities and
+    # this must fall to zero; if it does not, the swap did not take.
+    out.append(row("audio ISR lag", t["isr_entry_lag"],
+                   "worst wait to start once a half was free"))
+    out.append(row("10 kHz tick", t["t5_peak"],
+                   "worst single tick (the LED glow spins in here)"))
+    # An UPPER bound, and said to be one: it charges every nested tick the
+    # worst tick's duration. If even this bound is small the timer is not the
+    # problem; if it is large it is the first thing to cut.
+    taken = t["t5_in_audio"]
+    share = ("%d.%d %%" % (1000 * t["t5_peak"] * taken // (blocks * budget) // 10,
+                           1000 * t["t5_peak"] * taken // (blocks * budget) % 10)
+             if blocks and budget else "--")
+    out.append(row("... in a render", taken,
+                   "ticks nested in a render; <= %s of a block" % share,
+                   us=False))
+    # The panel's side of the same bargain. The key matrix is scanned one
+    # column per tick and its debounce is counted in SCAN FRAMES (11 ticks),
+    # not milliseconds -- so this number is the panel's response time, and it
+    # is what a priority change would spend.
+    gap_us = ms_x1000(t["t5_gap_peak"], t) // 1000
+    out.append(row("worst tick gap", t["t5_gap_peak"],
+                   "nominal 100 us -- the panel was never starved"
+                   if gap_us < 200 else
+                   "the key matrix stood still this long (debounce is "
+                   "counted in 11-tick frames)"))
+    out.append(row("core 1 wait", t["c1_wait_max"],
+                   "longest core 0 waited for the split"))
+    out.append(row("UAC missed", t["uac_missed"],
+                   "IN tokens found no packet queued -- the USB recording "
+                   "has gaps" if t["uac_missed"] else
+                   "none -- the USB-audio endpoint was fed every frame",
+                   us=False))
     return "\n".join(out)
 
 
@@ -486,12 +612,23 @@ def bench_row(t):
     """One line, for watching a peak settle."""
     n = t["load_frames"] or 1
     pn = t["load_peak_frames"] or n
-    return ("  %7d blk   now %6s%%   peak %6s%%   gap %8s ms   "
-            "paint %8s ms"
+    # rx/proc and the two failure counts ride along, because the thing being
+    # watched during a dense automation lane is whether they diverge.
+    midi = ""
+    if "midi_rx" in t:
+        midi = ("   rx %6d  proc %6d  drop %d  held %d  hw %d/%d"
+                % (t["midi_rx"], t["midi_proc"], t["midi_drop"],
+                   t["midi_held"], t["midi_hw"], t["midi_q"]))
+    # LATE first after the load, because it is the only field here that is a
+    # fault rather than a measurement: a watch loop where it starts moving has
+    # found the dropout live.
+    late = "   late %d" % t["late_blocks"] if "late_blocks" in t else ""
+    return ("  %7d blk   now %6s%%   peak %6s%%%s   gap %8s ms   "
+            "paint %8s ms%s"
             % (t["load_blocks"],
                fmt_x10(pct_x10(t["load_ticks"], n, t)),
-               fmt_x10(pct_x10(t["load_peak"], pn, t)),
-               fmt_ms(t["midi_gap_peak"], t), fmt_ms(t["paint_peak"], t)))
+               fmt_x10(pct_x10(t["load_peak"], pn, t)), late,
+               fmt_ms(t["midi_gap_peak"], t), fmt_ms(t["paint_peak"], t), midi))
 
 
 def bench(br, clear, watching, interval):
@@ -560,7 +697,7 @@ def selftest():
     def w(v, n):
         return int(v).to_bytes(n, "little")
 
-    body = (bytes([1])
+    body = (bytes([3])
             + w(109088, 4) + w(118000, 4)       # last / peak block ticks
             + w(256, 2) + w(256, 2)             # frames, frames at the peak
             + w(1723, 4)                        # blocks since the clear
@@ -570,13 +707,45 @@ def selftest():
             + w(944, 2) + w(2103, 2)            # MIPS in tenths
             + bytes([0, 5, 3, 4, 1])            # bench lvl/n, split, voices, cpu1
             + w(0xC1000002, 4) + w(123456, 4)   # breadcrumb, uptime ms
-            + bytes([0]))
+            + bytes([0])
+            # rev 2, the input path. Also invented, also chosen to be
+            # checkable: 4000 received and 4000 processed is a path that kept
+            # up; 0 dropped beside 37 held is the back-pressure case, which is
+            # the reading this tool exists to tell apart from the lost case.
+            # 7200 ticks at 24 MHz is 300 us, and over 16 events that is
+            # 18.75 us each -- a figure the printed line can be checked against.
+            + w(4000, 4) + w(4000, 4)           # received, processed
+            + w(0, 4) + w(37, 4)                # dropped (none), held (NAKed)
+            + w(7200, 4) + w(16, 2)             # worst drain, events in it
+            + bytes([19, 64])                   # ring high-water, of MQ
+            # rev 3, the schedule. Invented and checkable in the same way:
+            # 144 ticks is 6 us, which is about one tail of a 10 kHz tick and
+            # is what the inverted priority costs audio at the start of a
+            # block; 2520 ticks is 105 us, a tick gap of the nominal 100 plus
+            # jitter, i.e. a panel that was never starved. 99934 nested ticks
+            # over 1723 blocks is 58 a block, and charging each the worst tick
+            # of 150 gives 8700 of a 139319-tick budget -- 6.2 %, which is the
+            # "about 4%" claim with every nested tick charged the worst one.
+            # ONE late block in 1723 is a dropout that actually happened.
+            + w(1, 4) + w(144, 4)               # late blocks, audio ISR lag
+            + w(150, 4) + w(99934, 4)           # worst tick, ticks in a render
+            + w(2520, 4) + w(9600, 4)           # worst tick gap, core 1 wait
+            + w(0, 4))                          # UAC: the endpoint was fed
     assert len(body) == TELE_LEN, len(body)
 
     wire = pack7(body)                          # exactly what br_send sends
     t = parse_tele(unpack7(wire))
     assert t["load_ticks"] == 109088 and t["fs"] == 44100
     assert t["c1_trace"] == 0xC1000002
+    assert t["midi_rx"] == 4000 and t["midi_proc"] == 4000
+    assert t["midi_drop"] == 0 and t["midi_held"] == 37
+    assert t["midi_hw"] == 19 and t["midi_q"] == 64
+    assert t["rev"] == 3 and t["late_blocks"] == 1
+    assert t["t5_in_audio"] == 99934 and t["uac_missed"] == 0
+    # 144 ticks / 24 MHz = 6 us, and 2520 / 24 = 105 us.
+    assert ms_x1000(144, t) // 1000 == 6 and ms_x1000(2520, t) // 1000 == 105
+    # 7200 ticks / 24 MHz = 300 us, over 16 events = 18.75 us each.
+    assert ms_x1000(7200, t) // 16 == 18750
     print("  SELFTEST -- a SYNTHETIC frame, not a device. Invented numbers.")
     print("  %d body bytes -> %d on the wire -> parsed back identical\n"
           % (len(body), len(wire)))

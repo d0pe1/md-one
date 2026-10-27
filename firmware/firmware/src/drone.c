@@ -98,6 +98,28 @@ static uint32_t midi_gap_peak;          /* worst ticks between two drains */
 static uint32_t midi_gap_t0;            /* when the last drain happened */
 static uint32_t paint_peak;             /* worst ticks in one repaint */
 
+/* THE DRAIN SIDE, against usb.c's fill side. GAP says how long events waited;
+ * these say whether the drain can keep up with them at all, which is a
+ * different question and the one actually reported.
+ *
+ *   midi_proc      events handed to the engine since the clear. Against
+ *                  midi_rx_cnt it closes the books: equal means every event
+ *                  that was accepted was also applied, and anything still
+ *                  outstanding is just the ring's current depth.
+ *   midi_svc_peak  the worst time ONE midi_service call took. This is the
+ *                  cost of the work, separated from the waiting. A large gap
+ *                  with a small service peak is a main loop busy elsewhere
+ *                  (a repaint); a large service peak is events that are
+ *                  individually expensive to apply, and no amount of calling
+ *                  midi_service more often fixes that one.
+ *   midi_burst_peak  the most events one call had to absorb. Divide the
+ *                  service peak by it on the host for cost per event.
+ *
+ * Main loop and ui_pump only, like the two above: no lock is owed. */
+static uint32_t midi_proc;              /* events applied since the clear */
+static uint32_t midi_svc_peak;          /* worst ticks inside one drain */
+static uint32_t midi_burst_peak;        /* most events one drain absorbed */
+
 /* ZERO EVERY PEAK AND RESTART THE WINDOW.
  *
  * SHIFT+HOME presses this, the bench loader calls it after it has rebuilt the
@@ -119,6 +141,24 @@ static void telemetry_clear(void)
     midi_gap_peak = 0;
     midi_gap_t0 = fm1_ticks();
     paint_peak = 0;
+    /* The input path's books, both ends, so a window measures one window.
+     * midi_rx_cnt and friends are written by the USB poll in the 10 kHz ISR
+     * and zeroed here from the main loop: a clear can lose a single count,
+     * which is the right price for not locking the per-event path. */
+    midi_rx_cnt = 0;
+    midi_drop_cnt = 0;
+    midi_hw = 0;
+    usb.rx_held = 0;
+    midi_proc = 0;
+    midi_svc_peak = 0;
+    midi_burst_peak = 0;
+    /* And the schedule counters, which platform.c owns because an interrupt
+     * handler in that file is what writes them. Called from HERE and not only
+     * from the bridge's clear, so that the GLO/BENCH clear on the instrument
+     * and the host's --clear start the same window. A counter that only half
+     * the clears reach is a counter that reads stale on the one day somebody
+     * uses the other one. */
+    platform_tele_clear();
 }
 
 static void app_audio(int32_t *out, uint32_t n)
@@ -659,6 +699,7 @@ static void ui_touched(void)
 static void midi_service(void)
 {
     uint8_t stt, d1, d2, v;
+    uint32_t t_in, n = 0;
 
     /* How long the queue went undrained. Taken on ENTRY, before anything is
      * read, because the question is how long a message that was already
@@ -671,9 +712,11 @@ static void midi_service(void)
         if (midi_gap_t0 && now - midi_gap_t0 > midi_gap_peak)
             midi_gap_peak = now - midi_gap_t0;
         midi_gap_t0 = now;
+        t_in = now;                 /* the same read serves both: no extra timer hit */
     }
 
     while (midi_get(&stt, &d1, &d2)) {
+        n++;
         uint8_t ch = stt & 0x0Fu, msg = stt & 0xF0u;
         if (msg == 0xB0u && d1 == 123u) {
             for (v = 0; v < NV; v++) st.on[v] = 0;
@@ -702,6 +745,16 @@ static void midi_service(void)
                 if (ui_nav.menu == M_HOME) midi_dirty = 1;
             }
         }
+    }
+
+    /* Charged only when there was something to do. An empty call costs one
+     * subtraction and would otherwise enter a near-zero figure into a peak
+     * that is supposed to describe real work. */
+    if (n) {
+        uint32_t dt = fm1_ticks() - t_in;
+        if (dt > midi_svc_peak)  midi_svc_peak = dt;
+        if (n > midi_burst_peak) midi_burst_peak = n;
+        midi_proc += n;
     }
 }
 
