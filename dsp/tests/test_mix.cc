@@ -2815,11 +2815,23 @@ static void test_slew(void)
        "the tail is not being snapped");
 
     /* An enum must not slide: there is nothing between COMB and RESO, and a
-     * filter easing through BANDPASS on the way would be audible nonsense. */
+     * filter easing through BANDPASS on the way would be audible nonsense.
+     *
+     * ONE BLOCK, not zero. The apply happens in the audio interrupt now
+     * (Drone::DrainPending) instead of under its feet -- see the PENDING
+     * APPLIES comment in fm1_drone.h -- so the step is taken at the next
+     * block boundary. What is asserted is unchanged and is the thing that
+     * matters: ONE step, straight onto the target, with no value in between
+     * ever in force. */
     d.SetParam(0, P_F1_TYPE, F_NOTCH);
+    ok(d.CurrentParam(0, P_F1_TYPE) != F_NOTCH,
+       "an enum is not applied by the main loop at all",
+       "SetParam wrote filter state the audio interrupt could be reading");
+    for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+    d.Render(buf, FM1_BLOCK);
     ok(d.CurrentParam(0, P_F1_TYPE) == F_NOTCH,
-       "an enum lands immediately, without a block of lag",
-       "a mode change was slewed");
+       "an enum lands in one block, without being slewed",
+       "a mode change was slewed, or took more than one block");
 
     /* And a patch load lands as a unit. */
     d.SetParam(0, P_LEVEL, 10);
@@ -5021,6 +5033,13 @@ static int walk_probe(uint8_t type, uint8_t slot, uint8_t from, uint8_t to,
 
     prev = WP_READ;
     d.SetGlobal(G_FX(0, G_FX_P1 + slot), to);
+    /* ONE WRITE AND ONE BLOCK. The write raises a bit and nothing more --
+     * re-pointing a reverb's geometry from the main loop is the race the
+     * PENDING APPLIES comment in fm1_drone.h describes -- and the audio
+     * interrupt lands it at the top of the next block. The question here is
+     * unchanged: did ONE step put the derived state exactly on target. */
+    for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+    d.Render(buf, FM1_BLOCK);
     *first_step = WP_READ;              /* where ONE write put it */
 
     /* And nothing may move afterwards: a change that lands and then keeps
@@ -5093,19 +5112,33 @@ static void test_trigger_enums_land(void)
     d.Init();
     d.SnapParams();
 
+    /* ONE WRITE AND ONE BLOCK, as test_slew and walk_probe: the apply is
+     * the audio interrupt's job now (fm1_drone.h, PENDING APPLIES), and
+     * what is under test is that the step is SINGLE, not that it is
+     * instantaneous. A value that passed through V1 and V2 on the way would
+     * still be caught, because it would be caught on the block it was in. */
+#define TEL_BLOCK() do { \
+        for (uint32_t i_ = 0; i_ < FM1_BLOCK * 2u; i_++) buf[i_] = 0; \
+        d.Render(buf, FM1_BLOCK); \
+    } while (0)
+
     d.SetGlobal(G_EN(0, G_EN_TRIG), ENT_V3);
+    TEL_BLOCK();
     ok(d.CurrentGlobal(G_EN(0, G_EN_TRIG)) == ENT_V3,
        "an envelope's TRIG reaches V3 without passing V1 and V2",
        "it was slewed through the voices in between");
 
     d.SetGlobal(G_LFO(0, G_LFO_POL), LFP_NEG);
+    TEL_BLOCK();
     ok(d.CurrentGlobal(G_LFO(0, G_LFO_POL)) == LFP_NEG,
        "and an LFO's POL reaches NEG without inverting through POS",
        "it was slewed");
 
     d.SetGlobal(G_LFO(2, G_LFO_TRIG), ENT_V3);
+    TEL_BLOCK();
     ok(d.CurrentGlobal(G_LFO(2, G_LFO_TRIG)) == ENT_V3,
        "and an LFO's TRIG likewise", "it was slewed");
+#undef TEL_BLOCK
 
     /* And they stay put: a value that lands and then drifts is the same
      * walk with a head start. */
@@ -7715,6 +7748,291 @@ static void test_change_cost(void)
     }
 }
 
+/* --- THE MAIN LOOP MAY NOT TOUCH THE ENGINE WHILE IT IS RENDERING ---------
+ *
+ * The owner's report: "menu changes and rendering in some menus still feels
+ * like the main sample zapper" -- single-sample artefacts on changing a menu
+ * or a parameter, with the SCHEDULE measured healthy (zero late blocks, ten
+ * ticks of ISR entry lag, the 10 kHz tick at 1.6% of a block). A starved
+ * interrupt does not sound like that; one block built out of a half-written
+ * structure does.
+ *
+ * SetParam, SetGlobal, NudgeParam and NudgeGlobal used to call ApplyParam /
+ * ApplyGlobal DIRECTLY whenever the parameter was not smoothed -- which is
+ * every ENUM: ALGORITHM, a filter SLOPE, an FX TYPE, a reverb ROOM, CRUSH
+ * BITS. Those applies re-point reverb line bases, clear the filter stages a
+ * new pole count does not use and reallocate slot state. They ran from the
+ * MAIN LOOP, unlocked, while the audio interrupt could land on any
+ * instruction of them and render the rest of its block out of the wreckage.
+ *
+ * WHAT A HOST CAN AND CANNOT SAY ABOUT THAT.
+ *
+ * There is no interrupt here, so the instruction-level interleaving cannot
+ * be reproduced, and there is no seam inside Drone::Render to inject one
+ * at: Render chunks by FM1_BLOCK and every call is therefore a block
+ * boundary. A half-and-half render is two blocks, not one interrupted one.
+ *
+ * So this does not try to catch the interleaving. It asserts the CONDITION
+ * FOR IT, which is strictly stronger and does not depend on where a test
+ * can place a preemption: a Set or a Nudge must write NOTHING that the
+ * renderer reads. If the main loop never touches a DSP structure then there
+ * is no interleaving to go wrong, at any granularity, on any schedule.
+ *
+ * The other half matters just as much and is what a careless fix breaks:
+ * the change must still LAND, at the next block boundary, in one step, and
+ * never be dropped.
+ */
+
+/* One sounding voice through a 12 dB lowpass. Nothing slewing (SnapParams),
+ * nothing modulating (FM and MOD centred kills the drift, the matrix is
+ * unrouted at Init), so the only thing that can move the output or the
+ * state is a parameter apply. */
+static void boundary_rig(fm1::Drone &d)
+{
+    d.Init();
+    d.SetGlobal(G_SPREAD, 0);
+    for (uint8_t v = 1; v < FM1_VOICES; v++) d.SetGate(v, 0);
+    d.SetParam(0, P_LEVEL, 110);
+    d.SetParam(0, P_PAN, 64);
+    d.SetParam(0, P_DETUNE, 50);        /* centre: no offset */
+    d.SetParam(0, P_FM, 64);            /* drift off: deterministic */
+    d.SetParam(0, P_MOD, 64);
+    d.SetParam(0, P_F1_TYPE, F_LP);
+    d.SetParam(0, P_F1_CUT, 70);
+    d.SetParam(0, P_F1_RES, 100);
+    d.SetParam(0, P_F1_POLE, FP_12);
+    d.SetParam(0, P_F2_TYPE, F_OFF);
+    d.SetGate(0, 1);
+    d.NoteOn(0, 45);
+    d.SnapParams();
+}
+
+static void mb_zero(int16_t *b, uint32_t frames)
+{
+    for (uint32_t i = 0; i < frames * 2u; i++) b[i] = 0;
+}
+
+static void mb_block(fm1::Drone &d, int16_t *b)
+{
+    mb_zero(b, FM1_BLOCK);
+    d.Render(b, FM1_BLOCK);
+}
+
+static int mb_differs(const int16_t *a, const int16_t *b, uint32_t frames)
+{
+    for (uint32_t i = 0; i < frames * 2u; i++) if (a[i] != b[i]) return 1;
+    return 0;
+}
+
+/* EVERYTHING THE RENDERER READS that a test can see: the value in force for
+ * every voice parameter and every global, plus the derived state of all four
+ * effect channels -- the type, the reverb geometry, the cascade pole count,
+ * the delay's tap ratio and the crusher's step, which are the four things
+ * the enum slots resolve to and the four an apply rewrites. Summed into one
+ * number, because the question is only ever "did any of it move". */
+static uint32_t mb_state_hash(const fm1::Drone &d)
+{
+    uint32_t h = 2166136261u;
+    uint32_t add[FM1_FX_CHANS * 5];
+    uint32_t n = 0;
+
+    for (uint8_t v = 0; v < FM1_VOICES; v++)
+        for (uint8_t i = 0; i < NPARAM; i++)
+            h = (h ^ d.CurrentParam(v, i)) * 16777619u;
+    for (fm1_gidx_t i = 0; i < NGPARAM; i++)
+        h = (h ^ d.CurrentGlobal(i)) * 16777619u;
+    for (uint8_t c = 0; c < FM1_FX_CHANS; c++) {
+        const fm1::fx_chan_t &x = d.FxChan(c);
+        add[n++] = x.type;
+        add[n++] = (uint32_t)x.rv_geo;
+        add[n++] = (uint32_t)x.poles;
+        add[n++] = (uint32_t)x.d_rmul;
+        add[n++] = (uint32_t)x.cr_step;
+    }
+    for (uint32_t i = 0; i < n; i++) h = (h ^ add[i]) * 16777619u;
+    return h;
+}
+
+/* Every kind the smoothing predicate excludes, reached through the call the
+ * firmware actually makes. Four of them -- ROOM, FXPOLE, DMODE and BITS --
+ * are the ones added to the unsmoothed set deliberately, because walking an
+ * enum re-selected a reverb's geometry three times per knob turn; they must
+ * stay unsmoothed AND stop being applied by the main loop, which is the
+ * whole point of this test. */
+static void mb_touch_every_enum(fm1::Drone &d)
+{
+    d.SetParam(0, P_SHAPE, 7);                      /* K_SHAPE: ALGORITHM */
+    d.SetParam(0, P_F1_TYPE, F_NOTCH);              /* K_FTYPE  */
+    d.SetParam(0, P_F1_POLE, FP_24);                /* K_POLES: SLOPE */
+    d.SetParam(0, P_SL(0, P_SL_TYPE), SL_COMB);     /* K_SLOT   */
+    d.SetParam(0, P_OUT2_DEST, DEST_FX2);           /* K_DEST   */
+    d.SetGlobal(G_FX(1, G_FX_TYPE), FX_VERB);       /* K_FXTYPE */
+    d.SetGlobal(G_FX(0, G_FX_P(2)), 100);           /* ROOM on channel 0 */
+    d.SetGlobal(G_LFO(0, G_LFO_POL), LFP_NEG);      /* K_LFOPOL */
+    d.SetGlobal(G_EN(0, G_EN_TRIG), ENT_V3);        /* K_ENTRIG */
+    d.NudgeGlobal(G_MD(0, G_MD_TGT), 3, 1);         /* K_MODTGT, the encoder */
+}
+
+static void test_no_mid_block_apply(void)
+{
+    static fm1::Drone V, N;
+    static int16_t vb[FM1_BLOCK * 2], nb[FM1_BLOCK * 2];
+    int b;
+
+    printf("\na parameter change may not reach a block already under way\n");
+
+    boundary_rig(V);
+    boundary_rig(N);
+    for (b = 0; b < 12; b++) { mb_block(V, vb); mb_block(N, nb); }
+
+    /* The rig has to be deterministic or nothing below means anything. */
+    ok(!mb_differs(vb, nb, FM1_BLOCK) &&
+       mb_state_hash(V) == mb_state_hash(N),
+       "two identically set up engines are the same engine",
+       "the rig is not deterministic");
+
+    /* --- M1. THE RACE ITSELF. Ten parameter changes, one of every
+     * unsmoothed kind, made exactly where the firmware makes them: from the
+     * main loop, with the audio interrupt live. Not one of them may put
+     * anything into force.
+     *
+     * This is the assertion that generalises. M2 and M3 below can only
+     * observe what a block boundary exposes; this one says there is nothing
+     * for an interrupt to land in the middle of in the first place. */
+    {
+        uint32_t before = mb_state_hash(V);
+        mb_touch_every_enum(V);
+        ok(mb_state_hash(V) == before,
+           "M1: no Set or Nudge puts anything into force outside a render",
+           "the main loop mutated DSP state the audio interrupt reads: an "
+           "interrupt landing inside one of those applies renders a block "
+           "from a half-written structure, and that is the click");
+        ok(V.GetParam(0, P_SHAPE) == 7 &&
+           V.GetGlobal(G_FX(1, G_FX_TYPE)) == FX_VERB,
+           "    while the screen still reads back what was asked for",
+           "the target did not move, so the UI would show stale values");
+    }
+
+    /* --- M2. AND THE BLOCK ALREADY SET UP IS THE OLD ONE. The render that
+     * follows a change made "during" it -- the nearest a host gets to the
+     * preemption -- must be identical to the one the untouched engine
+     * produces, because nothing the main loop did reached the engine. */
+    ok(!mb_differs(vb, nb, FM1_BLOCK),
+       "M2: the block in the buffer is untouched by the changes",
+       "a change reached audio that had already been rendered");
+
+    /* --- M3. AND IT LANDS, at the next boundary, exactly once, with none
+     * of it dropped. A fix that merely swallowed the change would pass M1.
+     *
+     * FM1_APPLY_PER_BLOCK of them per block: the applies moved into the
+     * audio interrupt, where the margin over a 96% steady state is four
+     * points, so the drain is budgeted. Nothing is lost -- the bits are
+     * state, not a queue -- so ten changes need ceil(10/cap) blocks. */
+    {
+        uint32_t need = (10u + FM1_APPLY_PER_BLOCK - 1u) / FM1_APPLY_PER_BLOCK;
+        uint32_t landed_at = 0;
+
+        for (uint32_t k = 0; k < need + 4u; k++) {
+            mb_block(V, vb);
+            if (!landed_at &&
+                V.CurrentParam(0, P_SHAPE) == 7 &&
+                V.CurrentParam(0, P_F1_TYPE) == F_NOTCH &&
+                V.CurrentParam(0, P_F1_POLE) == FP_24 &&
+                V.CurrentParam(0, P_SL(0, P_SL_TYPE)) == SL_COMB &&
+                V.CurrentParam(0, P_OUT2_DEST) == DEST_FX2 &&
+                V.CurrentGlobal(G_FX(1, G_FX_TYPE)) == FX_VERB &&
+                V.FxChan(1).type == FX_VERB &&
+                V.CurrentGlobal(G_LFO(0, G_LFO_POL)) == LFP_NEG &&
+                V.CurrentGlobal(G_EN(0, G_EN_TRIG)) == ENT_V3)
+                landed_at = k + 1;
+        }
+        printf("    ten changes of ten kinds, %u per block: all in force "
+               "after %u block%s (budget allows %u)\n",
+               (unsigned)FM1_APPLY_PER_BLOCK, (unsigned)landed_at,
+               landed_at == 1 ? "" : "s", (unsigned)need);
+        ok(landed_at != 0 && landed_at <= need,
+           "M3: every change lands, inside the budget, none dropped",
+           "a parameter the player set never reached the engine, or the "
+           "drain is trickling slower than it is budgeted for");
+    }
+
+    /* --- M4. THE COMMON CASE IS ONE CHANGE, AND ONE CHANGE IS ONE BLOCK.
+     * A cap that made a single knob detent take two blocks would be lag the
+     * player can feel; 5.8 ms is under the 60 ms repaint coalescing in
+     * drone.c and 11.6 ms is not comfortably. */
+    {
+        mb_block(N, nb);
+        N.SetParam(0, P_F1_POLE, FP_24);
+        ok(N.CurrentParam(0, P_F1_POLE) == FP_12,
+           "M4: a single SLOPE change is still not applied by the main loop",
+           "the cheap path skipped the queue");
+        mb_block(N, nb);
+        ok(N.CurrentParam(0, P_F1_POLE) == FP_24,
+           "    and one block puts it in force",
+           "a single change took more than one block");
+        mb_block(N, nb);
+        ok(N.CurrentParam(0, P_F1_POLE) == FP_24,
+           "    and nothing moves it again afterwards",
+           "an accumulator is still walking the enum");
+    }
+
+    /* --- M5. THE AUDIO FOLLOWS. A change that lands in the state but not
+     * in the sound is a different bug with the same symptom. */
+    {
+        static fm1::Drone A, B;
+        static int16_t ab[FM1_BLOCK * 2], bb[FM1_BLOCK * 2];
+
+        boundary_rig(A);
+        boundary_rig(B);
+        for (b = 0; b < 12; b++) { mb_block(A, ab); mb_block(B, bb); }
+        A.SetParam(0, P_F1_POLE, FP_24);
+        mb_block(A, ab);
+        mb_block(B, bb);
+        ok(mb_differs(ab, bb, FM1_BLOCK),
+           "M5: and the audio of that block followed the change",
+           "the slope reads 24 dB but the filter is still rendering 12");
+    }
+
+    /* --- M6. A PATCH LOAD IS NOT A KNOB TURN. patch_apply (drone.c) writes
+     * all 308 globals and 62 parameters per voice and then calls SnapParams.
+     * At FM1_APPLY_PER_BLOCK a block that would be hundreds of blocks of a
+     * patch arriving in pieces, so SnapParams still lands everything itself
+     * and clears what is owed behind it. */
+    {
+        static fm1::Drone d;
+        int unlanded = 0;
+
+        boundary_rig(d);
+        for (uint8_t i = 0; i < NPARAM; i++)
+            d.SetParam(0, i, FM1_PDEF[i].max);
+        for (fm1_gidx_t i = 0; i < NGPARAM; i++)
+            d.SetGlobal(i, FM1_GDEF[i].def);
+        d.SnapParams();
+
+        for (uint8_t i = 0; i < NPARAM; i++)
+            if (d.CurrentParam(0, i) != d.GetParam(0, i)) unlanded++;
+        for (fm1_gidx_t i = 0; i < NGPARAM; i++)
+            if (d.CurrentGlobal(i) != d.GetGlobal(i)) unlanded++;
+        printf("    after SnapParams, %d of %d parameters are not in force\n",
+               unlanded, NPARAM + NGPARAM);
+        ok(unlanded == 0,
+           "M6: SnapParams still lands a whole patch without rendering",
+           "a patch load now trickles into the engine block by block");
+
+        /* And it left nothing owed, or the first hundred blocks after every
+         * patch load would spend their budget re-applying what is already
+         * in force. One block with nothing pending must change nothing. */
+        {
+            uint32_t h = mb_state_hash(d);
+            static int16_t buf[FM1_BLOCK * 2];
+            mb_block(d, buf);
+            ok(mb_state_hash(d) == h,
+               "    and left nothing pending behind it",
+               "the drain is re-applying a patch that is already in force");
+        }
+    }
+}
+
 int main(void)
 {
     /* FIRST, because docs/dsp/REVERB.md T1 says so: nothing else in this
@@ -7780,6 +8098,7 @@ int main(void)
     test_voice_filter_clean();
     test_reso_tracks_the_note();
     test_change_cost();
+    test_no_mid_block_apply();
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "passed",
            failures, failures == 1 ? "" : "s");

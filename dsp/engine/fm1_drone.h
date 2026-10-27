@@ -52,6 +52,28 @@
 #define FM1_VOICES 3
 #define FM1_BLOCK  256      /* the firmware's audio ISR block */
 
+/* --- THE MAIN LOOP / AUDIO ISR SEAM ---------------------------------------
+ *
+ * The audio interrupt (fm1_alnk0_irq in firmware/src/platform.c) preempts the
+ * main loop on the SAME CORE: core 1 is a worker that is started and waited
+ * for from inside the render, never a second writer. So the only reordering
+ * that can happen across this seam is the COMPILER's -- there is no store
+ * buffer a core can hide a write from itself in, and an interrupt entry is a
+ * hardware ordering point for everything the core has already retired.
+ *
+ * A compiler barrier is therefore exactly and only what is needed, which is
+ * the same conclusion platform.c reached for its USB rings; this is the same
+ * macro under a name that says which seam it guards. Spelled out rather than
+ * shared because dsp/ is MIT and may not include the firmware tree.
+ *
+ * NOT a no-op fallback on an unknown compiler: a barrier that silently is
+ * not one turns a correctness argument into a guess, on the audio path. */
+#if defined(__GNUC__) || defined(__clang__)
+#define FM1_PUBLISH() __asm__ volatile("" ::: "memory")
+#else
+#error "fm1_drone.h: FM1_PUBLISH needs a compiler barrier for this compiler"
+#endif
+
 namespace fm1 {
 
 #define FM1_FILTERS 2       /* per voice: OSC -> F1 -> VCA -> F2 -> pan */
@@ -368,6 +390,103 @@ class Drone {
 
  private:
     void ApplyPitch(uint8_t v);
+
+    /* --- PENDING APPLIES: how a knob reaches the engine ------------------
+     *
+     * SetParam and SetGlobal used to call ApplyParam / ApplyGlobal DIRECTLY
+     * for anything the smoothing predicate excluded -- every ENUM, which is
+     * ALGORITHM, a filter SLOPE, an FX TYPE, a reverb ROOM, CRUSH BITS. An
+     * apply is not a store: it re-points a reverb's line bases, clears the
+     * filter stages a new pole count does not use, reallocates slot state.
+     * Running that from the MAIN LOOP means the audio interrupt can land on
+     * any instruction of it and render the rest of its block out of a
+     * half-written structure. One block of wreckage at 5.8 ms is a click,
+     * and a click is what the owner reported ("the main sample zapper").
+     *
+     * So the main loop now only ever does two SINGLE-WORD stores -- the Q8
+     * target, and a bit saying it moved -- and the ISR is the only thing
+     * that touches a DSP structure. Render drains the bits at the top of
+     * the block, beside SlewBlock. The cost is one block of latency on a
+     * type change, well under the 60 ms repaint coalescing in drone.c.
+     *
+     * A BITMASK, not a queue and not a dirty range.
+     *
+     *   - A queue needs an overflow policy, and silently dropping a
+     *     parameter change is a worse failure than the race it replaced:
+     *     the instrument would simply not do what the knob said. A bitmask
+     *     cannot overflow, because it has one bit per parameter and
+     *     setting a bit twice is setting it once. It also COALESCES for
+     *     free -- spinning an encoder ten times inside one block costs one
+     *     apply of the final value, where a queue would cost ten.
+     *   - A dirty range would degenerate to "everything". The parameters a
+     *     menu touches are not neighbours: an FX TYPE is at G_FX_BASE and
+     *     a filter SLOPE is in the voice block, so any range spanning both
+     *     spans all 308 globals and the drain becomes a SnapParams.
+     *
+     * Sixteen words for the whole engine (62 voice parameters is two words
+     * each, 308 globals is ten), which is 64 bytes and one load per word to
+     * find nothing pending.
+     *
+     * THE ORDERING, which is the half that has to be argued rather than
+     * measured. Producer: write tgt[] / gtgt_[], FM1_PUBLISH(), set the
+     * bit. Consumer: read the word, FM1_PUBLISH(), read the target. The
+     * failure the barrier rules out is the bit becoming visible BEFORE the
+     * target: the ISR would see the bit, apply the OLD target, clear the
+     * bit, and the change would be lost for good. The other direction is
+     * harmless -- an interrupt between the target write and the bit lands
+     * the change one block later, which is the latency we already accepted.
+     *
+     * The read-modify-write on the producer's side (|=) can be preempted
+     * part-way, but it cannot LOSE a bit: the ISR only ever CLEARS and the
+     * main loop only ever SETS, so a stale read-back can at worst resurrect
+     * a bit the ISR has just finished applying. Re-applying is free --
+     * ApplyParam and ApplyGlobal both short-circuit on an unchanged byte,
+     * and the value is the one already in force in any case. */
+#define FM1_PEND_VW ((NPARAM  + 31) / 32)       /* words per voice: 2 */
+#define FM1_PEND_GW ((NGPARAM + 31) / 32)       /* words of globals: 10 */
+#define FM1_PEND_W  (FM1_VOICES * FM1_PEND_VW + FM1_PEND_GW)    /* 16 */
+
+    /* HOW MANY APPLIES ONE BLOCK MAY PAY FOR.
+     *
+     * Deferring the applies moves their cost out of the main loop and INTO
+     * the audio interrupt, where the steady-state peak is already 96% and
+     * the margin is four points (docs/HANDOFF.md; the figures are in
+     * test_change_cost). The most expensive single apply measured is a type
+     * load onto a used delay line at 26,274 instructions, 1.89% of a block.
+     * Two of them is 3.8% and fits; three does not.
+     *
+     * NOTHING IS DROPPED when the budget runs out -- the bits are state,
+     * not a queue, so what is left simply drains next block. A human cannot
+     * reach the cap at all: there is one encoder and one detent per 5.8 ms.
+     * The cap exists for a burst arriving over MIDI, where the worst a
+     * 31250-baud link can deliver is about 18 CCs per block; if every one
+     * of those were an enum the tail would land in 9 blocks, 52 ms, still
+     * inside the repaint coalescing. */
+#define FM1_APPLY_PER_BLOCK 2u
+
+    uint32_t   pend_[FM1_PEND_W];
+    /* WHERE THE LAST DRAIN STOPPED. Without it the cap starves: the drain
+     * would restart at voice 0 every block, so a sustained stream of voice
+     * parameter changes would keep the globals pending for as long as it
+     * lasted. Resuming here and wrapping once makes every word's turn come
+     * round within FM1_PEND_W drains whatever else is arriving. */
+    uint8_t    pend_cur_;
+
+    void MarkParam(uint8_t voice, uint8_t param)
+    {
+        FM1_PUBLISH();                  /* the target, THEN the bit */
+        pend_[voice * FM1_PEND_VW + (param >> 5)] |= 1u << (param & 31u);
+    }
+    void MarkGlobal(fm1_gidx_t param)
+    {
+        FM1_PUBLISH();
+        pend_[FM1_VOICES * FM1_PEND_VW + (param >> 5)] |=
+            1u << (param & 31u);
+    }
+
+    /* Apply what the main loop has asked for since the last block, up to
+     * FM1_APPLY_PER_BLOCK of it. Called at the top of Render. */
+    void DrainPending();
 
     /* Put `value` into force for real: store it in p[] and tell whichever
      * block owns it. Split out of SetParam so the slew can reach the same

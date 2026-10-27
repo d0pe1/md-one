@@ -265,6 +265,14 @@ void Drone::Init(uint32_t seed)
     }
     fx_rack_init(&rack_);
 
+    /* Nothing is owed at boot: Init has put every parameter in force itself.
+     * Zeroed here rather than relied on, for the reason the meters below
+     * spell out -- the engine lives in .pool on the device, which the loader
+     * clears, so a field left out of Init is correct on hardware and stack
+     * garbage everywhere else. */
+    for (uint32_t w = 0; w < FM1_PEND_W; w++) pend_[w] = 0;
+    pend_cur_ = 0;
+
     /* A different seed each, or four S&H modes would step in lockstep and
      * read as one modulator wired four ways. */
     for (uint8_t n = 0; n < FM1_LFOS; n++) {
@@ -496,12 +504,25 @@ void Drone::SetParam(uint8_t voice, uint8_t param, uint8_t value)
         d.tgt[param] = (int16_t)out;
 
         /* A slewed parameter only gets a new destination here; SlewBlock
-         * walks it there. Everything else lands now -- an enum has nowhere
-         * to slide to, and waiting a block to change filter mode would just
-         * be lag. */
+         * walks it there. Everything else is an enum with nowhere to slide
+         * to, so it has to land in ONE step -- but not in THIS one.
+         *
+         * It used to call ApplyParam straight from here, which is the main
+         * loop writing filter stages and slot state with the audio
+         * interrupt free to preempt mid-structure; see the PENDING APPLIES
+         * comment in fm1_drone.h. All that happens here now is a bit, and
+         * Render lands the value at the top of the next block.
+         *
+         * THE ACCUMULATOR STILL MOVES HERE, and it has to. SlewBlock walks
+         * anything whose acc is behind its tgt, with no idea whether the
+         * parameter is an enum -- leaving acc behind would hand the enum
+         * straight back to the slew the moment the drain was held up by
+         * its budget, and walking an enum is the fault this engine already
+         * fixed once. It is a halfword store to a word nothing reads until
+         * the drain, so it costs nothing and races with nothing. */
         if (!fm1_param_is_smoothed(param)) {
             d.acc[param] = (int16_t)out;
-            ApplyParam(voice, param, (uint8_t)(out >> 8));
+            MarkParam(voice, param);
         }
     }
 }
@@ -631,9 +652,13 @@ void Drone::SetGlobal(fm1_gidx_t param, uint8_t value)
             out = (int32_t)FM1_GDEF[param].max << 8;
         gtgt_[param] = (int16_t)out;
 
+        /* A bit rather than the apply, exactly as SetParam above: this is
+         * the path a reverb ROOM, an FX TYPE and a filter SLOPE all take,
+         * and every one of those applies rewrites a structure the audio
+         * interrupt may be half way through reading. */
         if (!GSmoothed(param)) {
             gacc_[param] = (int16_t)out;
-            ApplyGlobal(param, (uint8_t)(out >> 8));
+            MarkGlobal(param);
         }
     }
 }
@@ -834,10 +859,13 @@ uint8_t Drone::NudgeParam(uint8_t voice, uint8_t param, int32_t delta, int snap)
         int32_t out = NudgeQ8(d.tgt[param], delta, snap, FM1_PDEF[param].max);
         d.tgt[param] = (int16_t)out;
         /* An unslewed parameter has no accumulator walking it anywhere, so
-         * it has to land now -- the same split SetParam makes. */
+         * it has to land in one step -- queued for the next block, the same
+         * split SetParam makes and for the same reason. THIS is the path
+         * the owner's report is about: "menu changes ... feels like the
+         * main sample zapper" is an encoder, and an encoder arrives here. */
         if (!fm1_param_is_smoothed(param)) {
             d.acc[param] = (int16_t)out;
-            ApplyParam(voice, param, (uint8_t)(out >> 8));
+            MarkParam(voice, param);
         }
         return (uint8_t)(out >> 8);
     }
@@ -851,7 +879,7 @@ uint8_t Drone::NudgeGlobal(fm1_gidx_t param, int32_t delta, int snap)
         gtgt_[param] = (int16_t)out;
         if (!GSmoothed(param)) {
             gacc_[param] = (int16_t)out;
-            ApplyGlobal(param, (uint8_t)(out >> 8));
+            MarkGlobal(param);
         }
         return (uint8_t)(out >> 8);
     }
@@ -942,6 +970,23 @@ void Drone::SetFine(uint8_t voice, uint8_t param, uint8_t frac)
     }
 }
 
+/* STILL DIRECT, AND STILL ALL AT ONCE, which is the answer to "what does
+ * patch_apply do now".
+ *
+ * patch_apply (firmware/src/drone.c) writes all 308 globals and 62
+ * parameters per voice and then calls this. Each of those Set calls only
+ * raises a bit, so by the time it arrives the mask holds most of the engine
+ * -- and draining that at two applies a block would take 278 blocks, 1.6
+ * seconds of a patch arriving in pieces. So this lands everything itself
+ * and clears the mask behind it: a patch load costs exactly what it cost
+ * before, zero blocks of draining.
+ *
+ * It stays on the main loop's side of the seam, and that is a DELIBERATE
+ * limit rather than an oversight. A patch load is already a discontinuity
+ * -- every voice is re-noted and re-gated around it -- so the one block it
+ * can corrupt is a block nobody is listening to for continuity. Closing it
+ * properly means suspending the render across the load, which is a change
+ * to the firmware's audio path and not to this file. */
 void Drone::SnapParams()
 {
     for (uint8_t v = 0; v < FM1_VOICES; v++) {
@@ -955,6 +1000,96 @@ void Drone::SnapParams()
         gacc_[i] = gtgt_[i];
         ApplyGlobal(i, (uint8_t)(gtgt_[i] >> 8));
     }
+    /* Everything is in force, so nothing is owed. Leaving the bits set
+     * would make the next block re-apply a few hundred parameters that
+     * already hold their values -- harmless, but it would spend the
+     * budget for the first hundred blocks after every patch load. */
+    for (uint32_t w = 0; w < FM1_PEND_W; w++) pend_[w] = 0;
+}
+
+/* --- the drain -------------------------------------------------------------
+ *
+ * The other end of SetParam / SetGlobal / NudgeParam / NudgeGlobal. Runs at
+ * the top of every block, inside the audio interrupt, and is the ONLY place
+ * an enum-valued parameter reaches the DSP.
+ *
+ * WHAT IT COSTS WITH NOTHING PENDING, which is the common case by a very
+ * long way -- a knob is turned for a second or two and then the instrument
+ * is played for minutes: sixteen word loads, sixteen compares against zero
+ * and sixteen not-taken branches, plus the loop. Call it fifty instructions
+ * against a block of 1,393,152, which is 0.004%, or about a thousandth of
+ * what SlewBlock beside it already spends walking its 246 accumulators.
+ * There is no allocation, no scan of the parameter space and no work
+ * proportional to NGPARAM unless a bit is actually set.
+ */
+void Drone::DrainPending()
+{
+    uint32_t budget = FM1_APPLY_PER_BLOCK;
+    uint32_t n;
+
+    for (n = 0; n < FM1_PEND_W; n++) {
+        /* From where the last drain stopped, wrapping once: see pend_cur_. */
+        uint32_t w = pend_cur_ + n;
+        uint32_t bits, k, base;
+        uint8_t  v;
+
+        if (w >= FM1_PEND_W) w -= FM1_PEND_W;
+
+        bits = pend_[w];
+        if (!bits) continue;            /* the idle path: one load, one test */
+
+        /* THE WORD, THEN WHAT IT NAMES. The producer wrote the target,
+         * published, then set this bit; reading the bit first and the
+         * target second is the matching half. Without this the compiler is
+         * free to hoist the tgt[] load above the pend_[] load, which would
+         * let a drain apply a value the main loop had not finished writing
+         * -- the same race in the other direction. */
+        FM1_PUBLISH();
+
+        if (w < (uint32_t)FM1_VOICES * FM1_PEND_VW) {
+            v    = (uint8_t)(w / FM1_PEND_VW);
+            base = (w % FM1_PEND_VW) * 32u;
+            for (k = 0; k < 32u; k++) {
+                uint32_t i = base + k;
+                if (i >= NPARAM) break;
+                if (!(bits & (1u << k))) continue;
+                if (!budget) break;
+                bits &= ~(1u << k);
+                v_[v].acc[i] = v_[v].tgt[i];
+                ApplyParam(v, (uint8_t)i, (uint8_t)(v_[v].tgt[i] >> 8));
+                budget--;
+            }
+        } else {
+            base = (w - (uint32_t)FM1_VOICES * FM1_PEND_VW) * 32u;
+            for (k = 0; k < 32u; k++) {
+                fm1_gidx_t i = (fm1_gidx_t)(base + k);
+                if (i >= NGPARAM) break;
+                if (!(bits & (1u << k))) continue;
+                if (!budget) break;
+                bits &= ~(1u << k);
+                gacc_[i] = gtgt_[i];
+                ApplyGlobal(i, (uint8_t)(gtgt_[i] >> 8));
+                budget--;
+            }
+        }
+
+        /* Written back once, after the applies: nothing can observe this
+         * word in between, because the main loop cannot run inside the
+         * interrupt that is running this. */
+        pend_[w] = bits;
+
+        if (!budget) {
+            /* Out of budget with work left. Resume HERE next block -- at
+             * this word, not after it -- so the rest of it is applied
+             * before anything behind it in the rotation. Nothing has been
+             * dropped: a bit left set is a parameter still owed. */
+            pend_cur_ = (uint8_t)w;
+            return;
+        }
+    }
+    /* Nothing is owed any more, so the rotation has no one to be fair to:
+     * back to the top, where the common case costs one load per word. */
+    pend_cur_ = 0;
 }
 
 /* One slew step for everything in flight, once per block.
@@ -1937,6 +2072,18 @@ void Drone::Render(int16_t *out, uint32_t n)
 {
     while (n) {
         uint32_t chunk = (n > FM1_BLOCK) ? FM1_BLOCK : n;
+
+        /* FIRST, before anything reads a DSP structure: put into force
+         * whatever the main loop asked for since the last block.
+         *
+         * Before SlewBlock, not after, and that is the order the engine
+         * already had -- a direct apply from SetParam happened before the
+         * next block's slew step, so keeping it here changes nothing about
+         * which value a block renders with. It also matters for an FX TYPE,
+         * whose apply lands the channel's in-flight slot accumulators onto
+         * the OLD effect before re-typing; a slew step taken first would
+         * have moved them under it. */
+        DrainPending();
 
         /* Walk every parameter one step toward where it was put. Block rate,
          * because a 172 Hz staircase on a gain is inaudible while a 128-step
