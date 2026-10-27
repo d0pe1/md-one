@@ -158,6 +158,32 @@ void fm1_drone_init(void)
     fm1_ccmap_build(&g_cc);
 }
 
+/* THE FOUR NOTE CALLS ONLY ENQUEUE, as of the pending-note-event change.
+ *
+ * What drone.c sees: a note, a gate or a strike takes effect at the start of
+ * the next audio block rather than on the spot -- up to 5.805 ms later, and
+ * never in the middle of a block the interrupt is already rendering. Nothing
+ * on the firmware side has to change for that:
+ *
+ *   - apply_gates() reaches exactly the same state. It loops every voice and
+ *     calls set_gate unconditionally, and the "only on an edge" test that
+ *     kept it from re-gating the voices you did not touch is still there --
+ *     it moved into the drain, where the gate byte it compares against now
+ *     lives. A note_on queued ahead of apply_gates' set_gate(v, 1) has
+ *     already raised that gate by the time the set_gate is applied, so it is
+ *     the no-op it has always been. ORDER IS PRESERVED, which is what makes
+ *     that true: one queue, drained front to back.
+ *   - patch_apply's note_on / snap_params / apply_gates sequence survives for
+ *     the same reason. snap_params lands the parameters immediately and does
+ *     NOT discard the queued notes, so the notes are applied on the next
+ *     block with the patch's octave and detune already in force.
+ *   - voice_releases() and the DRONE / ANALOG / DIGITAL decision are
+ *     untouched: the engine still releases whenever a note_off reaches it,
+ *     and whether to send one is still drone.c's call.
+ *
+ * The one thing a caller may NOT do any more is read state back between the
+ * call and the next block -- fm1_drone_env_stage() right after a note_on
+ * reports the stage the note has not reached yet. Nothing in drone.c does. */
 void fm1_drone_note_on(uint8_t v, uint8_t n) { g_drone.NoteOn(v, n); }
 void fm1_drone_note_off(uint8_t v)           { g_drone.NoteOff(v); }
 void fm1_drone_strike(uint8_t v)             { g_drone.Strike(v); }

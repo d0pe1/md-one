@@ -5492,6 +5492,13 @@ static void test_mod_env_retrigger(void)
         /* SUSTAIN below full, or a restart is a step of zero and invisible. */
         d.SetGlobal(G_EN(0, G_EN_SUS), 20);
         d.SetParam(0, P_SUSTAIN, 20);
+        /* AN ATTACK LONGER THAN A BLOCK, ~100 ms on the 0.4 ms .. 7 s
+         * geometric sweep. The stage is now read one Render after the note
+         * -- a note is queued and applied at a block boundary -- and at the
+         * table default the attack is over inside those 5.8 ms, so the
+         * envelope would read DECAY and the restart would be invisible. The
+         * 70-block warm-up is 406 ms and still reaches SUSTAIN first. */
+        d.SetParam(0, P_ATTACK, 52);
         d.SnapParams();
 
         d.NoteOn(0, 45);
@@ -5505,8 +5512,20 @@ static void test_mod_env_retrigger(void)
         /* THE GESTURE: a second note, with NO note-off between -- which is
          * exactly what DRONE mode delivers to the engine. */
         d.NoteOn(0, 50);
+        /* ONE BLOCK BEFORE READING THE STAGE, because a note is queued now
+         * and applied at the top of the next Render -- see the PENDING NOTE
+         * EVENTS block in fm1_drone.h. This used to read the stage with no
+         * render between, which was only ever true because NoteOn mutated
+         * the envelope from the main loop: the assertion is the same one,
+         * taken at the boundary the note actually lands on.
+         *
+         * Note that the attack is still visible AFTER that block has
+         * rendered: DrainNotes runs before anything reads the envelope, so
+         * the block itself is rendered with the restart in it. */
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
         voice_after = d.EnvStage(0);
-        for (b = 0; b < 6; b++) {
+        for (b = 0; b < 5; b++) {
             for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
             d.Render(buf, FM1_BLOCK);
         }
@@ -8033,6 +8052,389 @@ static void test_no_mid_block_apply(void)
     }
 }
 
+/* --- a NOTE may not reach a block already under way -------------------------
+ *
+ * The other half of the seam above, and the half that fires on every note
+ * rather than only when a menu is touched.
+ *
+ * NoteOn, NoteOff, SetGate and Strike used to write, FROM THE MAIN LOOP:
+ * DroneVoice::note, ::gate, ::pitch_now, ::strikes, the VCA envelope's gate
+ * and stage, the oscillator's pitch and its strike flag, and -- through
+ * ApplyPitch -- both filters' key and both slots' key and comb delay. The
+ * audio interrupt was free to land on any instruction of that and render the
+ * rest of its block through a structure half way between two notes. N0 below
+ * measures what that is worth as a waveform discontinuity.
+ *
+ * WHAT A HOST CAN AND CANNOT SAY, exactly as test_no_mid_block_apply says it:
+ * there is no interrupt here and no seam inside Drone::Render to inject one
+ * at, so the instruction-level interleaving cannot be reproduced. What is
+ * asserted instead is the CONDITION for it -- a note call must write NOTHING
+ * the renderer reads -- which is strictly stronger and does not depend on
+ * where a test can place a preemption.
+ *
+ * And the other half, which a careless fix breaks: the note must still LAND,
+ * at the next boundary, exactly once, in the order it was played, with the
+ * strikes counter and the edge-only gate behaving as they did.
+ */
+
+/* Everything a note event writes that the renderer reads and a test can
+ * reach. Summed, because the question is only ever "did any of it move".
+ *
+ * Deliberately NOT the same set as mb_state_hash: that one watches p[] and
+ * the effect channels, which a note never touches, and watches none of
+ * this. A note that mutated the engine would have slipped straight past it. */
+static uint32_t nb_note_hash(const fm1::Drone &d)
+{
+    uint32_t h = 2166136261u;
+    for (uint8_t v = 0; v < FM1_VOICES; v++) {
+        const fm1::DroneVoice &x = d.VoiceState(v);
+        h = (h ^ (uint32_t)(uint16_t)x.note)       * 16777619u;
+        h = (h ^ (uint32_t)x.gate)                 * 16777619u;
+        h = (h ^ (uint32_t)x.strikes)              * 16777619u;
+        h = (h ^ (uint32_t)(uint16_t)x.pitch_base) * 16777619u;
+        h = (h ^ (uint32_t)x.pitch_now)            * 16777619u;
+        h = (h ^ (uint32_t)x.env.gate)             * 16777619u;
+        h = (h ^ (uint32_t)x.env.stage)            * 16777619u;
+        h = (h ^ (uint32_t)x.env.level)            * 16777619u;
+        for (uint8_t f = 0; f < FM1_FILTERS; f++)
+            h = (h ^ (uint32_t)(uint16_t)x.f[f].key) * 16777619u;
+        for (uint8_t s = 0; s < FM1_SLOTS; s++)
+            h = (h ^ (uint32_t)(uint16_t)x.sl[s].key) * 16777619u;
+    }
+    return h;
+}
+
+/* The worst step between neighbouring samples of one channel. The signature
+ * of a structure that changed under the render: a drone is a continuous
+ * waveform and its sample-to-sample slope is bounded by its own bandwidth,
+ * so a single large step is not a sound, it is a seam. */
+static int32_t nb_worst_step(const int16_t *b, uint32_t frames)
+{
+    int32_t worst = 0;
+    for (uint32_t i = 1; i < frames; i++) {
+        int32_t s = (int32_t)b[i * 2] - (int32_t)b[(i - 1) * 2];
+        if (s < 0) s = -s;
+        if (s > worst) worst = s;
+    }
+    return worst;
+}
+
+static void test_no_mid_block_note(void)
+{
+    static fm1::Drone V, N;
+    static int16_t vb[FM1_BLOCK * 2], nb[FM1_BLOCK * 2];
+    int b;
+
+    printf("\na note may not reach a block already under way\n");
+
+    boundary_rig(V);
+    boundary_rig(N);
+    for (b = 0; b < 12; b++) { mb_block(V, vb); mb_block(N, nb); }
+
+    ok(!mb_differs(vb, nb, FM1_BLOCK) && nb_note_hash(V) == nb_note_hash(N),
+       "two identically set up engines are the same engine",
+       "the rig is not deterministic");
+
+    /* --- N0. WHAT THE ARTEFACT IS WORTH. A note applied part way through a
+     * block against the same block rendered whole. Half a block, the note,
+     * the other half -- which is the closest a host gets to the preemption,
+     * and the exact shape the previous agent used for a parameter.
+     *
+     * This assertion is about the NOTE, not about the fix: it stays true
+     * after it, and it is the reason the fix has to exist. A note is a
+     * large discontinuity wherever it lands, so the only safe place for it
+     * to land is a boundary, where the block it starts is built around it
+     * instead of torn by it. */
+    {
+        static fm1::Drone T, C;
+        static int16_t tb[FM1_BLOCK * 2], cb[FM1_BLOCK * 2];
+        int32_t torn, clean;
+        const uint32_t half = FM1_BLOCK / 2u;
+
+        /* A TUNED COMB IN THE CHAIN, which is the structure a note actually
+         * tears. ApplyPitch calls fm1_slot_set_key, and a comb derives its
+         * DELAY LENGTH from the key: move it and the read tap jumps to a
+         * different place in the line, which is a step with no slope at all.
+         * The plain oscillator does not show this -- its phase is
+         * continuous across a pitch change, so a bare retune is a glide,
+         * not a seam. The owner plays through the combs. */
+        for (uint8_t k = 0; k < 2; k++) {
+            fm1::Drone &e = k ? C : T;
+            boundary_rig(e);
+            e.SetParam(0, P_SL(0, P_SL_TYPE), SL_COMB);
+            e.SetParam(0, P_SL(0, P_SL_P1), 64);        /* unison */
+            e.SetParam(0, P_SL(0, P_SL_P2), 120);       /* long tail */
+            e.SetParam(0, P_SL(0, P_SL_MIX), 127);      /* all comb */
+            e.SnapParams();
+        }
+        for (b = 0; b < 12; b++) { mb_block(T, tb); mb_block(C, cb); }
+
+        mb_zero(tb, FM1_BLOCK);
+        mb_zero(cb, FM1_BLOCK);
+        T.Render(tb, half);
+        T.NoteOn(0, 57);                    /* an octave up, and a strike */
+        T.Render(tb + half * 2u, half);
+        C.Render(cb, half);
+        C.Render(cb + half * 2u, half);
+
+        torn  = nb_worst_step(tb, FM1_BLOCK);
+        clean = nb_worst_step(cb, FM1_BLOCK);
+        printf("    worst neighbouring-sample step: undisturbed %ld, "
+               "note applied at sample %u %ld (%ldx)\n",
+               (long)clean, (unsigned)half, (long)torn,
+               clean ? (long)(torn / clean) : 0L);
+        printf("    the step AT sample %u itself: undisturbed %ld, "
+               "note applied %ld\n", (unsigned)half,
+               (long)(cb[half * 2] - cb[(half - 1) * 2]),
+               (long)(tb[half * 2] - tb[(half - 1) * 2]));
+        ok(torn > clean * 3,
+           "N0: a note applied inside a block is a step nothing else makes",
+           "the rig is not loud enough or the note is not changing anything, "
+           "so the rest of this test is measuring nothing");
+    }
+
+    /* --- N1. THE RACE ITSELF. Every note call the firmware makes, made
+     * where drone.c makes them -- from the main loop, with the audio
+     * interrupt live. Not one of them may put anything into force. */
+    {
+        uint32_t before = nb_note_hash(V);
+        V.NoteOn(0, 57);
+        V.Strike(1);
+        V.SetGate(2, 1);
+        V.NoteOff(0);
+        ok(nb_note_hash(V) == before,
+           "N1: no note call puts anything into force outside a render",
+           "the main loop mutated DSP state the audio interrupt reads: an "
+           "interrupt landing inside ApplyPitch renders the rest of its "
+           "block through a comb whose delay moved under it, and that is "
+           "the crackle on every note");
+        ok(V.NoteDrops() == 0,
+           "    and nothing was refused",
+           "the queue overflowed on four events");
+    }
+
+    /* --- N2. AND THE BLOCK ALREADY SET UP IS THE OLD ONE. */
+    ok(!mb_differs(vb, nb, FM1_BLOCK),
+       "N2: the block in the buffer is untouched by the notes",
+       "a note reached audio that had already been rendered");
+
+    /* --- N3. AND IT LANDS, at the next boundary, in ONE block, exactly
+     * once. Unlike a parameter the drain is not budgeted: a bit left set is
+     * a parameter still owed and costs nothing to owe, while a note held
+     * back is the jitter this change exists to bound. */
+    {
+        static fm1::Drone d;
+        static int16_t buf[FM1_BLOCK * 2];
+        uint8_t s0;
+
+        boundary_rig(d);
+        for (b = 0; b < 4; b++) mb_block(d, buf);
+        s0 = d.VoiceState(0).strikes;
+
+        d.NoteOn(0, 57);
+        ok(d.VoiceState(0).note == 45 && d.VoiceState(0).strikes == s0,
+           "N3: a single note is still not applied by the main loop",
+           "the cheap path skipped the queue");
+        mb_block(d, buf);
+        ok(d.VoiceState(0).note == 57 && d.VoiceState(0).strikes ==
+               (uint8_t)(s0 + 1u) && d.VoiceState(0).gate == 1,
+           "    and one block puts it in force",
+           "a single note took more than one block, or did not strike");
+        mb_block(d, buf);
+        ok(d.VoiceState(0).strikes == (uint8_t)(s0 + 1u),
+           "    and the next block does not apply it again",
+           "the drain is re-reading an entry it has already consumed");
+    }
+
+    /* --- N4. ORDER. Two notes to one voice inside a single window are two
+     * events, and a note-off must not overtake the note-on in front of it
+     * -- that is a voice stuck on, which is the failure a coalescing
+     * bitmask would have shipped. Both directions, from one state. */
+    {
+        static fm1::Drone a, c;
+        static int16_t ab[FM1_BLOCK * 2], cb2[FM1_BLOCK * 2];
+
+        boundary_rig(a);
+        boundary_rig(c);
+        for (b = 0; b < 4; b++) { mb_block(a, ab); mb_block(c, cb2); }
+
+        a.NoteOn(0, 60);
+        a.NoteOff(0);               /* played last: the voice ends up closed */
+        c.NoteOff(0);
+        c.NoteOn(0, 60);            /* played last: the voice ends up open */
+        mb_block(a, ab);
+        mb_block(c, cb2);
+        ok(a.VoiceState(0).gate == 0 && a.VoiceState(0).env.gate == 0,
+           "N4: note-on then note-off leaves the voice closed",
+           "the drain reordered the pair: a note-off that overtakes its "
+           "note-on is a voice that never stops");
+        ok(c.VoiceState(0).gate == 1 && c.VoiceState(0).env.gate == 1,
+           "    and note-off then note-on leaves it open",
+           "the drain reordered the pair the other way");
+        /* Both notes struck either way: two events, two strikes, whatever
+         * the gate did. */
+        ok(a.VoiceState(0).strikes == c.VoiceState(0).strikes,
+           "    and both orders struck the voice the same number of times",
+           "an event was coalesced away");
+    }
+
+    /* --- N5. THE STRIKES COUNTER. NoteOn bumps it; SetGate must not --
+     * mute and solo move the gate without a note existing, and the
+     * modulation envelopes retrigger off this counter in DRONE mode where
+     * the gate never falls. */
+    {
+        static fm1::Drone d;
+        static int16_t buf[FM1_BLOCK * 2];
+        uint8_t s0;
+
+        boundary_rig(d);
+        for (b = 0; b < 4; b++) mb_block(d, buf);
+        s0 = d.VoiceState(0).strikes;
+
+        d.SetGate(0, 0);
+        d.SetGate(0, 1);
+        d.Strike(0);
+        mb_block(d, buf);
+        ok(d.VoiceState(0).strikes == s0,
+           "N5: SetGate and Strike still do not strike the note counter",
+           "a mute or a HIT now retriggers every modulation envelope bound "
+           "to the voice");
+        d.NoteOn(0, 45);
+        mb_block(d, buf);
+        ok(d.VoiceState(0).strikes == (uint8_t)(s0 + 1u),
+           "    and NoteOn still does",
+           "the modulation envelopes can no longer see a note in DRONE mode");
+    }
+
+    /* --- N6. apply_gates(), WHICH IS WHAT THE FIRMWARE ACTUALLY CALLS and
+     * which this change may not edit. It loops every voice and calls
+     * SetGate for each on every key press, every MUTE and every SOLO, so
+     * the edge test is what stops it restarting the ATTACK of the voices
+     * you did not touch. That test moved from SetGate into the drain --
+     * same test, same byte, other side of the seam -- so this is the
+     * assertion that it survived the move.
+     *
+     * A LOW SUSTAIN AND A SLOW ATTACK, because at the shipped SUSTAIN of
+     * 127 a spurious re-gate is a step of zero and invisible, which is
+     * exactly how it hid the first time. */
+    {
+        static fm1::Drone d;
+        static int16_t buf[FM1_BLOCK * 2];
+        uint8_t stage_before;
+
+        boundary_rig(d);
+        d.SetParam(0, P_SUSTAIN, 20);
+        d.SetParam(0, P_ATTACK, 52);        /* ~60 ms: longer than a block */
+        d.SnapParams();
+        d.NoteOn(0, 45);
+        for (b = 0; b < 40; b++) mb_block(d, buf);
+        stage_before = d.VoiceState(0).env.stage;
+
+        /* apply_gates, verbatim: every voice, unconditionally. Voice 0 is
+         * already audible, so nothing about it may move. */
+        for (uint8_t v = 0; v < FM1_VOICES; v++) d.SetGate(v, v == 0 ? 1 : 0);
+        mb_block(d, buf);
+        ok(stage_before == ENV_SUSTAIN &&
+           d.VoiceState(0).env.stage == ENV_SUSTAIN,
+           "N6: apply_gates over every voice does not re-gate a sounding one",
+           "the edge test did not survive the move into the drain: every "
+           "key press now swells the whole bed");
+
+        /* And the voice it DOES change still changes. */
+        d.SetGate(0, 0);
+        mb_block(d, buf);
+        ok(d.VoiceState(0).gate == 0 && d.VoiceState(0).env.gate == 0,
+           "    and a real edge still reaches the envelope",
+           "the edge test is swallowing changes, so MUTE does nothing");
+    }
+
+    /* --- N7. THE RELEASING MODES STILL RELEASE. The engine releases on a
+     * note-off in every mode -- it is drone.c's voice_releases() that
+     * decides whether to send one, and DRONE's "ignore the note-off" lives
+     * there and not here. What this file owes that decision is that a
+     * note-off, when it IS sent, still reaches the envelope. */
+    {
+        for (uint8_t m = 0; m < ENV_M_NMODES; m++) {
+            static fm1::Drone d;
+            static int16_t buf[FM1_BLOCK * 2];
+            char what[64];
+
+            boundary_rig(d);
+            d.SetParam(0, P_ENV_MODE, m);
+            d.SetParam(0, P_RELEASE, 60);
+            d.SnapParams();
+            d.NoteOn(0, 45);
+            for (b = 0; b < 20; b++) mb_block(d, buf);
+            d.NoteOff(0);
+            mb_block(d, buf);
+            snprintf(what, sizeof what,
+                     "N7: %s still releases on a note-off",
+                     FM1_ENVMODE_NAME[m]);
+            ok(d.VoiceState(0).env.stage == ENV_RELEASE &&
+               d.VoiceState(0).env.gate == 0, what,
+               "the note-off did not reach the envelope");
+        }
+    }
+
+    /* --- N8. A PATCH LOAD. patch_apply (drone.c) calls note_on for every
+     * voice, then SnapParams, then apply_gates -- so SnapParams runs with
+     * notes already queued and must not swallow them, and the gates that
+     * follow must land on the notes rather than ahead of them. */
+    {
+        static fm1::Drone d;
+        static int16_t buf[FM1_BLOCK * 2];
+        int wrong = 0;
+
+        d.Init();
+        for (uint8_t v = 0; v < FM1_VOICES; v++)
+            d.NoteOn(v, (uint8_t)(40 + v * 5));
+        d.SnapParams();
+        for (uint8_t v = 0; v < FM1_VOICES; v++) d.SetGate(v, 1);
+        mb_block(d, buf);
+        for (uint8_t v = 0; v < FM1_VOICES; v++)
+            if (d.VoiceState(v).note != (int16_t)(40 + v * 5) ||
+                d.VoiceState(v).gate != 1 ||
+                d.VoiceState(v).strikes != 1)
+                wrong++;
+        ok(wrong == 0,
+           "N8: a patch load lands every voice's note and gate in one block",
+           "SnapParams ate the queued notes, or the gates landed first");
+    }
+
+    /* --- N9. THE QUEUE IS BIGGER THAN ANY BLOCK CAN FILL IT.
+     *
+     * 152 MIDI messages can reach drone.c between two drains -- 96 arriving
+     * over the 6 USB frames a 5.805 ms block spans, plus the 56 EP1_ROOM
+     * allows the ring to be holding when the window opens -- and each of
+     * those costs at most one note call plus apply_gates' FM1_VOICES
+     * SetGates. The bound is the burst this pushes; it must not drop, and
+     * the drain must clear all of it in the one block. */
+    {
+        static fm1::Drone d;
+        static int16_t buf[FM1_BLOCK * 2];
+        const uint32_t burst = 152u * (1u + FM1_VOICES);
+
+        boundary_rig(d);
+        mb_block(d, buf);
+        for (uint32_t i = 0; i < burst; i++) {
+            if ((i & 3u) == 0) d.NoteOn(0, (uint8_t)(40 + (i & 7u)));
+            else               d.SetGate((uint8_t)(i % FM1_VOICES), 1);
+        }
+        printf("    worst burst between two drains is %u entries, "
+               "the queue holds %u\n", (unsigned)burst, (unsigned)FM1_NQ);
+        ok(burst <= FM1_NQ,
+           "N9: the worst burst fits, so overflow is unreachable",
+           "the sizing arithmetic no longer covers the arrival rate");
+        ok(d.NoteDrops() == 0,
+           "    and nothing was refused",
+           "the queue overflowed below its own bound");
+        mb_block(d, buf);
+        ok(d.VoiceState(0).note == (int16_t)(40 + ((burst - 4u) & 7u)),
+           "    and one block drained all of it, newest last",
+           "the drain is budgeted or is losing the tail of a burst");
+    }
+}
+
 int main(void)
 {
     /* FIRST, because docs/dsp/REVERB.md T1 says so: nothing else in this
@@ -8099,6 +8501,7 @@ int main(void)
     test_reso_tracks_the_note();
     test_change_cost();
     test_no_mid_block_apply();
+    test_no_mid_block_note();
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "passed",
            failures, failures == 1 ? "" : "s");

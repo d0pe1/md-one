@@ -180,6 +180,13 @@ class Drone {
 
     /* --- control, from the main loop ----------------------------------- */
 
+    /* ALL FOUR OF THESE ONLY ENQUEUE. See the PENDING NOTE EVENTS block
+     * below: the apply happens at the top of the next Render, inside the
+     * audio interrupt, and nothing here writes a structure the renderer
+     * reads. The visible consequence is that a note takes effect at the next
+     * block boundary -- up to 5.805 ms -- rather than at the instant the
+     * main loop asked for it. */
+
     /* MIDI note on: sets pitch, strikes, opens the gate. 14 of Braids' shapes
      * are silent without the strike. */
     void NoteOn(uint8_t voice, uint8_t note);
@@ -187,8 +194,21 @@ class Drone {
 
     /* Silence or restore a voice WITHOUT re-striking it. NoteOn re-excites the
      * shape, which is wrong for mute/solo: un-soloing a bowed voice should
-     * return it as it was, not re-bow it. */
+     * return it as it was, not re-bow it.
+     *
+     * The "only on an edge" test that used to live here moved into the
+     * drain, where the gate it has to compare against now lives. It is the
+     * same test against the same byte; see ApplyNote. */
     void SetGate(uint8_t voice, uint8_t on);
+
+    /* HOW MANY NOTE EVENTS WERE REFUSED BECAUSE THE QUEUE WAS FULL.
+     *
+     * Structurally zero: FM1_NQ is sized above the worst burst that can
+     * reach the engine between two drains (the arithmetic is below). It is
+     * reported for the same reason usb.c reports midi_drop_cnt -- a non-zero
+     * value does not mean the instrument is busy, it means a producer was
+     * added without the sizing being redone. */
+    uint16_t NoteDrops() const { return nq_drop_; }
 
     /* How many voices this core renders itself; the rest go to the worker.
      * FM1_VOICES (the default) hands nothing over. Takes effect on the next
@@ -390,6 +410,133 @@ class Drone {
 
  private:
     void ApplyPitch(uint8_t v);
+
+    /* --- PENDING NOTE EVENTS: how a note reaches the engine --------------
+     *
+     * The same seam as the PENDING APPLIES below, and the same fault: NoteOn,
+     * NoteOff, SetGate and Strike wrote `gate`, `note`, `pitch_now`, the VCA
+     * envelope, the oscillator's pitch and strike flag, and -- through
+     * ApplyPitch -- both filters' key and both slots' key and comb delay,
+     * ALL FROM THE MAIN LOOP, with the audio interrupt free to land on any
+     * instruction of it. A comb whose delay moves half way through a block
+     * is a single-sample step, and this one fires ON EVERY NOTE, which is
+     * why dense playing crackles where a knob turn only clicks.
+     *
+     * A QUEUE, NOT A BITMASK, and the difference is the whole design.
+     *
+     * A parameter change is "index i moved, go and look": the value is
+     * already in tgt[] and setting the bit twice is setting it once, so a
+     * bitmask coalesces for free and cannot overflow. A NOTE CARRIES ITS
+     * OWN DATA -- which voice, what pitch, gate up or down -- and two notes
+     * to the same voice inside one block are TWO EVENTS, not one. Coalescing
+     * them would drop a strike, which is exactly the retrigger the strikes
+     * counter was added to preserve. So the events are queued, in order, and
+     * applied in order.
+     *
+     * ONE ENTRY IS ONE HALFWORD: kind in bits 12..10, voice in 9..7, note or
+     * gate in 6..0. Thirteen bits, so the whole event is a single aligned
+     * store -- the producer never publishes a half-written event, whatever
+     * the interrupt does.
+     *
+     * HOW BIG, AND WHY OVERFLOW IS UNREACHABLE RATHER THAN HANDLED. The
+     * same shape of argument usb.c's EP1_ROOM makes for a dropped packet:
+     *
+     *   - a USB frame is 1 ms and carries at most one 64-byte EP1 OUT
+     *     packet, which is 16 USB-MIDI events (usb.c, ep1_take);
+     *   - a block is 256 frames at 44.1 kHz = 5.805 ms, and at most
+     *     ceil(5.805) = 6 frame starts fall inside a window that long, so
+     *     at most 6 x 16 = 96 events ARRIVE between two drains;
+     *   - the ring may already be holding events when the window opens.
+     *     EP1_ROOM refuses a packet unless 24 of the 64 slots are free, so
+     *     the fill after the largest accepted packet is at most 40 + 16 =
+     *     56, and midi_service drains the whole ring in one pass -- so all
+     *     56 can reach the engine inside the same window;
+     *   - 96 + 56 = 152 MIDI messages per drain interval;
+     *   - each of those costs at most one note call plus one apply_gates(),
+     *     and apply_gates calls SetGate for every voice: 1 + FM1_VOICES = 4
+     *     entries.
+     *
+     * 152 x 4 = 608. FM1_NQ is 1024 -- the next power of two, so the wrap
+     * is a mask rather than a division -- which leaves 416 spare for the
+     * panel, where the largest single gesture is a patch load at
+     * FM1_VOICES notes + FM1_VOICES gates.
+     *
+     * THE DRAIN IS NOT BUDGETED, and that is the other half of why the
+     * bound holds. The parameter drain caps itself because a bit left set
+     * is a parameter still owed and nothing is lost by owing it another
+     * block; a note left in the queue is a note the player has already
+     * played, and holding it back adds exactly the jitter this change
+     * exists to bound. Draining to empty every block also makes 608 a
+     * HIGH-WATER MARK rather than a steady-state: the queue starts every
+     * interval empty, so the arrival bound IS the size bound.
+     *
+     * What that costs at the bound: 152 note applies, each an ApplyPitch
+     * (a table lookup, two 32-bit divisions, a phase increment and four key
+     * stores) plus a flag and an envelope gate -- call it 400 instructions,
+     * so ~61,000 against a block of 1,393,152, or 4.4%. That is at the edge
+     * of the four points of margin over a 96% steady state, and it is only
+     * reachable from a host streaming 26,000 note messages a second. The
+     * code this replaces did the same 152 applies in the same 5.8 ms, in
+     * the main loop, while the interrupt rendered through the middle of
+     * them. A real keyboard at the owner's "full 16/16ths at 145" is 9.7
+     * notes a second: 0.06 events a block.
+     *
+     * ORDERING. Producer: write the entry, FM1_PUBLISH(), advance the write
+     * index. Consumer: read the write index, FM1_PUBLISH(), read the entry.
+     * The failure the barrier rules out is the index moving before the entry
+     * is stored, which would let the drain apply a stale halfword. This is
+     * the shape usb.c's mi_w / mi_r already has, and it is single
+     * producer / single consumer in the strict sense: only the main loop
+     * writes nq_w_, only the interrupt writes nq_r_, so neither
+     * read-modify-write can be torn by the other.
+     *
+     * NOTE-OFF AND NOTE-ON TO THE SAME VOICE CANNOT REORDER because there
+     * is only one queue and the drain walks it from nq_r_ to nq_w_ without
+     * reordering or filtering -- which is the reason this is a queue at all
+     * rather than a per-voice "latest note" slot. */
+#define FM1_NQ      1024u           /* a power of two: the wrap is a mask */
+#define FM1_NQ_MASK (FM1_NQ - 1u)
+
+    enum {
+        NEV_NOTE_ON = 0,            /* arg = MIDI note */
+        NEV_NOTE_OFF,               /* arg unused */
+        NEV_GATE,                   /* arg = 0 or 1 */
+        NEV_STRIKE                  /* arg unused */
+    };
+
+    uint16_t   nq_[FM1_NQ];
+    /* Free-running, masked only at the point of use. uint16 wraps at 65536,
+     * which is a whole multiple of FM1_NQ, so (nq_w_ - nq_r_) is the exact
+     * fill across the wrap -- the same trick mi_w / mi_r use. */
+    uint16_t   nq_w_;
+    uint16_t   nq_r_;
+    uint16_t   nq_drop_;
+
+    void PushNote(uint8_t kind, uint8_t voice, uint8_t arg)
+    {
+        uint16_t w = nq_w_;
+        if ((uint16_t)(w - nq_r_) >= FM1_NQ) {
+            /* Unreachable by the arithmetic above. If it ever happens the
+             * NEWEST is what goes: dropping the oldest instead would
+             * reorder what has already been accepted, and a note-off
+             * overtaking its note-on is a voice stuck on. */
+            if (nq_drop_ != 0xFFFFu) nq_drop_++;
+            return;
+        }
+        nq_[w & FM1_NQ_MASK] = (uint16_t)(((uint32_t)kind  << 10) |
+                                          ((uint32_t)voice <<  7) |
+                                           (uint32_t)arg);
+        FM1_PUBLISH();              /* the entry, THEN the index */
+        nq_w_ = (uint16_t)(w + 1u);
+    }
+
+    /* Put one queued event into force. The ISR side, and the only place a
+     * note reaches a DSP structure. */
+    void ApplyNote(uint16_t e);
+
+    /* Apply everything queued since the last block, in order. Called at the
+     * top of Render, before DrainPending. */
+    void DrainNotes();
 
     /* --- PENDING APPLIES: how a knob reaches the engine ------------------
      *

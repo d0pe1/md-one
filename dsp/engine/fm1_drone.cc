@@ -240,6 +240,15 @@ static inline int32_t fm1_cents_to_pitch(int32_t cents)
 /* ~0.5 s of red at 256 frames per block, 44.1 kHz. */
 static const uint8_t kClipHoldBlocks = 86;
 
+/* The note event packs voice into three bits and a MIDI note into seven. A
+ * fourth voice would still fit; a ninth would silently alias onto voice 0,
+ * which is the kind of wrap a count change makes without anybody editing a
+ * number. (FM1_VOICES has already been four and is three.) */
+static_assert(FM1_VOICES <= 8, "fm1_drone.h: the note event carries 3 bits of voice");
+/* And the wrap on the free-running indices is only exact while the queue
+ * divides the index type's modulus. */
+static_assert((65536u % FM1_NQ) == 0u, "FM1_NQ must divide the uint16 wrap");
+
 void Drone::Init(uint32_t seed)
 {
     /* Everything stays on this core until something asks otherwise, so an
@@ -272,6 +281,14 @@ void Drone::Init(uint32_t seed)
      * garbage everywhere else. */
     for (uint32_t w = 0; w < FM1_PEND_W; w++) pend_[w] = 0;
     pend_cur_ = 0;
+
+    /* The note queue likewise. nq_[] itself is deliberately NOT cleared:
+     * nothing reads a slot the write index has not passed, and zeroing a
+     * kilo-entry array at every Init would be a thousand stores to prove a
+     * property the indices already prove. */
+    nq_w_    = 0;
+    nq_r_    = 0;
+    nq_drop_ = 0;
 
     /* A different seed each, or four S&H modes would step in lockstep and
      * read as one modulator wired four ways. */
@@ -415,63 +432,147 @@ void Drone::ApplyPitch(uint8_t v)
         fm1_slot_set_key(&d.sl[si], (int16_t)pitch, inc);
 }
 
+/* --- notes: the main loop's half --------------------------------------------
+ *
+ * Four single-halfword stores and an index. Nothing below this line writes a
+ * structure the renderer reads; see the PENDING NOTE EVENTS block in
+ * fm1_drone.h for why a note needs a queue where a parameter needed a bit.
+ *
+ * The voice bound check stays HERE rather than in the drain: a bad index is
+ * the caller's mistake and there is no reason to carry it across the seam.
+ */
 void Drone::NoteOn(uint8_t voice, uint8_t note)
 {
     if (voice >= FM1_VOICES) return;
-    v_[voice].note = (int16_t)note;
-    v_[voice].gate = 1;
-    /* THE NOTE AS AN EVENT, for everything that cannot see one in the gate.
-     * Bumped here and nowhere else: this is the only entry point that means
-     * "a note was struck", which is exactly what SetGate below does NOT
-     * mean -- a mute or a solo moves the gate without a note existing. */
-    v_[voice].strikes++;
-    /* A voice that has never sounded has nowhere to glide FROM, and sliding
-     * up from note 0 on the first keypress is not portamento, it is a
-     * swoop nobody asked for. */
-    if (!v_[voice].pitch_now) v_[voice].pitch_now = v_[voice].pitch_base;
-    fm1_env_gate(&v_[voice].env, 1);
-    ApplyPitch(voice);
-    v_[voice].osc.Strike();
+    /* CLAMPED, not dropped and not masked. The entry carries seven bits, so
+     * something has to happen to a 200 -- and the old code let it through to
+     * ApplyPitch, which clamps the pitch at the top of the range. Clamping
+     * here reaches the same note. Masking would transpose it down an octave
+     * and a half, and dropping it would be a silent lost note, which is the
+     * one failure this whole change is paying a queue to avoid. Unreachable
+     * from either caller: a MIDI data byte is 0..127 by construction and the
+     * panel's keys are a fixed table. */
+    if (note > 127u) note = 127u;
+    PushNote(NEV_NOTE_ON, voice, note);
 }
 
 void Drone::NoteOff(uint8_t voice)
 {
     if (voice >= FM1_VOICES) return;
-    v_[voice].gate = 0;
-    fm1_env_gate(&v_[voice].env, 0);
+    PushNote(NEV_NOTE_OFF, voice, 0);
 }
 
 void Drone::SetGate(uint8_t voice, uint8_t on)
 {
     if (voice >= FM1_VOICES) return;
-    {
-        uint8_t g = on ? 1 : 0;
+    PushNote(NEV_GATE, voice, on ? 1u : 0u);
+}
+
+void Drone::Strike(uint8_t voice)
+{
+    if (voice >= FM1_VOICES) return;
+    PushNote(NEV_STRIKE, voice, 0);
+}
+
+/* --- notes: the interrupt's half -------------------------------------------
+ *
+ * Every one of these bodies is the code that used to run in the main loop,
+ * moved and otherwise unchanged. The ONE thing that moved with it rather
+ * than staying behind is SetGate's edge test, which has to be here now: it
+ * compares against v_[].gate, and v_[].gate is on this side of the seam.
+ */
+void Drone::ApplyNote(uint16_t e)
+{
+    uint8_t kind  = (uint8_t)((e >> 10) & 7u);
+    uint8_t voice = (uint8_t)((e >>  7) & 7u);
+    uint8_t arg   = (uint8_t)(e & 127u);
+    DroneVoice &d = v_[voice];
+
+    switch (kind) {
+    case NEV_NOTE_ON:
+        d.note = (int16_t)arg;
+        d.gate = 1;
+        /* THE NOTE AS AN EVENT, for everything that cannot see one in the
+         * gate. Bumped here and nowhere else: NEV_NOTE_ON is the only kind
+         * that means "a note was struck", which is exactly what NEV_GATE
+         * below does NOT mean -- a mute or a solo moves the gate without a
+         * note existing.
+         *
+         * The counter is bumped in the DRAIN, not in NoteOn, and it has to
+         * be: the modulation envelopes compare against it in the block
+         * prologue a few lines further down Render, so a note that arrived
+         * during the previous block must be visible to them on exactly the
+         * block it is applied to and not a block early. Two notes to the
+         * same voice inside one window are two entries and so two bumps --
+         * the envelope sees one restart, which is what the counter's own
+         * comment in fm1_drone.h already promises for that case. */
+        d.strikes++;
+        /* A voice that has never sounded has nowhere to glide FROM, and
+         * sliding up from note 0 on the first keypress is not portamento,
+         * it is a swoop nobody asked for. */
+        if (!d.pitch_now) d.pitch_now = d.pitch_base;
+        fm1_env_gate(&d.env, 1);
+        ApplyPitch(voice);
+        d.osc.Strike();
+        break;
+
+    case NEV_NOTE_OFF:
+        d.gate = 0;
+        fm1_env_gate(&d.env, 0);
+        break;
+
+    case NEV_GATE:
         /* ONLY ON AN EDGE.
          *
-         * apply_gates() in the firmware loops all four voices and calls this
-         * for each on every key press, every MUTE and every SOLO -- so an
-         * unconditional gate restarted the ATTACK of the three voices you did
-         * not touch, every time you touched one.
+         * apply_gates() in the firmware loops all the voices and calls
+         * SetGate for each on every key press, every MUTE and every SOLO --
+         * so an unconditional gate restarted the ATTACK of the voices you
+         * did not touch, every time you touched one.
          *
          * It is silent at the shipped default because SUSTAIN is 127: the
          * level is already at the top, so the step is zero and the stage
          * machine falls straight through. Lower SUSTAIN -- the most ordinary
          * thing anyone does with an AHDSR -- and the whole bed swells and
-         * decays on every keypress. With a long attack that is a thirty-second
-         * swell on voices nobody asked to retrigger, and no way for the player
-         * to avoid it except to leave SUSTAIN at 127, which disables HOLD and
-         * DECAY as well.
+         * decays on every keypress. With a long attack that is a
+         * thirty-second swell on voices nobody asked to retrigger, and no
+         * way for the player to avoid it except to leave SUSTAIN at 127,
+         * which disables HOLD and DECAY as well.
          *
-         * Re-gating to the state it already holds is not a gesture. */
-        if (v_[voice].gate == g) return;
-        v_[voice].gate = g;
-        fm1_env_gate(&v_[voice].env, g);
+         * Re-gating to the state it already holds is not a gesture.
+         *
+         * Tested HERE and not in SetGate, because the gate it tests is
+         * written on this side. That also keeps the test honest across the
+         * seam: a NoteOn queued ahead of apply_gates' SetGate(v, 1) has
+         * already raised the gate by the time this runs, so the SetGate is
+         * the no-op it has always been -- where a producer-side test would
+         * have had to guess at state it could not see. */
+        if (d.gate == arg) break;
+        d.gate = arg;
+        fm1_env_gate(&d.env, arg);
+        break;
+
+    default:    /* NEV_STRIKE */
+        d.osc.Strike();
+        break;
     }
 }
 
-void Drone::Strike(uint8_t voice)
+/* WHAT THE DRAIN COSTS WITH NOTHING QUEUED, which is the case on all but a
+ * handful of blocks: two halfword loads, one compare, one not-taken branch.
+ * Five instructions against a block of 1,393,152. There is no scan, nothing
+ * proportional to FM1_NQ and nothing proportional to the voice count -- an
+ * empty queue is nq_r_ == nq_w_ and that is the whole test. */
+void Drone::DrainNotes()
 {
-    if (voice < FM1_VOICES) v_[voice].osc.Strike();
+    while (nq_r_ != nq_w_) {
+        /* THE INDEX, THEN WHAT IT NAMES -- the matching half of PushNote's
+         * publish. Without it the compiler may hoist the nq_[] load above
+         * the nq_w_ load and apply a halfword the main loop had not
+         * finished storing. */
+        FM1_PUBLISH();
+        ApplyNote(nq_[nq_r_ & FM1_NQ_MASK]);
+        nq_r_ = (uint16_t)(nq_r_ + 1u);
+    }
 }
 
 void Drone::SetParam(uint8_t voice, uint8_t param, uint8_t value)
@@ -2083,6 +2184,19 @@ void Drone::Render(int16_t *out, uint32_t n)
          * whose apply lands the channel's in-flight slot accumulators onto
          * the OLD effect before re-typing; a slew step taken first would
          * have moved them under it. */
+        /* NOTES FIRST, and the order against DrainPending is the order the
+         * main loop used to have. A Set only ever marked a bit while a
+         * NoteOn applied itself on the spot, so a note arriving in the same
+         * window as a SHAPE change was struck on the OLD shape and the
+         * shape landed behind it. Draining notes first keeps that; draining
+         * them second would silently swap two gestures the player made in
+         * a known order.
+         *
+         * It also has to run before the modulation envelopes below, which
+         * read DroneVoice::strikes -- a note applied after them would be
+         * heard this block and seen by its envelopes the next one. */
+        DrainNotes();
+
         DrainPending();
 
         /* Walk every parameter one step toward where it was put. Block rate,
