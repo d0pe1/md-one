@@ -323,7 +323,28 @@ need be reading. `probe_drone.cc` takes `-DMENV_ON=n` and prices them:
 the engine's *entire fixed per-block overhead* (39,672 → 22,476 with the
 per-voice cost taken out). On the device the same quantity reads larger:
 switching two envelopes between asleep and awake-at-sustain moved the meter
-**2.9 points**, so four is ~5.8. Bit-identical output —
+**2.9 points**, so four is ~5.8.
+
+> **THE SAVING ONLY APPLIES TO AN ENVELOPE THAT IS RUNNING.** The tick loop
+> was already guarded by
+> `if (fm1_env_idle(e) && !menv_loop_[n]) { menv_out_[n] = 0; continue; }`,
+> so an *idle* modulation envelope cost nothing before this change either.
+> What `fm1_env_block` removes is the 256 ticks spent by an envelope sitting
+> in SUSTAIN or HOLD — a state the defaults walk straight into, since
+> `G_EN*_SUS` is 127 and `G_EN*_TRIG` is FREE.
+>
+> Measured after flashing the fix, which is how this qualifier was found:
+> `envsleep.py`'s three rows — EN3/EN4 awake, all four awake, all four asleep
+> — now read **12.2% held in all three**, where the same rows differed before.
+> But `awake.py`'s `3V +4FX` row read **83.4% held both before and after**,
+> because that configuration leaves the modulation envelopes idle and they
+> were already being skipped.
+>
+> So quote the 5.8 as a ceiling for four sustaining envelopes, not as a
+> number any patch collects. A patch whose envelopes are idle gains nothing,
+> and that is not a regression — it is a cost it never paid.
+
+Bit-identical output —
 `dsp/tests/test_env.cc` holds the block form against the tick loop sample
 for sample across every stage, both curves, both modes and block sizes that
 divide nothing, and a deliberately wrong HOLD short-circuit fails 7 of its
