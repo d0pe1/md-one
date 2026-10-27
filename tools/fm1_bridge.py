@@ -12,6 +12,7 @@ command numbers are documented there and mirrored below.
     fm1_bridge.py bench             # the instrument's own counters, once
     fm1_bridge.py bench --clear     # ... and zero the peaks, starting a window
     fm1_bridge.py bench --watch     # ... repeating, so a peak can be seen settle
+    fm1_bridge.py save              # write the patch to flash NOW (SHIFT+SAVE)
 
 NOTHING HERE HARDCODES A PATCH LAYOUT. The sizes come from the device's own
 INFO reply and are checked before a byte is sent, because the one way this
@@ -27,7 +28,7 @@ import time
 ID = (0x7D, 0x4D, 0x31)          # non-commercial manufacturer ID, then "M1"
 
 C_HELLO, C_DUMP, C_LOAD_BEGIN, C_LOAD_DATA, C_LOAD_END, C_SUBSCRIBE = 1, 2, 3, 4, 5, 6
-C_TELEMETRY, C_PIPE = 7, 8
+C_TELEMETRY, C_PIPE, C_SAVE = 7, 8, 9
 R_INFO, R_DATA, R_END, R_ACK, R_CHANGE, R_TELE = 0x41, 0x42, 0x43, 0x44, 0x45, 0x46
 
 T_CLEAR = 0x01                   # zero the peaks AFTER sampling them
@@ -167,6 +168,16 @@ class Bridge:
         if cmd != R_TELE:
             raise SystemExit("expected telemetry, got command 0x%02X" % cmd)
         return parse_tele(b)
+
+    def save(self):
+        """Write the patch to flash now -- what SHIFT + SAVE does.
+
+        Here so the one expensive thing the instrument does can be provoked
+        from a host while the telemetry window is open. It erases a 4 KiB
+        sector with the interrupts off, so expect the sound to break.
+        """
+        self.send(C_SAVE)
+        self.expect_ack("save")
 
     def pipe(self, on):
         """Throw the FX rack pipeline. One block of latency for the rack's
@@ -379,7 +390,9 @@ def where(off, nfo, state=None):
 # written down here, so this tool cannot drift away from the firmware the way
 # a mirrored constant does.
 
-TELE_LEN = 106                   # BR_TELE_REV 4; a longer frame is a newer one
+TELE_LEN = 158                   # BR_TELE_REV 6; a longer frame is a newer one
+TELE_LEN_REV5 = 138              # what a rev-5 instrument sends
+TELE_LEN_REV4 = 106              # what a rev-4 instrument sends
 
 TELE_FIELDS = (
     # (name, offset, width) -- br_telemetry writes them in this order, LE.
@@ -416,15 +429,62 @@ TELE_FIELDS = (
     ("pipe",           104, 1), ("pipe_live",     105, 1),
 )
 
+# rev 5: the gap's WITNESS. t5_gap_peak has read 17.5 ms since it existed and
+# a peak alone cannot tell a long `cli` from a spin on a dead peripheral from
+# a wait on the second core. These name the suspect instead of narrowing it.
+TELE_FIELDS_R5 = (
+    ("gap_big",        106, 4), ("gap_last",      110, 4),
+    ("gap_where",      114, 4), ("gap_wisr",      118, 4),
+    ("gap_at_ms",      122, 4), ("lcd_timeouts",  126, 4),
+    ("p33_timeouts",   130, 4), ("c1_bad",        134, 4),
+)
+
+# rev 6: what a SAVE costs. settings_save erases a 4 KiB sector with the
+# interrupts off, and the firmware has quoted "~50 ms" for that since it was
+# written without ever measuring it. These four measure it.
+TELE_FIELDS_R6 = (
+    ("saves",          138, 4), ("erase_us",      142, 4),
+    ("prog_us",        146, 4), ("save_ticks",    150, 4),
+    ("quiet_ms",       154, 4),
+)
+
 CPU1 = {0: "never started", 1: "up", 2: "bad job", 3: "timed out"}
+
+# The crumbs, as platform.c numbers them. A name, not an index, because an
+# index in a report is a number somebody then has to go and look up.
+WHERE = {
+    0: "nowhere (idle)",
+    1: "platform_poll: watchdog", 2: "platform_poll: usb_retry",
+    3: "platform_poll: bridge", 4: "platform_poll: ota",
+    5: "platform_poll: master knob (ADC)",
+    10: "main loop: top", 11: "main loop: keys", 12: "main loop: buttons",
+    13: "ui_pump (MIDI + encoders)", 14: "main loop: LEDs",
+    15: "draw_keys (the key row)", 16: "ui_draw (a full repaint)",
+    17: "ui_tick (the 20 Hz live part)", 18: "settings_save",
+    20: "lcd_sync: the yield hook", 21: "lcd_sync: fm1_lcd_wait (SPI spin)",
+    22: "lcd: between transfers", 23: "cv_begin (clearing the canvas)",
+    30: "flash: sector erase", 31: "flash: page program",
+    32: "flash: read", 33: "flash: JEDEC id",
+}
+WHERE_I = {
+    0: "not in a render",
+    1: "audio ISR: clearing rbuf", 2: "audio ISR: the engine",
+    3: "audio ISR: handing core 1 its job", 4: "audio ISR: WAITING FOR CORE 1",
+    5: "audio ISR: master/clip/shift", 6: "audio ISR: tail",
+}
 
 
 def parse_tele(b):
-    if len(b) < TELE_LEN:
+    if len(b) < TELE_LEN_REV4:
         raise SystemExit("telemetry frame is %d bytes, this host wants %d -- "
-                         "older firmware?" % (len(b), TELE_LEN))
+                         "older firmware?" % (len(b), TELE_LEN_REV4))
     t = {"rev": b[0]}
-    for name, off, width in TELE_FIELDS:
+    fields = TELE_FIELDS
+    if len(b) >= TELE_LEN_REV5:
+        fields = fields + TELE_FIELDS_R5
+    if len(b) >= TELE_LEN:
+        fields = fields + TELE_FIELDS_R6
+    for name, off, width in fields:
         t[name] = int.from_bytes(b[off:off + width], "little")
     return t
 
@@ -626,6 +686,49 @@ def sched_block(t):
                    "has gaps" if t["uac_missed"] else
                    "none -- the USB-audio endpoint was fed every frame",
                    us=False))
+    if "gap_big" in t:
+        out.append("")
+        out.append("  the gap's witness")
+        out.append(row("gaps over 1 ms", t["gap_big"],
+                       "none -- nothing held the tick up" if not t["gap_big"]
+                       else "times the 10 kHz tick went over a millisecond late",
+                       us=False))
+        if t["gap_big"]:
+            out.append(row("  the last one", t["gap_last"], "ticks"))
+            out.append("    main loop was in   %s" %
+                       WHERE.get(t["gap_where"], "crumb %d" % t["gap_where"]))
+            out.append("    and the audio ISR  %s" %
+                       WHERE_I.get(t["gap_wisr"], "crumb %d" % t["gap_wisr"]))
+            out.append("    at uptime          %d.%03d s"
+                       % (t["gap_at_ms"] // 1000, t["gap_at_ms"] % 1000))
+        out.append(row("LCD SPI timeouts", t["lcd_timeouts"],
+                       "fm1_lcd_wait gave up on the panel (4e6 spins each)"
+                       if t["lcd_timeouts"] else "none", us=False))
+        out.append(row("P33 timeouts", t["p33_timeouts"],
+                       "a power-domain register access gave up"
+                       if t["p33_timeouts"] else "none", us=False))
+        out.append(row("core 1 bad jobs", t["c1_bad"],
+                       "core 1 read a job it would not run"
+                       if t["c1_bad"] else "none", us=False))
+    if "saves" in t:
+        out.append(row("output quiet for", t["quiet_ms"],
+                       "ms since the output fell under the floor"
+                       if t["quiet_ms"] else
+                       "ms: something is sounding -- saving is by hand, so "
+                       "this gates nothing; it is the evidence a "
+                       "silence-gated save could never have fired",
+                       us=False))
+        out.append(row("settings saves", t["saves"],
+                       "writes of the patch to flash since the clear"
+                       if t["saves"] else "none", us=False))
+        if t["saves"]:
+            out.append("    sector erase       %d us   INTERRUPTS OFF THROUGHOUT"
+                       % t["erase_us"])
+            out.append("    page programs      %d us   (also interrupts off)"
+                       % t["prog_us"])
+            out.append("    the whole save     %d ticks = %d us"
+                       % (t["save_ticks"],
+                          ms_x1000(t["save_ticks"], t) // 1000))
     return "\n".join(out)
 
 
@@ -718,7 +821,7 @@ def selftest():
     def w(v, n):
         return int(v).to_bytes(n, "little")
 
-    body = (bytes([4])
+    body = (bytes([6])
             + w(109088, 4) + w(118000, 4)       # last / peak block ticks
             + w(256, 2) + w(256, 2)             # frames, frames at the peak
             + w(1723, 4)                        # blocks since the clear
@@ -754,7 +857,23 @@ def selftest():
             + w(0, 4)                           # UAC: the endpoint was fed
             # rev 4: asked for AND live, which is the pair that says the
             # 5.804 ms is actually being paid.
-            + bytes([1, 1]))
+            + bytes([1, 1])
+            # rev 5: the gap's witness. One gap past a millisecond, 421706
+            # ticks of it -- the owner's reading, 17.571 ms -- with the main
+            # loop in ui_draw and the audio ISR waiting on core 1. That pair
+            # is the whole point of the rev: either crumb alone would be a
+            # guess, and this one reads as "a repaint, inside a render".
+            + w(1, 4) + w(421706, 4)            # gaps over 1 ms, the last one
+            + w(16, 4) + w(4, 4)                # ui_draw; waiting for core 1
+            + w(123450, 4)                      # when, uptime ms
+            + w(0, 4) + w(0, 4) + w(0, 4)       # lcd / p33 / core 1 timeouts
+            # rev 6: one save, and the sector erase that is most of it.
+            # 17520 us of a 17930 us call is the shape the hardware gives:
+            # the erase is one unsplittable operation and the nine page
+            # programs after it are the rest.
+            + w(1, 4) + w(17520, 4)             # saves, the erase
+            + w(380, 4) + w(430320, 4)          # the programs, the whole call
+            + w(0, 4))                          # ... and the output was NOT quiet
     assert len(body) == TELE_LEN, len(body)
 
     wire = pack7(body)                          # exactly what br_send sends
@@ -764,7 +883,8 @@ def selftest():
     assert t["midi_rx"] == 4000 and t["midi_proc"] == 4000
     assert t["midi_drop"] == 0 and t["midi_held"] == 37
     assert t["midi_hw"] == 19 and t["midi_q"] == 64
-    assert t["rev"] == 4 and t["late_blocks"] == 1
+    assert t["rev"] == 6 and t["late_blocks"] == 1
+    assert t["erase_us"] == 17520 and t["saves"] == 1
     assert t["pipe"] == 1 and t["pipe_live"] == 1
     assert t["t5_in_audio"] == 99934 and t["uac_missed"] == 0
     # 144 ticks / 24 MHz = 6 us, and 2520 / 24 = 105 us.
@@ -808,7 +928,8 @@ def watch(br, nfo):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("action",
-                    choices=["info", "dump", "load", "verify", "watch", "bench"])
+                    choices=["info", "dump", "load", "verify", "watch",
+                             "bench", "save"])
     ap.add_argument("file", nargs="?")
     ap.add_argument("--port", default="FM-1", help="substring of the MIDI port name")
     ap.add_argument("--clear", action="store_true",
@@ -846,6 +967,16 @@ def main():
 
         if a.action == "watch":
             watch(br, nfo)
+            return
+
+        if a.action == "save":
+            # The sound WILL break: the sector erase runs with the
+            # interrupts off and the audio ISR cannot run inside it. That
+            # is the whole reason this command exists.
+            br.save()
+            t = br.telemetry()
+            print("  saved. sector erase %d us, page programs %d us"
+                  % (t.get("erase_us", 0), t.get("prog_us", 0)))
             return
 
         if a.action == "bench":

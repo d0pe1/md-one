@@ -43,11 +43,15 @@ static void lcd_sync(void)          /* finish the running transfer (before touch
 {
     if (!lcd_busy)
         return;
-    if (lcd_yield_fn)
+    if (lcd_yield_fn) {
+        WHERE(W_LCD_YIELD);
         lcd_yield_fn();
+    }
+    WHERE(W_LCD_WAIT);               /* fm1_lcd_wait spins 4e6 times before giving up */
     fm1_lcd_wait();
     fm1_lcd_deselect();
     lcd_busy = 0;
+    WHERE(W_LCD_SEND);
 }
 
 static void lcd_cmd(uint8_t c)

@@ -61,6 +61,7 @@ static void cv_begin(uint32_t w, uint32_t h, uint16_t bg)
     if (w * h > CV_MAX)
         h = CV_MAX / w;
     lcd_sync();                     /* the last blit may still read cv_px */
+    WHERE(W_CV_FILL);
     cv_w = w;
     cv_h = h;
     n = w * h;

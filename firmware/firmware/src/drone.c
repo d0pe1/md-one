@@ -719,15 +719,29 @@ static void draw_keys(uint32_t lit)
 static uint32_t redraw_req = 1;     /* a repaint is owed */
 static uint32_t patch_dirty;        /* the patch differs from what was saved */
 static int ui_patch_dirty(void) { return patch_dirty != 0u; }
-static uint32_t t_change;           /* when it last differed, for the save timer */
+/* WHEN THE INSTRUMENT WAS LAST AUDIBLE, which is not the same question as
+ * which voices are gated on.
+ *
+ * No longer gates anything -- saving is by hand now, see the main loop -- but
+ * it is still reported over the bridge as `output quiet for`, because it is
+ * the honest measure of whether this instrument is ever silent and it is the
+ * evidence that a silence-gated save could never have fired: on the owner's
+ * own patch the output was still above the floor 7.5 s after All Notes Off.
+ *
+ * The gate flags were once taken as that moment and were wrong even then: a
+ * released voice still has an envelope tail, and with the FX rack live a
+ * reverb and a delay carry the last note for seconds after its gate drops.
+ * The sum meter is the output after master and the limiter -- what actually
+ * leaves -- so this is the instrument answering the question about itself
+ * instead of the UI guessing from the gates. */
+static uint32_t t_loud;             /* fm1_ms when the output was last above the floor */
 static uint32_t midi_dirty;         /* MIDI moved something the screen shows */
 
-/* One edit: repaint it, remember it, restart the save timer. */
+/* One edit: repaint it, and remember that flash no longer matches. */
 static void ui_touched(void)
 {
     redraw_req = 1;
     patch_dirty = 1;
-    t_change = fm1_ms;
 }
 
 /* USB-MIDI in. Channels 1-3 are the voices, 4 is reserved for a fourth,
@@ -816,6 +830,7 @@ static void ui_pump(void)
 
     if (in_pump) return;                /* a pump must not pump itself */
     in_pump = 1;
+    WHERE(W_MAIN_PUMP);
     midi_service();
     {
         /* A nav move repaints; only a parameter move is worth a flash
@@ -901,6 +916,15 @@ static void app_main(void)
         uint32_t keys, down, up, b, rel, lit = 0;
 
         platform_poll();
+
+        /* Sampled once a loop, from the block the audio ISR last finished.
+         * A non-zero meter is anything above about -42 dBFS, which is a
+         * floor a tail passes through on its way down rather than a level
+         * anybody would call audible -- so this is conservative in the
+         * direction that matters: it delays a save, it never brings one
+         * forward into something still ringing. */
+        if (fm1_drone_sum_meter())
+            t_loud = fm1_ms;
 
         /* SHIFT is read as a HELD state, not an edge. It has no function of
          * its own on any page -- invariant 4 -- so it is never consumed. */
@@ -1127,10 +1151,12 @@ static void app_main(void)
          * cleared BEFORE drawing, so an edit made during the paint queues
          * the next one instead of being swallowed by it. */
         pump_arm();
+        WHERE(W_MAIN_KEYROW);
         if (lit != lit_drawn) { lit_drawn = lit; draw_keys(lit); }
         if (redraw_req) {
             uint32_t t0 = fm1_ticks(), dt;
             redraw_req = 0;
+            WHERE(W_MAIN_DRAW);
             ui_draw();
             dt = fm1_ticks() - t0;
             if (dt > paint_peak) paint_peak = dt;
@@ -1147,38 +1173,44 @@ static void app_main(void)
         if (fm1_ms - t_meter > 50u) {
             uint32_t t0 = fm1_ticks(), dt;
             t_meter = fm1_ms;
+            WHERE(W_MAIN_TICK);
             ui_tick();
             dt = fm1_ticks() - t0;
             if (dt > paint_peak) paint_peak = dt;
         }
         pump_disarm();
 
-        /* SAVING, and why it is not on a timer any more.
+        /* THERE IS NO AUTOMATIC SAVE. The player asks, or it does not happen.
          *
-         * platform.c states the rule: settings_save erases the sector, which
-         * takes about 50 ms with the interrupts off and drops the sound --
-         * "so save when nothing plays, not on every knob step". That rule
-         * was written for Dinghy, which goes quiet between notes.
+         * settings_save erases a 4 KiB flash sector, and fl_erase4k holds
+         * `cli` for the whole erase: MEASURED 17.4 ms, with the four page
+         * programs taking the full write to 29.6 ms. Nothing runs in that
+         * window -- not the audio ISR, not the 10 kHz tick -- so one save is
+         * five gaps over a millisecond and about 0.13 dropped audio blocks.
+         * It was diagnosed from exactly that signature: a 17,571 us hole in a
+         * 10 kHz timer, against a measured erase of 17,554.
          *
-         * A drone machine never goes quiet. The condition can never be met,
-         * so an idle timer here is a guarantee of an audible dropout a few
-         * seconds after every edit, forever. Reported exactly that way.
+         * Two earlier policies both failed, and for the same reason:
          *
-         * So the write happens when the player asks for it, or at the one
-         * moment the instrument IS silent: every voice muted. That is a
-         * deliberate gesture -- it is what you do when you have finished --
-         * and the 50 ms lands where there is nothing to interrupt.
+         *   - an idle timer wrote a few seconds after every edit, which on an
+         *     instrument that is always sounding is a guaranteed dropout per
+         *     edit, forever;
+         *   - gating on silence sounds right and is unreachable. This is a
+         *     DRONE machine. Measured on the owner's own patch, the output
+         *     was still above the floor 7.5 s after All Notes Off, so the
+         *     gate would simply never open and the save would never happen
+         *     -- an automatic save that silently never fires is worse than
+         *     none, because it is still believed in.
          *
-         * Nothing is lost quietly: the header shows a dot until the patch
-         * is written. */
-        if (patch_dirty && fm1_ms - t_change > 1500u) {
-            uint8_t sounding = 0;
-            for (v = 0; v < NV; v++) if (st.on[v]) sounding = 1;
-            if (!sounding) {
-                patch_store(&saved);
-                settings_save(&saved, sizeof saved);
-                patch_dirty = 0;
-            }
-        }
+         * So: SHIFT+SAVE, and the bridge's LOAD. Both are moments the player
+         * chose, where a click is the cost of a thing they asked for rather
+         * than an ambush in the middle of a take. The erase CANNOT be made
+         * interruptible -- it needs XIP off for its full duration and the
+         * audio ISR is not RAM-resident -- so the only real lever is WHEN it
+         * happens, and that lever now belongs to the player.
+         *
+         * Nothing is lost quietly: the header carries a '*' (ui.c) for as
+         * long as the patch differs from what is in flash. That dot is now
+         * the ONLY warning, which is the trade the owner chose knowingly. */
     }
 }

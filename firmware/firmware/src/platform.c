@@ -54,6 +54,40 @@ enum { ENC_SELECT = 0, ENC_ALGORITHM = 1, ENC_KNOB1 = 2, ENC_KNOB2 = 3, ENC_KNOB
 bootguard_t bootguard __attribute__((section(".noinit")));
 static volatile uint32_t fm1_ms;                /* milliseconds since power-on (TIMER5) */
 
+/* ---- WHERE WAS THE CPU WHEN THE PANEL STOPPED? ---------------------------
+ *
+ * t5_gap_peak says the 10 kHz tick once stood still for 17.5 ms. It cannot
+ * say what was running, and every explanation for a stall that long is a
+ * different fix: a `cli` held too long, a spin on a peripheral that stopped
+ * answering, or a wait on the second core. Reasoning from the source narrowed
+ * it to three files and stopped there, which is where a breadcrumb earns its
+ * two words of RAM.
+ *
+ * TWO crumbs, not one. The audio ISR runs every 5.8 ms and would otherwise
+ * overwrite the main loop's answer before the late tick arrived, so the ISR
+ * keeps its own and clears it on the way out. A latched pair of (main, isr)
+ * therefore reads as "the main loop was here, and it was / was not inside a
+ * render at the time".
+ *
+ * One plain store each, no barrier and no lock: a crumb that is one step
+ * stale still names the right function, and anything stronger would cost more
+ * than the thing being measured. */
+static volatile uint32_t fm1_where;             /* main loop / non-ISR */
+static volatile uint32_t fm1_where_i;           /* inside the audio ISR */
+#define WHERE(x) (fm1_where = (x))
+#define WHERE_I(x) (fm1_where_i = (x))
+enum {                                          /* main-loop crumbs */
+    W_NONE = 0,
+    W_POLL_WDT = 1, W_POLL_USB, W_POLL_BRIDGE, W_POLL_OTA, W_POLL_ADC,
+    W_MAIN_TOP = 10, W_MAIN_KEYS, W_MAIN_BTN, W_MAIN_PUMP, W_MAIN_LED,
+    W_MAIN_KEYROW, W_MAIN_DRAW, W_MAIN_TICK, W_MAIN_SAVE,
+    W_LCD_YIELD = 20, W_LCD_WAIT, W_LCD_SEND, W_CV_FILL,
+    W_FL_ERASE = 30, W_FL_PROG, W_FL_READ, W_FL_JEDEC
+};
+enum {                                          /* audio-ISR crumbs */
+    WI_NONE = 0, WI_CLEAR = 1, WI_RENDER, WI_C1RUN, WI_C1WAIT, WI_MASTER, WI_TAIL
+};
+
 #define RING_PUBLISH() __asm__ volatile("" ::: "memory")
 #include "libc.c"
 #include "lcd.c"
@@ -78,9 +112,13 @@ static int st_read(uint32_t off, void *dst, uint32_t n)
 {
     uint8_t *d = dst;
     while (n) {
-        uint32_t k = n > 256u ? 256u : n, f = irq_save();
-        int rc = FL_FAR(fl_read_ram)(off, d, k);
+        uint32_t k = n > 256u ? 256u : n, f;
+        int rc;
+        WHERE(W_FL_READ);
+        f = irq_save();
+        rc = FL_FAR(fl_read_ram)(off, d, k);
         irq_restore(f);
+        WHERE(W_NONE);
         if (rc)
             return rc;
         off += k;
@@ -170,18 +208,45 @@ static int settings_load(void *p, uint32_t n)   /* 0: loaded; else p is untouche
     memcpy(p, buf, n);
     return 0;
 }
+/* HOW LONG THE SOUND IS ACTUALLY GONE FOR, measured rather than quoted.
+ *
+ * The comment above says "~50 ms with the interrupts off" and nothing in the
+ * firmware has ever checked it. It matters to the tick, not to the eye: every
+ * one of these milliseconds is a millisecond in which neither the audio ISR
+ * nor the 10 kHz tick can run, so a save is worth exactly its own length in
+ * dropped blocks.
+ *
+ * The erase is timed separately from the writes because they are different
+ * costs with different fixes -- the erase is one unsplittable hardware
+ * operation, the writes are nine page programs that could be released
+ * between. */
+static uint32_t st_saves;               /* settings_save calls since the clear */
+static uint32_t st_erase_us;            /* the last sector erase, microseconds */
+static uint32_t st_prog_us;             /* the last save's page programs, together */
+static uint32_t st_save_ticks;          /* the whole last call, TIMER4 ticks */
+
 static int settings_save(const void *p, uint32_t n)   /* p in RAM, n <= SETTINGS_MAX */
 {
-    uint32_t h[3] = {SETTINGS_MAGIC, n, 0}, took;
+    uint32_t h[3] = {SETTINGS_MAGIC, n, 0}, took = 0, t0, t1;
     int rc;
     if (!flash_ok || n > SETTINGS_MAX)
         return -1;
     h[2] = crc32(p, n);
-    if ((rc = fl_erase4k(SETTINGS_AT, &took)) != 0)
-        return rc;
-    if ((rc = fl_write(SETTINGS_AT + sizeof h, p, n)) != 0)
-        return rc;
-    return fl_write(SETTINGS_AT, (const uint8_t *)h, sizeof h);   /* the header last: a cut save stays invalid */
+    t0 = fm1_ticks();
+    WHERE(W_FL_ERASE);
+    rc = fl_erase4k(SETTINGS_AT, &took);
+    st_erase_us = took;
+    t1 = fm1_ticks();
+    WHERE(W_FL_PROG);
+    if (rc == 0)
+        rc = fl_write(SETTINGS_AT + sizeof h, p, n);
+    if (rc == 0)
+        rc = fl_write(SETTINGS_AT, (const uint8_t *)h, sizeof h);  /* the header last: a cut save stays invalid */
+    WHERE(W_NONE);
+    st_prog_us = (fm1_ticks() - t1) / FM1_TICKS_PER_US;
+    st_save_ticks = fm1_ticks() - t0;
+    st_saves++;
+    return rc;
 }
 
 /* ---- MIDI over USB: 4-byte USB-MIDI packets, cable 0 */
@@ -248,6 +313,21 @@ static uint32_t t5_gap_peak;            /* worst gap between two ticks, ticks */
 static volatile uint8_t t5_pend_seen;   /* a tick saw audio waiting ... */
 static volatile uint32_t t5_pend_t0;    /* ... at this TIMER4 reading */
 
+/* The witness for the gap above (rev 5). A peak on its own is a number with
+ * no suspect attached, and this one is 176 missed ticks: whatever did it was
+ * running for milliseconds and the crumbs will still be pointing at it.
+ *
+ * Written for EVERY gap past a millisecond rather than only for a new peak,
+ * because the peak latches once and then never moves -- so a second, different
+ * cause would never be seen. Last one wins, with a count beside it, which
+ * together answer "how often" and "what, most recently". */
+#define T5_GAP_BIG (1000u * FM1_TICKS_PER_US)   /* 1 ms: ten missed ticks */
+static uint32_t t5_gap_big;             /* gaps past a millisecond */
+static uint32_t t5_gap_last;            /* the most recent one, ticks */
+static uint32_t t5_gap_where;           /* fm1_where when it ended */
+static uint32_t t5_gap_wisr;            /* fm1_where_i (0 = not in a render) */
+static uint32_t t5_gap_ms;              /* fm1_ms when it ended */
+
 /* ---- the timer: 10 kHz key scan, milliseconds, USB at 2 kHz. It outranks the audio ISR; nested in a
  * render it only scans, counts and feeds the USB audio stream (as sloopDX main.c) */
 static volatile uint8_t in_audio;
@@ -267,6 +347,13 @@ void fm1_timer5_irq(void)
         dt = t0 - last;
         if (dt > t5_gap_peak)
             t5_gap_peak = dt;
+        if (dt > T5_GAP_BIG) {          /* and WHO: the crumbs, before we move */
+            t5_gap_big++;
+            t5_gap_last = dt;
+            t5_gap_where = fm1_where;
+            t5_gap_wisr = fm1_where_i;
+            t5_gap_ms = fm1_ms;
+        }
     }
     have_last = 1;
     if (in_audio)
@@ -370,10 +457,13 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
                                                  * knob cannot change mid-buffer and
                                                  * zip the two halves of one block */
         uint32_t i, b;
+        WHERE_I(WI_CLEAR);
         for (i = 0; i < HALF_WORDS; i++)
             rbuf[i] = 0;
         uac_render_start();
+        WHERE_I(WI_RENDER);
         app_audio(rbuf, HALF_FRAMES);
+        WHERE_I(WI_MASTER);
         /* ONE PASS: master, clip, the computer's copy, and the shift to
          * 24-bit left-justified -- in that order, per word, so no word in
          * abuf is ever seen part-way through it. (The old code was three
@@ -413,6 +503,7 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
             late_blocks++;
         fm1_audio_ack_half();
     }
+    WHERE_I(WI_NONE);
     in_audio = 0;
 }
 extern void isr_alnk0(void);
@@ -433,7 +524,18 @@ static void platform_tele_clear(void)
     t5_peak = 0;
     t5_in_audio = 0;
     t5_gap_peak = 0;
+    t5_gap_big = 0;
+    t5_gap_last = 0;
+    t5_gap_where = 0;
+    t5_gap_wisr = 0;
+    t5_gap_ms = 0;
     fm1_c1_wait_max = 0;
+    fm1_lcd_timeouts = 0;
+    fm1_p33_timeouts = 0;
+    st_saves = 0;
+    st_erase_us = 0;
+    st_prog_us = 0;
+    st_save_ticks = 0;
     uac.missed = 0;
 }
 
@@ -442,10 +544,15 @@ static void platform_poll(void)
 {
     static int32_t knob_avg = 512 * 16;
     int32_t a;
+    WHERE(W_POLL_WDT);
     fm1_wdt_feed();
+    WHERE(W_POLL_USB);
     usb_retry(fm1_ms);
+    WHERE(W_POLL_BRIDGE);
     bridge_poll();
+    WHERE(W_POLL_OTA);
     ota_service();
+    WHERE(W_POLL_ADC);
     if (usb.ota_req) {
         usb.ota_req = 0;
         if (flash_ok)
@@ -468,6 +575,7 @@ static void platform_poll(void)
         k10 = (uint32_t)(knob_avg / 16);
         master_q12 = (int32_t)((k10 * k10) >> 8);
     }
+    WHERE(W_MAIN_TOP);
 }
 
 static void fm1_fault(const fm1_crash_t *c)
@@ -502,9 +610,25 @@ static void fm1_fault(const fm1_crash_t *c)
 static int par_on(void)   { return fm1_cpu1_state() == 1u; }
 static int par_run(void (*fn)(uint32_t), uint32_t arg)
 {
-    return fm1_cpu1_run(fn, arg);
+    int rc;
+    uint32_t w = fm1_where_i;
+    WHERE_I(WI_C1RUN);
+    rc = fm1_cpu1_run(fn, arg);
+    WHERE_I(w);
+    return rc;
 }
-static int par_wait(void) { return fm1_cpu1_wait(); }
+/* The crumb matters most HERE. fm1_cpu1_wait spins for up to 4 ms by
+ * design, and it is the only place in a render where this core stops on
+ * something it does not control. */
+static int par_wait(void)
+{
+    int rc;
+    uint32_t w = fm1_where_i;
+    WHERE_I(WI_C1WAIT);
+    rc = fm1_cpu1_wait();
+    WHERE_I(w);
+    return rc;
+}
 
 static const fm1_par_ops_t fm1_par_cpu1 = { par_on, par_run, par_wait };
 

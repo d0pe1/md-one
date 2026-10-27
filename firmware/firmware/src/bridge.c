@@ -61,6 +61,21 @@
  * instrument turning a knob between the readings -- which is exactly the
  * kind of hand gesture that lands in a max-hold peak. */
 #define BR_C_PIPE       0x08u
+/* WRITE THE PATCH NOW, the same thing SHIFT + SAVE does.
+ *
+ * Here for a measurement reason and not for convenience. The save is the one
+ * expensive thing the instrument does that a host could not previously
+ * provoke -- it is reached only from the panel, or from an idle timer that
+ * waits for silence -- and it is also the only path that holds the
+ * interrupts off for milliseconds at a stretch. "Does a save stop the tick,
+ * and for how long" was therefore a question that needed somebody standing
+ * at the instrument pressing buttons, which is the one condition under which
+ * the answer cannot be read cleanly.
+ *
+ * It writes what the instrument is holding right now, through the same
+ * patch_store the panel uses, so it cannot save something the player did not
+ * have. */
+#define BR_C_SAVE       0x09u
 
 #define BR_R_INFO       0x41u
 #define BR_R_DATA       0x42u
@@ -94,8 +109,16 @@
 #define BR_SCAN_MS   25u
 #define BR_DELTA_MAX 96u
 
-static uint8_t  br_body[BR_CHUNK + 8u];
-static uint8_t  br_wire[BR_HDR + 2u + ((BR_CHUNK + 8u) * 8u + 6u) / 7u];
+/* The staging buffer is shared by every reply, and the longest one is no
+ * longer a dump chunk: TELEMETRY is 138 bytes at rev 5 and grows by a few
+ * every time a counter is appended. Sized from the larger of the two, with
+ * room to append again, so the next rev is one number and not a silent
+ * overrun of a buffer named after the OTHER user of it. */
+#define BR_BODY_MAX 192u
+typedef char br_body_holds_a_dump_chunk[BR_BODY_MAX >= BR_CHUNK + 8u ? 1 : -1];
+
+static uint8_t  br_body[BR_BODY_MAX];
+static uint8_t  br_wire[BR_HDR + 2u + (BR_BODY_MAX * 8u + 6u) / 7u];
 static patch_t  br_stage;
 static uint32_t br_got;             /* bytes staged so far */
 static uint8_t  br_seq;             /* the chunk we expect next */
@@ -263,6 +286,19 @@ static void br_pipe(const uint8_t *b, uint32_t n)
     if (n < 1u) { br_ack(BR_E_SIZE); return; }
     fm1_drone_set_pipeline(b[0] ? 1u : 0u);
     telemetry_clear();
+    br_ack(BR_OK);
+}
+
+/* Not an error when the flash is unknown: settings_save says so itself and
+ * the ack carries its answer. */
+static void br_save(void)
+{
+    patch_store(&br_stage);
+    if (settings_save(&br_stage, sizeof br_stage) != 0) {
+        br_ack(BR_E_STATE);
+        return;
+    }
+    patch_dirty = 0;
     br_ack(BR_OK);
 }
 
@@ -434,7 +470,21 @@ static void br_subscribe(const uint8_t *b, uint32_t n)
 /* rev 4 appends the FX pipeline's two flags. Appended, never inserted: the
  * host checks `len >= what I know` and reads the fields it has names for,
  * so an older tool keeps working against a newer instrument. */
-#define BR_TELE_REV  4u
+/* rev 5 appends the gap's WITNESS and three counters that were already being
+ * kept and never sent.
+ *
+ * t5_gap_peak has read 17.5 ms since it existed, and a peak with nothing
+ * beside it cannot distinguish a `cli` held too long from a spin on a
+ * peripheral that stopped answering from a wait on the second core -- which
+ * are three different fixes. GAP WHERE and GAP IN name the function, GAP
+ * COUNT says how often, GAP AT says when, and the three timeout counters say
+ * whether a peripheral gave up in the same window.
+ *
+ * Appended, never inserted, exactly as rev 4 was: a rev-4 host reads the
+ * first 106 bytes of a rev-5 frame and is none the wiser. */
+/* rev 6 appends what a SAVE costs, which is the only number that turns the
+ * witness above from a suspect into a verdict. */
+#define BR_TELE_REV  6u
 #define BR_T_CLEAR   0x01u          /* zero the peaks AFTER sampling them */
 
 static uint32_t br_tele_ticks;      /* what the last TELEMETRY call cost */
@@ -520,6 +570,28 @@ static void br_telemetry(const uint8_t *b, uint32_t n)
      * whether 5.804 ms of latency is being paid. */
     br_body[w++] = fm1_drone_pipeline();
     br_body[w++] = fm1_drone_pipe_live();
+
+    /* The gap's witness (rev 5). */
+    w = br_w32(br_body, w, t5_gap_big);       /* gaps past 1 ms since the clear */
+    w = br_w32(br_body, w, t5_gap_last);      /* the most recent of them, ticks */
+    w = br_w32(br_body, w, t5_gap_where);     /* the main loop's crumb at that moment */
+    w = br_w32(br_body, w, t5_gap_wisr);      /* the audio ISR's (0 = not rendering) */
+    w = br_w32(br_body, w, t5_gap_ms);        /* when, as uptime ms */
+    w = br_w32(br_body, w, fm1_lcd_timeouts); /* fm1_lcd_wait gave up on the panel */
+    w = br_w32(br_body, w, fm1_p33_timeouts); /* a P33 register access gave up */
+    w = br_w32(br_body, w, fm1_c1_mb.bad);    /* jobs core 1 refused to run */
+
+    /* What a save costs (rev 6), with the interrupts off throughout. */
+    w = br_w32(br_body, w, st_saves);         /* saves since the clear */
+    w = br_w32(br_body, w, st_erase_us);      /* the last sector erase, us */
+    w = br_w32(br_body, w, st_prog_us);       /* its page programs, together, us */
+    w = br_w32(br_body, w, st_save_ticks);    /* the whole call, ticks */
+    /* And the gate the auto-save now has to get through: how long the output
+     * has been under the floor. Sent because the save itself cannot be
+     * provoked from a host while the instrument is sounding -- which is the
+     * whole point of the gate -- so this is the only way to see from here
+     * that the condition is doing its job. */
+    w = br_w32(br_body, w, fm1_ms - t_loud);
 
     /* CLEARED AFTER SAMPLING, never instead of it. One round trip is then
      * both "what did the last window cost" and "start a new window", which
@@ -635,6 +707,7 @@ static void bridge_service(void)
     case BR_C_SUBSCRIBE:  br_subscribe(br_body, bn);  break;
     case BR_C_TELEMETRY:  br_telemetry(br_body, bn);  break;
     case BR_C_PIPE:       br_pipe(br_body, bn);       break;
+    case BR_C_SAVE:       br_save();                  break;
     default: break;                 /* a command from a newer host: ignored */
     }
 }
