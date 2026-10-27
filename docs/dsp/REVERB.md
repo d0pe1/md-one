@@ -1332,13 +1332,22 @@ device figure for the channel as it stands is **~12.7%**.
 >
 > | load | peak block | of budget | late blocks |
 > |---|---|---|---|
-> | 3 voices, 2 reverbs | 81,924 ticks | **58.8%** | 0 in 1,123 |
-> | 3 voices, 4 reverbs *requested* | 82,645 ticks | **59.3%** | 0 in 3,177 |
+> | 3 voices, 2 reverbs | 81,924 ticks | 58.8% | 0 in 1,123 |
+> | 3 voices, 4 reverbs *requested* | 82,645 ticks | 59.3% | 0 in 3,177 |
+> | **3 voices, 2 reverbs + 2 delays** | **89,394 ticks** | **64.1%** | **0 in 1,138** |
 >
-> The two rows agreeing within noise **is** the evidence that the third and
-> fourth channels were refused: asking for four costs what two cost. Budget
-> 139,319 ticks; `UAC missed` 0; worst core-1 wait 7 ticks. There is room on
-> this list.
+> The first two rows agreeing within noise **is** the evidence that the third
+> and fourth channels were refused: asking for four costs what two cost. But
+> those refused channels keep whatever type they already held, so that row is
+> **not** the worst case — the cap bounds reverbs, not line-using effects.
+> `FX_USES_LINE` also covers `FX_CHORUS` and `FX_DELAY`, neither capped, and
+> every channel owns its line unconditionally (`FM1_FX_LINE` 16,384 int16 =
+> 32 KiB × 4 = 128 KiB, allocated whatever the type). The worst load the rack
+> will build is therefore **two reverbs beside two delays**, and that is the
+> third row: 64.1%, still nothing late.
+>
+> Budget 139,319 ticks; `UAC missed` 0; worst core-1 wait 148 ticks (6 µs).
+> There is room on this list.
 >
 > Where it goes: thirty quantisers a network sample now carry a residue —
 > twelve line writes (`fx_rv_packe`) and eighteen Q12 multiplies
