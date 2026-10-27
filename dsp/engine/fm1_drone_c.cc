@@ -223,6 +223,9 @@ int16_t fm1_drone_mod_value(uint8_t s)                      { return g_drone.Mod
  * this is a no-op, which is why it is safe to call unconditionally. */
 void fm1_drone_set_split(uint8_t voices_here) { g_drone.SetSplit(voices_here); }
 uint8_t fm1_drone_split(void)                 { return g_drone.Split(); }
+void fm1_drone_set_pipeline(uint8_t on)       { g_drone.SetPipeline(on); }
+uint8_t fm1_drone_pipeline(void)              { return g_drone.Pipelined(); }
+uint8_t fm1_drone_pipe_live(void)             { return g_drone.PipeLive(); }
 
 uint8_t fm1_drone_meter(uint8_t v)    { return g_drone.Meter(v); }
 uint8_t fm1_drone_clipping(uint8_t v) { return g_drone.Clipping(v) ? 1u : 0u; }

@@ -256,6 +256,16 @@ void Drone::Init(uint32_t seed)
      * second core existed. That is the default on purpose: some units
      * cannot run their core 1 at all. */
     split_ = FM1_VOICES;
+    /* And the rack stays on this block. Bug family 6: a field added to
+     * Drone without a line here is invisible on the device, because .pool
+     * is zeroed at boot and only a host test with a local Drone finds it. */
+    pipe_on_ = pipe_live_ = pipe_held_ = pipe_epoch_ = 0;
+    pipe_chunk_ = 0;
+    pipe_fx_n_ = 0;
+    pipe_rack_done_ = 0;
+    epoch_ = 0;
+    for (uint32_t i = 0; i < FM1_FX_CHANS; i++)  pipe_fx_act_[i] = 0;
+    for (uint32_t i = 0; i < FM1_MIX_CHANS; i++) pipe_mix_live_[i] = 0;
     for (uint8_t i = 0; i < NPARAM; i++) {
         /* defaults from the table, so the engine and the UI agree.
          * In force, targeted and settled all at once -- booting is not a
@@ -1625,6 +1635,22 @@ void Drone::ParVoiceJob(uint32_t from)
                         d->par_fx_act_, d->par_fx_n_, d->par_mix_live_);
 }
 
+/* The same, with the PREVIOUS block's rack behind it.
+ *
+ * The voice comes first so that the part which MUST be exact is the part
+ * most likely to have finished. RenderVoiceRange clears what it fills, so
+ * re-running it costs nothing but time; the rack cannot say that, and the
+ * flag RunPipedRack leaves behind is how this core knows which of the two
+ * it has to take back. */
+void Drone::ParPipeJob(uint32_t from)
+{
+    Drone *d = par_self_;
+    if (!d) return;
+    d->RenderVoiceRange(d->par_chunk_, (uint8_t)from, FM1_VOICES, 1,
+                        d->par_fx_act_, d->par_fx_n_, d->par_mix_live_);
+    d->RunPipedRack();
+}
+
 /* --- the voice half of a block, as a JOB ----------------------------------
  *
  * Pulled out of Render so that a RANGE of voices can be handed to the second
@@ -1650,9 +1676,12 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
                              uint8_t set, const uint8_t *fx_act, uint32_t fx_n,
                              const uint8_t *mix_live)
 {
-    int32_t  *a_bus   = set ? xbus_   : bus_;
-    int32_t (*a_fxin)[FM1_BLOCK * 2]  = set ? xfxin_  : fxin_;
-    int32_t (*a_mixin)[FM1_BLOCK * 2] = set ? xmixin_ : mixin_;
+    /* Set 0 is "this block's half", which `epoch_` names; set 1 is the
+     * worker's, which never ping-pongs because it is folded in and finished
+     * with inside the same block. */
+    int32_t  *a_bus   = set ? xbus_   : bus_[epoch_];
+    int32_t (*a_fxin)[FM1_BLOCK * 2]  = set ? xfxin_  : fxin_[epoch_];
+    int32_t (*a_mixin)[FM1_BLOCK * 2] = set ? xmixin_ : mixin_[epoch_];
     int32_t  *a_vout  = set ? xvout_  : vout_;
 
     /* Only what this set is about to be read for. The live/plugged tests are
@@ -2217,15 +2246,315 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
 void Drone::JoinVoiceSets(uint32_t chunk, const uint8_t *fx_act, uint32_t fx_n,
                           const uint8_t *mix_live)
 {
-    for (uint32_t i = 0; i < chunk * 2u; i++) bus_[i] += xbus_[i];
+    int32_t  *a_bus   = bus_[epoch_];
+    int32_t (*a_fxin)[FM1_BLOCK * 2]  = fxin_[epoch_];
+    int32_t (*a_mixin)[FM1_BLOCK * 2] = mixin_[epoch_];
+
+    for (uint32_t i = 0; i < chunk * 2u; i++) a_bus[i] += xbus_[i];
     for (uint32_t m = 0; m < FM1_MIX_CHANS; m++)
         if (mix_live[m])
             for (uint32_t i = 0; i < chunk * 2u; i++)
-                mixin_[m][i] += xmixin_[m][i];
+                a_mixin[m][i] += xmixin_[m][i];
     for (uint32_t k = 0; k < fx_n; k++) {
         uint32_t n = fx_act[k];
-        for (uint32_t i = 0; i < chunk * 2u; i++) fxin_[n][i] += xfxin_[n][i];
+        for (uint32_t i = 0; i < chunk * 2u; i++) a_fxin[n][i] += xfxin_[n][i];
     }
+}
+
+/* --- the patchbay, as a unit that can be handed somewhere ------------------
+ *
+ * Verbatim what sat inline in Render, with `bus_` / `fxin_` / `mixin_` taken
+ * as arguments so the caller can say WHICH BLOCK. Nothing about how a cable
+ * behaves changed, and that includes the one case worth naming:
+ *
+ * A CABLE POINTING BACKWARD still drops the whole rack onto the per-sample
+ * path. That test is made here, from `rack_`, about the block being
+ * processed -- so a pipelined rack asks it one block late and then
+ * interleaves its channels sample by sample exactly as it always has. The
+ * one-sample feedback a backward cable buys is one sample of the block the
+ * rack is holding, not one sample of the block the voices are rendering, and
+ * the player cannot tell those apart: it is the same signal either way,
+ * arriving 5.8 ms later along with everything else. The thing pipelining
+ * must NOT do is quietly promote that one sample into a block, and it does
+ * not -- the interleave is inside this function, on whichever core runs it.
+ */
+void Drone::RackBlock(uint32_t chunk, int32_t *bus, ChanBuf fxin,
+                      ChanBuf mixin, const uint8_t *fx_act, uint32_t fx_n,
+                      const uint8_t *mix_live)
+{
+    /* FM1_FX_FORCE_SLOW takes the per-sample path unconditionally. It
+     * exists so the two can be rendered against each other and shown to
+     * agree, rather than the block form being claimed equivalent. */
+#ifdef FM1_FX_FORCE_SLOW
+    if (0) {
+#else
+    if (fx_n && !fx_rack_has_feedback(&rack_, fx_act, fx_n)) {
+#endif
+        /* No cable points backward, so nothing here is a feedback loop
+         * and the per-sample interleave buys nothing: channels are
+         * visited in index order and a forward cable already arrives
+         * within the same sample. Block form gives the SAME SAMPLES for
+         * a fraction of the plumbing (fm1_rack.h). */
+        uint8_t live[FM1_FX_CHANS] = { 0 };
+        for (uint32_t k = 0; k < fx_n; k++) live[fx_act[k]] = 1;
+
+        for (uint32_t k = 0; k < fx_n; k++) {
+            uint32_t n = fx_act[k];
+
+            fx_chan_block(&rack_.ch[n], rack_.cursor, fxin[n], chunk);
+
+            for (uint32_t o = 0; o < FM1_NODE_OUTS; o++) {
+                uint8_t d = rack_.ch[n].dest[o];
+                int32_t g = (int32_t)rack_.ch[n].gain[o];
+                int32_t *sink = 0;
+
+                if (d == DEST_OFF || g == 0) continue;
+                if      (d == DEST_OUT)   sink = bus;
+                else if (DEST_IS_MIX(d))  sink = mixin[DEST_MIX_IDX(d)];
+                else if (DEST_IS_FX(d) && live[DEST_FX_IDX(d)])
+                    /* Into a channel that has not run yet. Only if it is
+                     * live: an unplugged target is never read and never
+                     * cleared, so depositing into one would accumulate
+                     * without bound for the sake of silence. */
+                    sink = fxin[DEST_FX_IDX(d)];
+                if (!sink) continue;
+
+                if (g >= 127)
+                    for (uint32_t i = 0; i < chunk * 2u; i++)
+                        sink[i] = fx_clamp(sink[i] + fxin[n][i]);
+                else
+                    for (uint32_t i = 0; i < chunk * 2u; i++)
+                        sink[i] = fx_clamp(sink[i] + ((fxin[n][i] * g) >> 7));
+            }
+        }
+        rack_.cursor = (rack_.cursor + chunk) & FM1_FX_LMASK;
+    } else if (fx_n) {
+        int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+        for (uint32_t n = 0; n < FM1_FX_CHANS; n++) in_l[n] = in_r[n] = 0;
+
+        for (uint32_t i = 0; i < chunk; i++) {
+            for (uint32_t k = 0; k < fx_n; k++) {
+                uint32_t n = fx_act[k];
+                in_l[n] += fxin[n][2 * i];
+                in_r[n] += fxin[n][2 * i + 1];
+            }
+            fx_rack_sample(&rack_, rack_.cursor, fx_act, fx_n,
+                           in_l, in_r, &bus[2 * i], &bus[2 * i + 1]);
+            for (uint32_t m = 0; m < FM1_MIX_CHANS; m++) {
+                if (!mix_live[m]) continue;
+                mixin[m][2 * i]     += rack_.mix_l[m];
+                mixin[m][2 * i + 1] += rack_.mix_r[m];
+                rack_.mix_l[m] = rack_.mix_r[m] = 0;
+            }
+            rack_.cursor = (rack_.cursor + 1u) & FM1_FX_LMASK;
+        }
+    }
+}
+
+/* The rack of the block this core banked last time, over the buffers that
+ * block is sitting in. The worker runs this; so does this core, if the job
+ * was declined or lost before the worker reached it. */
+/* Asking for the pipeline, and giving it up.
+ *
+ * Both directions drop whatever is banked rather than trying to flush it.
+ * Flushing would mean emitting two blocks into one call to Render, which the
+ * audio ISR has no room for; dropping costs one block, 5.804 ms, at the
+ * moment the switch is thrown. That is a gesture the player makes, not
+ * something the instrument does to itself. */
+void Drone::SetPipeline(uint8_t on)
+{
+    if ((uint8_t)!!on == pipe_on_) return;
+    pipe_on_ = (uint8_t)!!on;
+    pipe_held_ = 0;
+    pipe_live_ = 0;
+}
+
+void Drone::RunPipedRack()
+{
+    if (!pipe_held_) return;
+    RackBlock(pipe_chunk_, bus_[pipe_epoch_], fxin_[pipe_epoch_],
+              mixin_[pipe_epoch_], pipe_fx_act_, pipe_fx_n_, pipe_mix_live_);
+    pipe_rack_done_ = 1;
+}
+
+/* --- everything between the rack and `out` --------------------------------
+ *
+ * Haas, the mix buses, master, the limiter, the scope and the meters. Moved
+ * out of Render whole, so that a pipelined block can run this AFTER its rack
+ * has come back from the worker rather than in the middle of the loop.
+ *
+ * IT STAYS ON THIS CORE even when the rack does not. Everything here reads a
+ * GLOBAL -- master, out gain, each bus's level and pan, all through
+ * ModGlobal -- and those are written by SlewBlock at the top of every block.
+ * Handing this to the worker as well would have saved another two or three
+ * points and put a live read of g_[] and gmod_[] on the far side of a core
+ * boundary for it; the parameters would be one block out of step with the
+ * audio they were scaling, and ThreadSanitizer would be right to say so.
+ * Not worth it, and not needed: the pipeline's balance comes from the rack.
+ */
+void Drone::PostBlock(uint32_t chunk, int16_t *out, int32_t *bus,
+                      ChanBuf mixin, const uint8_t *mix_live)
+{
+    /* --- master, then the one saturation point ------------------------
+     *
+     * MASTER scales the bus while it still has headroom, so turning it
+     * down genuinely recovers from a hot mix instead of attenuating
+     * something already clipped. The soft clip is the only place the
+     * instrument distorts; the final add is saturating only to honour
+     * Render()'s contract of mixing into whatever the caller left in
+     * `out`. */
+    /* HAAS: delay ONE channel by a few milliseconds. Under the echo
+     * threshold the ear fuses the two arrivals and localises toward the
+     * earlier one, so the image widens without the tone changing -- no
+     * filter, no EQ, nothing taken away.
+     *
+     * 0..127 maps to 0..29 ms. The upper end is deliberately past where
+     * it stops reading as width and starts reading as a slap: a control
+     * that can only do the tasteful thing is a control that cannot do
+     * the interesting one.
+     *
+     * Mono compatibility is the catch, and it is not hidden: summed to
+     * mono a delayed copy IS a comb filter. The MIX page's MONO switch
+     * exists to let you hear that while the DAW is recording, which is
+     * the only honest way to ship this. */
+    {
+        /* Bipolar: 64 is no delay and either channel can be the early
+         * one. A one-directional widener always pushes the image the
+         * same way, so using it on two voices stacks them in the same
+         * place instead of opening them apart -- which is the whole
+         * reason to have it. */
+        int32_t  h    = (int32_t)g_[G_HAAS] - 64;
+        uint32_t hd   = ((uint32_t)(h < 0 ? -h : h) * 1280u) / 64u;
+        int8_t   side = hd ? (h > 0 ? 1 : -1) : 0;
+
+        /* A side change swaps which channel is early, and the line still
+         * holds the other channel's audio. Playing that out is a click
+         * and a moment of the wrong signal in the wrong ear, so the line
+         * is cleared whenever the side changes -- including to zero. */
+        if (side != haas_side_) {
+            for (uint32_t i = 0; i < 1536u; i++) haas_[i] = 0;
+            haas_w_ = 0;
+            haas_side_ = side;
+        }
+
+        if (side) {
+            uint32_t ch = (side > 0) ? 1u : 0u;
+            for (uint32_t i = 0; i < chunk; i++) {
+                uint32_t rd = (haas_w_ + 1536u - hd) % 1536u;
+                haas_[haas_w_] = (int16_t)fm1_soft_clip(bus[i * 2u + ch]);
+                haas_w_ = (haas_w_ + 1u) % 1536u;
+                bus[i * 2u + ch] = haas_[rd];
+            }
+        }
+    }
+
+    /* --- the mix buses -------------------------------------------
+     *
+     * Last thing before master: everything that was going to arrive has
+     * arrived, and a bus has no destination of its own to feed.
+     *
+     * PAN here is a BALANCE, not the constant-power pan a voice gets.
+     * A voice is one mono signal being placed, so 0.707 either side at
+     * centre is right. A bus already carries a stereo image -- several
+     * voices, panned -- and running that through the same law would cost
+     * it 3 dB for sitting in the middle and squash the image it is
+     * carrying. Balance leaves the centre alone and attenuates the side
+     * you turn away from. */
+    for (uint32_t mb = 0; mb < FM1_MIX_CHANS; mb++) {
+        int32_t lvl, pan, gl, gr, pk = 0;
+        if (!mix_live[mb]) { if (mixmeter_[mb]) mixmeter_[mb]--; continue; }
+
+        /* Through the matrix. A bus level and a bus pan have no setter
+         * to push a modulated value into -- they are read right here,
+         * once a block -- so this is where the modulation lands. */
+        lvl = ModGlobal((uint8_t)(MT_MBASE + mb * MT_MIX_N + MT_MIX_LVL),
+                        (fm1_gidx_t)G_MIX(mb, G_MIX_LEVEL));
+        pan = ModGlobal((uint8_t)(MT_MBASE + mb * MT_MIX_N + MT_MIX_PAN),
+                        (fm1_gidx_t)G_MIX(mb, G_MIX_PAN));
+        gl  = pan <= 64 ? Q12_ONE : ((127 - pan) * Q12_ONE) / 63;
+        gr  = pan >= 64 ? Q12_ONE : ( pan        * Q12_ONE) / 64;
+
+        for (uint32_t i = 0; i < chunk; i++) {
+            int32_t l = (mixin[mb][2 * i]     * lvl) >> 7;
+            int32_t r = (mixin[mb][2 * i + 1] * lvl) >> 7;
+            int32_t a;
+            l = (l * gl) >> Q12_BITS;
+            r = (r * gr) >> Q12_BITS;
+            bus[2 * i]     += l;
+            bus[2 * i + 1] += r;
+            a = l < 0 ? -l : l; if (a > pk) pk = a;
+            a = r < 0 ? -r : r; if (a > pk) pk = a;
+        }
+        {
+            uint8_t mm = (uint8_t)(pk >= Q15_ONE ? 127
+                                   : ((int32_t)pk * 127) / Q15_ONE);
+            mixmeter_[mb] = mm;
+        }
+    }
+
+    /* --- master, then OUT GAIN, as ONE multiply --------------------
+     *
+     * MASTER attenuates (127 has always meant unity here, which is why
+     * the old code skipped the multiply entirely at 127) and OUT GAIN
+     * boosts, up to +12 dB. Multiplying twice would cost the audio ISR
+     * a second multiply on every output sample for no reason: both are
+     * constants for the whole block, so they are combined once here and
+     * the per-sample loop keeps the single multiply it always had.
+     *
+     * Q9 -- 512 is unity -- rather than MASTER's old Q7. Q7 would
+     * quantise the whole +12 dB travel into four steps; Q12 would put
+     * the worst-case product (a bus carrying four correlated voices,
+     * ~2^17, times 2038) uncomfortably close to int32. Q9 leaves a
+     * factor of 8 of margin above that and still resolves OUT GAIN to
+     * better than a quarter of its own step.
+     *
+     * EXACT at the default. MASTER 127 with GAIN 0 skips the multiply
+     * and the sample is untouched, as before. For any other MASTER,
+     * mg = (m * 4096) >> 10 = 4m, and (s * 4m) >> 9 == (s * m) >> 7 for
+     * every s, since both shifts floor the same quotient. So a patch
+     * that does not touch OUT GAIN renders bit-for-bit as it did.
+     *
+     * `scale` is a separate flag and not `mg != 0`: MASTER at 0 gives
+     * mg == 0, and that has to MUTE the output, not pass it through. */
+    int32_t m  = ModGlobal(MT_GBASE + MT_GLO_MASTER, G_MASTER);
+    int32_t gv = ModGlobal(MT_GBASE + MT_GLO_GAIN,   G_GAIN);
+    int  scale = (m != 127 || gv != 0);
+    int32_t mg = scale
+        ? (((m == 127 ? 128 : m) * (int32_t)FM1_GAIN_Q12[gv]) >> 10) : 512;
+
+    int32_t sumpk = 0, slice = 0;
+    uint32_t sl = 0;
+    for (uint32_t i = 0; i < chunk * 2u; i++) {
+        int32_t s = bus[i], a;
+        if (scale) s = (s * mg) >> 9;
+        /* The boost lands BEFORE the limiter that was always here:
+         * fm1_soft_clip (shared/fm1_fixed.h), the quadratic knee that is
+         * flat below 0.5, reaches 1.0 at 1.5 with zero slope, and is
+         * hard beyond. Driving OUT GAIN past full scale therefore bends
+         * into that knee rather than wrapping -- monotonic, bounded at
+         * +-Q15_ONE, and the same curve the mix bus has always used, so
+         * overdriving the output sounds like the instrument rather than
+         * like a different one. */
+        s = fm1_soft_clip(s);
+        out[i] = fm1_q31_to_q15_sat((int32_t)out[i] + s);
+
+        /* The sum's own meter and trace, taken AFTER master and the
+         * limiter -- this is what actually leaves, so a master turned
+         * down has to show as a quieter meter or the meter is lying. */
+        a = s < 0 ? -s : s;
+        if (a > sumpk) sumpk = a;
+        if (a > slice) slice = a;
+        if (++sl >= FM1_SCOPE_SLICE * 2u) {
+            if (scope_w_ >= FM1_SCOPE_POINTS) scope_w_ = 0;
+            scope_[scope_w_] = (uint8_t)(slice >= Q15_ONE ? 255
+                               : ((int32_t)slice * 255) / Q15_ONE);
+            scope_w_ = (uint8_t)((scope_w_ + 1u) % FM1_SCOPE_POINTS);
+            slice = 0;
+            sl = 0;
+        }
+    }
+    summeter_ = (uint8_t)(sumpk >= Q15_ONE ? 127
+                          : ((int32_t)sumpk * 127) / Q15_ONE);
 }
 
 void Drone::Render(int16_t *out, uint32_t n)
@@ -2444,13 +2773,16 @@ void Drone::Render(int16_t *out, uint32_t n)
          * are folded together at the join.
          *
          * WHY THE TAIL AND NOT HALF. With three voices there is no even
-         * split, and the work after the join -- the rack, the buses, the
-         * master -- all runs here. So this core takes the larger share of
-         * the voices and the whole of the tail; measured, two voices here
-         * against one voice there leaves this core with ~46 points of the
-         * 96 and the other with ~23, and the rack's ~27 lands on top of
-         * this one's share. Balanced, once the rack moves across too --
-         * which is the next change, not this one.
+         * split, and without the pipeline the work after the join -- the
+         * rack, the buses, the master -- all runs here. So this core takes
+         * the larger share of the voices and the whole of the tail.
+         *
+         * Measured on the device, `3V +4FX`, split 2/1: 84 points here
+         * against ~23 there, because the rack is 28 of the 84 and all of it
+         * landed on this core. The other core finished its voice and then
+         * SPUN -- `core 1 wait` read 6 microseconds, meaning this core
+         * never waited, meaning that one did, for most of every block.
+         * Pipelining the rack is what spends that.
          *
          * `split_` is how many voices stay here. Zero would mean handing
          * everything over and waiting, which is slower than not splitting
@@ -2461,9 +2793,21 @@ void Drone::Render(int16_t *out, uint32_t n)
          * that never finished. Both end here, doing the work ourselves, one
          * block late at worst. Silence is not an acceptable failure for an
          * audio path and a held core is merely a slower one. */
+        uint8_t head = split_ < FM1_VOICES ? split_ : FM1_VOICES;
+        /* THE PIPELINE IS ONLY REAL IF A WORKER TAKES THE JOB. Asked for is
+         * not the same as live: no worker, no split, or a core held after a
+         * lost job all have to come out at "the rack runs here, on this
+         * block" -- which is the no-latency behaviour the instrument has
+         * always had, and the thing a fallback must never silently keep
+         * one block of delay for. */
+        int piped = pipe_on_ && head < FM1_VOICES && fm1_par->on();
         {
-            uint8_t head = split_ < FM1_VOICES ? split_ : FM1_VOICES;
             int handed = 0;
+
+            /* Flip which half this block's voices fill, so the worker can
+             * read the other one. Pinned at 0 otherwise: an unpipelined
+             * render must touch exactly the buffers it always touched. */
+            if (piped) epoch_ ^= 1u;
 
             if (head < FM1_VOICES && fm1_par->on()) {
                 par_chunk_ = chunk;
@@ -2471,7 +2815,12 @@ void Drone::Render(int16_t *out, uint32_t n)
                 par_fx_n_ = fx_n;
                 par_mix_live_ = mix_live;
                 par_self_ = this;
-                handed = fm1_par->run(&Drone::ParVoiceJob, head);
+                pipe_rack_done_ = 0;
+                handed = fm1_par->run(piped ? &Drone::ParPipeJob
+                                            : &Drone::ParVoiceJob, head);
+                /* Declined after all: this core keeps the rack on this
+                 * block rather than banking a delay nothing will clear. */
+                if (!handed && piped) { epoch_ ^= 1u; piped = 0; }
             }
 
             RenderVoiceRange(chunk, 0, head, 0, fx_act, fx_n, mix_live);
@@ -2494,249 +2843,83 @@ void Drone::Render(int16_t *out, uint32_t n)
                     RenderVoiceRange(chunk, head, FM1_VOICES, 1,
                                      fx_act, fx_n, mix_live);
                     JoinVoiceSets(chunk, fx_act, fx_n, mix_live);
+
+                    /* AND THE RACK HALF OF THE JOB, IF THE WORKER DID NOT
+                     * REACH IT -- the one piece of a block that is not safe
+                     * to run twice.
+                     *
+                     * A voice job clears what it fills, so re-running it is
+                     * free and exact. The rack is 128 KiB of delay line plus
+                     * eight reverb cursors plus six filter states being
+                     * READ, MODIFIED AND WRITTEN: running a channel again
+                     * advances its line a second time. So the worker raises
+                     * a flag the moment it finishes the rack, and this core
+                     * only takes it back if that flag is down.
+                     *
+                     * If the worker died HALFWAY THROUGH the rack the flag
+                     * is down and some channels are processed twice. That
+                     * is one glitched block, once, and then the worker is
+                     * held and every block after it is single-core -- which
+                     * is the failure fm1_par.h's contract already names:
+                     * "one glitch and then one core, never silence". It is
+                     * also why test_split asserts a weaker thing for a lost
+                     * PIPELINED job than for a lost voice job; see the
+                     * comment there, which states the new contract rather
+                     * than quietly dropping the old one. */
+                    if (piped && !pipe_rack_done_) RunPipedRack();
                 }
             }
         }
+        pipe_live_ = (uint8_t)piped;
 
         /* --- the FX patchbay ----------------------------------------------
          *
-         * Per SAMPLE, not per block. Channels are visited in index order, so
-         * a cable pointing forward arrives with no delay and one pointing
-         * backward arrives on the next sample -- 22 microseconds. At block
-         * granularity that same cable would cost 5.8 ms, which is not
-         * feedback but a slapback echo at 172 Hz. That is the whole reason
-         * this loop is shaped this way (fm1_rack.h).
+         * Per SAMPLE, not per block, whenever a cable points backward --
+         * that decision and the loop behind it both live in RackBlock now,
+         * unchanged. What is decided HERE is only which core runs it and
+         * which block it runs on.
          *
          * It runs before master, while the headroom is still there: a folder
          * or a resonant filter needs room above the signal to work in. */
-        /* FM1_FX_FORCE_SLOW takes the per-sample path unconditionally. It
-         * exists so the two can be rendered against each other and shown to
-         * agree, rather than the block form being claimed equivalent. */
-#ifdef FM1_FX_FORCE_SLOW
-        if (0) {
-#else
-        if (fx_n && !fx_rack_has_feedback(&rack_, fx_act, fx_n)) {
-#endif
-            /* No cable points backward, so nothing here is a feedback loop
-             * and the per-sample interleave buys nothing: channels are
-             * visited in index order and a forward cable already arrives
-             * within the same sample. Block form gives the SAME SAMPLES for
-             * a fraction of the plumbing (fm1_rack.h). */
-            uint8_t live[FM1_FX_CHANS] = { 0 };
-            for (uint32_t k = 0; k < fx_n; k++) live[fx_act[k]] = 1;
+        if (!piped)
+            RackBlock(chunk, bus_[epoch_], fxin_[epoch_], mixin_[epoch_],
+                      fx_act, fx_n, mix_live);
 
-            for (uint32_t k = 0; k < fx_n; k++) {
-                uint32_t n = fx_act[k];
-
-                fx_chan_block(&rack_.ch[n], rack_.cursor, fxin_[n], chunk);
-
-                for (uint32_t o = 0; o < FM1_NODE_OUTS; o++) {
-                    uint8_t d = rack_.ch[n].dest[o];
-                    int32_t g = (int32_t)rack_.ch[n].gain[o];
-                    int32_t *sink = 0;
-
-                    if (d == DEST_OFF || g == 0) continue;
-                    if      (d == DEST_OUT)   sink = bus_;
-                    else if (DEST_IS_MIX(d))  sink = mixin_[DEST_MIX_IDX(d)];
-                    else if (DEST_IS_FX(d) && live[DEST_FX_IDX(d)])
-                        /* Into a channel that has not run yet. Only if it is
-                         * live: an unplugged target is never read and never
-                         * cleared, so depositing into one would accumulate
-                         * without bound for the sake of silence. */
-                        sink = fxin_[DEST_FX_IDX(d)];
-                    if (!sink) continue;
-
-                    if (g >= 127)
-                        for (uint32_t i = 0; i < chunk * 2u; i++)
-                            sink[i] = fx_clamp(sink[i] + fxin_[n][i]);
-                    else
-                        for (uint32_t i = 0; i < chunk * 2u; i++)
-                            sink[i] = fx_clamp(sink[i] + ((fxin_[n][i] * g) >> 7));
-                }
+        /* --- everything after the rack ------------------------------------
+         *
+         * PIPELINED: this is the block BEFORE the one whose voices were
+         * just rendered, and its rack has just come back from the worker.
+         * Nothing is emitted for the very first block after the pipeline
+         * starts -- there is no earlier block to emit -- which is the
+         * 5.804 ms, visible once, as one silent block.
+         *
+         * NOT PIPELINED: it is the block that was just rendered, out of the
+         * same buffers, exactly as before. */
+        if (piped) {
+            if (pipe_held_) {
+                uint32_t c = pipe_chunk_ < chunk ? pipe_chunk_ : chunk;
+                PostBlock(c, out, bus_[pipe_epoch_], mixin_[pipe_epoch_],
+                          pipe_mix_live_);
             }
-            rack_.cursor = (rack_.cursor + chunk) & FM1_FX_LMASK;
-        } else if (fx_n) {
-            int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
-            for (uint32_t n = 0; n < FM1_FX_CHANS; n++) in_l[n] = in_r[n] = 0;
-
-            for (uint32_t i = 0; i < chunk; i++) {
-                for (uint32_t k = 0; k < fx_n; k++) {
-                    uint32_t n = fx_act[k];
-                    in_l[n] += fxin_[n][2 * i];
-                    in_r[n] += fxin_[n][2 * i + 1];
-                }
-                fx_rack_sample(&rack_, rack_.cursor, fx_act, fx_n,
-                               in_l, in_r, &bus_[2 * i], &bus_[2 * i + 1]);
-                for (uint32_t m = 0; m < FM1_MIX_CHANS; m++) {
-                    if (!mix_live[m]) continue;
-                    mixin_[m][2 * i]     += rack_.mix_l[m];
-                    mixin_[m][2 * i + 1] += rack_.mix_r[m];
-                    rack_.mix_l[m] = rack_.mix_r[m] = 0;
-                }
-                rack_.cursor = (rack_.cursor + 1u) & FM1_FX_LMASK;
-            }
+            /* Bank this block for the next one to finish. */
+            pipe_held_  = 1;
+            pipe_epoch_ = epoch_;
+            pipe_chunk_ = chunk;
+            pipe_fx_n_  = fx_n;
+            for (uint32_t k = 0; k < FM1_FX_CHANS; k++)
+                pipe_fx_act_[k] = fx_act[k];
+            for (uint32_t m = 0; m < FM1_MIX_CHANS; m++)
+                pipe_mix_live_[m] = mix_live[m];
+        } else {
+            /* A banked block that will never be finished -- the worker was
+             * held, or the pipeline was switched off under it. DROP IT, and
+             * say so by clearing the flag: carrying it would mean emitting
+             * a block of audio whose rack never ran, and keeping the flag
+             * would mean emitting a stale epoch the next time the pipeline
+             * came up. One lost block, 5.804 ms, once. */
+            pipe_held_ = 0;
+            PostBlock(chunk, out, bus_[epoch_], mixin_[epoch_], mix_live);
         }
-
-        /* --- master, then the one saturation point ------------------------
-         *
-         * MASTER scales the bus while it still has headroom, so turning it
-         * down genuinely recovers from a hot mix instead of attenuating
-         * something already clipped. The soft clip is the only place the
-         * instrument distorts; the final add is saturating only to honour
-         * Render()'s contract of mixing into whatever the caller left in
-         * `out`. */
-        /* HAAS: delay ONE channel by a few milliseconds. Under the echo
-         * threshold the ear fuses the two arrivals and localises toward the
-         * earlier one, so the image widens without the tone changing -- no
-         * filter, no EQ, nothing taken away.
-         *
-         * 0..127 maps to 0..29 ms. The upper end is deliberately past where
-         * it stops reading as width and starts reading as a slap: a control
-         * that can only do the tasteful thing is a control that cannot do
-         * the interesting one.
-         *
-         * Mono compatibility is the catch, and it is not hidden: summed to
-         * mono a delayed copy IS a comb filter. The MIX page's MONO switch
-         * exists to let you hear that while the DAW is recording, which is
-         * the only honest way to ship this. */
-        {
-            /* Bipolar: 64 is no delay and either channel can be the early
-             * one. A one-directional widener always pushes the image the
-             * same way, so using it on two voices stacks them in the same
-             * place instead of opening them apart -- which is the whole
-             * reason to have it. */
-            int32_t  h    = (int32_t)g_[G_HAAS] - 64;
-            uint32_t hd   = ((uint32_t)(h < 0 ? -h : h) * 1280u) / 64u;
-            int8_t   side = hd ? (h > 0 ? 1 : -1) : 0;
-
-            /* A side change swaps which channel is early, and the line still
-             * holds the other channel's audio. Playing that out is a click
-             * and a moment of the wrong signal in the wrong ear, so the line
-             * is cleared whenever the side changes -- including to zero. */
-            if (side != haas_side_) {
-                for (uint32_t i = 0; i < 1536u; i++) haas_[i] = 0;
-                haas_w_ = 0;
-                haas_side_ = side;
-            }
-
-            if (side) {
-                uint32_t ch = (side > 0) ? 1u : 0u;
-                for (uint32_t i = 0; i < chunk; i++) {
-                    uint32_t rd = (haas_w_ + 1536u - hd) % 1536u;
-                    haas_[haas_w_] = (int16_t)fm1_soft_clip(bus_[i * 2u + ch]);
-                    haas_w_ = (haas_w_ + 1u) % 1536u;
-                    bus_[i * 2u + ch] = haas_[rd];
-                }
-            }
-        }
-
-        /* --- the mix buses -------------------------------------------
-         *
-         * Last thing before master: everything that was going to arrive has
-         * arrived, and a bus has no destination of its own to feed.
-         *
-         * PAN here is a BALANCE, not the constant-power pan a voice gets.
-         * A voice is one mono signal being placed, so 0.707 either side at
-         * centre is right. A bus already carries a stereo image -- several
-         * voices, panned -- and running that through the same law would cost
-         * it 3 dB for sitting in the middle and squash the image it is
-         * carrying. Balance leaves the centre alone and attenuates the side
-         * you turn away from. */
-        for (uint32_t mb = 0; mb < FM1_MIX_CHANS; mb++) {
-            int32_t lvl, pan, gl, gr, pk = 0;
-            if (!mix_live[mb]) { if (mixmeter_[mb]) mixmeter_[mb]--; continue; }
-
-            /* Through the matrix. A bus level and a bus pan have no setter
-             * to push a modulated value into -- they are read right here,
-             * once a block -- so this is where the modulation lands. */
-            lvl = ModGlobal((uint8_t)(MT_MBASE + mb * MT_MIX_N + MT_MIX_LVL),
-                            (fm1_gidx_t)G_MIX(mb, G_MIX_LEVEL));
-            pan = ModGlobal((uint8_t)(MT_MBASE + mb * MT_MIX_N + MT_MIX_PAN),
-                            (fm1_gidx_t)G_MIX(mb, G_MIX_PAN));
-            gl  = pan <= 64 ? Q12_ONE : ((127 - pan) * Q12_ONE) / 63;
-            gr  = pan >= 64 ? Q12_ONE : ( pan        * Q12_ONE) / 64;
-
-            for (uint32_t i = 0; i < chunk; i++) {
-                int32_t l = (mixin_[mb][2 * i]     * lvl) >> 7;
-                int32_t r = (mixin_[mb][2 * i + 1] * lvl) >> 7;
-                int32_t a;
-                l = (l * gl) >> Q12_BITS;
-                r = (r * gr) >> Q12_BITS;
-                bus_[2 * i]     += l;
-                bus_[2 * i + 1] += r;
-                a = l < 0 ? -l : l; if (a > pk) pk = a;
-                a = r < 0 ? -r : r; if (a > pk) pk = a;
-            }
-            {
-                uint8_t mm = (uint8_t)(pk >= Q15_ONE ? 127
-                                       : ((int32_t)pk * 127) / Q15_ONE);
-                mixmeter_[mb] = mm;
-            }
-        }
-
-        /* --- master, then OUT GAIN, as ONE multiply --------------------
-         *
-         * MASTER attenuates (127 has always meant unity here, which is why
-         * the old code skipped the multiply entirely at 127) and OUT GAIN
-         * boosts, up to +12 dB. Multiplying twice would cost the audio ISR
-         * a second multiply on every output sample for no reason: both are
-         * constants for the whole block, so they are combined once here and
-         * the per-sample loop keeps the single multiply it always had.
-         *
-         * Q9 -- 512 is unity -- rather than MASTER's old Q7. Q7 would
-         * quantise the whole +12 dB travel into four steps; Q12 would put
-         * the worst-case product (a bus carrying four correlated voices,
-         * ~2^17, times 2038) uncomfortably close to int32. Q9 leaves a
-         * factor of 8 of margin above that and still resolves OUT GAIN to
-         * better than a quarter of its own step.
-         *
-         * EXACT at the default. MASTER 127 with GAIN 0 skips the multiply
-         * and the sample is untouched, as before. For any other MASTER,
-         * mg = (m * 4096) >> 10 = 4m, and (s * 4m) >> 9 == (s * m) >> 7 for
-         * every s, since both shifts floor the same quotient. So a patch
-         * that does not touch OUT GAIN renders bit-for-bit as it did.
-         *
-         * `scale` is a separate flag and not `mg != 0`: MASTER at 0 gives
-         * mg == 0, and that has to MUTE the output, not pass it through. */
-        int32_t m  = ModGlobal(MT_GBASE + MT_GLO_MASTER, G_MASTER);
-        int32_t gv = ModGlobal(MT_GBASE + MT_GLO_GAIN,   G_GAIN);
-        int  scale = (m != 127 || gv != 0);
-        int32_t mg = scale
-            ? (((m == 127 ? 128 : m) * (int32_t)FM1_GAIN_Q12[gv]) >> 10) : 512;
-
-        int32_t sumpk = 0, slice = 0;
-        uint32_t sl = 0;
-        for (uint32_t i = 0; i < chunk * 2u; i++) {
-            int32_t s = bus_[i], a;
-            if (scale) s = (s * mg) >> 9;
-            /* The boost lands BEFORE the limiter that was always here:
-             * fm1_soft_clip (shared/fm1_fixed.h), the quadratic knee that is
-             * flat below 0.5, reaches 1.0 at 1.5 with zero slope, and is
-             * hard beyond. Driving OUT GAIN past full scale therefore bends
-             * into that knee rather than wrapping -- monotonic, bounded at
-             * +-Q15_ONE, and the same curve the mix bus has always used, so
-             * overdriving the output sounds like the instrument rather than
-             * like a different one. */
-            s = fm1_soft_clip(s);
-            out[i] = fm1_q31_to_q15_sat((int32_t)out[i] + s);
-
-            /* The sum's own meter and trace, taken AFTER master and the
-             * limiter -- this is what actually leaves, so a master turned
-             * down has to show as a quieter meter or the meter is lying. */
-            a = s < 0 ? -s : s;
-            if (a > sumpk) sumpk = a;
-            if (a > slice) slice = a;
-            if (++sl >= FM1_SCOPE_SLICE * 2u) {
-                if (scope_w_ >= FM1_SCOPE_POINTS) scope_w_ = 0;
-                scope_[scope_w_] = (uint8_t)(slice >= Q15_ONE ? 255
-                                   : ((int32_t)slice * 255) / Q15_ONE);
-                scope_w_ = (uint8_t)((scope_w_ + 1u) % FM1_SCOPE_POINTS);
-                slice = 0;
-                sl = 0;
-            }
-        }
-        summeter_ = (uint8_t)(sumpk >= Q15_ONE ? 127
-                              : ((int32_t)sumpk * 127) / Q15_ONE);
 
         out += chunk * 2u;
         n -= chunk;

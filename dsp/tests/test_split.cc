@@ -44,13 +44,14 @@ static void ok(int cond, const char *what, const char *detail)
 #define BLOCKS 48
 static int16_t ref[BLOCKS][FM1_BLOCK * 2];
 static int16_t got[BLOCKS][FM1_BLOCK * 2];
+static int16_t got2[BLOCKS][FM1_BLOCK * 2];
 
 /* Everything on at once: three noisy voices, both filters, both insert
  * slots, EQ, drive, and a rack with a reverb in it -- so the join is
  * exercised on every kind of buffer a voice can reach (direct to SUM, into
  * an FX channel, and into a mix bus). A split that only ever summed one of
  * those would pass a simpler scene. */
-static void scene(fm1::Drone &d, uint8_t split)
+static void scene(fm1::Drone &d, uint8_t split, uint8_t pipe = 0)
 {
     d.Init();
     d.SetGlobal(G_SPREAD, 40);
@@ -82,6 +83,7 @@ static void scene(fm1::Drone &d, uint8_t split)
     d.SetGlobal(G_MD(0, G_MD_AMT), 110);
     d.SnapParams();
     d.SetSplit(split);
+    d.SetPipeline(pipe);
 }
 
 static void render_into(fm1::Drone &d, int16_t (*dst)[FM1_BLOCK * 2])
@@ -92,12 +94,61 @@ static void render_into(fm1::Drone &d, int16_t (*dst)[FM1_BLOCK * 2])
     }
 }
 
+/* A backward cable: FX2 feeds FX1, which has already run this sample. That
+ * is what drops the whole rack onto its per-sample interleave
+ * (fx_rack_has_feedback), and the per-sample path is the one a pipeline
+ * could most easily break -- so it gets its own scene rather than being
+ * assumed to follow from the forward one. */
+static void scene_feedback(fm1::Drone &d, uint8_t split, uint8_t pipe)
+{
+    scene(d, split, pipe);
+    d.SetGlobal(G_FX(1, G_FX_TYPE), FX_LP);
+    d.SetGlobal(G_FX_OUT(1, 0, 0), DEST_FX1);       /* backward: 2 -> 1 */
+    d.SetGlobal(G_FX_OUT(1, 0, 1), 60);             /* and not at unity */
+    d.SetGlobal(G_FX_OUT(0, 0, 0), DEST_OUT);
+    d.SnapParams();
+    d.SetSplit(split);
+    d.SetPipeline(pipe);
+}
+
 static int first_diff(void)
 {
     for (int b = 0; b < BLOCKS; b++)
         for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++)
             if (ref[b][i] != got[b][i]) return b;
     return -1;
+}
+
+/* THE PIPELINED CONTRACT, stated as an assertion rather than as prose.
+ *
+ * A pipelined render is NOT the single-core render. It is the single-core
+ * render DELAYED BY EXACTLY ONE BLOCK: block 0 comes out silent, because
+ * there is no earlier block to emit, and every block after it carries the
+ * samples the unpipelined engine put one place earlier. Byte for byte.
+ *
+ * That is deliberately a stronger statement than "close enough". The thing
+ * pipelining is allowed to cost is 5.804 ms of latency and nothing else --
+ * not a sample, not a rounding difference, not a different reverb tail. If
+ * this ever has to be relaxed to something fuzzy, the split has stopped
+ * being understood and the relaxation is the bug.
+ *
+ * Returns the first block that disagrees, or -1. */
+static int first_diff_delayed(int16_t (*g)[FM1_BLOCK * 2])
+{
+    for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++)
+        if (g[0][i] != 0) return 0;
+    for (int b = 1; b < BLOCKS; b++)
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++)
+            if (ref[b - 1][i] != g[b][i]) return b;
+    return -1;
+}
+
+static int silent(int16_t (*g)[FM1_BLOCK * 2])
+{
+    for (int b = 0; b < BLOCKS; b++)
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++)
+            if (g[b][i]) return 0;
+    return 1;
 }
 
 int main(void)
@@ -154,6 +205,139 @@ int main(void)
         ok(bad < 0, "a lost job still renders identically",
            "the fallback does not reproduce what the worker would have done");
         end();
+    }
+
+    /* --- THE RACK, PIPELINED ---------------------------------------------
+     *
+     * The rack consumes what the voices produce, so running it beside them
+     * means running it on the PREVIOUS block. That is one block of latency,
+     * 5.804 ms at 44.1 kHz, and it is the whole price of the change -- so
+     * the contract is not "identical", it is "identical, one block later",
+     * and first_diff_delayed says so byte for byte.
+     *
+     * The latency is UNIFORM. The dry path is held back with the wet one,
+     * which is why this compares whole blocks of OUTPUT rather than
+     * excusing a difference somewhere in the middle. A version that delayed
+     * only the FX return would pass a laxer test and comb-filter at 172 Hz
+     * on any patch that sent a voice both straight to OUT and through an
+     * insert. */
+    printf("\n  the rack on the worker, one block late\n");
+
+    /* The reference is the same unpipelined, unsplit render as above. */
+    fm1_par_bind(0);
+    scene(d, FM1_VOICES);
+    render_into(d, ref);
+
+    /* ASKED FOR BUT NOT AVAILABLE IS NOT ALLOWED TO ADD LATENCY. With no
+     * worker there is nothing to overlap, so the rack stays here, on this
+     * block -- and the output must be the undelayed one. A pipeline that
+     * banked a block anyway would put 5.8 ms into every unit whose core 1
+     * cannot start, for nothing. */
+    scene(d, (uint8_t)(FM1_VOICES - 1), 1);
+    render_into(d, got);
+    ok(first_diff() < 0, "pipeline asked for, no worker: no delay, unchanged",
+       "the fallback banked a block it had no worker to overlap");
+
+    for (m = 0; m < (int)(sizeof modes / sizeof modes[0]); m++) {
+        int bad;
+        begin(modes[m], -1, 0xC0DEu + (uint32_t)m);
+        scene(d, (uint8_t)(FM1_VOICES - 1), 1);
+        render_into(d, got);
+        if (modes[m] == PAR_REFUSE) {
+            /* run() always declines, so again: no worker, no delay. */
+            ok(first_diff() < 0, "REFUSE  no delay, unchanged", 0);
+            end();
+            continue;
+        }
+        bad = first_diff_delayed(got);
+        printf("    %-7s jobs %3ld ran-by-worker %3ld\n",
+               name(modes[m]), jobs(), ran());
+        if (bad >= 0) printf("      first differing block: %d\n", bad);
+        ok(bad < 0, "identical to the single-core render, one block later",
+           "the pipeline changed the audio, not just when it arrives");
+        end();
+    }
+
+    /* A BACKWARD CABLE still takes the per-sample path, and the pipeline
+     * must not have quietly promoted its one-sample feedback into a block.
+     * Same assertion, different patch: identical, one block later. If the
+     * interleave had moved outside the rack this would read as a 5.8 ms
+     * slapback and the bytes would not line up. */
+    {
+        int bad;
+        fm1_par_bind(0);
+        scene_feedback(d, FM1_VOICES, 0);
+        render_into(d, ref);
+
+        begin(PAR_THREAD, -1, 0xFEEDu);
+        scene_feedback(d, (uint8_t)(FM1_VOICES - 1), 1);
+        render_into(d, got);
+        bad = first_diff_delayed(got);
+        if (bad >= 0) printf("      first differing block: %d\n", bad);
+        ok(bad < 0, "a backward cable: per-sample path intact, one block later",
+           "pipelining changed what a cable pointing backward does");
+        end();
+    }
+
+    /* --- A LOST PIPELINED JOB, and the contract that is HONESTLY weaker --
+     *
+     * A voice job can be run twice: RenderVoiceRange clears what it fills,
+     * so taking it back costs time and nothing else, and the test above
+     * demands byte-identity for exactly that reason.
+     *
+     * THE RACK CANNOT. It is 128 KiB of delay line, eight reverb cursors
+     * and six filter states being READ, MODIFIED AND WRITTEN; a channel run
+     * a second time has advanced its line twice. So when the worker is lost
+     * PART-WAY THROUGH the rack, this core takes the rack back and some of
+     * its channels are processed twice. One block is wrong, once, and then
+     * the worker is held and every block after it is single-core.
+     *
+     * That is not a weakening of fm1_par.h's contract -- that contract
+     * already says "one glitch and then one core, never silence". What
+     * changes is which assertion can be made, so the assertions are
+     * restated rather than dropped:
+     *
+     *   1. everything BEFORE the lost block is still exactly the delayed
+     *      single-core render,
+     *   2. the output stays live -- not silence, not a stuck buffer,
+     *   3. and it is DETERMINISTIC: the same loss twice gives the same
+     *      bytes twice. A glitch that cannot be reproduced cannot be
+     *      investigated, and "it only happens sometimes" is how a real
+     *      fault hides behind an accepted one. */
+    {
+        int bad, b, clean = 0;
+
+        fm1_par_bind(0);
+        scene(d, FM1_VOICES);
+        render_into(d, ref);
+
+        begin(PAR_LOSE, 7);
+        scene(d, (uint8_t)(FM1_VOICES - 1), 1);
+        render_into(d, got);
+        printf("    %-7s jobs %3ld ran-by-worker %3ld lost %ld held %d\n",
+               name(PAR_LOSE), jobs(), ran(), lost(), held());
+        ok(lost() == 1, "one pipelined job was lost, as asked", 0);
+        end();
+
+        /* How far it tracked the delayed reference before the loss. */
+        bad = first_diff_delayed(got);
+        clean = bad < 0 ? BLOCKS : bad;
+        printf("    tracked the delayed reference for %d of %d blocks\n",
+               clean, BLOCKS);
+        ok(clean >= 7, "every block before the lost one is exact",
+           "the pipeline was already wrong before anything was lost");
+        ok(!silent(got), "a lost pipelined job does not go silent",
+           "the fallback dropped the audio instead of glitching it");
+
+        /* And again, identically. */
+        begin(PAR_LOSE, 7);
+        scene(d, (uint8_t)(FM1_VOICES - 1), 1);
+        render_into(d, got2);
+        end();
+        for (b = 0; b < BLOCKS; b++)
+            if (memcmp(got[b], got2[b], sizeof got[b])) break;
+        ok(b == BLOCKS, "the same loss twice gives the same bytes twice",
+           "a lost pipelined job is not reproducible, so it cannot be read");
     }
 
     printf("\n%d failure%s\n", failures, failures == 1 ? "" : "s");

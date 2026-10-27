@@ -1420,6 +1420,17 @@ static void ui_body_bench(void)
         line[i++] = (char)('0' + fm1_drone_split());
         line[i++] = '/';
         line[i++] = (char)('0' + (FD_VOICES - fm1_drone_split()));
+        /* THE FX PIPELINE -- SHIFT + ALGORITHM on this page.
+         *
+         * Two states, not one, and the difference is the whole reason it
+         * is printed: PIPE means it was asked for AND the last block
+         * actually ran that way, PIPE? means it was asked for and did not
+         * -- no worker, no split, or a core held after a lost job. In the
+         * second case the rack is back on this core and the 5.8 ms is NOT
+         * being paid, which is a thing the player has to be able to see
+         * rather than infer from the meter. */
+        if (fm1_drone_pipeline())
+            ui_str(line, &i, fm1_drone_pipe_live() ? " PIPE" : " PIPE?");
         ui_str(line, &i, " C1 ");
         for (sh = 28; sh >= 0; sh -= 4)
             line[i++] = "0123456789ABCDEF"[(fm1_c1_trace >> sh) & 0xFu];
@@ -2694,14 +2705,32 @@ static int ui_encoders(void)
          * table's line on five pages, which made one encoder mean a patch
          * value here and a cursor there; SHIFT + PRESETS moves banks. */
         if (fm1_nav_page(&ui_nav)->body == PB_BENCH) {
-            /* Only UI_CH_DRAW, never UI_CH_PATCH: a load test overwrites
-             * the live patch and must not be able to reach the stored one.
-             * Marking it dirty here would let the idle save write a
-             * benchmark over somebody's work. */
-            int32_t l = (int32_t)drone_bench_level() + (e > 0 ? 1 : -1);
-            if (l < 0) l = 0;
-            if (l >= BM_NLEVELS) l = BM_NLEVELS - 1;
-            drone_bench_apply((uint8_t)l);
+            /* SHIFT + ALGORITHM: THE FX PIPELINE, AND ITS 5.8 ms.
+             *
+             * A switch rather than a setting, and here rather than in the
+             * patch, because what it trades is LATENCY for headroom and
+             * that is a decision about the whole instrument, not about a
+             * sound. It lives on this page because this page is where the
+             * number it moves is displayed: flip it while the meter is in
+             * view and the cost and the saving are on screen together.
+             *
+             * Not stored, and off at every boot. Nobody should inherit
+             * 5.8 ms from a patch they loaded. */
+            if (ui_shift) {
+                fm1_drone_set_pipeline(!fm1_drone_pipeline());
+                /* The old peak describes the old arrangement, and this one
+                 * moves it by more than any knob on the instrument. */
+                telemetry_clear();
+            } else {
+                /* Only UI_CH_DRAW, never UI_CH_PATCH: a load test
+                 * overwrites the live patch and must not be able to reach
+                 * the stored one. Marking it dirty here would let the idle
+                 * save write a benchmark over somebody's work. */
+                int32_t l = (int32_t)drone_bench_level() + (e > 0 ? 1 : -1);
+                if (l < 0) l = 0;
+                if (l >= BM_NLEVELS) l = BM_NLEVELS - 1;
+                drone_bench_apply((uint8_t)l);
+            }
             changed |= UI_CH_DRAW;
         } else if (alg != PG_NONE) {
             /* SHIFT jumps whole categories, which is what makes 48 shapes

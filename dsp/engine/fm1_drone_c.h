@@ -412,6 +412,26 @@ int16_t fm1_drone_mod_value(uint8_t slot);
 void    fm1_drone_set_split(uint8_t voices_here);
 uint8_t fm1_drone_split(void);
 
+/* THE FX RACK, PIPELINED ONTO THE WORKER -- AND ONE BLOCK OF LATENCY.
+ *
+ * The rack eats what the voices produce, so the only way it ever runs
+ * BESIDE a voice is for it to run on the previous block. That is 5.804 ms
+ * at 44.1 kHz, applied uniformly to the dry path as well as the wet one, in
+ * exchange for the rack's whole cost leaving this core.
+ *
+ * Measured on the device, `3V +4FX`, split 2/1: the rack is 28 of the 84
+ * points, and moving it takes the peak to about 57. Whether that trade is
+ * worth 5.8 ms is a listening decision, which is why this is a switch and
+ * why it is OFF at boot.
+ *
+ * `fm1_drone_pipeline` is what was ASKED for. `fm1_drone_pipe_live` is what
+ * the last block managed -- they differ whenever there is no worker, no
+ * split, or core 1 has been held after a lost job, and in all of those the
+ * rack runs here, on this block, with no added latency at all. */
+void    fm1_drone_set_pipeline(uint8_t on);
+uint8_t fm1_drone_pipeline(void);
+uint8_t fm1_drone_pipe_live(void);
+
 /* Mirrors of the ENV_* enum in fm1_env.h, in the order the curve draws. */
 #define FD_ENV_IDLE     0
 #define FD_ENV_ATTACK   1

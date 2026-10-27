@@ -55,6 +55,12 @@
 #define BR_C_LOAD_END   0x05u
 #define BR_C_SUBSCRIBE  0x06u
 #define BR_C_TELEMETRY  0x07u
+/* The FX pipeline: body[0] is 0 or 1. The same switch SHIFT + ALGORITHM
+ * throws on GLO/BENCH, reachable from a host so that the two arrangements
+ * can be measured one after the other without anybody standing at the
+ * instrument turning a knob between the readings -- which is exactly the
+ * kind of hand gesture that lands in a max-hold peak. */
+#define BR_C_PIPE       0x08u
 
 #define BR_R_INFO       0x41u
 #define BR_R_DATA       0x42u
@@ -241,6 +247,25 @@ static void br_load_end(const uint8_t *b, uint32_t n)
     br_ack(BR_OK);
 }
 
+/* Throw the FX pipeline from the host.
+ *
+ * Nothing is stored and nothing is marked dirty: this is an arrangement of
+ * the render, not a property of the sound, and a patch that carried 5.8 ms
+ * of latency into whoever loaded it next would be carrying a decision its
+ * author never made. Boot comes up with it off, always.
+ *
+ * The peaks are cleared because they have to be. This moves the load by
+ * more than any parameter on the instrument, and a max-hold that kept the
+ * previous arrangement's worst block would report the arrangement it was
+ * asked to replace. */
+static void br_pipe(const uint8_t *b, uint32_t n)
+{
+    if (n < 1u) { br_ack(BR_E_SIZE); return; }
+    fm1_drone_set_pipeline(b[0] ? 1u : 0u);
+    telemetry_clear();
+    br_ack(BR_OK);
+}
+
 static void br_subscribe(const uint8_t *b, uint32_t n)
 {
     if (n < 1u) { br_ack(BR_E_SIZE); return; }
@@ -406,7 +431,10 @@ static void br_subscribe(const uint8_t *b, uint32_t n)
  *                 millisecond, so this is what goes wrong if the timer ever
  *                 stops being able to run inside a render.
  */
-#define BR_TELE_REV  3u
+/* rev 4 appends the FX pipeline's two flags. Appended, never inserted: the
+ * host checks `len >= what I know` and reads the fields it has names for,
+ * so an older tool keeps working against a newer instrument. */
+#define BR_TELE_REV  4u
 #define BR_T_CLEAR   0x01u          /* zero the peaks AFTER sampling them */
 
 static uint32_t br_tele_ticks;      /* what the last TELEMETRY call cost */
@@ -486,6 +514,12 @@ static void br_telemetry(const uint8_t *b, uint32_t n)
     w = br_w32(br_body, w, t5_gap_peak);     /* worst gap between two ticks */
     w = br_w32(br_body, w, fm1_c1_wait_max); /* longest core 0 waited for core 1 */
     w = br_w32(br_body, w, uac.missed);      /* IN tokens that found nothing queued */
+
+    /* The FX pipeline (rev 4). Two flags, because "asked for" and "actually
+     * happened" are different questions and only the second one tells you
+     * whether 5.804 ms of latency is being paid. */
+    br_body[w++] = fm1_drone_pipeline();
+    br_body[w++] = fm1_drone_pipe_live();
 
     /* CLEARED AFTER SAMPLING, never instead of it. One round trip is then
      * both "what did the last window cost" and "start a new window", which
@@ -600,6 +634,7 @@ static void bridge_service(void)
     case BR_C_LOAD_END:   br_load_end(br_body, bn);   break;
     case BR_C_SUBSCRIBE:  br_subscribe(br_body, bn);  break;
     case BR_C_TELEMETRY:  br_telemetry(br_body, bn);  break;
+    case BR_C_PIPE:       br_pipe(br_body, bn);       break;
     default: break;                 /* a command from a newer host: ignored */
     }
 }

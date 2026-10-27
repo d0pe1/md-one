@@ -27,7 +27,7 @@ import time
 ID = (0x7D, 0x4D, 0x31)          # non-commercial manufacturer ID, then "M1"
 
 C_HELLO, C_DUMP, C_LOAD_BEGIN, C_LOAD_DATA, C_LOAD_END, C_SUBSCRIBE = 1, 2, 3, 4, 5, 6
-C_TELEMETRY = 7
+C_TELEMETRY, C_PIPE = 7, 8
 R_INFO, R_DATA, R_END, R_ACK, R_CHANGE, R_TELE = 0x41, 0x42, 0x43, 0x44, 0x45, 0x46
 
 T_CLEAR = 0x01                   # zero the peaks AFTER sampling them
@@ -167,6 +167,13 @@ class Bridge:
         if cmd != R_TELE:
             raise SystemExit("expected telemetry, got command 0x%02X" % cmd)
         return parse_tele(b)
+
+    def pipe(self, on):
+        """Throw the FX rack pipeline. One block of latency for the rack's
+        whole cost leaving core 0; see Drone::SetPipeline. Not stored, and
+        off at every boot."""
+        self.send(C_PIPE, bytes([1 if on else 0]))
+        self.expect_ack("pipeline")
 
     def subscribe(self, on=True):
         self.send(C_SUBSCRIBE, bytes([1 if on else 0]))
@@ -372,7 +379,7 @@ def where(off, nfo, state=None):
 # written down here, so this tool cannot drift away from the firmware the way
 # a mirrored constant does.
 
-TELE_LEN = 104                   # BR_TELE_REV 3; a longer frame is a newer one
+TELE_LEN = 106                   # BR_TELE_REV 4; a longer frame is a newer one
 
 TELE_FIELDS = (
     # (name, offset, width) -- br_telemetry writes them in this order, LE.
@@ -402,6 +409,11 @@ TELE_FIELDS = (
     ("t5_peak",         84, 4), ("t5_in_audio",    88, 4),
     ("t5_gap_peak",     92, 4), ("c1_wait_max",    96, 4),
     ("uac_missed",     100, 4),
+    # rev 4: the FX pipeline. `pipe` is what was asked for, `pipe_live` is
+    # what the last block managed -- they differ whenever there is no
+    # worker, no split, or core 1 was held after a lost job, and in all of
+    # those the rack is back on core 0 and the 5.804 ms is not being paid.
+    ("pipe",           104, 1), ("pipe_live",     105, 1),
 )
 
 CPU1 = {0: "never started", 1: "up", 2: "bad job", 3: "timed out"}
@@ -466,11 +478,20 @@ def bench_table(t, bench_names=None):
     out.append("  telemetry rev %d   up %d.%03d s   %d blocks since the last clear"
                % (t["rev"], t["uptime_ms"] // 1000, t["uptime_ms"] % 1000,
                   t["load_blocks"]))
+    # The FX pipeline's two flags, and the difference between them is the
+    # whole point: "on" means the rack really did run on core 1 and the
+    # instrument really is 5.804 ms later; "ASKED, NOT LIVE" means it fell
+    # back and there is no added latency at all.
+    pipe = ""
+    if "pipe" in t:
+        pipe = ("   FX pipe %s"
+                % ("on (+5.804 ms)" if t["pipe"] and t["pipe_live"]
+                   else "ASKED, NOT LIVE" if t["pipe"] else "off"))
     out.append("  bench patch %s   %d voices (%d here / %d offered)   "
-               "core1 %s (%08X)%s"
+               "core1 %s (%08X)%s%s"
                % (name, t["voices"], t["split"], t["voices"] - t["split"],
                   CPU1.get(t["cpu1"], "state %d" % t["cpu1"]), t["c1_trace"],
-                  "   EDITED" if t["dirty"] else ""))
+                  pipe, "   EDITED" if t["dirty"] else ""))
     out.append("")
     out.append("  audio block            ticks     of budget")
     out.append("    last               %8d       %6s %%"
@@ -697,7 +718,7 @@ def selftest():
     def w(v, n):
         return int(v).to_bytes(n, "little")
 
-    body = (bytes([3])
+    body = (bytes([4])
             + w(109088, 4) + w(118000, 4)       # last / peak block ticks
             + w(256, 2) + w(256, 2)             # frames, frames at the peak
             + w(1723, 4)                        # blocks since the clear
@@ -730,7 +751,10 @@ def selftest():
             + w(1, 4) + w(144, 4)               # late blocks, audio ISR lag
             + w(150, 4) + w(99934, 4)           # worst tick, ticks in a render
             + w(2520, 4) + w(9600, 4)           # worst tick gap, core 1 wait
-            + w(0, 4))                          # UAC: the endpoint was fed
+            + w(0, 4)                           # UAC: the endpoint was fed
+            # rev 4: asked for AND live, which is the pair that says the
+            # 5.804 ms is actually being paid.
+            + bytes([1, 1]))
     assert len(body) == TELE_LEN, len(body)
 
     wire = pack7(body)                          # exactly what br_send sends
@@ -740,7 +764,8 @@ def selftest():
     assert t["midi_rx"] == 4000 and t["midi_proc"] == 4000
     assert t["midi_drop"] == 0 and t["midi_held"] == 37
     assert t["midi_hw"] == 19 and t["midi_q"] == 64
-    assert t["rev"] == 3 and t["late_blocks"] == 1
+    assert t["rev"] == 4 and t["late_blocks"] == 1
+    assert t["pipe"] == 1 and t["pipe_live"] == 1
     assert t["t5_in_audio"] == 99934 and t["uac_missed"] == 0
     # 144 ticks / 24 MHz = 6 us, and 2520 / 24 = 105 us.
     assert ms_x1000(144, t) // 1000 == 6 and ms_x1000(2520, t) // 1000 == 105
@@ -793,6 +818,10 @@ def main():
     ap.add_argument("--interval", type=float, default=1.0,
                     help="bench --watch: seconds between reads (default 1.0). "
                          "Reading faster widens the MIDI gap being measured.")
+    ap.add_argument("--pipe", choices=["on", "off"],
+                    help="bench: throw the FX rack pipeline first. ON moves "
+                         "the rack to core 1 and the whole output one block "
+                         "later -- 5.804 ms. Not stored; off at every boot.")
     ap.add_argument("--selftest", action="store_true",
                     help="bench: parse a synthetic frame, no device needed")
     a = ap.parse_args()
@@ -820,6 +849,14 @@ def main():
             return
 
         if a.action == "bench":
+            if a.pipe:
+                # BEFORE the clear, never after. Throwing the switch moves
+                # the load by more than any knob on the instrument, and the
+                # peak is a max-hold: setting the measurement up has to
+                # happen on the far side of the zeroing or the transient of
+                # setting it up is the number it reports.
+                br.pipe(a.pipe == "on")
+                print("  FX pipeline %s" % a.pipe)
             bench(br, a.clear, a.watch, a.interval)
             return
 

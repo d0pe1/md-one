@@ -524,8 +524,10 @@ timing and boot.
 
 One job at a time, a function and an argument, single writer each way,
 `csync` around each (**the cores share the caches**). `fm1_cpu1_wait()`
-carries an **8 ms timeout**: past it, core 1 is held for good and core 0
-renders its units itself. A watchdog is not the fallback — silence is
+carries a **4 ms timeout** — this document said 8; `hal/fm1_cpu1.h:215` has
+always said 4, and a block is 5.804 ms, so 4 ms is past any honest stretch.
+Trust the code. Past it, core 1 is held for good and core 0 renders its
+units itself. A watchdog is not the fallback — silence is
 unacceptable and a held core is merely slower.
 
 #### What we do NOT have to solve
@@ -553,9 +555,110 @@ a core spinning on the mailbox issues a `csync` per iteration against a
 shared cache, while a core doing real work issues useful memory traffic.
 **Budget ~2 points per hand-over, not 3**, when modelling the next one.
 
-The remaining step is 4b: pipeline the FX rack onto core 1 as well, which
-takes core 0 down to its two voices. Projected ~50%, and the arithmetic
-behind it is in "the order to take it" below.
+#### 4b IS DONE: 84% -> 58% ON THE DEVICE, FOR 5.804 ms
+
+**The rack is pipelined onto core 1, behind a switch, OFF at every boot.**
+SHIFT + ALGORITHM on GLO/BENCH throws it; `fm1_bridge.py bench --pipe
+on|off` throws it from a host. The BENCH cores line gains `PIPE` (asked for
+and live) or `PIPE?` (asked for and fell back).
+
+**First, a correction to the row above.** `3V +4FX` does not read 75% on
+the device, it reads **84%**. The 75 was measured through the BENCH page,
+which cannot be driven from a host, so it was never re-taken after the
+reverb types collapsed into one. Every figure below comes from
+`scripts/bench-pipeline.py`, which rebuilds `drone_bench_apply(BM_MAX)` as a
+PATCH and loads it over the bridge -- same configuration, same base patch,
+repeatable from a script, and no hand on a knob inside a max-hold window.
+
+| `3V +4FX`, split 2/1, device peak | |
+|---|---|
+| rack on core 0 (the shipped default) | **84.3%** |
+| rack pipelined onto core 1 | **58.3%** |
+| 3 voices with the rack unplugged, for reference | 55.6% |
+
+**26 points, and the rack is 28.4 of the 84.** The two independent
+measurements agree to within two points, which is the join, the banking and
+the extra buffer traffic. 0 late blocks and 0 UAC missed in both.
+
+**WHAT IT COSTS IS ONE BLOCK OF LATENCY: 5.804 ms, on everything.**
+
+The rack eats what the voices produce. There is nothing for it to read
+until they have finished, so it cannot run BESIDE them on the same block --
+the only way it ever runs in parallel is for it to process the PREVIOUS
+one. That is not an implementation detail that could be optimised away; it
+is the dependency.
+
+And it lands on a path that had **one** block of committed buffering and
+now has two. `platform.c`'s `abuf` is the only stage between `Render` and
+the codec, so Render-to-pin goes from 5.8-11.6 ms (mean 8.7) to 11.6-17.4
+(mean 14.5). Over USB the ring adds 80-128 frames on top of that either
+way. **The instrument's output latency roughly doubles.** That is the
+whole of the trade and it is a listening decision, which is why it is a
+switch and why it is off.
+
+**The delay is UNIFORM, and that was the other real design choice.** A
+cheaper version delays only the FX return: 8 KiB instead of 18, no
+ping-pong on the bus or the mix buses. It was rejected. A voice sent both
+straight to OUT and through an insert would then have its two copies
+5.8 ms apart, which is a comb filter with notches every 172 Hz -- a tone
+change, not a latency change, and one that would arrive silently. The
+shipped form holds the dry path back with the wet one, so the whole output
+is simply later.
+
+**The design that was rejected for taking too little.** The rack's four
+channels are independent in the block path, so they can be split two and
+two across the cores AFTER the join -- no latency at all. It prices out at
+about 7 points rather than 26: the voice stage still has an unavoidable
+barrier at 2 voices, the second hand-over costs another ~2, and it only
+works when no cable points at another FX channel (a forward FX-to-FX cable
+is a serial dependency the per-sample path exists to honour). Worth
+knowing about if the 5.8 ms is ever judged unacceptable; it is the
+no-latency fallback position, not a replacement.
+
+**A backward cable is unchanged.** `fx_rack_has_feedback` and the
+per-sample interleave both moved into `Drone::RackBlock` verbatim, so the
+decision is still made from `rack_`, about the block being processed, on
+whichever core runs it. A backward cable still buys one SAMPLE of feedback,
+not one block. `test_split` asserts it on its own patch rather than
+assuming it follows from the forward case.
+
+**A LOST JOB CAN NO LONGER BE BIT-IDENTICAL, and that is honest rather
+than hidden.** A voice job clears what it fills, so taking it back is free
+and exact -- `fm1_par.h`'s "safe to run twice". The rack is not: it is
+128 KiB of delay line, eight reverb cursors and six filter states being
+read, modified and written, and a channel run again has advanced its line
+twice. So the worker raises a flag the moment it finishes the rack and
+core 0 only takes it back if that flag is down. If the worker dies
+half-way through the rack, one block has some channels processed twice --
+one glitch, once, then the worker is held and everything after is
+single-core. That is exactly what `fm1_par.h` already promises ("one
+glitch and then one core, never silence").
+
+`dsp/tests/test_split.cc` states the new contract instead of weakening the
+old one:
+
+| mode | what is asserted |
+|---|---|
+| no worker / REFUSE | **no delay at all** and byte-identical -- a unit that cannot pipeline must not pay 5.8 ms for the privilege |
+| INLINE / THREAD / CHAOS | byte-identical to the single-core render **delayed by exactly one block**, first block silent |
+| backward cable, THREAD | the same, on a feedback patch |
+| LOSE | every block before the lost one exact; not silent; and **the same loss twice gives the same bytes twice** |
+
+Proven red first: with `SetPipeline` stubbed out, five of those fail.
+Clean under ThreadSanitizer.
+
+**Cost in RAM: 18 KiB** (`bus_`, `fxin_` and `mixin_` each ping-pong).
+`.pool` goes 294,644 -> 313,604 of 344,064, so ~30 KiB is still free. Three
+epochs are live inside one block -- this core's voices and the worker's
+voices of block N, and the joined block N-1 the rack is chewing on -- and
+ping-pong rather than a copy because copying 18 KiB a block would cost
+about a point of what the move is buying.
+
+**Direct evidence the rack really executes over there**, since a rack that
+silently did nothing would read as the same saving: with every voice
+muted and the four channels still plugged, `core 1 wait` goes from 0.000 ms
+to **1.363 ms** -- 23.5% of a block, which is the rack's measured cost.
+Core 0 ran out of work and stood waiting for it.
 
 #### MEASURED ON THE DEVICE: an idle core 1 costs 3 points
 
@@ -579,9 +682,14 @@ It produced the first real number, by regressing:
 
 Its wait loop reads the mailbox with a `csync` every iteration at full
 clock, and the cores share the caches. **A spinning core 1 is not idle in
-any sense that matters to the one doing the work.** It is therefore off
-unless **FX is held at power-on** — until the render is split, running it
-is a measurement, not a feature.
+any sense that matters to the one doing the work.**
+
+> **THE POLARITY IN THIS PARAGRAPH IS STALE AND WAS REVERTED.** It once
+> read "off unless FX is held at power-on". The shipped behaviour is the
+> opposite and `platform.c:511` says why: the split is the feature, so it
+> is ON by default, and **FX held at power-on is the ESCAPE HATCH** that
+> keeps the second core down. The window opens before the screen does, so
+> anyone pressing FX when they see something has already missed it.
 
 **That 3 points is a floor on the overhead the split has to beat**, and it
 makes the "96 → ~50" projection above too optimistic. Note also that
@@ -608,16 +716,19 @@ changes the order:
 3. **The host double of core 1** — `cpu1_run` / `cpu1_wait` / `cpu1_on`
    redefined for a PC, run as `CORES=1`, `CORES=2`, `CHAOS`, a lost job,
    and under ThreadSanitizer. Hashes identical in every mode.
-4. **Split the FX RACK onto core 1.** Behind a switch, default off, with
-   the 4 ms fallback. `fxin_` already carries whole blocks in and out, the
-   channels share no state, and — the reason this goes first — **the rack
-   touches no random source at all.** Checked: the only matches for
-   "random" in `fm1_rack.h` are in comments.
-5. Device.
+4. ~~**Split the FX RACK onto core 1.**~~ **done** — see "4b IS DONE"
+   above. Behind a switch, default off, with the 4 ms fallback. It moved
+   **26 points on the device** (84.3% -> 58.3%), not the ~21 projected
+   here, because the rack is 28.4 of the 84 rather than 21 of a 96 that
+   was never re-measured.
+5. ~~Device.~~ **done.**
 
-That is **~21 points moved** (the rack's share of the 96), against the 3
-the contention costs. Smaller than a voice split and far cheaper to get
-right.
+**What is left after it**, and the honest reading is that nothing on this
+list is urgent any more: `3V +4FX` sits at 58% with the switch on and 84%
+with it off, and the owner has to decide which of those he wants to live
+with before anything else is worth doing. The next structural item would
+be the voice split going 1/2 or finer, and THAT is where
+`stmlib::Random` finally has to be solved.
 
 **The voice split comes after**, and only then does `stmlib::Random` have
 to be solved. Worth knowing when it is: the ISA has **`cnum`, the core id**

@@ -233,6 +233,35 @@ class Drone {
     { split_ = voices_here <= FM1_VOICES ? voices_here : FM1_VOICES; }
     uint8_t Split() const { return split_; }
 
+    /* PIPELINE THE FX RACK ONTO THE WORKER -- AND ADD ONE BLOCK OF LATENCY.
+     *
+     * The rack consumes what the voices produce, so it cannot run beside
+     * them on the same block: there is nothing for it to read until they
+     * have finished. The only way it ever runs in PARALLEL with a voice is
+     * for it to process the PREVIOUS block, which is what this does.
+     *
+     * That costs exactly one block, 5.804 ms at 44.1 kHz, and it is UNIFORM
+     * -- the dry path is delayed with the wet one, because the whole of a
+     * block's output is held back, not just the part that went through an
+     * effect. A skewed version (FX late, dry on time) would be cheaper in
+     * RAM and much worse to listen to: a voice sent both straight to OUT and
+     * through an insert would comb-filter at 172 Hz.
+     *
+     * Off by default. The instrument goes to a DAW and 5.8 ms is a feel
+     * decision, not an engineering one -- see docs/HANDOFF.md. With the
+     * worker unbound or the split disabled this flag does nothing at all:
+     * the rack runs where it always ran, on this core, on this block.
+     *
+     * Takes effect on the next block. Switching it either way drops the
+     * block in flight, so it is a gesture to make between notes. */
+    void SetPipeline(uint8_t on);
+    uint8_t Pipelined() const { return pipe_on_; }
+
+    /* Did the last block actually pipeline? Pipelined() is what was ASKED
+     * for; this is what happened, which differs whenever the worker is
+     * absent, the split is off, or core 1 has been held after a lost job. */
+    uint8_t PipeLive() const { return pipe_live_; }
+
     /* Re-excite without changing pitch -- a re-bow rather than a new note. */
     void Strike(uint8_t voice);
 
@@ -705,11 +734,49 @@ class Drone {
     void JoinVoiceSets(uint32_t chunk, const uint8_t *fx_act, uint32_t fx_n,
                        const uint8_t *mix_live);
 
+    /* --- the two halves of a block AFTER the voices ----------------------
+     *
+     * Pulled out of Render so that the rack can be handed to the worker
+     * while this core renders the NEXT block's voices. They take their
+     * buffers rather than reading the members, which is the whole point:
+     * when the rack is pipelined it works on the other epoch's set while
+     * the voices fill this one.
+     *
+     * The extraction is a pure refactor and was verified to leave every
+     * golden render byte-identical before the pipeline existed -- a
+     * refactor and a concurrency change landing together cannot be told
+     * apart when something breaks. */
+    typedef int32_t (*ChanBuf)[FM1_BLOCK * 2];
+
+    /* The patchbay: every live channel's effect, then its cables. A cable
+     * pointing BACKWARD still forces the per-sample interleave, exactly as
+     * before -- that decision is made in here, on whichever core runs it,
+     * and pipelining changes only WHICH BLOCK it is made about. */
+    void RackBlock(uint32_t chunk, int32_t *bus, ChanBuf fxin, ChanBuf mixin,
+                   const uint8_t *fx_act, uint32_t fx_n,
+                   const uint8_t *mix_live);
+
+    /* Haas, the mix buses, master, the limiter and the meters: everything
+     * between the rack and `out`. Stays on THIS core even when the rack is
+     * pipelined, so master and the bus levels are read where they always
+     * were and no global parameter crosses the core boundary. */
+    void PostBlock(uint32_t chunk, int16_t *out, int32_t *bus, ChanBuf mixin,
+                   const uint8_t *mix_live);
+
+    /* The pipelined rack, as the worker runs it: the previous block's
+     * patchbay over the previous block's buffers. A no-op before the first
+     * block has been banked. */
+    void RunPipedRack();
+
     /* The hand-over. A worker takes a plain C function pointer, so the job
      * is a static and the block's details are parked in these across it --
      * safe because one Drone renders at a time and nothing may touch them
      * between run() and wait(). */
     static void ParVoiceJob(uint32_t from);
+    /* The same hand-over with the previous block's rack tacked on the end.
+     * One job, not two: a second run()/wait() pair would cost another
+     * hand-over (~2 points, measured) to overlap nothing. */
+    static void ParPipeJob(uint32_t from);
     static Drone         *par_self_;
     static uint32_t       par_chunk_;
     static const uint8_t *par_fx_act_;
@@ -724,6 +791,37 @@ class Drone {
      * here against ~23 there, with the rack's ~27 landing on this core
      * until that moves across as well. */
     uint8_t    split_;
+
+    /* --- the pipeline's state -------------------------------------------
+     *
+     * `pipe_on_` is what was asked for, `pipe_live_` is what the last block
+     * managed, and `pipe_held_` is what is banked: a block of voices that
+     * has been rendered and joined but whose rack has not run yet.
+     *
+     * They are separate on purpose. A build with no worker, a unit whose
+     * core 1 never started and a core held after a lost job all have to
+     * come out at "the rack runs here, on this block, with no latency",
+     * and the only honest way to report that is a second flag. */
+    uint8_t    pipe_on_;
+    uint8_t    pipe_live_;
+    uint8_t    pipe_held_;      /* epoch_^1 holds a block awaiting its rack */
+    uint8_t    pipe_epoch_;     /* which half that block is in */
+    uint32_t   pipe_chunk_;     /* how many frames of it */
+    uint32_t   pipe_fx_n_;
+    uint8_t    pipe_fx_act_[FM1_FX_CHANS];
+    uint8_t    pipe_mix_live_[FM1_MIX_CHANS];
+    /* Set by the worker when it has finished the rack half of a pipe job,
+     * read by this core if the job is then lost. Without it a lost job
+     * would re-run a rack that had already run, and the rack is the one
+     * part of a block that is NOT safe to run twice: it is 128 KiB of
+     * delay line being read, modified and written. See the fallback. */
+    volatile uint8_t pipe_rack_done_;
+
+    /* WHICH HALF THIS BLOCK'S VOICES FILL. Flipped once a block when the
+     * pipeline is live, so the worker can read the other half; pinned at 0
+     * otherwise, which is why an unpipelined build renders byte for byte
+     * as it did before any of this existed. */
+    uint8_t    epoch_;
 
     /* Walk all thirty-two matrix slots and rewrite the accumulators. Once
      * per block, before any voice renders -- the use sites read what this
@@ -820,8 +918,20 @@ class Drone {
     /* The mix bus. int32 so voices accumulate with headroom and saturation
      * happens ONCE, after master -- not on every voice add, which distorted
      * the mix rather than limiting it. 2 KiB; a member rather than a local
-     * because the user stack is only ~24 KiB. */
-    int32_t    bus_[FM1_BLOCK * 2];
+     * because the user stack is only ~24 KiB.
+     *
+     * TWO OF EACH, and the second one is the pipeline's whole RAM cost
+     * (18 KiB: 2 for the bus, 8 for the FX inputs, 8 for the mix buses).
+     *
+     * While the rack is pipelined, THREE epochs are live inside one block:
+     * this core's voices and the worker's voices, both of block N, and the
+     * joined block N-1 that the rack is chewing on. Sets 0 and 1 are the
+     * first two -- they always were -- and this pair ping-pongs to be the
+     * third. Ping-pong rather than a copy, because copying 18 KiB a block
+     * would cost about a point of what the move is buying.
+     *
+     * `epoch_` selects. It never moves off 0 unless the pipeline is live. */
+    int32_t    bus_[2][FM1_BLOCK * 2];
 
     /* The FX patchbay. Shared, so its cost is paid once rather than per
      * voice, and routed per node rather than ordered. */
@@ -830,7 +940,7 @@ class Drone {
     /* What the voices routed to each effect channel this block. Separate from
      * bus_ because bus_ is the master output -- a voice set to DEST_OUT goes
      * straight there and never touches these. 8 KiB. */
-    int32_t    fxin_[FM1_FX_CHANS][FM1_BLOCK * 2];
+    int32_t    fxin_[2][FM1_FX_CHANS][FM1_BLOCK * 2];
 
     /* The four MIX BUSES. Whatever points at one of these -- voices or effect
      * channels alike -- sums here; the bus then applies its own level and pan
@@ -846,7 +956,7 @@ class Drone {
      * cheap add-loop the patchbay uses. 2 KiB, reused by every voice. */
     int32_t    vout_[FM1_BLOCK * 2];
 
-    int32_t    mixin_[FM1_MIX_CHANS][FM1_BLOCK * 2];
+    int32_t    mixin_[2][FM1_MIX_CHANS][FM1_BLOCK * 2];
 
     /* THE SECOND ACCUMULATOR SET: core 1's copy of everything a voice adds
      * into. 20 KiB, in .pool, which had 75 KiB spare.
@@ -862,8 +972,9 @@ class Drone {
      * the same thing `acc[0] += acc[1]`.)
      *
      * Only the VOICE phase needs two sets. Everything after the join -- the
-     * rack, the buses, master -- runs on set 0 alone, on core 0, so none of
-     * it had to change. */
+     * rack, the buses, master -- runs on ONE set, whichever `epoch_` names;
+     * the pipeline moves which block that set belongs to, not how many of
+     * them the join has to fold. */
     int32_t    xbus_[FM1_BLOCK * 2];
     int32_t    xfxin_[FM1_FX_CHANS][FM1_BLOCK * 2];
     int32_t    xmixin_[FM1_MIX_CHANS][FM1_BLOCK * 2];
