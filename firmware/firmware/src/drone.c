@@ -716,8 +716,17 @@ static void ui_touched(void)
     t_change = fm1_ms;
 }
 
-/* USB-MIDI in. Channels 1-4 are the voices, channel 16 is global
- * (docs/MIDI_SPEC.md). */
+/* USB-MIDI in. Channels 1-3 are the voices, 4 is reserved for a fourth,
+ * 5-7 are the three GLOBAL PAGES that between them address all 308 globals,
+ * and 16 is the legacy global page (docs/MIDI_SPEC.md).
+ *
+ * CC 123 is intercepted below with NO CHANNEL TEST, so it is All Notes Off
+ * on every channel including the pages. That is only safe because 123 is one
+ * of the ten numbers a page refuses to hand out -- see fm1_params.h. On
+ * channel 16, where the auto-assigner knows nothing about reserved numbers,
+ * it is NOT safe and never was: LFO1 AMOUNT holds CC 123 there and has never
+ * once received it. That parameter now has a working address on page 1, and
+ * the channel-16 collision stays as a documented legacy limitation. */
 static void midi_service(void)
 {
     uint8_t stt, d1, d2, v;

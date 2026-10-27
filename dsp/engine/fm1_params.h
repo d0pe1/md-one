@@ -1565,4 +1565,93 @@ static inline void fm1_ccmap_build(fm1_ccmap_t *m)
     }
 }
 
+/* --- THE GLOBAL CC PAGES, channels 5-7 -----------------------------------
+ *
+ * docs/dsp/HOST_CONTROL.md section 4. The table above hands out 109 numbers
+ * on channel 16 and stops; the other 199 globals -- the whole modulation
+ * matrix, three of the four LFOs, every modulation envelope, all four mix
+ * buses and OUT GAIN -- had no CC address at all. These pages give every one
+ * of the 308 an address, and they do it WITHOUT A TABLE: the address is
+ * arithmetic, so there is nothing to build at boot, nothing in .bss, and
+ * nothing to get out of step with FM1_GDEF when a stride moves.
+ *
+ * The scheme, exactly:
+ *
+ *     page    = idx / 118          -> channel 5 + page
+ *     cc_slot = idx % 118          -> a CC number through the skip list
+ *
+ * Ten numbers are not usable. 0 and 32 are Bank Select MSB/LSB; 120-127 are
+ * the channel mode messages. That is not tidiness -- it is the bug. The
+ * channel-16 auto-assignment is cc = idx + 19 with no skips, so indices
+ * 101-108 land on 120-127, and CC 121 is Reset All Controllers, which many
+ * hosts emit on transport stop. Stopping the transport wrote FX4 P16. The
+ * skip list is what makes that unreachable by construction rather than by
+ * nobody having pressed stop yet.
+ *
+ * 128 - 10 = 118 a page, 3 x 118 = 354 >= 308.
+ *
+ * WHY NOT REUSE fm1_ccmap_t. Because a second 768-byte table would be a
+ * second thing to keep true, and because the arithmetic is cheaper than the
+ * lookup it would replace: the hot path below is two compares and a
+ * subtract, with no memory access at all.
+ */
+#define FM1_CC_PAGE_CH0   4     /* 0-based channel index: MIDI channel 5 */
+#define FM1_CC_PAGES      3     /* channels 5, 6 and 7 */
+#define FM1_CC_PAGE_SLOTS 118   /* 128 numbers less the reserved ten */
+
+/* The day a table grows past 354 globals this stops compiling, which is the
+ * entire reason it is written down. The channel-16 map has no such guard and
+ * that is how its reachable set came to be a constant 109 that silently
+ * renames whichever parameter happens to sit at index 108. Channels 8-15 are
+ * free, so the answer when it fires is a fourth page. */
+typedef char fm1_cc_pages_cover_the_globals[
+    FM1_CC_PAGES * FM1_CC_PAGE_SLOTS >= NGPARAM ? 1 : -1];
+
+/* The ten a page may not hand out. One statement of the rule; everything
+ * else below is derived from it. */
+static inline int fm1_cc_is_reserved(int cc)
+{
+    return cc == 0 || cc == 32 || cc >= 120;
+}
+
+/* Slot -> CC. Counting the usable numbers in order: slots 0..30 are CC 1..31
+ * and slots 31..117 are CC 33..119, so one bump at each hole. */
+static inline int fm1_cc_slot_to_cc(int slot)
+{
+    int cc = slot + 1;          /* step over CC 0 */
+    if (cc >= 32) cc++;         /* and over CC 32 */
+    return cc;                  /* slot 117 -> CC 119, the last usable one */
+}
+
+/* CC -> slot, or -1 if the number is reserved. THIS IS THE HOT PATH, once
+ * per control change: two compares and a subtract. No division, no table. */
+static inline int fm1_cc_to_slot(int cc)
+{
+    if (fm1_cc_is_reserved(cc)) return -1;
+    return cc < 32 ? cc - 1 : cc - 2;
+}
+
+/* (page, CC) -> global index, or -1 for "that address is not a parameter".
+ * `page` is the channel less FM1_CC_PAGE_CH0 and is the caller's to range
+ * check; `cc` must already be 0..127. */
+static inline int fm1_cc_page_global(int page, int cc)
+{
+    int slot = fm1_cc_to_slot(cc);
+    int idx;
+    if (slot < 0) return -1;
+    idx = page * FM1_CC_PAGE_SLOTS + slot;
+    return idx < NGPARAM ? idx : -1;
+}
+
+/* And the way back, for a host printing an address or a test checking one.
+ * These two divide, and the target bans 64-bit division -- these are 32-bit
+ * and fine, but note that NOTHING ON THE DEVICE CALLS THEM, so they are
+ * never emitted there at all. The device only ever decodes. */
+static inline int fm1_global_cc_page(int idx)
+{ return idx / FM1_CC_PAGE_SLOTS; }
+static inline int fm1_global_cc_channel(int idx)
+{ return FM1_CC_PAGE_CH0 + fm1_global_cc_page(idx); }
+static inline int fm1_global_cc_number(int idx)
+{ return fm1_cc_slot_to_cc(idx % FM1_CC_PAGE_SLOTS); }
+
 #endif /* FM1_PARAMS_H */

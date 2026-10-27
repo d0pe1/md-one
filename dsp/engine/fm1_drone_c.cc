@@ -252,6 +252,31 @@ int fm1_drone_midi_cc(uint8_t channel, uint8_t cc, uint8_t value)
         g_drone.SetGlobal((fm1_gidx_t)(p - 1), value);
         return 1;
     }
+    /* THE GLOBAL PAGES, channels 5-7 (0-based 4-6). Every one of the 308
+     * globals has an address here; see fm1_params.h.
+     *
+     * Tested LAST, after the voices and after channel 16, so neither of
+     * those paths costs a single instruction more than it did -- the MIDI
+     * gap is 1.072 ms and was 20, and that was not bought back to spend on
+     * a branch that could just as well go at the end. What pays for the two
+     * extra compares is a channel that previously did nothing at all.
+     *
+     * Note what is NOT here: no division, no table read, and no second copy
+     * of fm1_ccmap_t. fm1_cc_page_global is two compares and a subtract. */
+    {
+        int page = (int)channel - FM1_CC_PAGE_CH0;
+        if (page >= 0 && page < FM1_CC_PAGES) {
+            int idx = fm1_cc_page_global(page, (int)cc);
+            /* -1 is one of the reserved ten, or an address past the end of
+             * the table on the last page. Either way it is not a parameter
+             * and the message is NOT consumed: CC 123 on channel 5 has to
+             * reach drone.c's All Notes Off, which is the whole reason the
+             * skip list exists. */
+            if (idx < 0) return 0;
+            g_drone.SetGlobal((fm1_gidx_t)idx, value);
+            return 1;
+        }
+    }
     return 0;
 }
 

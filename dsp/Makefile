@@ -84,6 +84,14 @@ $(BUILD)/test_level: tests/test_level.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HD
 $(BUILD)/test_pages: tests/test_pages.c $(ENG_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_pages.c
 
+# The MIDI CC address space. Links fm1_drone_c.cc -- which nothing on the
+# host built until now -- because fm1_drone_midi_cc IS the thing under test:
+# the map alone cannot tell you whether a CC reaches a parameter, only
+# whether a table says it should. Everything here is driven through the real
+# handler and read back through the real getter.
+$(BUILD)/test_ccmap: tests/test_ccmap.cc $(ENG_DIR)/fm1_drone_c.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ tests/test_ccmap.cc $(ENG_DIR)/fm1_drone_c.cc $(ENG_SRC) $(MI_SRC)
+
 # The second-worker seam and its host double: the harness the render split is
 # verified with, tested before anything depends on it. Links the engine only
 # for the seam's storage (fm1_par / fm1_par_bind live in fm1_drone.cc so that
@@ -112,7 +120,7 @@ test-race: $(BUILD)/test_par_tsan $(BUILD)/test_split_tsan
 	@echo
 	./$(BUILD)/test_split_tsan
 
-test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_mix $(BUILD)/test_level $(BUILD)/test_pages $(BUILD)/test_par $(BUILD)/test_split
+test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_mix $(BUILD)/test_level $(BUILD)/test_pages $(BUILD)/test_ccmap $(BUILD)/test_par $(BUILD)/test_split
 	./$(BUILD)/test_osc
 	@echo
 	./$(BUILD)/test_comb
@@ -122,6 +130,8 @@ test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_mix $(BUILD)/test_level
 	./$(BUILD)/test_level
 	@echo
 	./$(BUILD)/test_pages
+	@echo
+	./$(BUILD)/test_ccmap
 	@echo
 	./$(BUILD)/test_par
 	@echo

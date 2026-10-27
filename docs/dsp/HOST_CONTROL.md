@@ -4,16 +4,23 @@ This document exists because an Overbridge-style plugin is about to be built
 against an instrument whose parameter count grew by a third in one day, and
 nobody had checked what a host can actually touch.
 
-The short answer: **295 of 494 parameters are reachable over MIDI CC, and the
-199 that are not include the entire modulation matrix, every modulation
-envelope, three of the four LFOs, all four mix buses and the new OUT GAIN.**
-The CC map is not *broken* — no parameter silently loses its number today, and
-the `uint8_t` wrap that once handed CC 0 to a matrix slot is gone — but eight
-global parameters sit on the eight reserved MIDI channel-mode controller
-numbers, and one of them is unreachable in practice.
+The short answer, now that §4's channel paging is implemented: **all 494
+parameters are reachable over plain MIDI CC.** The 186 voice parameters sit
+on channels 1–3 as they always have, and all 308 globals are addressed across
+three pages on channels 5, 6 and 7. No SysEx in the live path at all.
 
-Everything below is read from source or printed by a probe compiled against
-`dsp/engine/fm1_params.h`. Arithmetic is shown.
+It was 295 of 494. The 199 that were unreachable included the entire
+modulation matrix, every modulation envelope, three of the four LFOs, all four
+mix buses and OUT GAIN. The two defects that went with that — a DAW's
+transport stop writing a reverb parameter, and `LFO1 AMOUNT` holding a CC
+number it could never receive — are both closed on the pages. They **remain**
+on channel 16, which is frozen as a legacy page; §2 says exactly what still
+bites there and why that is the right trade.
+
+Everything below is read from source or asserted by `dsp/tests/test_ccmap.cc`,
+which drives the real `fm1_drone_midi_cc` for every (channel, CC) pair and
+reads back which parameter moved — so the map here is *observed*, not
+recomputed from the table that produced it. Arithmetic is shown.
 
 ## 1. The sizes
 
@@ -54,10 +61,20 @@ the prose. At `BR_CHUNK` 112 a dump is 7 DATA frames.
 
 ## 2. MIDI CC coverage
 
-`fm1_ccmap_build` (`fm1_params.h:1445`) walks each table in order. A parameter
-with a non-zero `cc` field takes that number; a zero takes the next free
-number from `CC_AUTO_BASE` (20) upward, skipping anything already occupied.
-Numbers at or above 128 are dropped by `if (cc < 128)`.
+There are two mechanisms, and they are deliberately different things.
+
+**The built table.** `fm1_ccmap_build` (`fm1_params.h`) walks each parameter
+table in order. A parameter with a non-zero `cc` field takes that number; a
+zero takes the next free number from `CC_AUTO_BASE` (20) upward, skipping
+anything already occupied. Numbers at or above 128 are dropped by
+`if (cc < 128)`. This builds `fm1_ccmap_t` — 384 bytes in `.bss` — and serves
+the voice channels and channel 16.
+
+**The pages.** Channels 5–7 use no table at all. The address is arithmetic:
+`page = idx / 118`, `cc_slot = idx % 118`, slot mapped to a CC number that is
+not one of the ten reserved ones. `fm1_cc_page_global()` decodes it in two
+compares and a subtract. Nothing is built at boot and nothing can drift out of
+step with `FM1_GDEF`.
 
 ### Voice channels (1–3): complete
 
@@ -75,7 +92,65 @@ F1 RES, 74 F1 CUT); the other 58 are auto-assigned over CC 20–79, with 72 and
 So the voice table can absorb 48 more parameters before the first one silently
 drops off the end. That is the headroom, and it is finite.
 
-### Global channel (16): stops dead at index 108
+### Global pages (5–7): complete
+
+Three pages, 118 usable CC numbers each, 354 addresses for 308 parameters.
+The address is computed, not stored:
+
+```
+page    = idx / 118          channel = 5 + page
+cc_slot = idx % 118          cc      = cc_slot + 1, and +1 again if that
+                                       reaches 32   (so the slot steps over
+                                       CC 0 and CC 32)
+```
+
+which makes slots 0–30 CC 1–31 and slots 31–117 CC 33–119. CC 0, 32 and
+120–127 are never handed out on any of the three channels, and a CC that
+arrives on one of those numbers is **not consumed** — it falls through to
+whatever else wants it, which is how CC 123 stays All Notes Off.
+
+| | |
+|---|---|
+| Parameters with an address | **308 of 308** |
+| Channels used | 5, 6, 7 |
+| CC numbers used per page | 1–31, 33–119 |
+| Last address issued | index 307, `G_GAIN`, ch 7 CC 73 |
+| Free slots on page 3 | **46** |
+
+| Block | Indices | Count | Address |
+|---|---|---|---|
+| MASTER / SPREAD / HAAS | 0–2 | 3 | ch 5 CC 1–3 |
+| FX1 | 3–27 | 25 | ch 5 CC 4–28 |
+| FX2 | 28–52 | 25 | ch 5 CC 29–31, 33–54 |
+| FX3 | 53–77 | 25 | ch 5 CC 55–79 |
+| FX4 | 78–102 | 25 | ch 5 CC 80–104 |
+| LFO1 | 103–110 | 8 | ch 5 CC 105–112 |
+| LFO2 / LFO3 / LFO4 | 111–134 | 24 | ch 5 CC 113–119, ch 6 CC 1–17 |
+| EN1–EN4 | 135–170 | 36 | ch 6 CC 18–31, 33–54 |
+| MIX1–MIX4 | 171–178 | 8 | ch 6 CC 55–62 |
+| Matrix, 32 × 4 | 179–306 | 128 | ch 6 CC 63–119, ch 7 CC 1–31, 33–72 |
+| `G_GAIN` | 307 | 1 | ch 7 CC 73 |
+
+Note what this costs when the table grows, because it is the opposite of
+channel 16's behaviour. A new parameter shifts every address above it — the
+flat index is positional and always was — but **nothing silently falls off
+the end**: there are 46 spare addresses, and the 47th addition is a compile
+error (`fm1_cc_pages_cover_the_globals` in `fm1_params.h`), answered by a
+fourth page on channel 8. Channels 8–15 are still free.
+
+`dsp/tests/test_ccmap.cc` asserts the bijection by observation: it drives
+every one of the 3 × 128 (channel, CC) pairs through the real handler and
+scans all 308 globals for the one that moved. No global answers to two
+addresses, every global answers to one, no address moves two parameters, and
+none of the reserved ten moves anything.
+
+### Global channel (16): legacy, stops dead at index 108
+
+**Frozen on purpose. Its General MIDI pins — CC 7 = MASTER above all — are
+what make a generic controller do something sensible out of the box, and that
+is worth more than internal consistency.** It duplicates the first 109 globals
+and keeps every defect described below; a host that wants correctness uses the
+pages. See "the channel-16 caveat" at the end of this section.
 
 `G_MASTER` is pinned to CC 7. Every other global is auto-assigned, so for
 index *i* ≥ 1 the number is simply **cc = i + 19**, with no skips — the sole
@@ -110,53 +185,90 @@ are in the reachable set — silently, with nothing to catch it.
 
 ### Is the map sound?
 
-**Yes, with two defects that are not the old one.**
+**On the pages, yes. On channel 16, two defects survive, both knowingly.**
 
 The `uint8_t` wrap is genuinely fixed. `next` and `i` are `int`, the auto
 counter runs to 19 + 308 = 327 without wrapping, and everything at or past 128
-is discarded rather than folded back onto CC 0. The map is a bijection in both
-tables: 62 occupied voice slots for 62 voice parameters, 109 occupied global
-slots for 109 reachable globals. **No two parameters share a CC, and no
-parameter's number is overwritten by another's pin.**
+is discarded rather than folded back onto CC 0. The map is a bijection in
+every table: 62 occupied voice slots for 62 voice parameters, 109 occupied
+channel-16 slots for 109 globals, and 308 page addresses for 308 globals.
+**No two parameters share a (channel, CC), and no parameter's number is
+overwritten by another's pin.**
 
-The two defects that remain:
+**(a) A DAW's Reset All Controllers writes a reverb parameter.**
+*Fixed on channels 5–7. Still true on channel 16.*
 
-**(a) Eight globals sit on the reserved channel-mode controller numbers.**
 `MIDI_SPEC.md` says a page "should avoid CC 0/32 (bank select) and 120–127
-(channel mode)". The auto-assigner does not:
+(channel mode)". The channel-16 auto-assigner does not — it is `cc = idx + 19`
+with no skips at all, because its sole pin (CC 7) is below `CC_AUTO_BASE` and
+so never makes the skip list do anything:
 
-| CC | Reserved meaning | Global it writes |
-|---|---|---|
-| 32 | Bank Select LSB | FX1 P2 (idx 13) |
-| 120 | All Sound Off | FX4 P15 (idx 101) |
-| 121 | Reset All Controllers | FX4 P16 (idx 102) |
-| 122 | Local Control | LFO1 RATE (idx 103) |
-| 123 | All Notes Off | LFO1 AMOUNT (idx 104) |
-| 124 | Omni Off | LFO1 PHASE (idx 105) |
-| 125 | Omni On | LFO1 MODE (idx 106) |
-| 126 | Mono On | LFO1 JITTER (idx 107) |
-| 127 | Poly On | LFO1 ENERGY (idx 108) |
+| CC | Reserved meaning | Global it writes on ch 16 | On a page |
+|---|---|---|---|
+| 32 | Bank Select LSB | FX1 P2 (idx 13) | nothing |
+| 120 | All Sound Off | FX4 P15 (idx 101) | nothing |
+| 121 | Reset All Controllers | FX4 P16 (idx 102) | nothing |
+| 122 | Local Control | LFO1 RATE (idx 103) | nothing |
+| 123 | All Notes Off | LFO1 AMOUNT (idx 104) | nothing |
+| 124 | Omni Off | LFO1 PHASE (idx 105) | nothing |
+| 125 | Omni On | LFO1 MODE (idx 106) | nothing |
+| 126 | Mono On | LFO1 JITTER (idx 107) | nothing |
+| 127 | Poly On | LFO1 ENERGY (idx 108) | nothing |
 
 The symptom a player reports: *"stopping the transport in my DAW changes the
 reverb"*. Many hosts emit Reset All Controllers (121) on stop and a panic
-(120/123) on demand, and those land in FX4's last two slots and LFO1.
+(120/123) on demand, and on channel 16 those land in FX4's last two slots and
+LFO1. **This one bites the first time you record a take**, which is why the
+pages skip the ten rather than merely preferring not to use them: on a page it
+is unreachable by construction, not unlikely.
 
-**(b) `LFO1 AMOUNT` has a CC number and cannot be reached by it.**
-`drone.c:595` tests `msg == 0xB0u && d1 == 123u` **before** the channel is
-examined, so CC 123 on channel 16 is consumed as All Notes Off and never
-reaches `fm1_drone_midi_cc`. The map says LFO1 AMOUNT is reachable; it is not.
-Effective global coverage is 108, not 109.
+**(b) `LFO1 AMOUNT` had a CC number it could never receive.**
+*Fixed — it has a working address now. The dead number on channel 16 remains.*
+
+`drone.c:743` tests `msg == 0xB0u && d1 == 123u` **before** the channel is
+examined, so CC 123 is consumed as All Notes Off on every channel and never
+reaches `fm1_drone_midi_cc`. Channel 16's map advertised LFO1 AMOUNT at CC 123
+and could not deliver it: effective coverage there is 108, not 109.
+
+LFO1 AMOUNT (idx 104) now lives at **channel 5, CC 106**, which nothing
+intercepts, and the parameter is reachable. The channel-16 entry stays dead.
+Note the direction of the dependency: that channel-agnostic CC 123 intercept
+is only *safe* on the pages because 123 is one of the ten a page refuses to
+hand out — the skip list is what makes "panic works everywhere" and "every
+parameter is addressable" both true at once.
+
+### The channel-16 caveat, stated plainly
+
+Channel 16 is a **legacy page and a known-limited one**. A host or plugin
+should use channels 5–7 and treat 16 as a convenience for hardware
+controllers. Specifically, on channel 16 and only there:
+
+1. **CC 32 and CC 120–127 write parameters.** A transport stop, a panic, or a
+   bank-select LSB from any controller will move FX1 P2, FX4 P15/P16 or LFO1.
+2. **CC 123 is advertised and undeliverable.** LFO1 AMOUNT has the number and
+   never receives it. 109 numbers are issued; 108 arrive.
+3. **Only the first 109 globals are reachable at all**, and *which* 109 is
+   positional — add one FX slot and `LFO1 ENERGY` leaves the reachable set
+   with no compile error and no notification.
+
+None of this is fixed, and fixing it would mean moving CC 7 off MASTER or
+renumbering every channel-16 address, which breaks every controller mapping
+anyone has already made against this firmware. The pages exist precisely so
+that the correct answer did not have to come at that price.
 
 ### What happens to an unmapped CC
 
-`fm1_drone_midi_cc` (`fm1_drone_c.cc:206`) reads `g_cc.global[cc]`, finds 0,
-and **returns 0 silently**. `drone.c:600` ignores the return value and sets
+`fm1_drone_midi_cc` (`fm1_drone_c.cc`) reads `g_cc.global[cc]`, finds 0, and
+**returns 0 silently**. `drone.c` ignores the return value and sets
 `midi_dirty = 1` regardless, so an unmapped CC costs a screen repaint and
 changes nothing. There is no error, no NAK, and no way for a host to discover
-by probing that a CC does nothing. A plugin that assumes "CC written ⇒ value
-changed" will be wrong 199 times out of 308 on the global channel.
+by probing that a CC does nothing.
 
-Channels 4–15 return 0 at the channel test and do nothing at all.
+On the pages this is now a much smaller surface: only the ten reserved numbers
+and the 46 unassigned slots on page 3 return 0. On channel 16 a plugin that
+assumes "CC written ⇒ value changed" is still wrong 199 times out of 308.
+
+Channel 4 and channels 8–15 return 0 at the channel test and do nothing at all.
 
 ## 3. SysEx coverage: FM-Bridge
 
@@ -232,6 +344,12 @@ because the global fraction never leaves the device.
 ## 4. Addressing
 
 ### How many channels to cover everything by CC
+
+**Implemented.** `fm1_params.h` (`FM1_CC_PAGE_*`, `fm1_cc_page_global`),
+dispatched in `fm1_drone_c.cc`'s `fm1_drone_midi_cc`, asserted end to end by
+`dsp/tests/test_ccmap.cc`. The reasoning is kept below because it is the
+argument for *three* pages rather than two, which is not obvious from the
+code. No stored byte changed, so `PATCH_MAGIC` did not move.
 
 A page avoiding CC 0, 32 and 120–127 carries 128 − 10 = **118** usable
 numbers.
@@ -325,13 +443,19 @@ Concretely, the recommendation:
 - **`sizeof(patch_t)` = 687** and every offset into it. The bridge's size
   check rejects a mismatch, which is the good failure — but the plugin must
   derive its offsets from INFO's `NV`/`NPARAM`/`NGPARAM`, not from a constant.
-- **Every auto-assigned CC number.** Inserting one parameter anywhere before
-  the end of a table shifts every auto CC above it by one. All 58 non-pinned
-  voice CCs and all 108 non-pinned global CCs are positional.
-- **Which globals are CC-reachable.** The boundary is fixed at index 108; the
-  *parameter* sitting there is not. Add one FX slot and `LFO1 ENERGY` falls
-  off the reachable set with no compile error, no runtime error and no
-  notification to a subscribed host.
+- **Every auto-assigned CC number, and every page address.** Inserting one
+  parameter anywhere before the end of a table shifts every auto CC above it
+  by one. All 58 non-pinned voice CCs and all 108 non-pinned channel-16 CCs
+  are positional — and so is every page address, since `idx / 118` and
+  `idx % 118` are computed from the same flat index. The pages make everything
+  *reachable*; they do not make anything *stable*. That is what §4's
+  (block, instance, control) address and the descriptor dump are for.
+- **Which globals are CC-reachable on channel 16.** The boundary is fixed at
+  index 108; the *parameter* sitting there is not. Add one FX slot and
+  `LFO1 ENERGY` falls off channel 16's reachable set with no compile error, no
+  runtime error and no notification to a subscribed host. (On the pages this
+  cannot happen quietly: there are 46 spare addresses and the overflow is a
+  compile error, `fm1_cc_pages_cover_the_globals`.)
 - **`MD_NDEST` (9 → 16) and the `MT_*` target bases** (`MT_ABASE` 28 → 49,
   `MT_FBASE` 37 → 65, `MT_MBASE` 101 → 129, `MT_GBASE` 109 → 137,
   `MT_NTARGET` 60 → 112 → 140 — all in one day). A matrix TARGET byte is
@@ -362,13 +486,17 @@ belongs.
 
 ### Summary of the gaps a plugin must have closed
 
-1. A **descriptor dump** over SysEx, built from `FM1_PDEF`/`FM1_GDEF`.
+1. A **descriptor dump** over SysEx, built from `FM1_PDEF`/`FM1_GDEF`. *Open.*
 2. A **single-parameter set and get** over SysEx, addressed as
-   (block, instance, control).
-3. **CC paging across channels 5–7** so live control reaches all 494
-   parameters.
-4. Move the global auto-assignment off CC 32 and 120–127, or accept that a
-   DAW's transport-stop writes FX4 and LFO1.
+   (block, instance, control). *Open.*
+3. ~~**CC paging across channels 5–7** so live control reaches all 494
+   parameters.~~ **Done.** §2 and §4; `dsp/tests/test_ccmap.cc` asserts it.
+4. ~~Move the global auto-assignment off CC 32 and 120–127, or accept that a
+   DAW's transport-stop writes FX4 and LFO1.~~ **Done on the pages, and
+   consciously *not* done on channel 16** — see "the channel-16 caveat" in §2.
+   A host should automate on channels 5–7.
 5. A **global `fine[]` block** in `patch_t`, or an explicit decision that
    global sub-step resolution is panel-only — and `HasFineGlobal` bounded so
-   it stops claiming it for 22 enum parameters.
+   it stops claiming it for 22 enum parameters. *Open.* Note the pages make
+   this more visible, not less: all 308 globals are now host-writable at 7
+   bits and the Q8 fraction still has no route off the device.

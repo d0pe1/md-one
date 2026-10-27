@@ -17,8 +17,9 @@ the CC number. Nothing is addressable in two places.
 | --- | --- |
 | **1–3** | voices 1–3: notes, and that voice's own parameters |
 | 4 | **reserved for a fourth voice**, currently ignored |
-| **16** | global: master, spread, the FX rack, the modulation matrix |
-| 5–15 | unused — see "Reaching every global" below |
+| **5–7** | the **global pages**: all 308 globals, 118 per page |
+| **16** | global, **legacy**: the first 109 globals, General MIDI pins |
+| 8–15 | unused |
 
 The voice count went from four to three (`FM1_VOICES`), so channel 4 is
 dispatched nowhere: `fm1_drone_midi_cc` tests `channel < FM1_VOICES` and
@@ -28,22 +29,38 @@ audio budget, and it should find its channel waiting.
 
 ## Reaching every global
 
-There are **255 global parameters** and 128 CC numbers, so the auto-assigner
-covers 109 of them and 146 have no CC at all. The address space is not the
-problem: a CC is addressed by *channel and number*, and channels 5–15 are
-ignored entirely today — eleven channels, about 1,300 addresses.
+There are **308 global parameters** and 128 CC numbers, so one channel cannot
+hold them. The address space was never the problem: a CC is addressed by
+*channel and number*, and channels 5–15 were ignored entirely.
 
-So globals can be **paged** across two or three of those channels, with
-channel 16 left exactly as it is (its pinned General MIDI numbers are what
-make a generic controller useful out of the box). A page should avoid
-CC 0/32 (bank select) and 120–127 (channel mode), leaving ~120 per channel.
+The globals are **paged** across channels 5, 6 and 7:
+
+```
+page    = idx / 118          channel = 5 + page
+cc_slot = idx % 118          cc      = the cc_slot'th CC number that is not
+                                       one of the reserved ten
+```
+
+A page never uses **CC 0, 32** (bank select) or **120–127** (channel mode),
+which leaves 118 numbers — CC 1–31 and 33–119 — and 3 × 118 = 354 addresses
+for 308 parameters. A reserved CC on a page is *not consumed*, so CC 123
+remains All Notes Off everywhere. Overflowing 354 is a compile error, not a
+parameter quietly losing its number.
+
+**Channel 16 is left exactly as it is** — its pinned General MIDI numbers (CC
+7 = MASTER above all) are what make a generic controller useful out of the
+box. It duplicates the first 109 globals and it is *known-limited*: CC 32 and
+120–127 write parameters there, so a DAW's transport stop moves FX4, and CC
+123 is advertised for LFO1 AMOUNT but intercepted as All Notes Off before it
+arrives. Automate on channels 5–7; use 16 for a knob box.
+docs/dsp/HOST_CONTROL.md §2 has the full write-up.
 
 What CC still cannot do, and what SysEx is therefore for: a patch dump or
-load (622 bytes, and it needs to be atomic), the sub-step `fine[]` fraction
+load (687 bytes, and it needs to be atomic), the sub-step `fine[]` fraction
 that 7 bits cannot carry, and a **descriptor dump** — the device reporting
 its own parameter table so a host never hardcodes an index. Parameter
 indices are positional, so any firmware change that alters a stride moves
-them all.
+them all — including every page address, which is computed from the index.
 
 Voice-per-channel rather than one channel with offsets, because in Ableton each
 voice then becomes an ordinary MIDI track with its own clip, envelopes and
@@ -100,7 +117,14 @@ CC 20 upward in table order, exactly as obervave does.
 That is 18 per voice, 72 addressable parameters across four voices, with CC
 space to roughly triple it.
 
-## Global parameters (channel 16)
+## Global parameters (channel 16, legacy)
+
+> **This table is stale** and predates the current `FM1_GDEF` — UNISON,
+> BINAURAL, DRIFT SYNC and the quantiser controls are not globals any more.
+> The live map is `cc = idx + 19` for indices 1–108 with CC 7 pinned to
+> MASTER; read it from `FM1_GDEF` or from docs/dsp/HOST_CONTROL.md §2, never
+> from here. Kept for the ALL SOUND OFF / ALL NOTES OFF rows, which are
+> current.
 
 | CC | Name | Range | Default | Notes |
 | --- | --- | --- | --- | --- |

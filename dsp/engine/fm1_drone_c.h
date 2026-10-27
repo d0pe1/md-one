@@ -432,8 +432,21 @@ uint8_t fm1_drone_clipping(uint8_t voice);
 /* The label for a parameter, for the screen. Never NULL. */
 const char *fm1_drone_param_name(uint8_t param);
 
-/* MIDI control change -> parameter. channel is 0-based: 0..3 are the voices,
- * 15 is global. Returns 1 if the message was consumed. */
+/* MIDI control change -> parameter. channel is 0-based:
+ *
+ *   0..2    the voices (3 is reserved for a fourth and does nothing)
+ *   4..6    the GLOBAL PAGES: every one of the 308 globals, addressed as
+ *           page = idx / 118, slot = idx % 118, the slot mapped to a CC
+ *           number that is not one of the reserved ten (0, 32, 120-127).
+ *           See docs/dsp/HOST_CONTROL.md section 4.
+ *   15      the LEGACY global page, unchanged: CC 7 is MASTER and the rest
+ *           are cc = idx + 19 up to index 108. It overlaps the pages on
+ *           purpose -- its General MIDI pins are what make a generic
+ *           controller useful with nothing configured -- and it keeps the
+ *           reserved-number collision the pages do not have.
+ *
+ * Returns 1 if the message was consumed. A reserved CC on a page is NOT
+ * consumed, which is what leaves CC 123 free to be All Notes Off. */
 int fm1_drone_midi_cc(uint8_t channel, uint8_t cc, uint8_t value);
 
 /* Add n stereo frames to out (L R L R ...), as app_audio() expects. */
