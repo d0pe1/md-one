@@ -214,15 +214,50 @@ static inline void fm1_tpt_set_g(fm1_tpt_t *t, int32_t g)
     fm1_tpt_solve(t);
 }
 
-/* CUTOFF, in 1/128 semitone -- the unit the pitch, the comb and the key all
- * speak, so a modulated sweep is smooth rather than stepping a semitone at a
- * time. */
+/* CUTOFF KNOB POSITION, in 1/128 of a step -- NOT a MIDI pitch.
+ *
+ * The two units are a semitone apart eight times over and nothing in the
+ * types says so, which is exactly how this went wrong: position p is tuned to
+ * note p + FM1_TPT_CUT_OFFSET, so a caller that hands this a note is a minor
+ * sixth sharp and nothing complains. Every caller is in one of two camps --
+ *
+ *   KNOB POSITION, and belongs here: fm1_filter_apply_cut (CUT), fm1_eq's
+ *   three band frequencies, fx_lphp_apply_cut (the rack's P1), every _init.
+ *
+ *   TRUE MIDI PITCH, and belongs in fm1_tpt_set_note below: SL_RESO, which
+ *   tracks the voice's key. That one was passing a raw pitch to THIS entry
+ *   point and was measured 8.00 semitones sharp at every note over five
+ *   octaves (COMB.md 7 gap 4). The fix is not a subtraction at the call site
+ *   -- a subtraction is a thing the NEXT caller forgets in the same way --
+ *   it is that the two domains now have two names and a caller has to say
+ *   which one it is in.
+ *
+ * Within the semitone it interpolates, so a modulated sweep is smooth rather
+ * than stepping a semitone at a time. */
 static inline void fm1_tpt_set_pitch(fm1_tpt_t *t, int32_t pitch)
 {
     if (pitch < 0)         pitch = 0;
     if (pitch > 127 * 128) pitch = 127 * 128;
     t->g = fm1_tpt_g(pitch);
     fm1_tpt_solve(t);
+}
+
+/* The same tuning asked for in MIDI PITCH, 1/128 semitone -- the unit the
+ * oscillator, the comb and the voice's key all speak. Use this wherever the
+ * number came from a NOTE rather than from a cutoff knob; the offset the
+ * table carries is applied here, once, instead of at each call site.
+ *
+ * Below note 8 the knob has nowhere to go and set_pitch clamps to position 0,
+ * which is 13 Hz -- below the fundamental of anything the instrument plays
+ * and well below where a resonator is a pitch rather than a rumble. */
+static inline int32_t fm1_tpt_cut_of_note(int32_t note_p)
+{
+    return note_p - FM1_TPT_CUT_OFFSET * 128;
+}
+
+static inline void fm1_tpt_set_note(fm1_tpt_t *t, int32_t note_p)
+{
+    fm1_tpt_set_pitch(t, fm1_tpt_cut_of_note(note_p));
 }
 
 static inline void fm1_tpt_init(fm1_tpt_t *t)

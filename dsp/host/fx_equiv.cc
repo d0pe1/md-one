@@ -26,10 +26,12 @@ int main(void)
     /* Voices into FX1, FX1 into FX2, FX2 out: a forward chain two deep. */
     d.SetGlobal(G_FX(0, G_FX_TYPE), FX_CHORUS);
     d.SetGlobal(G_FX(0, G_FX_DEST), DEST_FX2);
-    d.SetGlobal(G_FX(0, G_FX_MIX),  90);
+    /* MIX is parameter slot P1 for every effect type; it used to have its
+     * own G_FX_MIX index, which is why this file stopped compiling. */
+    d.SetGlobal(G_FX(0, G_FX_P1),   90);
     d.SetGlobal(G_FX(1, G_FX_TYPE), FX_LP);
     d.SetGlobal(G_FX(1, G_FX_DEST), DEST_OUT);
-    d.SetGlobal(G_FX(1, G_FX_MIX),  110);
+    d.SetGlobal(G_FX(1, G_FX_P1),   110);
     for (uint8_t v = 0; v < FM1_VOICES; v++) {
         d.SetParam(v, P_SHAPE,  braids::MACRO_OSC_SHAPE_TRIPLE_SAW);
         d.SetParam(v, P_LEVEL,  100);

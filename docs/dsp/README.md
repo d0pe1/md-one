@@ -60,6 +60,37 @@ the block's own behaviour.
 correctly.** Every probe here self-checks against a pass-through before it
 reports anything. A tool that has not done that is not evidence.
 
+## A specification that is not enforced is a wish
+
+The first audit of this directory counted every acceptance criterion in
+every specification here and asked one question of each: does something
+FAIL if it is violated?
+
+**14 enforced. 11 measured. 55 absent.**
+
+"Measured" means a probe prints the number and nobody reads it. That is the
+same standing as absent — a probe printed the plate's 3.7 dB of compression
+for as long as the fault existed, and the fault shipped anyway.
+
+Worse, of the fourteen enforced, several had been implemented at tolerances
+three to six times looser than the specification they came from. The
+reverb's level test was written at 3.0 dB, and 6.0 dB for the hall, against
+a spec that says 1.0. The thirteen-decibel fault that caused this directory
+to exist would have needed only to shrink to 2.9 dB to pass as green.
+
+So three rules, which are the point of the whole exercise:
+
+1. **An acceptance criterion is an assertion that fails the build.** If a
+   human has to read a number for the test to mean anything, it means
+   nothing. Probes are for investigating; the suite is for deciding.
+2. **The tolerance in the test is the tolerance in the specification.** Not
+   a rounder number, not the measured value plus a margin, not whatever
+   makes it pass today. If the code cannot meet the spec, the test fails
+   and that is the correct outcome — leave it failing and say so.
+3. **A test that stops short of where the fault lives is not a test.** The
+   open-filter check asserted transparency at 1 kHz, 8 kHz and 12.5 kHz. The
+   bug was 20 dB of loss at 16 kHz. It passed every run.
+
 ## What a block's specification must contain
 
 1. **The reference algorithm**, named and cited, with the actual difference
@@ -76,6 +107,43 @@ reports anything. A tool that has not done that is not evidence.
 5. **Current implementation: known gaps** — where the code departs from the
    spec today. Writing the gap down is not fixing it, and is not meant to
    be.
+
+## The bus carries ±8.0, not ±1.0
+
+`FM1_FX_CEIL` is 8.0. A block that saturates, clamps or scales against Q15
+is assuming ±1.0, and it will be wrong by 18 dB on a hot signal and right on
+a quiet one — which is why this survives testing. It has now been found four
+times:
+
+- `fx_lphp1` clipped in-loop. Fixed once, and the lesson was not written
+  down, so it recurred.
+- The Haas widener soft-clips into an int16 line while the other channel
+  passes 8.0 — up to 18 dB of L/R asymmetry, with distortion on one side
+  only, invisible below 0.95 FS.
+- Both waveshapers clamp to Q15 on the ±8.0 bus.
+- `BITS` is referenced to Q15, so "2 bits" on the panel is 2 bits at unity
+  and 5 bits at the ceiling. The crush depth depends on how hard you drive
+  it, and nothing says so.
+
+**Every new block states which scale it works in, and every test drives it
+at the ceiling as well as at unity.** A test that only ever runs at −12 dBFS
+cannot see this class of fault at all.
+
+## A tolerance written after the measurement is not a tolerance
+
+Three of them have now been found sitting exactly around the fault they were
+named for:
+
+- The reverb's level test at 3.0 dB, and 6.0 for the hall, against a spec of
+  1.0. The 13 dB fault needed only to shrink to 2.9 dB to pass.
+- `FX_WIDTH`'s identity check at "within 1 LSB", around an error that is
+  exactly one LSB on half the samples.
+- "CRUSH adds no DC" at ±2048 bus units, against a structural budget of 0.5
+  — 128 times the claim it is named after.
+
+None of these was dishonest. Each is what happens when the number is chosen
+after looking at the measurement instead of taken from the specification.
+That is what rule 2 above forbids, and this is the evidence for it.
 
 ## Identity requirements
 
@@ -100,6 +168,11 @@ to test and catastrophic to get wrong:
 | Delay | [DELAY.md](DELAY.md) | saw on the comb peaks, tap position, per-lap decay |
 | Granular sprayer | [GRANULAR.md](GRANULAR.md) | saw per-harmonic transposition, constant-input OLA |
 | Chorus / flanger | [CHORUS.md](CHORUS.md) | saw per-harmonic comb against its closed form, constant-input identity |
+| Bit crusher | [BITCRUSH.md](BITCRUSH.md) | saw per-harmonic against the Dirichlet envelope, named image bins, error RMS per bit depth |
+| Channel EQ | [EQ.md](EQ.md) | saw per-harmonic against RBJ's closed form, bit-exact identity at 0 dB |
+| Comb / resonator inserts | [COMB.md](COMB.md) | saw on the comb peaks and in the notches, cents across the tuning range, per-lap decay |
+| Wavefolder and overdrive | [SATURATION.md](SATURATION.md) | saw harmonic expansion against its closed form, aliasing at non-harmonic bins |
+| Stereo width, pan, Haas | [WIDTH.md](WIDTH.md) | saw per-harmonic on the **mono sum**, width identity, pan law sweep |
 
 GRANULAR.md is the one specification here for a block that **does not exist
 yet** — written first, for once, rather than after a player found the fault.
@@ -116,10 +189,48 @@ CHORUS.md is the third of that kind and the most extreme case of it: the block
 exists with **three** of its sixteen controls, and most of what separates a
 chorus from a flanger, a vibrato and an ensemble is a constant in the source.
 
-Blocks not yet specified: wavefolder, overdrive, bitcrusher,
-width, EQ, the comb and resonator inserts. They are in the instrument and
-they are not yet written down, which is exactly the condition this directory
-exists to end.
+WIDTH.md is the first here to specify something that is not one block: `FX_WIDTH`,
+the per-voice pan law and the global HAAS delay cannot be judged apart, because
+the question a player asks is about all three at once — *what happens when this
+is summed to mono?* It is organised around that one requirement, and it states
+per technique what survives the sum and what cancels, with the frequencies.
+
+SATURATION.md is the first here for a **non-linear** block, and the saw method
+pays off twice over: the input spectrum is known exactly, so every output
+component at a harmonic can be checked against the shaping function's closed
+form, and every component that is **not** at a harmonic was created by
+aliasing and by nothing else. §3 makes that separation a requirement on the
+probe — `gcd(periods, win)` must be 1, or every alias lands on a harmonic bin
+and the measurement reads zero from a block that is tearing the band apart.
+
+BITCRUSH.md is the inverse of every other document here: its block's artefacts
+**are** the effect, so the spec has to say which ones are wanted, at what
+frequency and at what level, before it can say which ones are still faults. It
+is the one place the README's "a linear block cannot create energy below its
+input band" rule is suspended — and §3 enumerates, by name and by level, the
+sub-fundamental bins a decimator is allowed to invent. It also adds a rule to
+the saw method: the analysis window must contain a whole number of **hold**
+periods as well as signal periods, or the images leak and the claim is
+unmeasurable.
+
+COMB.md is the first here whose subject is **pitch** rather than level or
+spectrum, and it is organised around that: §2 is a whole section on tuning,
+because `fs/f` is not an integer, and the cents cost of every way of rounding
+it is the thing that decides whether the block works. It is also the first to
+find the fault it was written to look for — a tuning path doing arithmetic the
+unit cannot carry — still live in the code, in two places.
+
+EQ.md is the one here whose subject block's **job is to do nothing**, and it is
+organised around that: the identity at 0 dB is claimed bit-exactly rather than
+in decibels, for every band type, because a 0.00 dB reading is consistent with
+an LSB of error on every sample of every voice. It is also the first to settle
+a "two filter cores" question by showing there is only one — and to record that
+the seven comments still claiming otherwise are how a reader concludes there
+are two.
+
+Every block in the instrument now has a specification. The condition this
+directory exists to end — blocks that are in the instrument and are not
+written down — is ended; keeping it ended is the standing job.
 
 ## Licence
 

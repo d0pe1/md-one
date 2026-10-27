@@ -1409,15 +1409,29 @@ static void test_verb_dc(void)
  * strength of a sine measurement and an explanation about early reflections
  * that this reverb has no taps for.
  *
- * TWO BOUNDS, and the second one is an admission rather than a target.
- * Three rooms are held to 3.0 dB, which they clear by two. HALL is held to
- * 6.0, which it clears by less than one, because its input gain is 2.7
- * times the other rooms' and the compensation works by feeding MORE input
- * at short decay -- so HALL runs out of headroom before it runs out of
- * fault, and 1024 is as much correction as it can take without clipping.
- * See the measured table above FM1_RV_DSTR. Closing the rest needs
- * FM1_RV_GAIN[RV_G_HALL] lowered, which moves HALL's level and is a
- * separate change; until then this bound records where it got to. */
+ * ONE BOUND, and it is T5's own: peak-to-peak spread across the whole
+ * DECAY range <= 1.0 dB, every room, no exemption.
+ *
+ * It used to read 3.0 dB for three rooms and 6.0 for HALL, written as "an
+ * admission rather than a target". An admission that wide cannot see the
+ * fault it was written for: the 8.5 dB HALL swing above would have needed
+ * to shrink only to 5.9 to pass, and the 13 dB figure that started this
+ * specification effort only to 2.9. A bound loose enough to pass the
+ * defect is not a bound, it is a comment.
+ *
+ * HALL is the room that cannot reach 1.0 and the reason is structural, not
+ * a tuning miss: its input gain is 2.7 times the other rooms' and the
+ * compensation works by feeding MORE input at short decay, so HALL runs
+ * out of headroom before it runs out of fault, and 1024 is as much
+ * correction as it can take without clipping. See the measured table above
+ * FM1_RV_DSTR. Closing it needs FM1_RV_GAIN[RV_G_HALL] lowered, which
+ * moves HALL's level and is a separate change.
+ *
+ * Until that change is made this test FAILS in three rooms of four, and the
+ * failures are the record: ROOM 1.2, PLATE 1.1, HALL 5.4, SHIMMER 0.8
+ * against the spec's 1.0. ROOM and PLATE miss by two tenths; HALL misses by
+ * four and a half decibels and is the only one with a mechanism behind it.
+ * The bound does not move to meet any of them. */
 static void test_verb_level(void)
 {
     static fm1::fx_rack_t r;
@@ -1460,11 +1474,12 @@ static void test_verb_level(void)
             printf(" %6.1f", db);
         }
         printf("   spread %4.1f dB\n", hi - lo);
-        /* HALL's bound is looser, and the comment above says why. */
-        ok(hi - lo < (rv_rooms[k].knob == 75 ? 6.0 : 3.0),
+        /* REVERB.md T5: "Peak-to-peak spread across the DECAY range
+         * <= 1.0 dB for every room." No per-room exemption. */
+        ok(hi - lo <= 1.0,
            "the room's wet level holds across the whole DECAY knob",
            "the level follows the decay -- FM1_RV_DCOMP's model or "
-           "FM1_RV_DSTR's strength is wrong (REVERB.md 2.3)");
+           "FM1_RV_DSTR's strength is wrong (REVERB.md 2.3, T5)");
     }
 }
 
@@ -1491,20 +1506,26 @@ static void test_verb_level(void)
  *     all 4096    -10.58   -9.12   -2.02  -11.12          9.10 dB   FAIL
  *     FM1_RV_OTRIM  -2.02   -2.02   -2.02   -2.02         0.00 dB   ok
  *
- * TWO BOUNDS, and the second is an admission like test_verb_level's.
+ * TWO BOUNDS, and T5's third clause is the one that matters: "No room more
+ * than 1.5 dB from any other room at the same DECAY -- switching rooms must
+ * change the character, not the level."
  *
- * The MEANS are held to 1.0 dB. That is the number the fix is about and it
- * clears it by a full decibel.
+ * The MEANS are held to 1.0 dB. The spec's number for a room-to-room
+ * difference is 1.5; this is kept at the tighter 1.0 because FM1_RV_OTRIM
+ * already delivers it and a bound that is being met is not loosened to
+ * match a ceiling.
  *
- * The WORST SINGLE DECAY SETTING is held to 3.5 dB, which is looser than it
- * looks like it should be, and all of the slack is HALL's: HALL alone still
- * swings 5.4 dB across the knob (test_verb_level's own looser bound, and
- * the measured table above FM1_RV_DSTR says why -- it runs out of headroom
- * before it runs out of fault). Three rooms matched to HALL's MEAN
- * therefore cannot also match HALL at its extremes. Worst case is DECAY
- * 127, where HALL reads 0.8 against the other three at -1.8, -2.1 and -2.5:
- * 3.3 dB. Reverted it is 12.4. Closing the rest is FM1_RV_DSTR[HALL]'s
- * problem, not this table's.
+ * The WORST SINGLE DECAY SETTING is held to the spec's 1.5 dB. It used to
+ * read 3.5, justified by the slack being HALL's own: HALL alone still
+ * swings 5.4 dB across the knob (test_verb_level, and the measured table
+ * above FM1_RV_DSTR says why -- it runs out of headroom before it runs out
+ * of fault), so three rooms matched to HALL's MEAN cannot also match HALL
+ * at its extremes. That is an accurate account of the mechanism and it is
+ * not a reason to write 3.5 in the test: the spec says 1.5, the instrument
+ * does 3.3 at DECAY 127 where HALL reads 0.8 against the other three at
+ * -1.8, -2.1 and -2.5, and so this FAILS. Reverted it is 12.4. Closing it
+ * is FM1_RV_DSTR[HALL]'s problem -- the same single fault as
+ * test_verb_level's, seen from the other side -- and not this table's.
  */
 static void test_verb_match(void)
 {
@@ -1573,11 +1594,184 @@ static void test_verb_match(void)
        "the four rooms are the same loudness as each other",
        "the ROOM knob is also a volume knob -- FM1_RV_OTRIM no longer "
        "matches the rooms to HALL (REVERB.md 2.3)");
-    /* The slack is HALL's own 5.4 dB swing across DECAY; see above. */
-    ok(worst < 3.5,
-       "and stay within HALL's own DECAY swing at every setting",
+    /* REVERB.md T5: "No room more than 1.5 dB from any other room at the
+     * same DECAY." HALL's own swing is why this does not yet hold. */
+    ok(worst <= 1.5,
+       "and stay within 1.5 dB of each other at every setting",
        "a room has drifted from HALL at one end of the DECAY knob -- "
-       "check FM1_RV_DSTR before FM1_RV_OTRIM");
+       "check FM1_RV_DSTR before FM1_RV_OTRIM (REVERB.md T5)");
+}
+
+/* REVERB.md T6: THE LOOP MUST BE LINEAR, AND THE CLIPPING HIDES AS
+ * COMPRESSION.
+ *
+ * Internal clipping in a reverb does not sound like distortion, because the
+ * diffusers smear the clipped samples out into the tail. It sounds like a
+ * compressor: the tail stops getting louder when the player plays harder,
+ * and it dulls. "The reverb squashes when I play hard" is the report.
+ *
+ * The only practical way to see it is to ask the same question twenty
+ * decibels quieter. A linear block answers the same in dB-RELATIVE terms --
+ * drop the input 20 dB and the wet drops 20 dB -- and one that is railing
+ * answers higher when driven quietly, because the quiet version has room to
+ * ring and the loud one does not. dsp/host/verb_probe.cc's headroom() has
+ * printed exactly this pair of numbers for some time; nothing asserted
+ * them, which is how a 3.7 dB compression at long decay stayed in the
+ * build. This is that measurement with a bound on it.
+ *
+ * DECAY 127 and DAMP 0, which T6 specifies and which is the worst case for
+ * internal level: the longest loop gain, and nothing in the loop removing
+ * anything.
+ *
+ * THREE BOUNDS, because the ends fail for different reasons. T6 states two
+ * of them: -6 against -26 dBFS must come to 20.0 +- 0.3 dB, i.e. the two
+ * input-relative figures must agree within 0.3, and a shortfall there is
+ * the loop clipping; -26 against -46 must come to 20.0 +- 0.5, and a
+ * shortfall THERE is the fixed-point floor, which wants more fractional
+ * bits rather than less gain.
+ *
+ * The third is full scale against -20 dB -- headroom()'s own pair, held to
+ * T6's clipping tolerance because it is T6's question asked six decibels
+ * hotter. It is here because the spec's -6 dBFS is not where this reverb
+ * clips: at -6 every room tracks to within 0.23 dB and the test is quiet,
+ * and at full scale the PLATE reads 3.75 dB HOTTER when driven 20 dB down,
+ * which is the compression the player hears. A test that only ever asks at
+ * -6 dBFS cannot see a block that is clean at -6 and railing at 0, and an
+ * instrument whose input is a bus that four voices share will be driven
+ * there. If this bound is ever argued about, argue about THIS line and not
+ * about the two above it.
+ *
+ * A 220 Hz tone rather than T6's saw, because that is what headroom() has
+ * been measuring and because the comb tooth the tone sits on cancels in a
+ * RATIO of two levels -- which is the whole measurement -- in a way it does
+ * not cancel in test_verb_level's absolute figure. */
+static double rv_wet_db(uint8_t room, uint8_t decay, uint8_t p2, double amp)
+{
+    static fm1::fx_rack_t r;
+    int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+    const long n = 44100L * 3, meas = 44100L * 2;
+    double sq = 0.0;
+
+    rv_room(&r, room, decay, p2);
+    for (uint32_t i = 0; i < FM1_FX_CHANS; i++) in_l[i] = in_r[i] = 0;
+
+    for (long i = 0; i < n; i++) {
+        int32_t ol = 0, orr = 0;
+        uint8_t act[FM1_FX_CHANS];
+        uint32_t nact;
+        int32_t s = (int32_t)(32000.0 * amp
+                              * sin(2.0 * M_PI * 220.0 * (double)i / 44100.0));
+        in_l[0] += s; in_r[0] += s;
+        nact = fx_rack_active(&r, act);
+        fx_rack_sample(&r, r.cursor, act, nact, in_l, in_r, &ol, &orr);
+        r.cursor = (r.cursor + 1u) & FM1_FX_LMASK;
+        if (i < n - meas) continue;            /* let the tank fill */
+        sq += (double)ol * (double)ol;
+    }
+    /* Against the input's OWN rms, so the figure is input-relative and a
+     * linear block returns the same number at every drive. */
+    return 20.0 * log10(sqrt(sq / (double)meas)
+                        / (32000.0 * amp / 1.4142136) + 1e-9);
+}
+
+static void test_verb_linear(void)
+{
+    printf("\nreverb: the loop is linear, not a limiter (REVERB.md T6)\n");
+    for (int k = 0; k < 4; k++) {
+        /* Full scale, then T6's own three. 0.5 of full scale is -6 dBFS
+         * and each step down from there is a further 20 dB. */
+        double d0  = rv_wet_db(rv_rooms[k].knob, 127, 0, 1.0);
+        double d20 = rv_wet_db(rv_rooms[k].knob, 127, 0, 0.1);
+        double d6  = rv_wet_db(rv_rooms[k].knob, 127, 0, 0.5);
+        double d26 = rv_wet_db(rv_rooms[k].knob, 127, 0, 0.05);
+        double d46 = rv_wet_db(rv_rooms[k].knob, 127, 0, 0.005);
+
+        printf("    %-8s  0 %6.1f  -6 %6.1f  -26 %6.1f  -46 %6.1f   "
+               "hot %+5.2f  top %+5.2f  bottom %+5.2f\n",
+               rv_rooms[k].n, d0, d6, d26, d46,
+               d0 - d20, d6 - d26, d26 - d46);
+        ok(fabs(d0 - d20) <= 0.3,
+           "the wet tracks the input 1:1 driven to full scale",
+           "the loop compresses -- something in it is limiting, and the "
+           "diffusers are smearing it so it reads as squash rather than "
+           "as distortion (REVERB.md T6)");
+        ok(fabs(d6 - d26) <= 0.3,
+           "and tracks it at T6's own -6 against -26 dBFS",
+           "the loop compresses at the level T6 names, which is six "
+           "decibels below where it first bites (REVERB.md T6)");
+        /* A shortfall at the BOTTOM is the fixed-point floor rather than
+         * clipping, and wants more fractional bits in the loop rather
+         * than less gain. Different fault, so a separate bound. */
+        ok(fabs(d26 - d46) <= 0.5,
+           "and still tracks it another 20 dB down",
+           "the tail is running out of fractional bits, not out of "
+           "headroom -- the loop needs more of them (REVERB.md T6)");
+    }
+}
+
+/* REVERB.md T7: THE DELAY LENGTHS MUST BE PAIRWISE COPRIME.
+ *
+ * A line of length L rings at every multiple of fs/L. Two lines sharing a
+ * factor g share every mode at a multiple of fs/g, and those shared modes
+ * get two lines' worth of gain on every lap while everything around them
+ * gets one. They outlive the rest of the tail, and a handful of them at
+ * related frequencies is a PITCH. "It's got a ring", "it sounds metallic",
+ * "there's a note in the reverb".
+ *
+ * The spec calls this "three lines of code, catches the entire class of
+ * fault in 2.1, and the only test here that cannot give a soft answer", and
+ * says to fail the build if it does not hold. Every length in FX_RV_L is
+ * currently prime, so 2.1 is satisfied and this passes -- which is the
+ * point. It is a regression guard, and 5.9 names exactly where it earns its
+ * keep: "the next room added by hand is where it breaks". Halving an
+ * existing table to get a second one is the specific way it breaks, because
+ * half of 2113 is 1056.5 and the nearest integer is composite.
+ *
+ * FX_RV_TAP2 is in the set because del2 is read at its TAP, not at its
+ * length -- the tap is the delay the loop actually sees (5.6 computes the
+ * round trip from it), so the tap is the number whose modes matter. */
+static uint32_t rv_gcd(uint32_t a, uint32_t b)
+{
+    while (b) { uint32_t t = a % b; a = b; b = t; }
+    return a;
+}
+
+static void test_verb_coprime(void)
+{
+    static const char *LN[FM1_RV_NLINE + 1] = {
+        "ap1", "ap2", "ap3", "ap4", "d1a", "d1b",
+        "del1", "d2a", "d2b", "del2", "tap2"
+    };
+    static const char *GN[3] = { "HALL", "PLATE", "ROOM" };
+    const uint32_t N = FM1_RV_NLINE + 1u;
+
+    printf("\nreverb: every pair of delay lengths is coprime "
+           "(REVERB.md T7)\n");
+    for (uint32_t g = 0; g < 3u; g++) {
+        uint32_t len[FM1_RV_NLINE + 1], worst = 1, wi = 0, wj = 0;
+        uint32_t i, j;
+
+        for (i = 0; i < FM1_RV_NLINE; i++) len[i] = fm1::FX_RV_L[g][i];
+        len[FM1_RV_NLINE] = fm1::FX_RV_TAP2[g];
+
+        for (i = 0; i < N; i++)
+            for (j = i + 1u; j < N; j++) {
+                uint32_t d = rv_gcd(len[i], len[j]);
+                if (d > worst) { worst = d; wi = i; wj = j; }
+            }
+
+        if (worst == 1u)
+            printf("    %-5s worst gcd over all %u pairs: 1\n",
+                   GN[g], N * (N - 1u) / 2u);
+        else
+            printf("    %-5s gcd(%s=%u, %s=%u) = %u\n", GN[g],
+                   LN[wi], len[wi], LN[wj], len[wj], worst);
+        ok(worst == 1u,
+           "the geometry's lines share no common factor",
+           "two lines share a factor -- their mode combs line up and those "
+           "modes get two lines' worth of gain every lap, which is the note "
+           "in the tail (REVERB.md 2.1, T7)");
+    }
 }
 
 /* REVERB.md 6.0, FINDING 1: THE TWO TANK LFOs MUST NOT LOCK.
@@ -1601,10 +1795,9 @@ static void test_verb_match(void)
  *   zero. That is the test the old pair fails at 9.99 s and the new pair
  *   survives: its first 1/256 re-phase is at 314 s.
  *
- * Integer only, deliberately: it is the same arithmetic fx_rv1 does. */
-static uint32_t rv_gcd(uint32_t a, uint32_t b)
-{ while (b) { uint32_t t = a % b; a = b; b = t; } return a; }
-
+ * Integer only, deliberately: it is the same arithmetic fx_rv1 does.
+ * rv_gcd is the one above test_verb_coprime -- the same question about two
+ * periods, asked of the LFO increments instead of the delay lengths. */
 static void test_verb_lfo_lock(void)
 {
     const uint32_t i1 = FM1_RV_INC1, i2 = FM1_RV_INC2;
@@ -5242,25 +5435,1565 @@ static void test_voice_filter(void)
      * The cascade correction tunes its stages ABOVE the stated corner, and at
      * the top of the knob there is no table left to tune into, so it clamps
      * (FILTER.md 2.2). This is the assertion that the clamp is harmless:
-     * knob 127 must still be out of the way across the audio band. */
+     * knob 127 must still be out of the way across the audio band.
+     *
+     * IT USED TO STOP AT 12.5 kHz, WHICH IS THE FREQUENCY THE ORIGINAL FAULT
+     * HID BEHIND. The reported bug -- "fully open sounds duller than switching
+     * the filter off" -- was a filter 5.9 dB down at 12.5 kHz and 20.3 dB down
+     * at 16 kHz, and a test that stopped below 16 kHz could watch the top
+     * octave disappear and still print three passes. T1 is a claim about
+     * every harmonic BELOW 16 kHz, so 16 kHz is the first point that has to be
+     * in the set, not the last one left out.
+     *
+     * T2 / A14 IS A SEPARATE ASSERTION BECAUSE IT IS A SEPARATE CLAIM: it is
+     * the structural requirement BEHIND T1, the one no filter design can meet
+     * (FILTER.md 2.5). It used to read "the maximum cutoff must lie at or
+     * above 20 kHz" and was asserted here as 0.5 dB at 20 kHz. BOTH HALVES OF
+     * THAT WERE WRONG, and the measurement is what showed it:
+     *
+     *   - A lowpass is -3.01 dB AT its corner, and the knob-127 cascade cannot
+     *     be compensated because there is no table above it, so it is -6.02 dB
+     *     there. A corner at exactly 20 kHz would STILL be about 6 dB down at
+     *     20 kHz. The table's 19845 Hz measures -7.39 dB; the 20000 Hz the old
+     *     T2 demanded would have measured about -6. The assertion fails either
+     *     way, so satisfying T2 would not have satisfied this test.
+     *   - Being within 0.5 dB at 20 kHz on a four-pole needs x <= 0.494, i.e.
+     *     a corner at 40.5 kHz -- nearly twice Nyquist. NO cutoff range at
+     *     44.1 kHz can do it. The old bar was not strict, it was impossible.
+     *
+     * So T2 is now audible transparency and the probe reads 16 kHz and 18 kHz.
+     * 1.5 dB at 18 kHz is DERIVED, not fitted: the gentlest slope here falls at
+     * 6 dB/oct and 18 kHz is log2(18/16) = 0.170 octave above 16 kHz, so a
+     * filter that meets 0.5 dB at 16 kHz and is merely continuing to roll off
+     * at its asymptotic rate cannot be worse than 0.5 + 6*0.170 = 1.52 dB
+     * there. Anything worse is cornered inside the band, which is the fault.
+     *
+     * IT STILL FAILS THE ORIGINAL 12543 Hz TABLE BY TWENTY AND THIRTY-THREE
+     * DECIBELS: that table at knob 127 is -20.8 dB at 16 kHz and -34.8 dB at
+     * 18 kHz on the 24 dB slope, and -9.2 dB at 18 kHz even on the 6 dB slope.
+     * The 20 kHz figure is still printed beside the bars, because it is the
+     * number that explains the shape -- it is just not a bar.
+     */
     {
-        static const double HZ[3] = { 1000.0, 8000.0, 12500.0 };
-        int bad = 0; double worst = 0;
-        for (int s = 0; s < 3; s++)
-            for (int h = 0; h < 3; h++) {
+        static const double HZ[4] = { 1000.0, 8000.0, 12500.0, 16000.0 };
+        int bad = 0, bad18 = 0; double worst = 0, worst18 = 0;
+        printf("    fully open (knob 127, RES 0), deviation from bypass:\n");
+        printf("    %-6s %9s %9s %9s %9s %9s %9s\n",
+               "slope", "1 kHz", "8 kHz", "12.5 kHz", "16 kHz", "18 kHz",
+               "20 kHz");
+        for (int s = 0; s < 3; s++) {
+            double d18 = svf_gain(F_LP, 127, 0, SLOPE[s], 18000.0, 16000.0, 0);
+            double d20 = svf_gain(F_LP, 127, 0, SLOPE[s], 20000.0, 16000.0, 0);
+            printf("    %-6s", SNAME[s]);
+            for (int h = 0; h < 4; h++) {
                 double db = svf_gain(F_LP, 127, 0, SLOPE[s], HZ[h], 16000.0, 0);
+                printf(" %+9.2f", db);
                 if (fabs(db) > fabs(worst)) worst = db;
                 if (fabs(db) > 0.5) bad++;
             }
+            printf(" %+9.2f %+9.2f\n", d18, d20);
+            if (fabs(d18) > fabs(worst18)) worst18 = d18;
+            if (fabs(d18) > 1.5) bad18++;
+        }
         snprintf(why, sizeof why,
-                 "%+.2f dB below 12.5 kHz with the knob fully open", worst);
-        printf("    fully open, worst deviation below 12.5 kHz: %+.3f dB\n", worst);
-        ok(!bad, "a fully open lowpass is transparent at every slope", why);
+                 "%+.2f dB at or below 16 kHz with the knob fully open", worst);
+        ok(!bad, "a fully open lowpass is transparent to 16 kHz", why);
+        snprintf(why, sizeof why,
+                 "%+.2f dB at 18 kHz: the top of the cutoff range sits inside "
+                 "the band it is filtering (the 12543 Hz table scored -34.8)",
+                 worst18);
+        ok(!bad18, "and within 1.5 dB at 18 kHz (T2/A14: the range reaches)",
+           why);
+    }
+}
+
+/* --- P1 and P3, PER HARMONIC: A1 and A2 ------------------------------------
+ *
+ * Both claims were MEASURED ONLY until now, and measured by the one method
+ * docs/dsp/README.md says never to use for anything: host/filter_resp.cc's
+ * top_end(), which asks what the TOTAL RMS of a 110 Hz saw does as the cutoff
+ * moves. A saw that low keeps nearly all of its energy in the first few
+ * harmonics, so that figure barely moves however the filter is set -- it read
+ * +0.1 dB while the filter was eating the top octave. No gate ran it, and if
+ * one had, it would have been a gate on a number that cannot fail.
+ *
+ * The same 110 Hz saw, read the way the standard says. An ideal saw has
+ * harmonic n at amplitude exactly 1/n, so one pass of an ADDITIVE saw gives
+ * the filter's gain at 180 separate frequencies against a reference that is
+ * known rather than estimated -- and every assertion below is on ONE HARMONIC
+ * AT A TIME. Total energy appears nowhere in this function.
+ *
+ * The method is dsp/host/saw_probe.cc's, re-implemented here rather than
+ * linked: tests/ stays self-contained, and the saw_probe helpers are static
+ * inside a file with its own main().
+ *
+ *   A1  every harmonic below the corner is within +-0.10 dB of unity, at
+ *       EVERY one of the 128 knob positions, every slope, RES in {0,64,127}.
+ *   A2  no harmonic's level falls as the cutoff opens, at every one of the
+ *       127 adjacent knob pairs, every slope, RES 0, FULL drive. A lowpass
+ *       opening up cannot take anything away: every partial that was passing
+ *       still passes and more join it.
+ *
+ * A1 and A2 are different claims and both are needed (FILTER.md 2.1). A1 can
+ * hold at every static setting while A2 fails, if the cutoff map is not
+ * monotonic; A2 can hold while A1 fails, if the whole passband sags slowly.
+ */
+#define SVF_SAW_F0    110.0     /* 180 harmonics, 110 Hz apart, to 19.8 kHz */
+#define SVF_SAW_TGT   16384     /* analysis window, rounded to whole periods */
+#define SVF_SAW_MAXH  192
+#define SVF_SAW_MAXW  17000
+
+/* THE TWO DRIVE LEVELS, AND WHY FULL IS NOT THE 31128 FILTER.md 3.2 NAMES.
+ *
+ * 3.2's levels are peak amplitudes, and 31128 is 0.95 FS -- which is right for
+ * the sine sweep the rest of this file uses, because at RES 0 a lowpass hands
+ * back no more peak than it was given. A SAW IS NOT A SINE. The filter rotates
+ * the harmonics' phases relative to one another, and the sum of the rotated
+ * set peaks HIGHER than the sum of the aligned one: measured across the whole
+ * knob, 1.027x on the 6 dB slope, 1.090x on the 12 dB and 1.130x on the 24 dB
+ * cascade at knob 124. A 31128 saw therefore reaches the Q15 ceiling at eight
+ * knob positions on the 12 dB slope and fourteen on the 24 dB, and 3.2 is
+ * explicit about what such a reading is worth: "if it reaches 32767 the
+ * measurement is invalid and must say so rather than print a curve".
+ *
+ * 28000 is the loudest saw whose output stays inside Q15 at every knob, slope
+ * and resonance (worst peak 31632). It costs 0.9 dB of stopband reach against
+ * the nominal FULL and buys a measurement that is the filter rather than the
+ * saturator -- and the saturation flag is still asserted on, so if that
+ * headroom ever stops being true the test says so instead of printing a curve.
+ */
+#define SVF_SAW_FULL  28000.0
+#define SVF_SAW_QUIET 512.0
+
+/* THE FLOOR, AND WHY IT IS ABSOLUTE AND NOT RELATIVE.
+ *
+ * 3.2 says "discard any harmonic measured below -75 dB relative to its input
+ * level", and read literally that rule does not bite on a saw: harmonic 167
+ * goes in at 94 LSB, so -75 dB of ITS input is 0.017 LSB and a reading of
+ * 0.03 LSB clears the bar. It is not evidence -- the output is an integer, and
+ * a sinusoid three hundredths of a count tall exists in it only as dither from
+ * its neighbours. Deep in a low-cutoff stopband every harmonic reads like that
+ * and the dB figures wander over ten decibels of pure noise.
+ *
+ * The rule 3.2 is actually describing is absolute, which is what its own
+ * worked example shows: the same -72 dB reading is good at drive 32000 and
+ * meaningless at drive 500, "the signal has fallen below one LSB". So: a
+ * harmonic is evidence while its measured OUTPUT is within 75 dB of full
+ * scale, 32768 * 10^(-75/20) = 5.8 counts. Both forms are applied; the
+ * absolute one is the one that does the work.
+ */
+#define SVF_SAW_FLOOR_DB  (-75.0)
+#define SVF_SAW_FLOOR_LSB 5.8
+
+static double svf_saw_src[SVF_SAW_MAXW];    /* the saw, peak-normalised to 1.0 */
+static double svf_saw_out[SVF_SAW_MAXW];
+static double svf_saw_amp[SVF_SAW_MAXH];    /* last reading, in output counts */
+static long   svf_saw_win, svf_saw_per;
+static int    svf_saw_nh;
+static double svf_saw_f0, svf_saw_a1;       /* amplitude harmonic 1 goes in at */
+
+/* THE EXACT DIGITAL REFERENCE, FILTER.md 2.3. Not used in any assertion --
+ * A1 is a flatness claim and its bar is 0.00 dB -- but printed beside the
+ * worst reading, because the one question a failing flatness test has to
+ * answer is "is this the filter, or is it the band the claim was applied to".
+ * The analogue magnitudes are only right while f is small against fs, so the
+ * ratio is the WARPED one, x = tan(pi f/fs)/tan(pi fc/fs); the 24 dB case is
+ * two Butterworth sections at the compensated corner 1.2465*fc, which is
+ * FILTER.md 2.2's (sqrt(2)-1)^(-1/4). */
+static double svf_ref_db(uint8_t poles, double f, double fc)
+{
+    double x = tan(M_PI * f / SVF_SR) / tan(M_PI * fc / SVF_SR);
+    if (poles == FP_6)  return -10.0 * log10(1.0 + x * x);
+    if (poles == FP_12) return -10.0 * log10(1.0 + x * x * x * x);
+    x /= 1.2465;
+    return -20.0 * log10(1.0 + x * x * x * x);
+}
+
+/* Build it once. f0 is a REQUEST: it is moved to the nearest frequency whose
+ * period divides the window a whole number of times, so harmonic n lands dead
+ * centre in bin n*periods and there is no leakage to correct for and no
+ * window function to apologise for. */
+static void svf_saw_build(void)
+{
+    double pk = 0.0;
+
+    svf_saw_per = lround((double)SVF_SAW_TGT * SVF_SAW_F0 / SVF_SR);
+    svf_saw_win = lround((double)svf_saw_per * SVF_SR / SVF_SAW_F0);
+    svf_saw_f0  = SVF_SR * (double)svf_saw_per / (double)svf_saw_win;
+    svf_saw_nh  = (int)floor(0.45 * SVF_SR / svf_saw_f0);
+    if (svf_saw_nh > SVF_SAW_MAXH) svf_saw_nh = SVF_SAW_MAXH;
+    while (svf_saw_nh > 1 && (long)svf_saw_nh * svf_saw_per >= svf_saw_win / 2)
+        svf_saw_nh--;
+
+    /* ADDITIVE, truncated below Nyquist. A naive ramp aliases, and every
+     * partial above Nyquist folds back and lands ON the harmonics being read,
+     * so the source would carry an error of unknown size at exactly the bins
+     * that matter. Summing sines up to 0.45 fs cannot do that. */
+    for (long i = 0; i < svf_saw_win; i++) {
+        double t = (double)i / SVF_SR, s = 0.0;
+        for (int n = 1; n <= svf_saw_nh; n++)
+            s += sin(2.0 * M_PI * (double)n * svf_saw_f0 * t) / (double)n;
+        svf_saw_src[i] = s;
+        if (fabs(s) > pk) pk = fabs(s);
+    }
+    svf_saw_a1 = 1.0 / pk;
+    for (long i = 0; i < svf_saw_win; i++) svf_saw_src[i] *= svf_saw_a1;
+}
+
+/* The filter's gain in dB at each of the first `nh` harmonics, driven at
+ * `amp` Q15 peak. Two whole windows are run and discarded before the third is
+ * measured: the signal is periodic over the window, so replaying it is a
+ * seamless continuation with no seam to ring the filter. */
+static void svf_saw_db(uint8_t mode, uint8_t cut, uint8_t res, uint8_t poles,
+                       double amp, int nh, double *db, int *sat)
+{
+    fm1::fm1_filter_t f;
+
+    svf_setup(&f, mode, cut, res, poles);
+    for (int p = 0; p < 3; p++)
+        for (long i = 0; i < svf_saw_win; i++) {
+            long q = lround(svf_saw_src[i] * amp);
+            if (q >  32767) q =  32767;
+            if (q < -32768) q = -32768;
+            int32_t y = fm1_filter_tick(&f, (q15_t)q);
+            if (sat && (y >= 32767 || y <= -32768)) *sat = 1;
+            if (p == 2) svf_saw_out[i] = (double)y;
+        }
+
+    for (int n = 1; n <= nh; n++) {
+        double e = amp * svf_saw_a1 / (double)n;    /* what went IN, exactly */
+        double m = svf_goertzel(svf_saw_out, svf_saw_win,
+                                (long)n * svf_saw_per);
+        svf_saw_amp[n - 1] = m;
+        db[n - 1] = 20.0 * log10((m + 1e-12) / e);
+    }
+}
+
+/* Is this reading the filter, or the converter? Both halves of FILTER.md 3.2. */
+static int svf_saw_solid(int n, double db)
+{
+    return db > SVF_SAW_FLOOR_DB && svf_saw_amp[n] >= SVF_SAW_FLOOR_LSB;
+}
+
+static void test_voice_filter_passband(void)
+{
+    static const uint8_t SLOPE[3] = { FP_6, FP_12, FP_24 };
+    static const char   *SNAME[3] = { "6 dB", "12 dB", "24 dB" };
+    static const uint8_t RES[3]   = { 0, 64, 127 };
+    static double db[SVF_SAW_MAXH], prev[SVF_SAW_MAXH], pamp[SVF_SAW_MAXH];
+    char what[96], why[200];
+
+    printf("\nvoice filter: the passband, per harmonic (FILTER.md A1, A2)\n");
+
+    svf_saw_build();
+    printf("    additive saw: f0 %.3f Hz, %ld periods in %ld samples, "
+           "%d harmonics to %.0f Hz\n", svf_saw_f0, svf_saw_per, svf_saw_win,
+           svf_saw_nh, (double)svf_saw_nh * svf_saw_f0);
+
+    /* THE SELF-CHECK, FIRST AND ALWAYS. A measurement tool that has not been
+     * pointed at a known-flat path is a number generator, not evidence
+     * (docs/dsp/README.md). F_OFF returns its input unchanged, so every
+     * harmonic must read 0.00 dB -- anything else here is the harness, and
+     * nothing it says about the filter below would mean a thing. */
+    {
+        double worst = 0.0; int wn = 0;
+        svf_saw_db(F_OFF, 127, 0, FP_12, SVF_SAW_FULL, svf_saw_nh, db, 0);
+        for (int n = 0; n < svf_saw_nh; n++)
+            if (fabs(db[n]) > fabs(worst)) { worst = db[n]; wn = n + 1; }
+        printf("    self-check through F_OFF: worst %+.6f dB at harmonic %d\n",
+               worst, wn);
+        snprintf(why, sizeof why,
+                 "%+.4f dB through a bypass: the harness is wrong, not the "
+                 "filter", worst);
+        ok(fabs(worst) <= 0.001, "the probe reads a bypass as 0.00 dB", why);
+    }
+
+    /* --- P1 / A1: THE PASSBAND IS FLAT AT EVERY KNOB POSITION -------------
+     *
+     * The PASSBAND SET is FILTER.md 3.3, and its edge is PER SLOPE: fc/16 on
+     * the 6 dB slope, fc/4 on the 12 dB and 24 dB, at RES 0; fc/32 at any
+     * resonance above 0.
+     *
+     * THE PER-SLOPE EDGE IS NOT SLACK, IT IS THE ONLY SATISFIABLE FORM OF THE
+     * CLAIM. A one-pole is |H| = (1+x^2)^-1/2, so at x = 1/4 it is -0.2633 dB
+     * BY CONSTRUCTION. This test first ran with a flat fc/4 set for all three
+     * slopes, and the 6 dB slope read -0.255 dB at 550 Hz, knob 89, 0.248 fc --
+     * against an exact bilinear reference of -0.255 dB, agreement to the
+     * printed digit, scored as 161 failures out of 753. The spec was wrong, not
+     * the filter, and 3.3 now derives the edge as the largest binary fraction
+     * of fc at which a CORRECT filter of that slope is within 0.02 dB, one
+     * fifth of A1's bar: x^(2P) = 1/256, so fc/16 for one pole and fc/4 for
+     * two. The other four fifths of the bar are the implementation's budget,
+     * which is the only thing this assertion is measuring.
+     *
+     * The tighter bound at resonance is a different thing again -- it is the
+     * measurement trap in 2.1, the peak's skirt lifting the response BELOW the
+     * corner (at Q = 3.1 the gain at 0.26 fc is +0.60 dB), which is correct
+     * behaviour and not a passband error. P1 is a claim about DC, so it is read
+     * far enough below the corner to be one.
+     *
+     * Drive is FULL at RES 0 and QUIET above RES 32 (3.2): at full scale a
+     * resonant filter reads the LIMITER rather than the filter.
+     *
+     * Every knob position, 0..127, not a sample of them -- A1 "fails on any
+     * single position", and an average across the knob hides exactly the fault
+     * this is looking for. Positions whose corner sits below 4*110 Hz have no
+     * harmonic in the set at all and contribute nothing; that is a property of
+     * a 110 Hz spacing against a 13 Hz bottom end, and the count is printed so
+     * the coverage is visible rather than assumed. The 6 dB slope's narrower
+     * edge costs it knobs 62..84 for the same reason (fc/16 >= 110 Hz needs
+     * fc >= 1760 Hz); the 12 dB and 24 dB sets are untouched. */
+    for (int ri = 0; ri < 3; ri++) {
+        double amp = RES[ri] > 32 ? SVF_SAW_QUIET : SVF_SAW_FULL;
+        for (int s = 0; s < 3; s++) {
+            /* FILTER.md 3.3, the per-slope passband edge, as a divisor of fc. */
+            static const double EDGE[3] = { 16.0, 4.0, 4.0 };
+            int bad = 0, tested = 0, lowest = 128, sat = 0;
+            double worst = 0.0, wfc = 0.0; int wk = 0, wn = 0;
+
+            for (int cut = 0; cut <= 127; cut++) {
+                double fc = 440.0 * pow(2.0,
+                                        (cut + FM1_TPT_CUT_OFFSET - 69) / 12.0);
+                double top = RES[ri] ? fc / 32.0 : fc / EDGE[s];
+                int np = (int)floor(top / svf_saw_f0);
+
+                if (np < 1) continue;
+                if (np > svf_saw_nh) np = svf_saw_nh;
+                if (cut < lowest) lowest = cut;
+
+                svf_saw_db(F_LP, (uint8_t)cut, RES[ri], SLOPE[s], amp,
+                           np, db, &sat);
+                for (int n = 0; n < np; n++) {
+                    tested++;
+                    if (fabs(db[n]) > fabs(worst)) {
+                        worst = db[n]; wk = cut; wn = n + 1; wfc = fc;
+                    }
+                    if (fabs(db[n]) > 0.10) bad++;
+                }
+            }
+
+            printf("    A1 %-5s RES %3u: %4d harmonics over knobs %3d..127, "
+                   "worst %+.3f dB at %5.0f Hz (knob %d, %.3f fc; "
+                   "the exact reference there is %+.3f dB)\n",
+                   SNAME[s], RES[ri], tested, lowest, worst,
+                   (double)wn * svf_saw_f0, wk,
+                   (double)wn * svf_saw_f0 / wfc,
+                   svf_ref_db(SLOPE[s], (double)wn * svf_saw_f0, wfc));
+            snprintf(what, sizeof what,
+                     "%s RES %u: every passband harmonic is unity",
+                     SNAME[s], RES[ri]);
+            snprintf(why, sizeof why,
+                     "%+.3f dB at %.0f Hz, knob %d (%.3f fc) -- %d of %d "
+                     "readings outside +-0.10 dB; the exact %s reference there "
+                     "is %+.3f dB",
+                     worst, (double)wn * svf_saw_f0, wk,
+                     (double)wn * svf_saw_f0 / wfc, bad, tested, SNAME[s],
+                     svf_ref_db(SLOPE[s], (double)wn * svf_saw_f0, wfc));
+            ok(!bad && tested > 0, what, why);
+            snprintf(what, sizeof what,
+                     "%s RES %u: and the reading is not the Q15 ceiling",
+                     SNAME[s], RES[ri]);
+            ok(!sat, what,
+               "the output reached 32767: this is the saturator's curve, not "
+               "the filter's (FILTER.md 3.2)");
+        }
+    }
+
+    /* --- P3 / A2: NO HARMONIC FALLS AS THE CUTOFF OPENS -------------------
+     *
+     * Per harmonic, not per sum. The claim is physical: every partial that was
+     * passing still passes and more join it, so NOTHING may get quieter. The
+     * sum-of-powers form the spec writes A2 in is the weaker test of the two
+     * and it is the one that was being run badly -- a harmonic can lose 20 dB
+     * without moving a total that the fundamental dominates.
+     *
+     * Readings below -75 dB of their input level are skipped on both sides of
+     * a pair (FILTER.md 3.2): that is the converter floor, not the filter, and
+     * the tolerance bands do not apply to it. At knob 0 the corner is 13 Hz
+     * and every one of these harmonics is in that floor, so the sweep's lower
+     * half contributes pairs only as each harmonic climbs out of it. */
+    for (int s = 0; s < 3; s++) {
+        int bad = 0, pairs = 0, have = 0, sat = 0, top = 0;
+        double worst = 1e9, best = -1e9; int wk = 0, wn = 0;
+
+        for (int cut = 0; cut <= 127; cut++) {
+            svf_saw_db(F_LP, (uint8_t)cut, 0, SLOPE[s], SVF_SAW_FULL,
+                       svf_saw_nh, db, &sat);
+            if (have)
+                for (int n = 0; n < svf_saw_nh; n++) {
+                    double d;
+                    if (!svf_saw_solid(n, db[n])) continue;
+                    if (pamp[n] < SVF_SAW_FLOOR_LSB || prev[n] <= SVF_SAW_FLOOR_DB)
+                        continue;
+                    pairs++;
+                    if (n + 1 > top) top = n + 1;
+                    d = db[n] - prev[n];
+                    if (d < worst) { worst = d; wk = cut; wn = n + 1; }
+                    if (d > best) best = d;
+                    if (d < -0.05) bad++;
+                }
+            for (int n = 0; n < svf_saw_nh; n++) {
+                prev[n] = db[n];
+                pamp[n] = svf_saw_amp[n];
+            }
+            have = 1;
+        }
+
+        /* The biggest rise is printed beside the smallest step on purpose. A
+         * monotonicity test over readings that are all pinned at 0 dB passes
+         * for the same reason the RMS test did -- because nothing it looked at
+         * was moving. These steps move: the largest is tens of decibels. */
+        printf("    A2 %-5s: %5d harmonic steps above the floor, reaching "
+               "%.0f Hz; smallest %+.3f dB (knob %d->%d at %.0f Hz), "
+               "largest %+.1f dB\n",
+               SNAME[s], pairs, (double)top * svf_saw_f0, worst, wk - 1, wk,
+               (double)wn * svf_saw_f0, best);
+        snprintf(what, sizeof what,
+                 "%s: no harmonic falls as the cutoff opens", SNAME[s]);
+        snprintf(why, sizeof why,
+                 "%.0f Hz lost %+.3f dB going from knob %d to %d -- %d of %d "
+                 "steps lose more than 0.05 dB",
+                 (double)wn * svf_saw_f0, worst, wk - 1, wk, bad, pairs);
+        ok(!bad, what, why);
+        snprintf(what, sizeof what,
+                 "%s: and no reading was taken at the Q15 ceiling", SNAME[s]);
+        ok(!sat, what,
+           "the output reached 32767: a saturated reading is not evidence "
+           "either way (FILTER.md 3.2)");
+    }
+}
+
+/* --- THE DRY PATH IS AN IDENTITY -----------------------------------------
+ *
+ * docs/dsp/README.md states it without qualification: "A dry path is an
+ * identity. At 0% wet, out must equal in, sample for sample." REVERB.md
+ * calls its own version of it T1, the test that must be in the automated
+ * suite and must be the first one that runs. Until this function existed
+ * there was no such assertion anywhere in this directory, for any type --
+ * and the owner reports a voice routed into a reverb channel at 0% WET
+ * losing everything below about 750 Hz.
+ *
+ * WRITTEN AGAINST EVERY TYPE, not against the reverb. The fault being
+ * hunted is a property of the blend, not of one block: a channel set to
+ * fully dry that is not a wire colours a signal the player explicitly asked
+ * it to leave alone, and there is no control on the panel that can undo
+ * that. Whichever block does it, the test has to be able to name it.
+ *
+ * THE PROBE IS AN ADDITIVE SAW, which is what makes a FREQUENCY-dependent
+ * fault visible. test_rack's existing dry-path case drives a 64-sample
+ * ramp, and a ramp that repeats every 64 samples has no energy below
+ * 689 Hz at all -- it cannot see the reported symptom even in principle.
+ * Thirty-two harmonics of 43.07 Hz instead, which is bin 4 of a 4096-point
+ * capture at 44.1 kHz, so every harmonic lands dead centre of a bin and the
+ * per-frequency figures below need no window and no leakage correction.
+ * Twenty-two of the thirty-two sit under 1 kHz, which is where the reported
+ * fault lives; the right channel carries the saw INVERTED so that a block
+ * which collapses the image to mono cannot pass by looking at one side.
+ *
+ * BIT-EXACT, AND NOTHING WEAKER. There is no block in this rack with a
+ * defensible reason to need a tolerance here. At MIX 0 fx_chan_tick's blend
+ * is `il + (((wl - il) * 0) >> 7)`, which is `il` for every type by
+ * construction -- including the reverb, whose network runs at half rate but
+ * whose half-rate plumbing (fx_rv_half) touches the WET path only. A
+ * tolerance on this assertion would not be a concession to arithmetic; it
+ * would be a hiding place, and this suite has already paid for one of those
+ * once (the reverb bounds that shipped 3-6x looser than REVERB.md).
+ */
+#define DRY_N      4096u            /* the capture, in frames */
+#define DRY_BIN0   4u               /* the fundamental, in bins: 43.07 Hz */
+#define DRY_NH     32u              /* harmonics: 43 Hz .. 1378 Hz */
+#define DRY_HZ(h)  (44100.0 * (double)(DRY_BIN0 * (h)) / (double)DRY_N)
+
+static int32_t dry_src[DRY_N * 2];
+static int32_t dry_out[DRY_N * 2];
+
+/* One whole bin of one side of a stereo int32 buffer, by Goertzel. Host
+ * side, so double and libm are fine -- the integer rule is for the engine.
+ * dt_long_bin above is the same arithmetic nailed to dt_long. */
+static double dry_bin(const int32_t *buf, int side, long k)
+{
+    double w = 2.0 * M_PI * (double)k / (double)DRY_N;
+    double cw = cos(w), sw = sin(w), c = 2.0 * cw;
+    double s1 = 0.0, s2 = 0.0;
+    for (long i = 0; i < (long)DRY_N; i++) {
+        double s0 = (double)buf[2 * i + side] + c * s1 - s2;
+        s2 = s1; s1 = s0;
+    }
+    double re = s1 - s2 * cw, im = s2 * sw;
+    return 2.0 * sqrt(re * re + im * im) / (double)DRY_N;
+}
+
+/* The saw: a_h = A/h, which peaks at about A * pi/2. A = 10000 puts that
+ * near 0.48 of full scale -- loud enough that a loss is not rounding, quiet
+ * enough that nothing on the way is saturating and the identity is the only
+ * thing under test. */
+static void dry_build(void)
+{
+    for (uint32_t i = 0; i < DRY_N * 2u; i++) dry_src[i] = 0;
+    for (uint32_t h = 1; h <= DRY_NH; h++) {
+        double a = 10000.0 / (double)h;
+        double w = 2.0 * M_PI * (double)(DRY_BIN0 * h) / (double)DRY_N;
+        for (uint32_t i = 0; i < DRY_N; i++) {
+            double v = a * sin(w * (double)i);
+            int32_t s = (int32_t)(v >= 0.0 ? v + 0.5 : v - 0.5);
+            dry_src[2 * i]     += s;
+            dry_src[2 * i + 1] -= s;        /* inverted: mid is zero */
+        }
+    }
+}
+
+static void test_dry_identity(void)
+{
+    static fm1::fx_rack_t r;
+    static const uint8_t TYPE[] = {
+        FX_NONE, FX_CHORUS, FX_FOLD, FX_DRIVE, FX_WIDTH,
+        FX_LP, FX_HP, FX_CRUSH, FX_DELAY, FX_VERB
+    };
+    const unsigned NT = sizeof TYPE / sizeof TYPE[0];
+    unsigned t;
+    int32_t pk = 0;
+
+    printf("\nthe dry path is an identity at MIX 0 "
+           "(docs/dsp/README.md, REVERB.md T1)\n");
+
+    dry_build();
+    for (uint32_t i = 0; i < DRY_N * 2u; i++) {
+        int32_t a = dry_src[i] < 0 ? -dry_src[i] : dry_src[i];
+        if (a > pk) pk = a;
+    }
+    printf("    probe: %u harmonics of %.2f Hz (%.0f .. %.0f Hz), "
+           "peak %d / %d\n", DRY_NH, DRY_HZ(1), DRY_HZ(1), DRY_HZ(DRY_NH),
+           pk, Q15_ONE);
+
+    /* Every type in fm1_route.h's FX_* enum, in order. The count is checked
+     * against the enum so that a type added later cannot quietly skip the
+     * one assertion the whole signal path rests on. */
+    ok(NT == (unsigned)FX_NTYPES,
+       "every FX_* type is covered by this test",
+       "a type was added to fm1_route.h and not to TYPE[] here");
+
+    printf("    %-8s %10s %10s %9s  %s\n",
+           "type", "bad samps", "first", "worst", "verdict");
+
+    for (t = 0; t < NT; t++) {
+        uint32_t bad = 0, first = DRY_N * 2u;
+        int32_t worst = 0;
+        char what[80], why[160];
+
+        fx_rack_init(&r);
+        /* MIX before the type, the way test_delay_spread sets its slots:
+         * fx_chan_set_type carries c->mix across, so this is 0% wet from
+         * the first sample and no block gets a free warm-up at 100%. */
+        fx_chan_set_slot_q8(&r.ch[0], 0, 0);            /* MIX: fully dry */
+        fx_chan_set_type(&r.ch[0], TYPE[t]);
+        fx_chan_set_dest(&r.ch[0], DEST_OUT);
+
+        rack_run(&r, dry_src, dry_out, DRY_N, DEST_FX1);
+
+        /* From sample ZERO. A dry path has no warm-up to be entitled to:
+         * it is a wire, and a wire is correct on its first sample. */
+        for (uint32_t i = 0; i < DRY_N * 2u; i++) {
+            int32_t d = dry_out[i] - dry_src[i];
+            if (!d) continue;
+            if (bad == 0) first = i;
+            bad++;
+            if (d < 0) d = -d;
+            if (d > worst) worst = d;
+        }
+
+        printf("    %-8s %10u %10s %9d  %s\n",
+               FM1_FXNAME[TYPE[t]], bad,
+               bad ? (first & 1u ? "R" : "L") : "-",
+               worst, bad ? "NOT A WIRE" : "identity");
+        if (bad) printf("    %-8s %10s first difference at frame %u\n",
+                        "", "", first / 2u);
+
+        snprintf(what, sizeof what,
+                 "%s at MIX 0 is bit-exact, sample for sample",
+                 FM1_FXNAME[TYPE[t]]);
+        snprintf(why, sizeof why,
+                 "%u of %u samples differ, worst by %d -- a channel at 0%% "
+                 "WET is colouring the signal", bad, DRY_N * 2u, worst);
+        ok(bad == 0, what, why);
+
+        /* AND AGAIN ON THE PATH THAT SHIPS. fm1_drone.cc takes the BLOCK
+         * form whenever no cable points backward (fx_rack_has_feedback),
+         * which is every patch that does not deliberately loop a channel --
+         * so the loop above is the path the firmware uses LEAST. The two
+         * carry their own copy of the blend (FX_BLK, and the chorus a third
+         * copy of it), and a wire that is only a wire on one of them is the
+         * same fault with a narrower audience. */
+        {
+            static fm1::fx_chan_t bc;
+            static int32_t blk[DRY_N * 2];
+            uint32_t bbad = 0;
+            int32_t bworst = 0;
+
+            fx_chan_init(&bc);
+            fx_chan_set_slot_q8(&bc, 0, 0);
+            fx_chan_set_type(&bc, TYPE[t]);
+            for (uint32_t i = 0; i < DRY_N * 2u; i++) blk[i] = dry_src[i];
+            fx_chan_block(&bc, 0, blk, DRY_N);
+
+            for (uint32_t i = 0; i < DRY_N * 2u; i++) {
+                int32_t d = blk[i] - dry_src[i];
+                if (!d) continue;
+                bbad++;
+                if (d < 0) d = -d;
+                if (d > bworst) bworst = d;
+            }
+            snprintf(what, sizeof what,
+                     "  and on the block path, which is the one that ships");
+            snprintf(why, sizeof why,
+                     "%s: %u of %u samples differ on fx_chan_block, worst "
+                     "by %d", FM1_FXNAME[TYPE[t]], bbad, DRY_N * 2u, bworst);
+            ok(bbad == 0, what, why);
+        }
+
+        /* WHERE it went, per harmonic, for anything that is not a wire.
+         * The table is what makes the failure actionable: a flat loss is a
+         * gain error, a loss that grows as the frequency falls is a
+         * high-pass somewhere on the dry path, and a loss confined to the
+         * top is an interpolator. Only printed on failure -- ten clean
+         * types would otherwise be 320 lines of zeroes. */
+        if (bad) {
+            int lf = 0;
+            double worst_db = 0.0;
+            printf("      per harmonic, L channel (dB out minus in):\n");
+            for (uint32_t h = 1; h <= DRY_NH; h++) {
+                double in  = dry_bin(dry_src, 0, (long)(DRY_BIN0 * h));
+                double out = dry_bin(dry_out, 0, (long)(DRY_BIN0 * h));
+                double db  = 20.0 * log10((out + 1e-12) / (in + 1e-12));
+                if (h % 8u == 1u) printf("       ");
+                printf(" %6.0fHz %+7.2f", DRY_HZ(h), db);
+                if (h % 8u == 0u) printf("\n");
+                if (fabs(db) > fabs(worst_db)) worst_db = db;
+                if (DRY_HZ(h) < 1000.0 && db < -0.01) lf++;
+            }
+            if (DRY_NH % 8u) printf("\n");
+            printf("      worst %+.2f dB; %d of the harmonics below 1 kHz "
+                   "are attenuated\n", worst_db, lf);
+        }
+    }
+}
+
+/* --- the chorus ----------------------------------------------------------
+ *
+ * docs/dsp/CHORUS.md section 5, and the first measurement this block has
+ * ever had. It shipped with nothing: no number anywhere in dsp/tests touched
+ * its delay, its comb, its level or its stability, which is how the one
+ * undocumented error section 7 records -- the tap reads 4.08..8.40 ms where
+ * the comment above it claims "4..20 ms" -- survived being read a hundred
+ * times.
+ *
+ * Eight criteria are enforceable against the block as it stands: CA0, CA1,
+ * CA2, CA3, CA7, CA8, CA8b and the section 7 equivalence, CA16. The other
+ * eleven are written against controls fm1_rack.h does not have yet --
+ * DELAY, FEEDBK, TONE, MODE, WIDTH, SHAPE, SLOWRT/SLOWDP, SPREAD -- so
+ * there is nothing to set and nothing to measure. For the same reason CA7's
+ * delay grid {4.41, 44, 180, 441, 2205} collapses to its one reachable
+ * entry: the base delay is the constant 180 at fm1_rack.h:2078.
+ *
+ * Every tolerance below is the document's, unchanged. Nothing here prints a
+ * number for a human to judge -- the numbers are printed BESIDE an assertion
+ * that already decided, which is section 5.1's rule.
+ */
+
+#define CH_WIN   65536L         /* saw_probe's window: f0 = fs * M / 65536 */
+#define CH_FULL  31128          /* 0.95 FS: CHORUS.md 5.0.4, FULL drive    */
+#define CH_D     180            /* fm1_rack.h:2078, the one base delay     */
+#define CH_SR    44100.0
+
+static int32_t ch_src[CH_WIN];          /* the saw, as the rack is fed it */
+static double  ch_srcd[CH_WIN];         /* the same integers, for Goertzel */
+static double  ch_cap[CH_WIN];          /* what came back */
+static double  ch_ref[512];             /* the source's own harmonics */
+
+/* TYPE FIRST, THEN THE SLOTS, for the reason rv_patch gives. Slot 0 is MIX
+ * on every type, 1 is RATE and 2 is DEPTH. Slot 4 is where FEEDBK will live
+ * and today lands in c->p[4] and is read by nothing -- which is a thing CA1
+ * and CA8 are entitled to assert rather than assume. */
+static void ch_patch(fm1::fx_rack_t *r, uint8_t mix, uint8_t rate,
+                     uint8_t depth, uint8_t feedbk)
+{
+    fx_rack_init(r);
+    fx_chan_set_type(&r->ch[0], FX_CHORUS);
+    fx_chan_set_slot_q8(&r->ch[0], 0, (int32_t)mix    << 8);
+    fx_chan_set_slot_q8(&r->ch[0], 1, (int32_t)rate   << 8);
+    fx_chan_set_slot_q8(&r->ch[0], 2, (int32_t)depth  << 8);
+    fx_chan_set_slot_q8(&r->ch[0], 4, (int32_t)feedbk << 8);
+    fx_chan_set_dest(&r->ch[0], DEST_OUT);
+}
+
+/* One stereo sample through the patchbay, the way rack_run and rv_run do it:
+ * gather the plugged channels, hand the cursor over, advance it. */
+static void ch_tick(fm1::fx_rack_t *r, int32_t l, int32_t rr,
+                    int32_t *ol, int32_t *orr)
+{
+    int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+    uint8_t act[FM1_FX_CHANS];
+    uint32_t nact;
+
+    for (uint32_t n = 0; n < FM1_FX_CHANS; n++) in_l[n] = in_r[n] = 0;
+    in_l[0] = l; in_r[0] = rr;
+    *ol = *orr = 0;
+    nact = fx_rack_active(r, act);
+    fx_rack_sample(r, r->cursor, act, nact, in_l, in_r, ol, orr);
+    r->cursor = (r->cursor + 1u) & FM1_FX_LMASK;
+}
+
+/* An additive saw, bin-aligned: harmonic h sits exactly on bin M*h of a
+ * CH_WIN-point transform, so there is no leakage, no window is needed, and
+ * the reference is the source's own 1/h spectrum rather than an assumption
+ * about it. CHORUS.md 5.0.2, and GRANULAR.md's fundamentals unchanged:
+ * M = 163 is 109.69 Hz, M = 654 is 440.09 Hz, M = 82 is 55.17 Hz. */
+static void ch_make_saw(long M, long nh, int32_t peak)
+{
+    static double t[CH_WIN];
+    double pk = 0.0;
+    long i, h;
+
+    for (i = 0; i < CH_WIN; i++) t[i] = 0.0;
+    for (h = 1; h <= nh; h++) {
+        double w = 2.0 * M_PI * (double)(M * h) / (double)CH_WIN;
+        for (i = 0; i < CH_WIN; i++) t[i] += sin(w * (double)i) / (double)h;
+    }
+    for (i = 0; i < CH_WIN; i++) if (fabs(t[i]) > pk) pk = fabs(t[i]);
+    for (i = 0; i < CH_WIN; i++) {
+        double v = t[i] * (double)peak / pk;
+        ch_src[i]  = (int32_t)(v < 0.0 ? v - 0.5 : v + 0.5);
+        ch_srcd[i] = (double)ch_src[i];
+    }
+    for (h = 1; h <= nh; h++) ch_ref[h] = svf_goertzel(ch_srcd, CH_WIN, M * h);
+}
+
+/* CHORUS.md 5.0.3: settle, and then a further FM1_FX_CWIN + D samples, so
+ * that the tap is reading the test signal rather than the silence the line
+ * booted with. Two whole passes is 2.97 s against a 1024-sample window and a
+ * 180-sample tap, which is more than the document asks for and cheaper than
+ * arguing about how much more is enough. The source is periodic over exactly
+ * CH_WIN, so the measured pass starts on the same phase the settle did. */
+static void ch_render(fm1::fx_rack_t *r, int right)
+{
+    for (long i = 0; i < 3 * CH_WIN; i++) {
+        int32_t ol, orr, x = ch_src[i % CH_WIN];
+        ch_tick(r, x, x, &ol, &orr);
+        if (i >= 2 * CH_WIN) ch_cap[i - 2 * CH_WIN] = (double)(right ? orr : ol);
+    }
+}
+
+/* Per-harmonic gain in dB against the source's own spectrum. 5.0.4's Q15
+ * boundary rule lives here too: a measurement that reached the ceiling is
+ * not a curve, it is a clip, and it must say so rather than print. */
+static int ch_response(fm1::fx_rack_t *r, long M, long nh, double *db)
+{
+    double pk = 0.0;
+    long h;
+
+    ch_render(r, 0);
+    for (long i = 0; i < CH_WIN; i++) if (fabs(ch_cap[i]) > pk) pk = fabs(ch_cap[i]);
+    for (h = 1; h <= nh; h++) {
+        double g = svf_goertzel(ch_cap, CH_WIN, M * h);
+        db[h] = 20.0 * log10((g + 1e-12) / (ch_ref[h] + 1e-12));
+    }
+    return pk < 32767.0;                /* 0 = the result is not a result */
+}
+
+/* CA0 / CA1 / CA2 / CA3: the harness, the dry path, the fixed tap and the
+ * constant. */
+static void test_chorus_identity(void)
+{
+    static fm1::fx_rack_t r;
+    static double db[512];
+    char what[96], why[160];
+
+    /* --- CA0: THE HARNESS, BEFORE ANY NUMBER IT PRINTS MEANS ANYTHING ----
+     *
+     * A pass-through must read 0.000 dB at every harmonic and a constant
+     * 0.5x must read -6.0206 dB everywhere. This is not ceremony: it is what
+     * separates "the chorus has a hole at 16 kHz" from "the window was not
+     * full" and from "the fundamental was not on a bin". */
+    printf("\nchorus: the harness measures a wire as a wire (CHORUS.md CA0)\n");
+    {
+        static const struct { long m, nh; const char *hz; } F[3] = {
+            { 163, 180, "109.69" }, { 654,  45, "440.09" }, {  82, 359, "55.17" },
+        };
+        for (int k = 0; k < 3; k++) {
+            double worst = 0.0, worst_half = -6.0206;
+            ch_make_saw(F[k].m, F[k].nh, CH_FULL);
+            fx_rack_init(&r);
+            fx_chan_set_type(&r.ch[0], FX_NONE);
+            fx_chan_set_slot_q8(&r.ch[0], 0, 127 << 8);
+            fx_chan_set_dest(&r.ch[0], DEST_OUT);
+            ch_render(&r, 0);
+            for (long h = 1; h <= F[k].nh; h++) {
+                double g = svf_goertzel(ch_cap, CH_WIN, F[k].m * h);
+                double d = 20.0 * log10((g + 1e-12) / (ch_ref[h] + 1e-12));
+                if (fabs(d) > fabs(worst)) worst = d;
+            }
+            /* And the same chain through a constant 0.5x gain, MEASURED
+             * again rather than arithmetic done on the first answer -- a
+             * self-check that agrees with itself by construction is not a
+             * self-check. */
+            for (long i = 0; i < CH_WIN; i++) ch_cap[i] *= 0.5;
+            for (long h = 1; h <= F[k].nh; h++) {
+                double g = svf_goertzel(ch_cap, CH_WIN, F[k].m * h);
+                double d = 20.0 * log10((g + 1e-12) / (ch_ref[h] + 1e-12));
+                if (fabs(d + 6.0206) > fabs(worst_half + 6.0206)) worst_half = d;
+            }
+            printf("    f0 %s Hz, %ld harmonics: wire %+.4f dB, half %+.4f dB\n",
+                   F[k].hz, F[k].nh, worst, worst_half);
+            snprintf(what, sizeof what, "CA0: a wire reads 0.000 dB at f0 %s Hz",
+                     F[k].hz);
+            snprintf(why, sizeof why,
+                     "%+.4f dB through a pass-through channel: the measurement "
+                     "is wrong before the chorus is", worst);
+            ok(fabs(worst) <= 0.001, what, why);
+            snprintf(what, sizeof what, "CA0: and a 0.5x block reads -6.0206 dB");
+            snprintf(why, sizeof why, "%+.4f dB, not -6.0206", worst_half);
+            ok(fabs(worst_half + 6.0206) <= 0.001, what, why);
+        }
+    }
+
+    /* --- CA1: THE DRY PATH AT MIX 0 IS BIT EXACT ------------------------
+     *
+     * CHORUS.md 2.1: "At MIX 0 nothing in this block may run, round, pack or
+     * filter the signal that reaches the output." No tolerance -- the pass
+     * is `max abs(out - in)` EXACTLY ZERO, as integers, on a saw, on noise
+     * and on a full-scale square, two seconds each, with the window
+     * pre-filled and every other slot somewhere arbitrary.
+     *
+     * FEEDBK (slot 4) is swept to both ends alongside, which today asserts
+     * that a slot the block does not read cannot colour the one path that
+     * must not be coloured. */
+    printf("\nchorus: MIX 0 is the live input, bit for bit (CHORUS.md CA1)\n");
+    {
+        static const struct { uint8_t rate, depth, fb; } S[4] = {
+            {   0,   0,   0 }, {  64,  64, 127 },
+            { 127, 127,   0 }, {  30,  96, 127 },
+        };
+        static const char *SIG[3] = { "saw", "noise", "full-scale square" };
+        int32_t worst[3] = { 0, 0, 0 };
+
+        ch_make_saw(163, 180, CH_FULL);
+        for (int k = 0; k < 4; k++)
+            for (int s = 0; s < 3; s++) {
+                uint32_t rnd = 0x1234567u + (uint32_t)k;
+                ch_patch(&r, 0, S[k].rate, S[k].depth, S[k].fb);
+                /* Pre-fill: the whole window plus the tap, so nothing below
+                 * is measured against a line still holding silence. */
+                for (long i = 0; i < (long)FM1_FX_CWIN + CH_D; i++) {
+                    int32_t ol, orr;
+                    ch_tick(&r, ch_src[i % CH_WIN], ch_src[i % CH_WIN], &ol, &orr);
+                }
+                for (long i = 0; i < 2L * 44100L; i++) {
+                    int32_t x, ol, orr, e;
+                    if (s == 0) x = ch_src[i % CH_WIN];
+                    else if (s == 1) {
+                        rnd ^= rnd << 13; rnd ^= rnd >> 17; rnd ^= rnd << 5;
+                        x = (int32_t)(rnd % 62257u) - 31128;
+                    } else x = (i / 50) & 1 ? 32767 : -32767;
+                    ch_tick(&r, x, x, &ol, &orr);
+                    e = ol - x; if (e < 0) e = -e;
+                    if (e > worst[s]) worst[s] = e;
+                    e = orr - x; if (e < 0) e = -e;
+                    if (e > worst[s]) worst[s] = e;
+                }
+            }
+        for (int s = 0; s < 3; s++) {
+            printf("    %-18s worst |out - in| = %d\n", SIG[s], worst[s]);
+            snprintf(what, sizeof what, "CA1: MIX 0 passes a %s untouched", SIG[s]);
+            snprintf(why, sizeof why,
+                     "%d units of difference: the chorus is in the dry path",
+                     worst[s]);
+            ok(worst[s] == 0, what, why);
+        }
+    }
+
+    /* --- CA2: AT DEPTH 0 THE WET IS THE INPUT, DELAYED BY D -------------
+     *
+     * DEPTH 0 is an exact zero in the arithmetic -- `(tri * 0 * 3) >> 8` --
+     * so the tap sits on the integer sample 180 back and the block is
+     * linear and time-invariant. Two things follow and both are asserted:
+     * the tap is WHERE the comb arithmetic says it is, and the only thing
+     * between in and out is the line's Q4 packing.
+     *
+     * The tolerance is the document's: +-0.25 dB per harmonic below 16 kHz,
+     * +-0.1 dB on the total, harmonics below -75 dB of the strongest
+     * discarded. */
+    printf("\nchorus: DEPTH 0 is the input delayed by 180 samples (CA2)\n");
+    {
+        long peak_at = -1;
+        int32_t pk = 0;
+
+        /* Where the tap actually is. An impulse, and the one sample that
+         * comes back. */
+        ch_patch(&r, 127, 0, 0, 0);
+        for (long i = 0; i < 2048; i++) {
+            int32_t ol, orr;
+            ch_tick(&r, i == 0 ? CH_FULL : 0, i == 0 ? CH_FULL : 0, &ol, &orr);
+            if (ol > pk) { pk = ol; peak_at = i; }
+        }
+        printf("    the tap reads %ld samples back (%.2f ms)\n",
+               peak_at, (double)peak_at * 1000.0 / CH_SR);
+        snprintf(why, sizeof why,
+                 "the tap landed at %ld samples, not %d: the comb is not where "
+                 "section 1.5's table says it is", peak_at, CH_D);
+        ok(peak_at == CH_D, "CA2: the base delay is exactly 180 samples", why);
+
+        for (int k = 0; k < 2; k++) {
+            static const struct { long m, nh; const char *hz; } F[2] = {
+                { 163, 180, "109.69" }, { 82, 359, "55.17" },
+            };
+            double worst = 0.0, pin = 0.0, pout = 0.0, tot;
+            long worst_h = 0, used = 0;
+            int valid;
+
+            ch_make_saw(F[k].m, F[k].nh, CH_FULL);
+            ch_patch(&r, 127, 0, 0, 0);
+            valid = ch_response(&r, F[k].m, F[k].nh, db);
+            for (long h = 1; h <= F[k].nh; h++) {
+                double f = (double)(F[k].m * h) * CH_SR / (double)CH_WIN;
+                if (20.0 * log10(ch_ref[h] / ch_ref[1]) < -75.0) continue;
+                pin  += ch_ref[h] * ch_ref[h];
+                pout += ch_ref[h] * ch_ref[h] * pow(10.0, db[h] / 10.0);
+                if (f >= 16000.0) continue;
+                used++;
+                if (fabs(db[h]) > fabs(worst)) { worst = db[h]; worst_h = h; }
+            }
+            tot = 10.0 * log10(pout / pin);
+            printf("    f0 %s Hz: worst %+.3f dB at harmonic %ld of %ld, "
+                   "total %+.4f dB\n", F[k].hz, worst, worst_h, used, tot);
+            snprintf(what, sizeof what,
+                     "CA2: the fixed tap is flat to 0.25 dB at f0 %s", F[k].hz);
+            snprintf(why, sizeof why,
+                     "%+.3f dB at %.0f Hz: the delayed copy is not the input",
+                     worst, (double)(F[k].m * worst_h) * CH_SR / (double)CH_WIN);
+            ok(valid && fabs(worst) <= 0.25, what, why);
+            snprintf(what, sizeof what, "CA2: and its total is within 0.1 dB");
+            snprintf(why, sizeof why, "%+.4f dB of broadband loss through the "
+                     "Q4 line", tot);
+            ok(valid && fabs(tot) <= 0.1, what, why);
+        }
+    }
+
+    /* --- CA3: A CONSTANT IN GIVES THAT CONSTANT OUT ---------------------
+     *
+     * CHORUS.md 1.8 calls this "the sharpest test in this document", and it
+     * is the one that does not care that most of section 2 is unbuilt: every
+     * tap reads the same constant whatever the depth, the rate or the mix,
+     * so anything that is not DC in the output is the block manufacturing
+     * it. AC <= -80 dB of DC at every cell, and the DC gain exactly 1.0.
+     *
+     * 0.5 FS is 16384, which is a multiple of four and therefore survives
+     * fx_line_pack's `>> 2` exactly -- so "exactly 1.0" is a fair demand
+     * here and not a demand that the Q4 line be something it is not. */
+    printf("\nchorus: a constant in gives that constant out (CHORUS.md CA3)\n");
+    {
+        static const uint8_t G[3] = { 0, 64, 127 };
+        const long settle = 8L * 44100L, meas = 2L * 44100L;
+        double worst_ac = -999.0;
+        int32_t worst_dc = 0;
+        int bad_dc = 0;
+
+        for (int a = 0; a < 3; a++)
+            for (int b = 0; b < 3; b++)
+                for (int c = 0; c < 3; c++) {
+                    double sum = 0.0, sq = 0.0, mean, ac, dbv;
+                    int32_t ol, orr;
+                    ch_patch(&r, G[a], G[b], G[c], 0);
+                    for (long i = 0; i < settle; i++) ch_tick(&r, 16384, 16384, &ol, &orr);
+                    for (long i = 0; i < meas; i++) {
+                        ch_tick(&r, 16384, 16384, &ol, &orr);
+                        int32_t e = ol - 16384;
+                        sum += (double)ol; sq += (double)ol * (double)ol;
+                        if ((e < 0 ? -e : e) > (worst_dc < 0 ? -worst_dc : worst_dc))
+                            worst_dc = e;
+                    }
+                    mean = sum / (double)meas;
+                    ac = sq / (double)meas - mean * mean;
+                    ac = ac > 0.0 ? sqrt(ac) : 0.0;
+                    dbv = 20.0 * log10((ac + 1e-12) / (fabs(mean) + 1e-12));
+                    if (dbv > worst_ac) worst_ac = dbv;
+                    if (fabs(mean - 16384.0) > 0.0) bad_dc = 1;
+                }
+        printf("    27 cells of MIX x RATE x DEPTH: worst AC %.1f dB, "
+               "worst DC error %d\n", worst_ac, worst_dc);
+        snprintf(why, sizeof why,
+                 "%.1f dB of AC on a DC input: the block is making signal out "
+                 "of a constant", worst_ac);
+        ok(worst_ac <= -80.0, "CA3: AC is 80 dB below DC at every setting", why);
+        snprintf(why, sizeof why,
+                 "the constant came back %d units different: the DC gain is "
+                 "not 1.0", worst_dc);
+        ok(!bad_dc, "CA3: and the DC gain is exactly 1.0", why);
+    }
+}
+
+/* CA7: the comb. */
+static void test_chorus_comb(void)
+{
+    static fm1::fx_rack_t r;
+    static double db[512];
+    char what[96], why[176];
+
+    /* --- CA7: THE COMB AGAINST ITS CLOSED FORM --------------------------
+     *
+     * With the modulation stopped the block is a feedforward comb and
+     * CHORUS.md 1.5 gives its magnitude exactly:
+     *
+     *     |H| = |(1 - m) + m * e^{-jwD}|
+     *
+     * A saw has energy at every harmonic at exactly 1/n, so every harmonic
+     * is a probe of that curve at a known frequency and the comparison is
+     * per harmonic rather than "looks like a comb". L(w) is 1: there is no
+     * TONE one-pole in the wet path yet.
+     *
+     * m is the crossfade the engine actually performs -- `(wl - il) * mix
+     * >> 7`, so mix/128 -- and 32, 64 and 96 land on the document's 0.25,
+     * 0.5 and 0.75 exactly. D is 180 and nothing else is reachable: the
+     * other four entries of CA7's grid need the DELAY slot of section 2.4,
+     * which does not exist.
+     *
+     * +-0.5 dB at every harmonic the closed form puts above -30 dB. Below
+     * that the notch is deeper than the Q4 line's floor and the measurement
+     * is of the floor, not of the comb. */
+    printf("\nchorus: the comb matches its closed form (CHORUS.md CA7)\n");
+    {
+        static const struct { long m, nh; const char *hz; } F[2] = {
+            { 163, 180, "109.69" }, { 82, 359, "55.17" },
+        };
+        static const uint8_t MX[3] = { 32, 64, 96 };
+
+        for (int k = 0; k < 2; k++) {
+            ch_make_saw(F[k].m, F[k].nh, CH_FULL);
+            for (int j = 0; j < 3; j++) {
+                double m = (double)MX[j] / 128.0;
+                double worst = 0.0, deep = 0.0, deep_f = 0.0;
+                long worst_h = 0, used = 0;
+                int valid;
+
+                ch_patch(&r, MX[j], 0, 0, 0);
+                valid = ch_response(&r, F[k].m, F[k].nh, db);
+                for (long h = 1; h <= F[k].nh; h++) {
+                    double f = (double)(F[k].m * h) * CH_SR / (double)CH_WIN;
+                    double w = 2.0 * M_PI * f / CH_SR;
+                    double re = (1.0 - m) + m * cos(w * (double)CH_D);
+                    double im = -m * sin(w * (double)CH_D);
+                    double pred = 20.0 * log10(sqrt(re * re + im * im) + 1e-12);
+                    if (db[h] < deep) { deep = db[h]; deep_f = f; }
+                    if (pred <= -30.0) continue;
+                    used++;
+                    if (fabs(db[h] - pred) > fabs(worst)) {
+                        worst = db[h] - pred; worst_h = h;
+                    }
+                }
+                printf("    f0 %s Hz, m = %.2f: worst %+.3f dB at %.0f Hz over "
+                       "%ld harmonics; deepest notch %.1f dB at %.0f Hz\n",
+                       F[k].hz, m, worst,
+                       (double)(F[k].m * worst_h) * CH_SR / (double)CH_WIN,
+                       used, deep, deep_f);
+                snprintf(what, sizeof what,
+                         "CA7: comb at m = %.2f, f0 %s Hz, D = 180", m, F[k].hz);
+                snprintf(why, sizeof why,
+                         "%+.3f dB from |(1-m) + m e^-jwD| at %.0f Hz: the comb "
+                         "is not the one the delay implies", worst,
+                         (double)(F[k].m * worst_h) * CH_SR / (double)CH_WIN);
+                ok(valid && fabs(worst) <= 0.5, what, why);
+            }
+        }
+    }
+}
+
+/* CA8 and CA8b: the block stays bounded, and goes quiet. */
+static void test_chorus_stable(void)
+{
+    static fm1::fx_rack_t r;
+    char what[96], why[176];
+
+    /* --- CA8: NOTHING IN, NOTHING OUT, FOR A MINUTE ---------------------
+     *
+     * Cleared state, no input, 60 s, every corner the block has: DEPTH and
+     * RATE at both ends, MIX at both ends, and FEEDBK -- the slot section
+     * 2.5 reserves -- at both ends too, because a control that is written
+     * and never read is exactly the kind of thing that starts being read.
+     * The pass is EXACTLY ZERO. A chorus that idles at one unit is a chorus
+     * that idles at `1/(1-g)` units the day the loop arrives. */
+    printf("\nchorus: it does not oscillate (CHORUS.md CA8)\n");
+    {
+        static const uint8_t E[2] = { 0, 127 };
+        int32_t worst = 0;
+        uint8_t wd = 0, wr = 0, wm = 0;
+
+        for (int a = 0; a < 2; a++)
+            for (int b = 0; b < 2; b++)
+                for (int c = 0; c < 2; c++)
+                    for (int d = 0; d < 2; d++) {
+                        ch_patch(&r, E[a], E[b], E[c], E[d]);
+                        for (long i = 0; i < 60L * 44100L; i++) {
+                            int32_t ol, orr, p;
+                            ch_tick(&r, 0, 0, &ol, &orr);
+                            p = ol < 0 ? -ol : ol;
+                            if ((orr < 0 ? -orr : orr) > p) p = orr < 0 ? -orr : orr;
+                            if (p > worst) {
+                                worst = p; wm = E[a]; wr = E[b]; wd = E[c];
+                            }
+                        }
+                    }
+        printf("    16 corners x 60 s of silence: peak %d\n", worst);
+        snprintf(why, sizeof why,
+                 "%d units out of a cleared line with nothing going in, at MIX "
+                 "%u RATE %u DEPTH %u", worst, wm, wr, wd);
+        ok(worst == 0, "CA8: 60 s of silence at every corner is silent", why);
+    }
+
+    /* --- CA8b: AND IT LETS GO ------------------------------------------
+     *
+     * A one-second burst at -6 dBFS and then silence. Three bounds, all the
+     * document's: the peak never exceeds the burst by more than 11 dB (which
+     * is section 1.6's +10.9 dB trimmed resonance, the ceiling the line can
+     * carry), the tail is 60 dB down within three seconds, and it is
+     * monotonically non-increasing after the first half second -- a tail
+     * that grows anywhere is a loop, whatever its final level. */
+    printf("\nchorus: a burst decays and does not come back (CA8b)\n");
+    {
+        static const uint8_t E[2] = { 0, 127 };
+        const long burst = 44100L, win = 4410L;
+        double worst_hdr = -999.0, worst_t60 = 0.0;
+        int bad_mono = 0, bad_t60 = 0, bad_hdr = 0;
+
+        ch_make_saw(163, 180, 16384);
+        for (int c = 0; c < 2; c++)
+            for (int d = 0; d < 2; d++) {
+                double bsq = 0.0, prev = -1.0, hdr;
+                int32_t bpk = 0, pk = 0;
+                long first60 = -1, nw = 0;
+
+                ch_patch(&r, 127, 64, E[c], E[d]);
+                for (long i = 0; i < burst; i++) {
+                    int32_t ol, orr, x = ch_src[i % CH_WIN], a;
+                    ch_tick(&r, x, x, &ol, &orr);
+                    a = x < 0 ? -x : x; if (a > bpk) bpk = a;
+                    a = ol < 0 ? -ol : ol; if (a > pk) pk = a;
+                    bsq += (double)ol * (double)ol;
+                }
+                bsq = sqrt(bsq / (double)burst);
+                for (long w = 0; w < 40; w++) {           /* 4 s of silence */
+                    double sq = 0.0, rms, dbv;
+                    for (long i = 0; i < win; i++) {
+                        int32_t ol, orr, a;
+                        ch_tick(&r, 0, 0, &ol, &orr);
+                        a = ol < 0 ? -ol : ol; if (a > pk) pk = a;
+                        sq += (double)ol * (double)ol;
+                    }
+                    rms = sqrt(sq / (double)win);
+                    dbv = 20.0 * log10((rms + 1e-12) / (bsq + 1e-12));
+                    nw++;
+                    if (w >= 5) {                         /* after 0.5 s */
+                        if (prev >= 0.0 && rms > prev + 1e-9) bad_mono = 1;
+                        prev = rms;
+                    }
+                    if (first60 < 0 && dbv <= -60.0) first60 = w;
+                }
+                hdr = 20.0 * log10(((double)pk + 1e-12) / ((double)bpk + 1e-12));
+                if (hdr > worst_hdr) worst_hdr = hdr;
+                if (hdr > 11.0) bad_hdr = 1;
+                if (first60 < 0 || first60 > 29) bad_t60 = 1;
+                {
+                    double t = first60 < 0 ? 99.0 : (double)(first60 + 1) * 0.1;
+                    if (t > worst_t60) worst_t60 = t;
+                }
+                (void)nw;
+            }
+        printf("    worst peak over the burst %+.2f dB, worst -60 dB at %.1f s\n",
+               worst_hdr, worst_t60);
+        snprintf(why, sizeof why,
+                 "the burst came back %+.2f dB louder than it went in, against "
+                 "the +10.9 dB the line can carry", worst_hdr);
+        ok(!bad_hdr, "CA8b: the peak stays within 11 dB of the burst", why);
+        snprintf(why, sizeof why,
+                 "still above -60 dB after %.1f s: the tail is a loop, not a "
+                 "delay", worst_t60);
+        ok(!bad_t60, "CA8b: and is 60 dB down within three seconds", why);
+        ok(!bad_mono, "CA8b: and never gets louder again after half a second",
+           "a window of the tail was louder than the one before it");
+        (void)what;
+    }
+}
+
+/* CA16: the one effect in the rack with two implementations of its hot loop.
+ *
+ * fm1_rack.h:2078 and :2382 are the same arithmetic written twice --
+ * fx_chan_tick and fx_chan_block -- and CHORUS.md 7 is explicit that this is
+ * not optional: "both copies change together". dsp/host/fx_equiv.cc is the
+ * tool that proves it over a sweep; this is the same assertion inside the
+ * test binary, so a divergence fails the build rather than waiting for
+ * somebody to run the tool. */
+static void test_chorus_equiv(void)
+{
+    static int32_t src[2048 * 2], a[2048 * 2], b[2048 * 2];
+    char what[96];
+
+    printf("\nchorus: the block path and the per-sample path agree (CA16)\n");
+    ch_make_saw(163, 180, CH_FULL);
+    for (uint32_t i = 0; i < 2048; i++) {
+        src[2 * i]     = ch_src[i];
+        src[2 * i + 1] = ch_src[(i + 311) % CH_WIN];     /* not mono */
+    }
+    {
+        static const struct { uint8_t mix, rate, depth; } S[5] = {
+            {   0,  64,  64 }, {  64,   0,   0 }, {  64,  64,  64 },
+            { 127, 127, 127 }, {  96,  30,  96 },
+        };
+        for (int k = 0; k < 5; k++) {
+            static fm1::fx_rack_t ra, rb;
+            long first = -1;
+
+            ch_patch(&ra, S[k].mix, S[k].rate, S[k].depth, 0);
+            ch_patch(&rb, S[k].mix, S[k].rate, S[k].depth, 0);
+            rack_run(&ra, src, a, 2048, DEST_FX1);
+            for (uint32_t i = 0; i < 2048u * 2u; i++) b[i] = src[i];
+            for (uint32_t blk = 0; blk < 2048u / FM1_BLOCK; blk++)
+                fx_chan_block(&rb.ch[0], blk * FM1_BLOCK,
+                              &b[blk * FM1_BLOCK * 2u], FM1_BLOCK);
+            for (uint32_t i = 0; i < 2048u * 2u; i++)
+                if (a[i] != b[i]) { first = (long)i; break; }
+            snprintf(what, sizeof what,
+                     "CA16: MIX %u RATE %u DEPTH %u are sample-identical",
+                     S[k].mix, S[k].rate, S[k].depth);
+            ok(first < 0, what,
+               "fx_chan_block and fx_chan_tick have drifted apart");
+        }
+    }
+}
+
+/* --- the insert resonator's tuning, against docs/dsp/COMB.md claim R1 -----
+ *
+ * SL_RESO is the one block in the voice that claims to TRACK THE NOTE, and
+ * the unit it tracks in is not the unit the filter's tuning table is indexed
+ * in: fm1_tpt_set_pitch takes a CUTOFF KNOB POSITION, and the table offsets
+ * position p to MIDI note p + FM1_TPT_CUT_OFFSET so a fully open lowpass
+ * clears the audio band (FILTER.md 2.5). Handing it the voice's raw pitch
+ * therefore tunes the resonator a minor sixth above the note it advertises --
+ * COMB.md 7 gap 4, measured at +7.994 to +8.004 semitones over five octaves.
+ *
+ * The tolerance is COMB.md's own: R1 / A17 says +-5 cents, which is where a
+ * sustained tone starts beating audibly against its own excitation (2.2). It
+ * is not widened here for any reason; 800 cents is 160 times it.
+ *
+ * Measured the same way the voice filter is, one block at a time with a sine
+ * at a known bin, because a resonator peak is a frequency and not a state:
+ * anything that re-breaks the tuning -- a second raw-pitch caller, a changed
+ * offset, a regenerated table -- moves the peak and fails here. */
+#define RESO_RES 127        /* the sharpest peak, so its position is defined */
+#define RESO_AMP 512.0      /* QUIET: +32 dB of Q on 512 is still under Q15 */
+#define RESO_Q   40.0       /* what RES 127 asks for, fm1_tpt_res_k */
+
+/* Gain in dB at EXACTLY hz, through a slot in RESO with OFFSET centred.
+ *
+ * Not svf_gain's whole-periods-in-a-window DFT, and the difference matters
+ * here: that window is capped at 8192 samples, so at the bottom of the
+ * keyboard its bins are 5.4 Hz apart -- 143 cents at note 36 -- and a sweep
+ * through them staircases. A peak cannot be located to five cents on a grid
+ * whose rungs are a semitone and a half apart. So the drive frequency is
+ * exact and the detection is quadrature against the drive's own phase, Hann
+ * windowed so the image at -f cannot leak into the reading.
+ *
+ * Settled for eight time constants (Q/pi/f) before the window opens: at
+ * RES 127 and note 36 the ring is 0.2 s, and a reading taken during the
+ * attack is a reading of the attack. */
+static double reso_gain(int note, double hz, int *sat)
+{
+    fm1_slot_t s;
+    long tau = (long)(RESO_Q * SVF_SR / (M_PI * hz));
+    long settle = 8 * tau, M = 8192;
+    double re = 0.0, im = 0.0, wsum = 0.0;
+
+    if (settle > 200000) settle = 200000;
+
+    fm1_slot_init(&s);
+    fm1_slot_set_type(&s, SL_RESO);
+    fm1_slot_set_p1(&s, 64);                    /* OFFSET at its detent */
+    fm1_slot_set_p2(&s, RESO_RES);
+    fm1_slot_set_key(&s, (int16_t)(note * 128), 0);
+
+    for (long i = 0; i < settle + M; i++) {
+        double ph = 2.0 * M_PI * hz * (double)i / SVF_SR;
+        long q = lround(RESO_AMP * sin(ph));
+        int32_t y = fm1_slot_tick(&s, (q15_t)q);
+        if (sat && (y >= 32767 || y <= -32768)) *sat = 1;
+        if (i >= settle) {
+            double w = 0.5 - 0.5 * cos(2.0 * M_PI * (double)(i - settle)
+                                       / (double)M);
+            re   += w * (double)y * cos(ph);
+            im   += w * (double)y * sin(ph);
+            wsum += w;
+        }
+    }
+    return 20.0 * log10((2.0 * sqrt(re * re + im * im) / wsum + 1e-12)
+                        / RESO_AMP);
+}
+
+/* Where the peak actually is, in CENTS from the note, by sweep and refine:
+ * +-1200 cents at 20, then +-20 at 2, then +-2 at a half. The coarse step is
+ * finer than the peak is wide (Q = 40 is 43 cents between its own -3 dB
+ * points), so the first pass cannot step over it. */
+static double reso_peak_cents(int note, int *sat)
+{
+    double f0 = 440.0 * pow(2.0, (note - 69) / 12.0);
+    static const double STEP[3] = { 20.0, 2.0, 0.5 };
+    static const double SPAN[3] = { 1200.0, 20.0, 2.0 };
+    double at = 0.0;
+
+    for (int pass = 0; pass < 3; pass++) {
+        double best = -1e9, centre = at;
+        for (double c = centre - SPAN[pass]; c <= centre + SPAN[pass] + 1e-9;
+             c += STEP[pass]) {
+            double hz = f0 * pow(2.0, c / 1200.0);
+            if (hz > 0.45 * SVF_SR || hz < 20.0) continue;
+            double db = reso_gain(note, hz, sat);
+            if (db > best) { best = db; at = c; }
+        }
+    }
+    return at;
+}
+
+static void test_reso_tracks_the_note(void)
+{
+    char what[96], why[160];
+    int sat = 0;
+
+    printf("\nslot resonator tuning (docs/dsp/COMB.md R1 / A17)\n");
+
+    /* --- R1 / A17: the peak sits on the note, +-5 cents, at every note ----
+     *
+     * Ten notes over five octaves, because the fault this test exists for is
+     * a CONSTANT offset and a constant offset is only recognisable as one
+     * when it is the same at the bottom of the keyboard as at the top
+     * (COMB.md 6: "a constant cents error across octaves identifies the
+     * class"). A per-octave error would be a different bug entirely. */
+    {
+        double worst = 0.0;
+        int wn = 36, bad = 0;
+
+        for (int note = 36; note <= 90; note += 6) {
+            double c = reso_peak_cents(note, &sat);
+            if (fabs(c) > fabs(worst)) { worst = c; wn = note; }
+            if (fabs(c) > 5.0) bad++;
+        }
+        printf("    A17 RES %d: worst %+.1f cents at note %d, %d of 10 notes "
+               "outside +-5\n", RESO_RES, worst, wn, bad);
+        snprintf(what, sizeof what,
+                 "R1: the peak sits on the note within +-5 cents");
+        snprintf(why, sizeof why,
+                 "%+.1f cents (%+.2f semitones) at note %d; %d of 10 notes "
+                 "are out -- a raw MIDI pitch reached a cutoff-knob setter",
+                 worst, worst / 100.0, wn, bad);
+        ok(!bad, what, why);
+        ok(!sat, "and no reading was taken at the Q15 ceiling",
+           "the slot clipped: the measurement is of the limiter, not the peak");
+    }
+}
+
+/* --- WHAT A CHANGE COSTS ---------------------------------------------------
+ *
+ * The owner's report: "setting settings, especially in FX blocks and filters,
+ * will sometimes underrun blocks ... not while not moving anything on the
+ * same patch though." Steady state is fine, CHANGING is not -- so the faults
+ * are in the setters, and they are faults of cost rather than of value.
+ *
+ * Nothing here is a cycle count: this is a host build and a host cannot be
+ * asked what a pi32v2 does. What it CAN assert is the behaviour the saving
+ * is made of, which is the durable half anyway -- a cycle budget moves every
+ * time the engine does, and "the lowpass does not scrub 32 KiB it will never
+ * read" does not.
+ *
+ * The figures that motivated each one, from scripts/measure-change-cycles.sh
+ * against a 1,393,152-instruction block:
+ *
+ *     the 32 KiB line clear          49,155   3.53% of a block
+ *     loading a delay (whole)        71,456   5.13%
+ *     loading a reverb (whole)       98,686   7.08%
+ *     a rack cascade resonance solve  4,883   0.35%, and it ran per block
+ *     a voice cascade resonance solve 3,970   0.28% x 6 filters = 1.45%
+ *
+ * and the device has measured about twice the emulator's instruction count.
+ */
+static void test_change_cost(void)
+{
+    static fm1::fx_rack_t rk;
+    printf("\nwhat a parameter change costs (the pop report)\n");
+
+    fm1::fx_rack_init(&rk);
+    fm1::fx_chan_t *c = &rk.ch[0];
+
+    /* C1. THE CLEAR IS OWED, NOT AUTOMATIC.
+     *
+     * Seven of the ten effect types never read `line`. Scrubbing 32 KiB to
+     * hand one of them a clean buffer costs the most expensive thing a knob
+     * can cause and buys nothing -- and the ALGORITHM encoder walks past all
+     * seven on the way to the three that do. */
+    for (uint32_t i = 0; i < FM1_FX_LINE; i++) c->line.s16[i] = (int16_t)(i | 1);
+    c->line_dirty = 1;
+    fm1::fx_chan_set_type(c, FX_LP);
+    {
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < FM1_FX_LINE; i++)
+            if (c->line.s16[i] != (int16_t)(i | 1)) bad++;
+        ok(bad == 0,
+           "C1: LOWPASS does not scrub a buffer it will never read",
+           "a type that reads no delay line still clears 32 KiB of one");
+    }
+
+    /* C2. AND IT IS STILL OWED WHERE IT WAS. The clear exists because a
+     * delay switched on into a reverb's leftovers would replay them. Cheaper
+     * must not mean absent: this is the invariant, not the optimisation. */
+    fm1::fx_chan_set_type(c, FX_DELAY);
+    {
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < FM1_FX_LINE; i++)
+            if (c->line.s16[i] != 0) bad++;
+        ok(bad == 0,
+           "C2: DELAY still clears what another effect left behind",
+           "a delay inherited stale samples and will replay them");
+    }
+
+    /* C3. AND NOT TWICE. A line nothing has written since it was zeroed is
+     * already clean, whoever loads it next. */
+    {
+        static fm1::fx_chan_t f;
+        fm1::fx_chan_init(&f);
+        ok(f.line_dirty == 0, "C3: a fresh channel knows its line is clean",
+                              "a fresh channel believes its line is dirty");
+        f.line.s16[7] = 0x1234;         /* survives iff no clear happened */
+        fm1::fx_chan_set_type(&f, FX_DELAY);
+        ok(f.line.s16[7] == 0x1234,
+           "    and a clean line is not cleared a second time",
+           "a line that was already silent was scrubbed again");
+    }
+
+    /* C4. THE DIRT SURVIVES THE TYPES THAT DO NOT CLEAN IT. Passing a used
+     * delay through a filter and back to a delay must still clear -- the
+     * filter did not wash the buffer on the way past. */
+    c->line.s16[123] = 0x4321;
+    fm1::fx_chan_set_type(c, FX_CRUSH);
+    fm1::fx_chan_set_type(c, FX_WIDTH);
+    ok(c->line_dirty == 1,
+       "C4: the line stays marked dirty across the types that ignore it",
+       "a used line was forgotten about and will be replayed");
+    fm1::fx_chan_set_type(c, FX_VERB);
+    ok(c->line.s16[123] == 0,
+       "    so the next effect that reads it still gets silence",
+       "a reverb loaded on top of a delay's samples");
+
+    /* C5. NOTHING A PLAYER SET MOVED. The controls and the cables used to be
+     * saved, reset and restored around a full fx_chan_init; they are simply
+     * never reset now. Same outcome, and this is what says so. */
+    {
+        static fm1::fx_chan_t g;
+        fm1::fx_chan_init(&g);
+        g.dest[0] = DEST_OUT; g.gain[0] = 99;
+        fm1::fx_chan_set_slot_q8(&g, 0, 40 << 8);       /* MIX */
+        fm1::fx_chan_set_p1_q8(&g, (100 << 8) + 77);    /* with a fraction */
+        fm1::fx_chan_set_p2(&g, 33);
+        fm1::fx_chan_set_slot_q8(&g, 5, 110 << 8);      /* a slot nothing reads */
+        fm1::fx_chan_set_type(&g, FX_DELAY);
+        ok(g.dest[0] == DEST_OUT && g.gain[0] == 99,
+           "C5: the cables survive a type change",
+           "a type change unplugged the channel");
+        ok(g.p1 == 100 && g.p1_q8 == (100 << 8) + 77 &&
+           g.p2 == 33 && g.mix == 40 && g.p[5] == 110,
+           "    and so do the controls, fraction included",
+           "a control moved when only the type was asked to");
+        ok(g.type == FX_DELAY && g.fb == (33 * 122) / 127,
+           "    and the new effect is derived from them",
+           "the delay's feedback did not follow the P2 the player had set");
+    }
+
+    /* C6. AND THE REVERB'S SLOTS ARE STILL REPLAYED. They go through
+     * fx_chan_set_slot_as now, because the type is published LAST -- an
+     * audio interrupt must never see a reverb with no geometry loaded -- so
+     * the dispatcher is told which effect it is configuring rather than
+     * reading a c->type that has not been written yet. If that argument were
+     * wrong the room would load at its default and the decay with it. */
+    {
+        static fm1::fx_chan_t h;
+        fm1::fx_chan_init(&h);
+        fm1::fx_chan_set_slot_q8(&h, 2, 110 << 8);      /* DECAY, before */
+        fm1::fx_chan_set_type(&h, FX_VERB);
+        ok(h.rv_dcy == 110 && h.rv_krt == fm1::fm1_rv_krt(110),
+           "C6: a reverb loads with the DECAY the player had set",
+           "the reverb's slots were replayed against the wrong type");
+    }
+
+    /* C7. THE RESONANCE SOLVE RUNS WHEN RESONANCE MOVES, AND NOT OTHERWISE.
+     *
+     * At 24 dB it is five integer square roots and two reciprocals, and the
+     * modulation matrix pushes the setter EVERY BLOCK for as long as a row
+     * is live -- including every block a slow LFO spends sitting on one
+     * value. Poisoning the cached constants and checking they are still
+     * poisoned is how "it did not run" is asserted without a cycle counter.
+     */
+    {
+        fm1::fm1_filter_t f;
+        fm1::fm1_filter_init(&f);
+        fm1::fm1_filter_set_mode(&f, F_LP);
+        fm1::fm1_filter_set_poles(&f, FP_24);
+        fm1::fm1_filter_set_res(&f, 90);
+        int32_t k0 = f.casc_k, g0 = f.casc_g;
+
+        f.casc_k = 0; f.casc_g = 0;
+        fm1::fm1_filter_set_res(&f, 90);
+        ok(f.casc_k == 0 && f.casc_g == 0,
+           "C7: an unchanged RESONANCE does not re-solve the voice cascade",
+           "a routed-but-still LFO pays the cascade solve every block");
+
+        fm1::fm1_filter_set_res(&f, 91);
+        ok(f.casc_k != 0 && f.casc_k != k0 && f.casc_g != g0,
+           "    and a changed one still does",
+           "the guard swallowed a resonance move: the filter is stuck");
+
+        /* THE GUARD IS ON set_res AND NOT ON set_res_raw, because SLOPE
+         * re-enters the solve at an UNCHANGED resonance on purpose -- a
+         * cascade is damped and tuned differently from a single section. */
+        fm1::fm1_filter_set_poles(&f, FP_12);
+        ok(f.casc_g == (1 << 24),
+           "    while SLOPE still re-solves at an unchanged RESONANCE",
+           "the guard reached set_res_raw and SLOPE stopped re-deriving");
+    }
+
+    /* C8. THE SAME TWO HALVES ON THE RACK'S FILTER, where the matrix pushes
+     * through fx_chan_set_slot_q8 and bypasses the byte compare that
+     * ApplyGlobal does for a knob. P2 has no fraction on this type -- the
+     * setter takes the byte and nothing else -- so an unchanged byte is a
+     * solve already done. */
+    {
+        static fm1::fx_chan_t q;
+        fm1::fx_chan_init(&q);
+        fm1::fx_chan_set_type(&q, FX_LP);
+        fm1::fx_chan_set_p3(&q, 120);                   /* 24 dB */
+        fm1::fx_chan_set_p2(&q, 90);
+        int32_t g0 = q.casc_g;
+
+        q.casc_g = 0;
+        fm1::fx_chan_set_p2_q8(&q, (90 << 8) + 200);    /* same byte */
+        ok(q.casc_g == 0,
+           "C8: an unchanged rack RESONANCE byte does not re-solve either",
+           "a live FX modulation row re-solves the cascade every block");
+
+        fm1::fx_chan_set_p2(&q, 91);
+        ok(q.casc_g != 0 && q.casc_g != g0,
+           "    and a changed one still does",
+           "the rack guard swallowed a resonance move");
     }
 }
 
 int main(void)
 {
+    /* FIRST, because docs/dsp/REVERB.md T1 says so: nothing else in this
+     * file means anything if a channel the player set to fully dry is not
+     * passing its input through unchanged. */
+    test_dry_identity();
     test_soft_clip();
     test_bus();
     test_mix_buses();
@@ -5275,6 +7008,8 @@ int main(void)
     test_verb_dc();
     test_verb_level();
     test_verb_match();
+    test_verb_linear();
+    test_verb_coprime();
     test_meters();
     test_eq();
     test_rack_filter();
@@ -5304,6 +7039,13 @@ int main(void)
     test_fine_global();
     test_detune_symmetry();
     test_voice_filter();
+    test_chorus_identity();
+    test_chorus_comb();
+    test_chorus_stable();
+    test_chorus_equiv();
+    test_voice_filter_passband();
+    test_reso_tracks_the_note();
+    test_change_cost();
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "passed",
            failures, failures == 1 ? "" : "s");

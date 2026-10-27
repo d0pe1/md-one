@@ -475,6 +475,26 @@ static inline uint32_t fm1_fx_delay_stage(int32_t samples, uint32_t cur)
  * swallow whatever gets appended next. */
 #define FX_IS_VERB(t)   ((t) == FX_VERB)
 
+/* DOES THIS TYPE READ THE SHARED 32 KiB LINE?
+ *
+ * Three of the ten do. The other seven -- the wire, the folder, the
+ * overdrive, the width control, both filters and the crusher -- are
+ * memoryless or carry a handful of words of state, and never load a sample
+ * out of `line` at all.
+ *
+ * It matters because the line is CLEARED on a type change, and the clear is
+ * the single most expensive thing a knob can cause: 16384 int16 writes,
+ * measured at 49,155 instructions on pi32v2 -- 3.5% of a 256-frame block at
+ * one instruction per cycle, and more on the device, which also has to
+ * refill a 24 KB data cache the clear has just scrubbed. Paying that to
+ * prepare a buffer the new effect will never open is pure loss, and it is
+ * paid on seven of the ten entries in the ALGORITHM list.
+ *
+ * Asked by predicate rather than by arithmetic on the enum, for the reason
+ * FX_IS_VERB above is: a test written as `t >= FX_DELAY` would silently
+ * swallow whatever gets appended next. */
+#define FX_USES_LINE(t) ((t) == FX_CHORUS || (t) == FX_DELAY || FX_IS_VERB(t))
+
 /* WHAT A SLOT IS CALLED, ONCE THE CHANNEL'S OWN STATE IS TAKEN INTO ACCOUNT.
  *
  * FM1_FX_PN above answers "what does slot k mean on type t", and for nine of

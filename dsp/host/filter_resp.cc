@@ -113,42 +113,28 @@ static void sweep(const char *what, uint8_t poles, uint8_t res)
     }
 }
 
-/* What the player actually hears: total energy of a harmonically rich tone
- * through the filter. A lowpass OPENING must never reduce this -- every
- * partial that was passing still passes, and more join it. */
-static double rms_saw(uint8_t cut, uint8_t res, uint8_t poles)
-{
-    fm1_filter_t f;
-    double ph = 0.0, step = 110.0 / SR, acc = 0.0;
-    int n = 0;
-
-    fm1_filter_init(&f);
-    fm1_filter_set_mode(&f, F_LP);
-    fm1_filter_set_poles(&f, poles);
-    fm1_filter_set_cut(&f, cut);
-    fm1_filter_set_res(&f, res);
-
-    for (int i = 0; i < 40000; i++) {
-        int32_t x = (int32_t)(16000.0 * (2.0 * ph - 1.0));   /* naive saw */
-        ph += step; if (ph >= 1.0) ph -= 1.0;
-        int32_t y = fm1_filter_tick(&f, (q15_t)x);
-        if (i > 8000) { acc += (double)y * (double)y; n++; }
-    }
-    return sqrt(acc / n);
-}
-
-static void top_end(const char *what, uint8_t poles)
-{
-    printf("\n%s -- 110 Hz saw in, RMS out, across the top of the knob\n", what);
-    printf("  %-6s %10s %12s %10s\n", "CUT", "SAYS Hz", "RMS OUT", "dB");
-    printf("  %-6s %10s %12s %10s\n", "------", "----------", "------------", "----------");
-    double ref = rms_saw(100, 0, poles);
-    for (int cut = 100; cut <= 127; cut += 3) {
-        double r = rms_saw((uint8_t)cut, 0, poles);
-        printf("  %-6d %10.0f %12.0f %+9.1f\n",
-               cut, note_hz(cut + FM1_TPT_CUT_OFFSET), r, 20.0 * log10(r / ref));
-    }
-}
+/* rms_saw() AND top_end() USED TO LIVE HERE, AND THEY ARE GONE ON PURPOSE.
+ *
+ * They pushed a naive 110 Hz saw through the filter and printed its TOTAL RMS
+ * across the top of the cutoff knob, on the reasoning that a lowpass opening
+ * up must never reduce total energy. The reasoning is right and the
+ * measurement cannot test it: a 110 Hz saw keeps nearly all of its energy in
+ * the first few harmonics, so that figure barely moves however the filter is
+ * set. It read +0.1 dB while the filter was eating the top octave, which is
+ * the fault the player eventually reported. Two paragraphs further up, the
+ * comment on response() has been admitting this for as long as the function
+ * survived it, and FILTER.md's audit still listed A1 and A2 as "measured only,
+ * by top_end". Leaving a discredited number in the tool is how it gets cited
+ * again.
+ *
+ * The claims those two were standing in for -- P1/A1, the passband is flat at
+ * every knob position, and P3/A2, nothing gets quieter as the cutoff opens --
+ * are now ASSERTED, per harmonic, in dsp/tests/test_mix.cc's
+ * test_voice_filter_passband(), which the test gate runs. The rule that forced
+ * the move is docs/dsp/README.md's: measure per harmonic, never total energy.
+ *
+ * response() below stays: it is already a per-frequency measurement.
+ */
 
 /* ---- the trapezoidal replacement ---------------------------------------- */
 
@@ -230,8 +216,8 @@ int main(void)
     response("24 dB (FP_24)", FP_24, 0);
     response("12 dB (FP_12)", FP_12, 0);
     response("6 dB  (FP_6)",  FP_6,  0);
-    top_end("24 dB (FP_24)", FP_24);
-    top_end("12 dB (FP_12)", FP_12);
-    top_end("6 dB  (FP_6)",  FP_6);
+    printf("\nThe top of the knob is checked per harmonic now, and asserted "
+           "rather than printed:\nsee test_voice_filter_passband() in "
+           "dsp/tests/test_mix.cc (FILTER.md A1, A2, A11).\n");
     return 0;
 }

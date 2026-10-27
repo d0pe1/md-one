@@ -259,8 +259,28 @@ static inline void fm1_filter_set_cut(fm1_filter_t *f, uint8_t cut)
     fm1_filter_apply_cut(f);
 }
 
+/* GUARDED, because this is the dearest setter in the voice and the matrix
+ * calls it unconditionally.
+ *
+ * At 24 dB fm1_filter_set_res_raw solves the cascade -- five integer square
+ * roots and two reciprocals, measured at 3,970 instructions on pi32v2, or
+ * 20,260 across three voices x two filters, 1.45% of a 256-frame block at
+ * one instruction per cycle and about twice that on the device. A routed
+ * RESONANCE row in fm1_drone.cc paid it EVERY BLOCK, including the blocks
+ * where the LFO had not moved the value at all: a slow sine spends most of
+ * its cycle on one byte.
+ *
+ * f->res is what the filter is tuned to, and the only writer of it is this
+ * function (fm1_filter_init, _set_poles and _reset all re-solve from f->res
+ * through fm1_filter_push, and none of them change it), so an equal value is
+ * work already done. One compare instead of a solve.
+ *
+ * NOT in fm1_filter_set_res_raw, which must still run on its own terms:
+ * fm1_filter_set_poles re-enters it with an UNCHANGED res precisely because
+ * a cascade is damped differently from a single section. */
 static inline void fm1_filter_set_res(fm1_filter_t *f, uint8_t res)
 {
+    if (res == f->res) return;
     f->res = res;
     fm1_filter_set_res_raw(f, res);
 }

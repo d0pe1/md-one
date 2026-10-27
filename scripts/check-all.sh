@@ -65,6 +65,23 @@ stage "host tools"
 run "render_drone builds"  make -C "$R/dsp" -s build/render_drone
 run "render_braids builds" make -C "$R/dsp" -s build/render_braids
 
+# --- 3b. the host probes ---------------------------------------------------
+# The saw probe is the only measurement tool here that checks ITSELF: it reads
+# a known-flat pass-through first and exits non-zero if that does not come
+# back at 0.00 dB. That self-check is the gate. The tables it prints
+# afterwards are measurements, not assertions, and nothing here reads them.
+stage "host probes"
+run "saw_probe self-check (flat path reads flat)" \
+    make -C "$R/dsp" -s sawprobe
+
+# And the rest merely have to still compile. A probe that no longer builds is
+# a probe nobody reaches for on the day they need it -- which is how
+# comb_peaks.cc and fx_equiv.cc came to have no build rule at all, and how
+# fx_equiv went on referring to a G_FX_MIX that no longer exists.
+for p in filter_resp verb_probe comb_peaks fx_equiv; do
+    run "$p builds" make -C "$R/dsp" -s "build/$p"
+done
+
 # --- 4. the probes ---------------------------------------------------------
 # Every measured number in docs/ comes from these. A probe that stops
 # compiling silently leaves the last figure it produced looking current.

@@ -40,7 +40,7 @@ ENG_DIR := engine
 ENG_SRC := $(ENG_DIR)/fm1_drone.cc
 ENG_HDR := $(wildcard $(ENG_DIR)/*.h) $(wildcard shared/*.h)
 
-.PHONY: all test bench modbench demo target clean table braids braids-all braids-bench braids-ram drone drone-all gain fresp envshape verb sawprobe
+.PHONY: all test bench modbench demo target clean table braids braids-all braids-bench braids-ram drone drone-all gain fresp envshape verb sawprobe combpeaks fxequiv
 all: $(BUILD)/render $(BUILD)/bench $(BUILD)/test_osc $(BUILD)/render_braids
 
 $(BUILD):
@@ -255,3 +255,20 @@ $(BUILD)/saw_probe: host/saw_probe.cc $(ENG_HDR) | $(BUILD)
 
 sawprobe: $(BUILD)/saw_probe
 	./$(BUILD)/saw_probe
+
+# Which harmonics a comb peaks at, per feedback sign. Header-only like
+# saw_probe: fm1_comb.h is inline, so no engine object is linked.
+$(BUILD)/comb_peaks: host/comb_peaks.cc $(ENG_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) -o $@ host/comb_peaks.cc -lm
+
+combpeaks: $(BUILD)/comb_peaks
+	./$(BUILD)/comb_peaks
+
+# Block-form against per-sample-form rack: one checksum per build. Links the
+# whole engine, like verb_probe, because the rack only exists inside
+# Drone::Render. Build it again with -DFM1_FX_FORCE_SLOW and compare.
+$(BUILD)/fx_equiv: host/fx_equiv.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ host/fx_equiv.cc $(ENG_SRC) $(MI_SRC) -lm
+
+fxequiv: $(BUILD)/fx_equiv
+	./$(BUILD)/fx_equiv

@@ -519,6 +519,20 @@ struct fx_chan_t {
      *
      * Decided when the type changes, not tested per sample. */
     uint8_t  taps;
+    /* HAS ANYTHING WRITTEN THE LINE SINCE IT WAS LAST ZEROED?
+     *
+     * The clear on a type change exists so that a delay switched on into a
+     * reverb's leftovers cannot replay them (fx_chan_set_type). That is a
+     * statement about what the INCOMING type will read, and it is satisfied
+     * exactly when the line is known to be zero -- so the clear is owed only
+     * when the incoming type reads the line AND something has written it.
+     *
+     * Seven of the ten types never touch `line` at all, so without this flag
+     * the ALGORITHM knob pays a 32 KiB scrub at every detent to hand a clean
+     * buffer to an effect that will not open it, and pays it again on the way
+     * back past the same detent. One byte makes the clear owed once per
+     * line-using effect that is actually loaded. */
+    uint8_t  line_dirty;
     /* P1 again, Q8 -- the chorus reads the byte, the filters read this. */
     int32_t  p1_q8;
     /* TRAPEZOIDAL, like the voice filter. These were braids::Svf, which is a
@@ -684,6 +698,7 @@ struct fx_chan_t {
         int16_t s16[FM1_FX_LINE];
         int32_t s32[FM1_FX_LINE / 2];
     } line;
+
 };
 
 struct fx_rack_t {
@@ -1161,30 +1176,32 @@ static inline void fx_rv_setgeo(fx_chan_t *c, uint8_t geo)
     fx_rv_regain(c);
 }
 
-static inline void fx_chan_init(fx_chan_t *c)
+/* EVERYTHING A CHANNEL HOLDS THAT IS NOT A SETTING.
+ *
+ * Split out of fx_chan_init so that a TYPE CHANGE can reset the audio state
+ * without also resetting -- and then having to restore -- the controls, the
+ * cables and the type itself. Three things follow from the split, and each
+ * one was a defect before it:
+ *
+ *   - The 32 KiB line clear is NOT here. It is owed only when the incoming
+ *     type reads the line (FX_USES_LINE) and something has written it
+ *     (c->line_dirty), which is a decision only fx_chan_set_type can make.
+ *   - c->dest[] and c->gain[] are NOT here, so a type change never passes
+ *     through a state where the channel is unrouted. It did: fx_chan_init
+ *     set every output to DEST_OFF and the restore came thirty lines and
+ *     one buffer scrub later, so an audio interrupt landing in that window
+ *     rendered a block with the channel silent.
+ *   - c->type is NOT here, so the caller chooses when the new type becomes
+ *     visible. It used to be published BEFORE the per-type state it needs
+ *     was derived, which is a reverb audible for one block with no geometry
+ *     loaded.
+ *
+ * The derived values below are computed from the DEFAULTS, not from the
+ * controls: this runs before the controls are replayed, exactly as it did
+ * when it was the first half of fx_chan_init. */
+static inline void fx_chan_reset_state(fx_chan_t *c)
 {
-    c->type = FX_NONE;
     c->taps = 0;
-    c->p1 = 64; c->p1_q8 = 64 << 8; c->p2 = 64;
-    c->mix = 127;
-    /* THE SIXTEEN SLOTS AT THEIR DEFAULTS, matching FM1_GDEF: slot 1 is
-     * MIX and starts wide open, the rest start centred.
-     *
-     * Leaving these zero is not a cosmetic bug. fx_chan_set_type replays a
-     * reverb's slots through the dispatcher, so a zeroed DECAY slot loaded
-     * a reverb with no tail at all -- which is exactly what test_verb
-     * reported the moment the slots went in. */
-    {
-        uint8_t k;
-        c->p[0] = 127;
-        for (k = 1; k < FM1_FX_NPARM; k++) c->p[k] = 64;
-        /* Except the reverb's PREDELAY and ATTACK, which are neutral at
-         * zero rather than at mid-scale. Same reasoning and the same two
-         * numbers as the FX1 P7 entry in fm1_params.h -- the engine's
-         * defaults and the parameter table's have to agree, or a channel
-         * sounds one way until the first time anything writes that slot. */
-        c->p[6] = c->p[7] = 0;
-    }
     /* Primed so the FIRST sample latches. Starting at zero would hold the
      * initial cr_hold -- silence -- for up to 220 samples at the slowest
      * rate, which reads as the effect being broken for 5 ms every time it
@@ -1193,10 +1210,6 @@ static inline void fx_chan_init(fx_chan_t *c)
     c->cr_inc  = fm1_crush_inc[64];
     c->cr_step = fm1_crush_step(64);
     c->cr_hold[0] = c->cr_hold[1] = 0;
-    for (uint32_t o = 0; o < FM1_NODE_OUTS; o++) {
-        c->dest[o] = DEST_OFF;
-        c->gain[o] = 127;
-    }
     c->phase = 0;
     c->d_w = 0;
     c->d_sh = 0;
@@ -1270,11 +1283,59 @@ static inline void fx_chan_init(fx_chan_t *c)
     c->rv_ph[1] = 0x40000000u;
     c->rv_krt = fm1_rv_krt(64);
     c->rv_klp = fm1_rv_klp(64);
+}
 
-    /* 32 KiB a channel, cleared on every type change. State across a type
-     * change is meaningless and a delay that switched on into whatever a
-     * reverb left behind would replay it. */
-    for (uint32_t i = 0; i < FM1_FX_LINE; i++) c->line.s16[i] = 0;
+/* 32 KiB a channel, back to silence.
+ *
+ * THROUGH THE int32 VIEW, which is the same bytes and half the stores: the
+ * union exists because the reverb reads the buffer as 8192 words
+ * (fx_chan_t::line), so writing zeros through it needs no new type punning
+ * and no new assumption. Measured on pi32v2, the int16 loop was 49,155
+ * instructions; this is the same scrub in half the iterations.
+ *
+ * It is still the most expensive single thing a knob can cause, and the
+ * instruction count is the smaller half of the cost: 32 KiB written through
+ * a 24 KB data cache evicts every line the audio path was using, so the
+ * blocks after it also run cold. That is the reason for the two guards in
+ * fx_chan_set_type rather than an unconditional call here. */
+static inline void fx_chan_clear_line(fx_chan_t *c)
+{
+    for (uint32_t i = 0; i < FM1_FX_LINE / 2u; i++) c->line.s32[i] = 0;
+    c->line_dirty = 0;
+}
+
+static inline void fx_chan_init(fx_chan_t *c)
+{
+    c->type = FX_NONE;
+    c->p1 = 64; c->p1_q8 = 64 << 8; c->p2 = 64;
+    c->mix = 127;
+    /* THE SIXTEEN SLOTS AT THEIR DEFAULTS, matching FM1_GDEF: slot 1 is
+     * MIX and starts wide open, the rest start centred.
+     *
+     * Leaving these zero is not a cosmetic bug. fx_chan_set_type replays a
+     * reverb's slots through the dispatcher, so a zeroed DECAY slot loaded
+     * a reverb with no tail at all -- which is exactly what test_verb
+     * reported the moment the slots went in. */
+    {
+        uint8_t k;
+        c->p[0] = 127;
+        for (k = 1; k < FM1_FX_NPARM; k++) c->p[k] = 64;
+        /* Except the reverb's PREDELAY and ATTACK, which are neutral at
+         * zero rather than at mid-scale. Same reasoning and the same two
+         * numbers as the FX1 P7 entry in fm1_params.h -- the engine's
+         * defaults and the parameter table's have to agree, or a channel
+         * sounds one way until the first time anything writes that slot. */
+        c->p[6] = c->p[7] = 0;
+    }
+    for (uint32_t o = 0; o < FM1_NODE_OUTS; o++) {
+        c->dest[o] = DEST_OFF;
+        c->gain[o] = 127;
+    }
+    fx_chan_reset_state(c);
+    /* UNCONDITIONAL here, and only here. This is construction -- the struct
+     * may be anywhere on a stack and `line_dirty` with it -- so there is no
+     * flag to trust yet. Every other path through the clear is guarded. */
+    fx_chan_clear_line(c);
 }
 
 static inline void fx_rack_init(fx_rack_t *r)
@@ -1285,7 +1346,15 @@ static inline void fx_rack_init(fx_rack_t *r)
 }
 
 /* Defined below, beside the setters it dispatches to: this replays a
- * reverb's slots through it when the type changes. */
+ * reverb's slots through it when the type changes.
+ *
+ * The TYPE is an argument rather than a read of c->type, because the one
+ * caller that cannot use c->type is the type change itself: it has to derive
+ * the new effect's state BEFORE it publishes the new type, or an audio
+ * interrupt lands on a reverb with no geometry loaded. fx_chan_set_slot_q8
+ * below is the ordinary entry point and passes c->type. */
+static inline void fx_chan_set_slot_as(fx_chan_t *c, uint8_t type,
+                                       uint8_t k, int32_t q8);
 static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8);
 
 /* CUTOFF into all three stages of both sides, from P1.
@@ -1365,37 +1434,60 @@ static inline void fx_lphp_set_res(fx_chan_t *c, uint8_t res)
     fx_lphp_apply_cut(c);           /* casc_g has moved; the tuning follows */
 }
 
+/* THE ONE EXPENSIVE GESTURE IN THE INSTRUMENT, and the shape of it is what
+ * the owner hears as a pop: steady state is fine, changing something is not.
+ *
+ * Measured on pi32v2 (scripts/measure-change-cycles.sh), the old form cost
+ * 71,456 instructions to load a delay and 98,686 to load a reverb, against a
+ * block budget of 1,393,152 -- 5% to 7% of a block at one instruction per
+ * cycle, and the device has measured about twice the emulator's count. Of
+ * that, 49,155 was one line: a 16384-iteration int16 clear of a 32 KiB
+ * buffer, run on EVERY type whether or not the incoming effect reads it.
+ *
+ * Three things changed, in descending order of what they were costing:
+ *
+ *   1. THE CLEAR IS OWED, NOT AUTOMATIC. It exists so that a delay switched
+ *      on into a reverb's leftovers cannot replay them -- a statement about
+ *      what the INCOMING type will read. Seven of the ten types read the
+ *      line not at all (FX_USES_LINE), and a line nothing has written since
+ *      it was last zeroed is already clean (c->line_dirty). Both guards
+ *      preserve the invariant exactly; neither weakens it.
+ *   2. IT CLEARS WORDS, NOT HALFWORDS. Same bytes, half the stores, through
+ *      the int32 view the reverb already reads the buffer with.
+ *   3. THE NEW TYPE IS PUBLISHED LAST. This used to run fx_chan_init --
+ *      which put every cable at DEST_OFF -- and then set c->type to the new
+ *      value BEFORE deriving the state that type needs. The audio interrupt
+ *      runs on the other side of this function, so a block landing in that
+ *      window rendered the channel unrouted, or rendered a reverb with no
+ *      geometry loaded. Now the channel holds FX_NONE -- a wire, cables and
+ *      controls intact -- for the whole of the work, and becomes the new
+ *      effect in one byte when the effect is ready to be one.
+ *
+ * The controls no longer need saving and restoring either: fx_chan_reset_state
+ * resets the audio state and nothing else, so there is nothing to put back.
+ */
 static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
 {
     if (t >= FX_NTYPES || t == c->type) return;
-    uint8_t p1 = c->p1, p2 = c->p2, mix = c->mix;
-    uint8_t psave[FM1_FX_NPARM];
-    { uint8_t k; for (k = 0; k < FM1_FX_NPARM; k++) psave[k] = c->p[k]; }
-    /* The FRACTION of P1 survives too. It did not: fx_chan_init reset
-     * p1_q8 to the default 64 << 8 while p1 was restored to whatever the
-     * player had set, so after a type change the byte and the Q8 value the
-     * engine actually reads disagreed. On the filters that went unnoticed
-     * because set_type retunes from the byte and the next knob movement
-     * overwrites p1_q8 from the slew accumulator anyway -- but it is the
-     * fine-editing fault from bug family 2 sitting in wait. */
-    int32_t p1_q8 = c->p1_q8;
-    uint8_t dst[FM1_NODE_OUTS], gn[FM1_NODE_OUTS];
-    uint32_t o;
-    for (o = 0; o < FM1_NODE_OUTS; o++) { dst[o] = c->dest[o]; gn[o] = c->gain[o]; }
-    fx_chan_init(c);            /* state across a type change is meaningless */
-    c->type = t;
-    c->taps = (uint8_t)(t == FX_CHORUS);
-    c->p1 = p1; c->p1_q8 = p1_q8; c->p2 = p2; c->mix = mix;
-    /* and the slots, for the same reason the three above survive: changing
-     * the TYPE must not silently move the controls. */
-    { uint8_t k; for (k = 0; k < FM1_FX_NPARM; k++) c->p[k] = psave[k]; }
-    /* The cables survive a type change: where a channel goes is a patch
-     * decision, not a property of what it happens to contain. */
-    for (o = 0; o < FM1_NODE_OUTS; o++) { c->dest[o] = dst[o]; c->gain[o] = gn[o]; }
+
+    /* A WIRE, FIRST AND ATOMICALLY. One byte, so no interrupt can see a
+     * half-written type; the cables, the controls and the mix stay where the
+     * player put them, so the channel goes on passing its input through
+     * rather than falling silent while the new effect is built. */
+    c->type = FX_NONE;
+    fx_chan_reset_state(c);     /* state across a type change is meaningless */
+
+    /* The buffer, only if the incoming effect will read it and only if
+     * anything has written it since it was last zeroed. */
+    if (FX_USES_LINE(t)) {
+        if (c->line_dirty) fx_chan_clear_line(c);
+        c->line_dirty = 1;
+    }
+
     if (t == FX_CRUSH) {
         /* Derived state follows the knobs across a type change, the same way
-         * the filter's coefficients do below. fx_chan_init above reset them
-         * to the DEFAULT 64, not to whatever p1/p2 were restored to. */
+         * the filter's coefficients do below. fx_chan_reset_state above reset
+         * them to the DEFAULT 64, not to whatever p1/p2 hold. */
         c->cr_inc  = fm1_crush_inc_q8(c->p1_q8);
         c->cr_step = fm1_crush_step(c->p2);
     }
@@ -1413,25 +1505,29 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
         c->d_pl = c->d_cl = c->d_pr = c->d_cr = 0;
         c->fb    = ((int32_t)c->p2 * 122) / 127;
         /* SPREAD, replayed for the reason the reverb replays its five: the
-         * slot survived the type change (psave above) but the state it
-         * drives did not, because fx_chan_init reset d_rmul to the default.
+         * slot itself survives a type change but the state it drives does
+         * not, because fx_chan_reset_state put d_rmul back at the default.
          * Without this, passing a channel through another type and back
          * silently returns a wide delay to ping-pong while the screen goes
          * on reading what the player set -- and fx_chan_set_slot_q8 cannot
          * have applied it on the way in either, since the type was not
-         * DELAY yet. AFTER d_tgt above, which it is derived from. */
-        fx_chan_set_slot_q8(c, 4, (int32_t)c->p[4] << 8);
+         * DELAY yet. AFTER d_tgt above, which it is derived from.
+         *
+         * Through the _as form: c->type is still FX_NONE here and stays
+         * that way until the bottom of this function, so the dispatcher has
+         * to be told which effect it is configuring. */
+        fx_chan_set_slot_as(c, t, 4, (int32_t)c->p[4] << 8);
         /* Set, not slewed toward, for d_q8's reason three lines up: the
          * line was just cleared, so a glide would only be audible as the
          * right tap taking a couple of seconds to find its place. */
         c->d_rq8 = c->d_rtgt;
-        /* DAMP, replayed for exactly the reason MODE is: the slot survived
-         * the type change in psave[] but fx_chan_init has just put the
-         * one-pole back at the default corner. Without this, passing a
-         * channel through another type and back returns a dub-dark delay
-         * to the middle of the knob while the screen goes on reading what
-         * the player set. */
-        fx_chan_set_slot_q8(c, 3, (int32_t)c->p[3] << 8);
+        /* DAMP, replayed for exactly the reason MODE is: the slot survives
+         * the type change but fx_chan_reset_state has just put the one-pole
+         * back at the default corner. Without this, passing a channel
+         * through another type and back returns a dub-dark delay to the
+         * middle of the knob while the screen goes on reading what the
+         * player set. */
+        fx_chan_set_slot_as(c, t, 3, (int32_t)c->p[3] << 8);
     }
     if (FX_IS_VERB(t)) {
         /* Which room, and what the second knob does in it. The geometry,
@@ -1444,7 +1540,7 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
         {
             uint8_t k;
             for (k = 1; k <= 7; k++)       /* 6 and 7 are PREDELAY, ATTACK */
-                fx_chan_set_slot_q8(c, k, (int32_t)c->p[k] << 8);
+                fx_chan_set_slot_as(c, t, k, (int32_t)c->p[k] << 8);
         }
     }
     if (t == FX_LP || t == FX_HP) {
@@ -1458,6 +1554,14 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
          * filter. */
         fx_lphp_set_res(c, c->p2);
     }
+
+    /* PUBLISHED LAST, and in that order: fx_chan_tick reads `taps` only on
+     * the chorus, so writing it first cannot be seen by anything, while
+     * writing `type` first would expose every line above as a half-built
+     * effect. One byte, so the audio interrupt sees the old effect or the
+     * new one and never a mixture of the two. */
+    c->taps = (uint8_t)(t == FX_CHORUS);
+    c->type = t;
 }
 
 /* --- how many reverbs the device can afford ------------------------------
@@ -1558,11 +1662,24 @@ static inline void fx_chan_set_p1(fx_chan_t *c, uint8_t v)
 
 static inline void fx_chan_set_p2_q8(fx_chan_t *c, int32_t q8)
 {
+    uint8_t v, moved;
     if (q8 < 0) q8 = 0;
     if (q8 > 127 << 8) q8 = 127 << 8;
-    c->p2 = (uint8_t)(q8 >> 8);
-    if (c->type == FX_LP || c->type == FX_HP)
-        fx_lphp_set_res(c, c->p2);          /* BOTH stages, and derated */
+    v = (uint8_t)(q8 >> 8);
+    /* P2 HAS NO FRACTION ON THE FILTER. fx_lphp_set_res takes the byte and
+     * nothing else, so an unchanged byte is a solve already done -- and that
+     * solve is 4,883 instructions at 24 dB on pi32v2, 0.35% of a block at
+     * one instruction per cycle and about twice that on the device. The
+     * modulation matrix pushes this setter every block for as long as a row
+     * is live (Drone::ModPushGlobals), so without the compare a slow LFO on
+     * an effect's RESONANCE re-solved the cascade for every block it spent
+     * sitting on one value. The other three branches below are a table read
+     * and a multiply and do not need guarding. */
+    moved = (uint8_t)(v != c->p2);
+    c->p2 = v;
+    if (c->type == FX_LP || c->type == FX_HP) {
+        if (moved) fx_lphp_set_res(c, v);   /* BOTH stages, and derated */
+    }
     else if (c->type == FX_CRUSH)
         c->cr_step = fm1_crush_step(c->p2);
     else if (c->type == FX_DELAY)
@@ -1614,7 +1731,8 @@ static inline void fx_chan_set_p3(fx_chan_t *c, uint8_t v)
  * whether the octave shifter is crossfaded in); DECAY, DAMP, DIFFUSION and
  * SHIMMER were already per-channel variables that the three old reverb
  * TYPES set from constants -- they only ever needed a knob pointed at them. */
-static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8)
+static inline void fx_chan_set_slot_as(fx_chan_t *c, uint8_t type,
+                                       uint8_t k, int32_t q8)
 {
     uint8_t v;
     if (q8 < 0) q8 = 0;
@@ -1625,7 +1743,7 @@ static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8)
 
     if (k == 0) { c->mix = v; return; }          /* MIX, every type */
 
-    if (FX_IS_VERB(c->type)) {
+    if (FX_IS_VERB(type)) {
         switch (k) {
         case 1: {                                 /* ROOM */
             uint8_t room = fm1_fx_room(v);
@@ -1688,7 +1806,7 @@ static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8)
          * panel printed a percentage for it. Q8 in, because the corner is
          * exponential and SHIFT should reach between the knob's steps the
          * way it does on every other tuned control. */
-        if (c->type == FX_DELAY)
+        if (type == FX_DELAY)
             fm1_tpt1_set_pitch(&c->damp, fm1_fx_damp_pitch(q8));
         else
             fx_chan_set_p3(c, v);
@@ -1701,13 +1819,19 @@ static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8)
          * The TARGET moves here and the tap walks to it in fx_delay1. This
          * is a knob a player sweeps now rather than a three-way switch they
          * click, so the step it used to take is a tear. */
-        if (c->type == FX_DELAY) {
+        if (type == FX_DELAY) {
             c->d_rmul = fm1_fx_dly_spread(v);
             c->d_rtgt = fx_dly_rtgt(c);
         }
         break;
     default: break;                  /* this type does not use the slot */
     }
+}
+
+/* The ordinary entry point: whatever the channel is holding right now. */
+static inline void fx_chan_set_slot_q8(fx_chan_t *c, uint8_t k, int32_t q8)
+{
+    fx_chan_set_slot_as(c, c->type, k, q8);
 }
 
 static inline void fx_chan_set_dest(fx_chan_t *c, uint8_t d)

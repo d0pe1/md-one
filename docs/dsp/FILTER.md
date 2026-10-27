@@ -226,6 +226,13 @@ response *below* the corner. At Q = 3.1 the gain at `0.26*fc` is +0.60 dB,
 which is correct behaviour and not a passband error. **P1 is a claim about DC**
 — measure at `fc/32` or lower, or at RES 0.
 
+There is a second trap and it belongs to the **slope** rather than to the
+resonance. "Well below the corner" is a different frequency for each slope: a
+one-pole is already −0.26 dB at `fc/4` *by construction*, where a two-pole is
+−0.017 dB there. A passband set that is one fixed fraction of `fc` for all
+three slopes asks a correct one-pole for a number it cannot produce. **The
+passband set is therefore defined per slope**, and 3.3 derives it.
+
 ### 2.2 The corner convention: −3 dB at every slope
 
 **Claim C1.** The frequency at which the lowpass is **−3.01 dB** shall equal
@@ -348,8 +355,53 @@ the filter (section 3.2).
 the same signal with the filter bypassed, **no harmonic below 16 kHz may
 deviate by more than 0.5 dB**, and total energy shall match within 0.25 dB.
 
-**Claim T2 (the structural requirement behind T1).** The **maximum cutoff must
-lie at or above the top of the audio band** — at or above 20 kHz.
+**Claim T2 (the structural requirement behind T1).** At knob 127, RES 0, every
+slope, measured **against bypass**, the loss shall be **≤ 0.5 dB at 16 kHz**
+and **≤ 1.5 dB at 18 kHz**. This is a requirement on the **range**; it is
+stated in the units a player has, which are decibels of audible loss and not
+the position of a nominal corner.
+
+**T2 used to read "the maximum cutoff must lie at or above 20 kHz", and that
+was wrong in two independent ways.**
+
+*It does not deliver what it was written for.* A lowpass is −3.01 dB **at** its
+corner by the convention this document adopts (2.2), and at knob 127 the
+cascade cannot be compensated because there is no table above it, so it is
+−6.02 dB there. A corner placed exactly at 20 kHz would still be about **6 dB
+down at 20 kHz** — the very frequency T2 named. Measured today with the top at
+19845 Hz the 24 dB slope is **−7.39 dB at 20 kHz**; moving the top to 20000 Hz
+would take that to roughly −6 dB. The reading T2 was meant to redeem stays a
+failure either way.
+
+*And what it was reaching for is unreachable at this sample rate.* To be within
+0.5 dB at 20 kHz a four-pole needs `(1 + x^4)^(-1) >= 10^(-0.025)`, i.e.
+`x <= 0.494`, i.e. a corner at **40.5 kHz** — nearly twice Nyquist. **No cutoff
+range at 44.1 kHz can make 20 kHz transparent on a four-pole lowpass.** T2 as
+written was not a demanding requirement, it was an impossible one, and the
+155 Hz by which the table misses 20 kHz is not why it fails.
+
+**Where the two numbers come from.** 16 kHz and 0.5 dB are T1's: the frequency
+the original fault hid above, and a tilt across the top octave that is under
+any published JND. 18 kHz is one probe past the top of T1's set, and its bar is
+**derived rather than measured** — the gentlest slope here falls at
+6 dB/octave, and 18 kHz is `log2(18/16) = 0.170` octave above 16 kHz, so a
+filter that meets 0.5 dB at 16 kHz and is merely continuing to roll off at its
+asymptotic rate cannot be worse than `0.5 + 6*0.170 = 1.52 dB` there. Rounded
+to **1.5 dB**. Anything worse than that at 18 kHz is not rolling off gently
+past 16 kHz; it is cornered inside the band, which is the fault itself (4.3).
+
+**It is still a range requirement and no filter design can meet it.** It is
+read fully open **against bypass**, not against theory, for the reason 4.3
+gives: theory agrees perfectly with a filter that is correctly rolling off
+exactly the octave the player wanted to keep.
+
+**And the original fault fails it loudly.** The 12543 Hz table at knob 127,
+24 dB/oct, scores **−20.8 dB at 16 kHz and −34.8 dB at 18 kHz** (exact bilinear
+reference at a corner of note 127 = 12543.85 Hz; the measurement of the day
+read −20.3 dB at 16 kHz, so the reference is good to half a decibel). Even the
+**6 dB** slope scores **−9.2 dB at 18 kHz**. Against bars of 0.5 dB and 1.5 dB
+that is a failure by 20 and 33 decibels, on every slope — forty times and
+twenty times the bar. Nothing this claim exists to catch has been let through.
 
 T2 is the one that is easy to get wrong because it does not look like a filter
 property at all. A correct lowpass has **no flat region above its corner**. If
@@ -370,10 +422,19 @@ clamp above note 114 leaked the top end through instead of rolling it off.
 order of events and worth expecting whenever a block is corrected.
 
 The current range satisfies T2 by offsetting the knob 8 semitones: position *p*
-tunes to MIDI note *p* + 8, so the top is note 135 = 19912 Hz and the bottom
+tunes to MIDI note *p* + 8, so the top is note 135 = 19912 Hz — 19845 Hz after
+the `MAX_OF_FS = 0.45` clamp in `gen_tpt_table.py` (§5 gap 6) — and the bottom
 moves from 8.2 Hz to 13.0 Hz, which costs nothing because both are far below
 anything the instrument can make. A step is still exactly one semitone; only
 the two ends moved.
+
+**The range is not moved a second time.** Reaching a *nominal* 20 kHz corner
+would need a ninth semitone of offset (note 136 = 21096 Hz) **and**
+`MAX_OF_FS` raised from 0.45 to 0.454, because note 135 is below 20 kHz and no
+clamp can lift it. That buys **13.5 cents** of corner at the very top of the
+knob, leaves the 20 kHz loss at about 6 dB anyway, shifts every saved patch's
+cutoff by another semitone, and costs a second `PATCH_MAGIC` bump. The engine
+is right here and the claim was wrong; the claim is what changed.
 
 ### 2.6 Bandpass and highpass conventions
 
@@ -470,8 +531,59 @@ curve.
 
 For a cutoff `fc`, derive the harmonic sets:
 
-- **PASSBAND set** — all *n* with `n*f0 <= fc/4` at RES 0, or `n*f0 <= fc/32`
-  at any resonance (2.1).
+- **PASSBAND set** — the harmonics low enough that a **correct** filter of that
+  slope is flat there by construction. **The edge is per slope**, because the
+  width of a filter's flat region is set by its number of poles and by nothing
+  else:
+
+  | Slope | Passband edge at RES 0 | What a correct filter reads at the edge |
+  | --- | --- | --- |
+  | 6 dB, one pole | `n*f0 <= fc/16` | **−0.0169 dB** |
+  | 12 dB, Butterworth | `n*f0 <= fc/4` | **−0.0169 dB** |
+  | 24 dB, compensated cascade | `n*f0 <= fc/4` | **−0.0141 dB** |
+
+  At **any resonance above 0**, `n*f0 <= fc/32` at every slope. That bound is
+  2.1's resonance trap and is a separate thing from this one.
+
+  **Why it cannot be `fc/4` on the 6 dB slope.** A one-pole is
+  `|H| = (1 + x^2)^(-1/2)`, so at `x = 1/4` it is **−0.2633 dB — by
+  construction**, and a one-pole that reads anything else there is the one that
+  is broken. A1's bar is ±0.10 dB. An `fc/4` passband set applied to the 6 dB
+  slope is therefore **mathematically unsatisfiable**: it fails a correct filter
+  for being correct. Measured at knob 89, 550 Hz, `0.248*fc`: the engine read
+  **−0.255 dB against an exact bilinear reference of −0.255 dB** — agreement to
+  the printed digit, scored as a failure. That is the test being wrong, and the
+  rule in `README.md` that a tolerance may never be loosened to get green
+  assumes the specification is right; here it was not.
+
+  **Where the edges come from.** The edge is the largest binary fraction of
+  `fc` at which the exact response of a correct filter of that slope is within
+  **0.02 dB** — one fifth of A1's ±0.10 dB. The other four fifths are left as
+  the *implementation's* error budget, which is the only thing A1 is actually
+  measuring. Solving `(1 + x^(2P))^(-1/2) >= 10^(-0.002)` gives `x <= 0.0679`
+  for one pole and `x <= 0.2605` for two, hence `fc/16` and `fc/4`; the
+  compensated cascade runs its sections at `1.2465*fc` (2.2), so `fc/4` is
+  flatter still for it. Both edges land on the same quantity, `x^(2P) = 1/256`
+  — the flat region narrows as the `2P`-th root of the tolerance, which is
+  exactly why one fraction of `fc` cannot serve three slopes.
+
+  **The analogue bound is the worst case, so these edges hold at every knob
+  position.** The exact digital reference uses
+  `x = tan(pi*f/fs)/tan(pi*fc/fs)` (2.3), and `tan` is convex on `(0, pi/2)`,
+  so `tan(a)/tan(b) < a/b` for `a < b`. Warping only ever moves a passband
+  harmonic **further** below the corner, never closer: at knob 127 the harmonic
+  sitting at a nominal `fc/4` is at a warped `0.057*fc`. The worst reading is
+  therefore at the bottom of the knob where warping is negligible — which is
+  where the measurement found it.
+
+  **What this costs, and why it is still a real test.** At 110 Hz spacing the
+  6 dB set shrinks from knobs 62…127 to knobs 85…127, because `fc/16 >= f0`
+  needs `fc >= 1760 Hz`; the 12 dB and 24 dB sets do not move at all. The claim
+  is still a flatness claim with a 0.10 dB bar against a theoretical 0.017 dB —
+  six to one — so the sag 4.4 describes is caught at the first knob position
+  where it appears, on all three slopes. The test prints the knob range it
+  covered, so the coverage is visible rather than assumed. What is no longer
+  caught is a correct filter.
 - **CORNER** — the two harmonics bracketing the −3.01 dB crossing. Interpolate
   linearly in dB against log f.
 - **ROLLOFF points** — the harmonics nearest 2·fc, 4·fc and 8·fc. Require each
@@ -488,7 +600,7 @@ exactly the faults this is looking for.
 
 | # | Claim | Procedure | Pass |
 | --- | --- | --- | --- |
-| **A1** | P1 passband | mean dB over the PASSBAND set, every slope, RES ∈ {0, 64, 127} | within **±0.10 dB** of 0.00 at every knob position |
+| **A1** | P1 passband | **every harmonic** in the per-slope PASSBAND set (3.3), every slope, RES ∈ {0, 64, 127} | within **±0.10 dB** of 0.00 at every knob position |
 | **A2** | P3 monotonic energy | sum of measured harmonic *powers*, knob 0→127, RES 0, each slope, FULL | no step loses more than **0.05 dB** |
 | **A3** | C1 corner | interpolated −3.01 dB crossing vs the frequency the knob claims, RES 0, each slope | within **±3 %** at every knob position |
 | **A4** | C2 knob linearity | the same corners, successive differences | **100 ± 10 cents** per step; no flat pair |
@@ -501,6 +613,7 @@ exactly the faults this is looking for.
 | **A11** | T1 fully open | knob 127, RES 0, per harmonic against the same saw through F_OFF | **≤ 0.5 dB** deviation below 16 kHz; total within **0.25 dB** |
 | **A12** | B1 highpass | gain at 8·fc, and at fc/2 and fc/4, RES 0 | **±0.10 dB** of 0.00 in the passband; rolloff per 2.6 |
 | **A13** | B2 bandpass peak | fine sweep near fc, RES ∈ {0, 64, 127}, QUIET | peak **0.00 ±1.0 dB** at every resonance |
+| **A14** | T2 the range reaches | knob 127, RES 0, each slope, against **bypass**, at 16 kHz and at 18 kHz | **≤ 0.5 dB** at 16 kHz and **≤ 1.5 dB** at 18 kHz. Report the 20 kHz figure beside it; it is not a bar (2.5) |
 
 ---
 
@@ -619,6 +732,19 @@ passes). Total energy is strictly monotonic across the knob (A2 passes). Fully
 open, the 24 dB slope is **−0.01 dB at 12.5 kHz and −0.12 dB at 16 kHz** (A11
 passes). The reciprocal helper is **exact to 0.000000 %** over the entire
 cutoff × resonance grid.
+
+Measured 2026-10-27, against A1 and A14 as they now stand. **A1 passes on all
+three slopes at RES ∈ {0, 64, 127}**: worst **−0.015 dB** on the 6 dB slope
+over 162 harmonics spanning knobs 86…127, **−0.016 dB** on the 12 dB and
+**−0.013 dB** on the 24 dB over 753 harmonics each spanning knobs 62…127 —
+in every case equal to the exact bilinear reference at that point to three
+decimal places. **A14 passes**: fully open the loss at 18 kHz is **−1.09 dB
+(6 dB), −0.34 dB (12 dB), −0.68 dB (24 dB)** against a 1.5 dB bar, and at
+16 kHz **−0.49 / −0.06 / −0.12** against 0.5 dB. The 6 dB slope carries the
+least margin at both points, as it must — it is the slope with the widest
+skirt. For the record beside it, the loss at 20 kHz is **−3.34 / −3.70 /
+−7.39 dB**, which is not a bar and cannot be made one at this sample rate
+(2.5).
 
 | # | Gap | Measured | Claim |
 | --- | --- | --- | --- |

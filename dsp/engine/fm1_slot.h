@@ -176,7 +176,14 @@ static inline void fm1_slot_set_key(fm1_slot_t *s, int16_t key, uint32_t inc)
          * per Q8 count, exactly. */
         int32_t d8 = s->p1_q8 - (64 << 8);
         int32_t off = d8 >= 0 ? (d8 * 3 + 8) >> 4 : -(((-d8) * 3 + 8) >> 4);
-        fm1_tpt_set_pitch(&s->svf, (int32_t)key + off);
+        /* _set_note, NOT _set_pitch: `key` is a MIDI pitch and set_pitch
+         * takes a CUTOFF KNOB POSITION, which the tuning table offsets by
+         * FM1_TPT_CUT_OFFSET so a fully open lowpass clears the audio band.
+         * Through the wrong door this resonator sat a minor sixth above the
+         * note it advertises tracking -- 8.00 semitones at every note from 36
+         * to 84, measured (COMB.md 7 gap 4). The two entry points exist so
+         * that the unit is stated here rather than assumed. */
+        fm1_tpt_set_note(&s->svf, (int32_t)key + off);
     }
 }
 
