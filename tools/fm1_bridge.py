@@ -9,6 +9,9 @@ command numbers are documented there and mirrored below.
     fm1_bridge.py dump  my.mdpatch
     fm1_bridge.py load  my.mdpatch
     fm1_bridge.py verify            # dump, restore, dump again, compare
+    fm1_bridge.py bench             # the instrument's own counters, once
+    fm1_bridge.py bench --clear     # ... and zero the peaks, starting a window
+    fm1_bridge.py bench --watch     # ... repeating, so a peak can be seen settle
 
 NOTHING HERE HARDCODES A PATCH LAYOUT. The sizes come from the device's own
 INFO reply and are checked before a byte is sent, because the one way this
@@ -24,7 +27,10 @@ import time
 ID = (0x7D, 0x4D, 0x31)          # non-commercial manufacturer ID, then "M1"
 
 C_HELLO, C_DUMP, C_LOAD_BEGIN, C_LOAD_DATA, C_LOAD_END, C_SUBSCRIBE = 1, 2, 3, 4, 5, 6
-R_INFO, R_DATA, R_END, R_ACK, R_CHANGE = 0x41, 0x42, 0x43, 0x44, 0x45
+C_TELEMETRY = 7
+R_INFO, R_DATA, R_END, R_ACK, R_CHANGE, R_TELE = 0x41, 0x42, 0x43, 0x44, 0x45, 0x46
+
+T_CLEAR = 0x01                   # zero the peaks AFTER sampling them
 
 ACK = {
     0: "ok",
@@ -153,6 +159,14 @@ class Bridge:
         if got != want:
             raise SystemExit("the dump did not check: %04X against %04X" % (got, want))
         return bytes(buf)
+
+    def telemetry(self, clear=False):
+        """One TELE frame, parsed. `clear` zeroes the peaks after sampling."""
+        self.send(C_TELEMETRY, bytes([T_CLEAR if clear else 0]))
+        cmd, b = self.recv()
+        if cmd != R_TELE:
+            raise SystemExit("expected telemetry, got command 0x%02X" % cmd)
+        return parse_tele(b)
 
     def subscribe(self, on=True):
         self.send(C_SUBSCRIBE, bytes([1 if on else 0]))
@@ -344,6 +358,233 @@ def where(off, nfo, state=None):
     return "past the end of the patch (%d)" % off
 
 
+# --- telemetry -------------------------------------------------------------
+#
+# The device side is br_telemetry in firmware/firmware/src/bridge.c, and the
+# argument for this shape is written out there. The short of it: the frame
+# carries RAW 24 MHz TICKS and the numbers needed to divide them, never a
+# percentage of a clock nobody has measured. The 240 MHz core figure the rest
+# of the repository quotes is marked "[community]" and this firmware sets no
+# PLL, so a budget derived from it would be a guess wearing a decimal point.
+#
+# What IS trustworthy is TIMER4, free-running off the 24 MHz crystal, and the
+# 44100 Hz the DAC is clocked at. Both arrive in the frame rather than being
+# written down here, so this tool cannot drift away from the firmware the way
+# a mirrored constant does.
+
+TELE_LEN = 52                    # BR_TELE_REV 1; a longer frame is a newer one
+
+TELE_FIELDS = (
+    # (name, offset, width) -- br_telemetry writes them in this order, LE.
+    ("load_ticks",       1, 4), ("load_peak",       5, 4),
+    ("load_frames",      9, 2), ("load_peak_frames", 11, 2),
+    ("load_blocks",     13, 4), ("midi_gap_peak",  17, 4),
+    ("paint_peak",      21, 4), ("tele_ticks",     25, 4),
+    ("ticks_per_us",    29, 1), ("fs",             30, 4),
+    ("mips_x10",        34, 2), ("alu_mips_x10",   36, 2),
+    ("bench_level",     38, 1), ("bench_levels",   39, 1),
+    ("split",           40, 1), ("voices",         41, 1),
+    ("cpu1",            42, 1), ("c1_trace",       43, 4),
+    ("uptime_ms",       47, 4), ("dirty",          51, 1),
+)
+
+CPU1 = {0: "never started", 1: "up", 2: "bad job", 3: "timed out"}
+
+
+def parse_tele(b):
+    if len(b) < TELE_LEN:
+        raise SystemExit("telemetry frame is %d bytes, this host wants %d -- "
+                         "older firmware?" % (len(b), TELE_LEN))
+    t = {"rev": b[0]}
+    for name, off, width in TELE_FIELDS:
+        t[name] = int.from_bytes(b[off:off + width], "little")
+    return t
+
+
+def pct_x10(ticks, frames, t):
+    """Load as tenths of a percent of the block's own time budget.
+
+    n frames take n/fs seconds and the counter runs at ticks_per_us * 1e6 Hz,
+    so percent = 100 * ticks * fs / (n * rate). ui_draw_load in ui.c does the
+    same division as ticks * 441 / (2400 * n), which is this expression with
+    44100 and 24 substituted and then reduced -- so the whole-number part of
+    what prints here is the number on the instrument's own screen, not a
+    second opinion about it. Integer throughout, for the same reason the
+    firmware is: so the two cannot round apart.
+    """
+    rate = t["ticks_per_us"] * 1000000
+    if not frames or not rate:
+        return None
+    return 1000 * ticks * t["fs"] // (frames * rate)
+
+
+def ms_x1000(ticks, t):
+    """Ticks as microseconds, which is ticks / 24 and wants no rounding."""
+    return ticks * 1000 // t["ticks_per_us"] if t["ticks_per_us"] else 0
+
+
+def fmt_x10(v, unit=""):
+    return "--" if v is None else "%d.%d%s" % (v // 10, v % 10, unit)
+
+
+def fmt_ms(ticks, t):
+    us = ms_x1000(ticks, t) // 1000
+    return "%d.%03d" % (us // 1000, us % 1000)
+
+
+def bench_table(t, bench_names=None):
+    """The figures, as a human reads them. Every line says its own units."""
+    n = t["load_frames"] or 1
+    pn = t["load_peak_frames"] or n
+    rate = t["ticks_per_us"] * 1000000
+    budget = n * rate // t["fs"] if t["fs"] else 0
+    lvl = t["bench_level"]
+    name = (bench_names[lvl] if bench_names and lvl < len(bench_names)
+            else "level %d" % lvl)
+
+    out = []
+    # Uptime is the one figure already in milliseconds -- fm1_ms, off TIMER5 --
+    # so it is the one that does not go through the tick conversion. It is in
+    # the frame to answer "is this still the run I cleared the peaks in", which
+    # a reboot mid-measurement would otherwise hide.
+    out.append("  telemetry rev %d   up %d.%03d s   %d blocks since the last clear"
+               % (t["rev"], t["uptime_ms"] // 1000, t["uptime_ms"] % 1000,
+                  t["load_blocks"]))
+    out.append("  bench patch %s   %d voices (%d here / %d offered)   "
+               "core1 %s (%08X)%s"
+               % (name, t["voices"], t["split"], t["voices"] - t["split"],
+                  CPU1.get(t["cpu1"], "state %d" % t["cpu1"]), t["c1_trace"],
+                  "   EDITED" if t["dirty"] else ""))
+    out.append("")
+    out.append("  audio block            ticks     of budget")
+    out.append("    last               %8d       %6s %%"
+               % (t["load_ticks"], fmt_x10(pct_x10(t["load_ticks"], n, t))))
+    out.append("    peak               %8d       %6s %%"
+               % (t["load_peak"], fmt_x10(pct_x10(t["load_peak"], pn, t))))
+    out.append("    budget (%d frames at %d Hz)  %d ticks = %s ms"
+               % (n, t["fs"], budget, fmt_ms(budget, t)))
+    out.append("")
+    out.append("  main loop              ticks       ms")
+    out.append("    worst MIDI gap     %8d   %8s" % (t["midi_gap_peak"],
+                                                     fmt_ms(t["midi_gap_peak"], t)))
+    out.append("    worst paint        %8d   %8s" % (t["paint_peak"],
+                                                     fmt_ms(t["paint_peak"], t)))
+    # What this very command cost, measured on the device. bridge_service runs
+    # between two midi_service calls, so a telemetry request widens the next
+    # MIDI gap by about this much -- which is why it is printed next to it
+    # rather than described as negligible somewhere in a comment.
+    out.append("    this command       %8d   %8s   (so polling fast inflates"
+               " the gap above)" % (t["tele_ticks"], fmt_ms(t["tele_ticks"], t)))
+    out.append("")
+    out.append("  measured CPU: mixed loop %s MIPS, ALU loop %s MIPS "
+               "(no clock assumed)"
+               % (fmt_x10(t["mips_x10"]), fmt_x10(t["alu_mips_x10"])))
+    return "\n".join(out)
+
+
+def bench_row(t):
+    """One line, for watching a peak settle."""
+    n = t["load_frames"] or 1
+    pn = t["load_peak_frames"] or n
+    return ("  %7d blk   now %6s%%   peak %6s%%   gap %8s ms   "
+            "paint %8s ms"
+            % (t["load_blocks"],
+               fmt_x10(pct_x10(t["load_ticks"], n, t)),
+               fmt_x10(pct_x10(t["load_peak"], pn, t)),
+               fmt_ms(t["midi_gap_peak"], t), fmt_ms(t["paint_peak"], t)))
+
+
+def bench(br, clear, watching, interval):
+    """CLEAR, PLAY, READ -- in that order, which is the only honest one.
+
+    The clear is folded into the first read rather than sent as a frame of its
+    own, so the window starts at a point the device chose and reported, not at
+    whenever a second round trip happened to land.
+    """
+    names = load_bench_names()
+    t = br.telemetry(clear=clear)
+    if clear:
+        print("  peaks zeroed -- what follows is the window that starts now")
+    print(bench_table(t, names))
+    if not watching:
+        return
+    print("\n  watching every %.1f s -- play, turn a knob, Ctrl-C to stop"
+          % interval)
+    try:
+        while True:
+            time.sleep(interval)
+            # NEVER clearing in the loop: the point of watching is to see a
+            # peak stop moving, and a peak cleared every tick is a peak that
+            # only ever reports the last second.
+            print(bench_row(br.telemetry(clear=False)))
+    except KeyboardInterrupt:
+        print("\n  final:")
+        print(bench_table(br.telemetry(clear=False), names))
+
+
+def load_bench_names():
+    """The built-in load tests' names, from the firmware's own table.
+
+    Same stop-gap as load_names: read FM1_BENCH_NAME out of the header rather
+    than keeping a copy here that goes stale the first time a level is added
+    and then mislabels every level after it.
+    """
+    import os
+    import re
+    d = os.path.dirname(os.path.abspath(__file__))
+    for rel in ("../firmware/firmware/src/fm1_pages.h",
+                "../dsp/engine/fm1_pages.h"):
+        try:
+            src = open(os.path.join(d, rel), encoding="utf-8",
+                       errors="replace").read()
+        except OSError:
+            continue
+        m = re.search(r"FM1_BENCH_NAME\s*\[[^\]]*\]\s*=\s*\{(.*?)\}", src, re.S)
+        if m:
+            return re.findall(r'"([^"]*)"', m.group(1))
+    return None
+
+
+def selftest():
+    """The host side, exercised against the protocol with no device present.
+
+    A telemetry frame is BUILT the way br_telemetry builds it, pushed through
+    the same pack7 the wire uses and the same unpack7 the receive path uses,
+    then parsed and printed. It proves the offsets, the packing and the
+    arithmetic agree end to end; it proves nothing about the instrument.
+
+    THE NUMBERS BELOW ARE INVENTED. They are chosen so the percentages come
+    out at values that can be checked by hand: 109088 ticks of a 139319-tick
+    budget is 78.3%, and 24000 ticks at 24 MHz is exactly 1.000 ms.
+    """
+    def w(v, n):
+        return int(v).to_bytes(n, "little")
+
+    body = (bytes([1])
+            + w(109088, 4) + w(118000, 4)       # last / peak block ticks
+            + w(256, 2) + w(256, 2)             # frames, frames at the peak
+            + w(1723, 4)                        # blocks since the clear
+            + w(24000, 4) + w(62400, 4)         # MIDI gap, paint
+            + w(3120, 4)                        # what the last call cost
+            + bytes([24]) + w(44100, 4)         # the crystal, the sample rate
+            + w(944, 2) + w(2103, 2)            # MIPS in tenths
+            + bytes([0, 5, 3, 4, 1])            # bench lvl/n, split, voices, cpu1
+            + w(0xC1000002, 4) + w(123456, 4)   # breadcrumb, uptime ms
+            + bytes([0]))
+    assert len(body) == TELE_LEN, len(body)
+
+    wire = pack7(body)                          # exactly what br_send sends
+    t = parse_tele(unpack7(wire))
+    assert t["load_ticks"] == 109088 and t["fs"] == 44100
+    assert t["c1_trace"] == 0xC1000002
+    print("  SELFTEST -- a SYNTHETIC frame, not a device. Invented numbers.")
+    print("  %d body bytes -> %d on the wire -> parsed back identical\n"
+          % (len(body), len(wire)))
+    print(bench_table(t, load_bench_names()))
+    print("\n  one watch row from the same frame:")
+    print(bench_row(t))
+
+
 def watch(br, nfo):
     # A MIRROR, not just a feed. The FX slots cannot be named without
     # knowing what each channel currently is, so the host keeps the patch
@@ -373,10 +614,23 @@ def watch(br, nfo):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("action",
-                    choices=["info", "dump", "load", "verify", "watch"])
+                    choices=["info", "dump", "load", "verify", "watch", "bench"])
     ap.add_argument("file", nargs="?")
     ap.add_argument("--port", default="FM-1", help="substring of the MIDI port name")
+    ap.add_argument("--clear", action="store_true",
+                    help="bench: zero the peaks after reading them")
+    ap.add_argument("--watch", action="store_true",
+                    help="bench: keep reading, so a peak can be seen settle")
+    ap.add_argument("--interval", type=float, default=1.0,
+                    help="bench --watch: seconds between reads (default 1.0). "
+                         "Reading faster widens the MIDI gap being measured.")
+    ap.add_argument("--selftest", action="store_true",
+                    help="bench: parse a synthetic frame, no device needed")
     a = ap.parse_args()
+
+    if a.action == "bench" and a.selftest:
+        selftest()
+        return
 
     try:
         br = Bridge(a.port)
@@ -394,6 +648,10 @@ def main():
 
         if a.action == "watch":
             watch(br, nfo)
+            return
+
+        if a.action == "bench":
+            bench(br, a.clear, a.watch, a.interval)
             return
 
         if a.action == "dump":

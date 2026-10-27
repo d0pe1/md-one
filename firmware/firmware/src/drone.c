@@ -58,6 +58,22 @@ static volatile uint32_t load_ticks;    /* the last block */
 static volatile uint32_t load_peak;     /* the worst since it was cleared */
 static volatile uint32_t load_frames;   /* how many frames that block was */
 
+/* The two the SCREEN does not need and a MEASUREMENT does.
+ *
+ * PEAK_FRAMES is the frame count of the block that set the peak, not of the
+ * last block. The screen divides the peak by the last block's frame count
+ * because on this build those are always the same number -- HALF_FRAMES is a
+ * constant 256 (platform.c) -- but a percentage that is only right because a
+ * constant happens to be constant is a percentage that goes wrong silently
+ * the day somebody makes the buffer adaptive. The host divides by this one.
+ *
+ * BLOCKS is how many blocks have been rendered since the last clear, which
+ * is the WINDOW the peak was taken over. A peak read one block after a reset
+ * and a peak read after ten seconds of playing are different claims, and
+ * without this they print identically. */
+static volatile uint32_t load_peak_frames;
+static volatile uint32_t load_blocks;
+
 /* --- and what the SCREEN costs the player --------------------------------
  *
  * The same argument, pointed at the other half of the instrument. The audio
@@ -82,6 +98,29 @@ static uint32_t midi_gap_peak;          /* worst ticks between two drains */
 static uint32_t midi_gap_t0;            /* when the last drain happened */
 static uint32_t paint_peak;             /* worst ticks in one repaint */
 
+/* ZERO EVERY PEAK AND RESTART THE WINDOW.
+ *
+ * SHIFT+HOME presses this, the bench loader calls it after it has rebuilt the
+ * patch, and FM-Bridge's TELEMETRY exposes it to a host. One function because
+ * the list had already been copied to two places and a fourth counter added
+ * to one of them is a counter that never gets cleared on the other path.
+ *
+ * midi_gap_t0 is moved to NOW as well, which the two open-coded copies did
+ * not do. Without it the first gap measured after a clear starts at the last
+ * drain BEFORE the clear, so it charges the new window for the old one's
+ * tail -- including, when the clear arrived over the bridge, the cost of the
+ * bridge frame that asked for it. That is precisely the figure a host is
+ * about to quote, so it has to be honest. */
+static void telemetry_clear(void)
+{
+    load_peak = 0;
+    load_peak_frames = 0;
+    load_blocks = 0;
+    midi_gap_peak = 0;
+    midi_gap_t0 = fm1_ticks();
+    paint_peak = 0;
+}
+
 static void app_audio(int32_t *out, uint32_t n)
 {
     uint32_t t0 = fm1_ticks(), dt;
@@ -91,10 +130,11 @@ static void app_audio(int32_t *out, uint32_t n)
     dt = fm1_ticks() - t0;
     load_ticks = dt;
     load_frames = n;
+    load_blocks++;
     /* Peak, not average. An engine that fits on average and overruns one
      * block in fifty is an engine that clicks once a second, and an average
      * is exactly the statistic that hides it. */
-    if (dt > load_peak) load_peak = dt;
+    if (dt > load_peak) { load_peak = dt; load_peak_frames = n; }
 }
 
 /* ---- state (main loop) */
@@ -311,9 +351,9 @@ void drone_bench_apply(uint8_t lvl)
         fm1_drone_note_on(v, st.note[v]);
         fm1_drone_set_gate(v, 1);
     }
-    load_peak = 0;              /* the old peak describes the old patch */
-    midi_gap_peak = 0;          /* and the old screen figures the old page */
-    paint_peak = 0;
+    /* The old peak describes the old patch, and the old screen figures the
+     * old page. */
+    telemetry_clear();
 }
 
 /* A voice sounds if it is unmuted and nothing else is soloed. Applied with
@@ -834,7 +874,7 @@ static void app_main(void)
              * repaint peak are "what does THIS page cost", and a figure from
              * whichever page you happened to pass through on the way answers
              * a question nobody asked. */
-            if (ui_shift) { load_peak = 0; midi_gap_peak = 0; paint_peak = 0; }
+            if (ui_shift) telemetry_clear();
             fm1_nav_press(&ui_nav, M_HOME, (int)ui_shift);
             redraw_req = 1;
         }

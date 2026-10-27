@@ -28,6 +28,8 @@
  *   03 LOAD_BEGIN  size16         -> 44 ACK
  *   04 LOAD_DATA   seq, n, bytes  -> 44 ACK
  *   05 LOAD_END    crc16          -> 44 ACK     applied, or a reason not to
+ *   06 SUBSCRIBE   on             -> 44 ACK,    then 45 CHANGE as things move
+ *   07 TELEMETRY   flags          -> 46 TELE    the instrument's own counters
  *
  * NOTHING IS APPLIED UNTIL THE CRC MATCHES. A patch arrives over several
  * frames and MIDI has no delivery guarantee worth the name -- a USB hub
@@ -52,12 +54,14 @@
 #define BR_C_LOAD_DATA  0x04u
 #define BR_C_LOAD_END   0x05u
 #define BR_C_SUBSCRIBE  0x06u
+#define BR_C_TELEMETRY  0x07u
 
 #define BR_R_INFO       0x41u
 #define BR_R_DATA       0x42u
 #define BR_R_END        0x43u
 #define BR_R_ACK        0x44u
 #define BR_R_CHANGE     0x45u
+#define BR_R_TELE       0x46u
 
 /* ACK codes. Everything that can go wrong says WHICH thing went wrong --
  * a bridge that only answers "no" is a bridge nobody can debug from the
@@ -252,6 +256,151 @@ static void br_subscribe(const uint8_t *b, uint32_t n)
     br_ack(BR_OK);
 }
 
+/* --- TELEMETRY: the counters, read by a computer -------------------------
+ *
+ * Every performance number in this project so far has required the owner to
+ * walk to the instrument, open GLO/BENCH and read a screen. That is how a
+ * change estimated at one or two points of CPU came to be merged and only
+ * later measured at ten, how a stale 96% in a document outlived the owner's
+ * live 85%, and how a twenty-fold improvement in MIDI service latency
+ * shipped with nobody able to demonstrate it. The instrument already COUNTS
+ * all of it. It was simply not reachable from the other end of the cable.
+ *
+ * RAW TICKS, NOT A PERCENTAGE, for the load figures. A percentage needs a
+ * budget, a budget needs the real block size and the real clock, and the
+ * only clock this firmware can honestly name is the 24 MHz CRYSTAL behind
+ * TIMER4 (hal/fm1_time.h). The 240 MHz core figure everything else is quoted
+ * against is marked "[community]" in docs/HARDWARE_ARCHITECTURE.md and this
+ * firmware sets no PLL -- drone_bench_measure_mips exists precisely because
+ * nobody knows it. So the frame carries ticks, the frame count they were
+ * spent on, the tick rate and the sample rate, and the host divides. It
+ * computes the percentage with the SAME integer expression ui_draw_load
+ * uses -- ticks * 441 / (2400 * n) -- so a number printed on the host and a
+ * number on the screen are the same number, not two estimates that agree.
+ * Nothing here invents a core clock. Both MIPS figures are shipped as
+ * measured so the host can say what the chip was doing, not assume it.
+ *
+ * WHAT IS ALSO IN HERE, because each of them is one byte and each would
+ * have caught one of the mistakes above:
+ *
+ *   BENCH LEVEL   which built-in load test is loaded. A CPU figure without
+ *                 the patch behind it is the 96%-versus-85% argument, and
+ *                 this is the only patch identity both ends can agree on
+ *                 without the host dumping six hundred bytes.
+ *   BLOCKS        how many blocks the peak was taken over. A peak read one
+ *                 block after a reset is not the same claim as one read
+ *                 after ten seconds, and they print identically otherwise.
+ *   CPU1 / SPLIT  whether the second core came up and what was asked of it.
+ *                 A measurement taken with one core and compared against one
+ *                 taken with two is not a comparison.
+ *   TELE TICKS    what the PREVIOUS telemetry call cost, measured, so the
+ *                 host can see how much of a MIDI gap this command is
+ *                 itself responsible for rather than being told it is small.
+ *
+ * COST, and whether asking distorts the answer. The handler reads fifteen
+ * words and sends one frame; the send is ota_wire_send, which blocks while
+ * the USB queue drains and is the whole of the expense. It runs in
+ * bridge_service, in the main loop, between two midi_service calls -- so a
+ * telemetry request DOES widen the next MIDI gap by roughly its own
+ * duration. That is why the cost is reported rather than asserted: poll once
+ * a second and the contribution is a tenth of a percent of the window and
+ * visibly smaller than tele_ticks; poll in a tight loop and the gap figure
+ * becomes a measurement of this command. The honest procedure is CLEAR,
+ * play, read -- which is why one call does both.
+ *
+ * It takes no locks, allocates nothing and changes no audio state, so it is
+ * safe while the instrument is playing and while a host is SUBSCRIBEd: it
+ * borrows br_body for the length of one send, and br_scan has already
+ * finished with it by the time bridge_service is next entered.
+ *
+ * TORN READS. drone.c argues that a torn read of a single 32-bit word on
+ * this chip is not a thing, and that argument still holds -- but five of
+ * these words are written by the audio ISR and a SET of five is not one
+ * word. The ISR can land between two of the reads and hand back the last
+ * block's ticks beside the next block's frame count. Today that is
+ * unobservable because HALF_FRAMES is a constant 256, which is also exactly
+ * the kind of accident that stops being true quietly. So the five are read
+ * under a seqlock on load_blocks, which the ISR increments every block: if
+ * the counter is unmoved across the reads, no block completed inside them
+ * and the five are one generation. Bounded to three attempts, because a
+ * retry loop in the main loop is a worse failure than a stale sample, and
+ * three misses in a row means the ISR is firing faster than fifteen loads
+ * can run, which it is not.
+ */
+#define BR_TELE_REV  1u
+#define BR_T_CLEAR   0x01u          /* zero the peaks AFTER sampling them */
+
+static uint32_t br_tele_ticks;      /* what the last TELEMETRY call cost */
+
+static uint32_t br_w32(uint8_t *b, uint32_t w, uint32_t v)
+{
+    b[w++] = (uint8_t)(v & 0xFFu);
+    b[w++] = (uint8_t)((v >> 8) & 0xFFu);
+    b[w++] = (uint8_t)((v >> 16) & 0xFFu);
+    b[w++] = (uint8_t)((v >> 24) & 0xFFu);
+    return w;
+}
+
+static uint32_t br_w16(uint8_t *b, uint32_t w, uint32_t v)
+{
+    b[w++] = (uint8_t)(v & 0xFFu);
+    b[w++] = (uint8_t)((v >> 8) & 0xFFu);
+    return w;
+}
+
+static void br_telemetry(const uint8_t *b, uint32_t n)
+{
+    uint32_t t0 = fm1_ticks();
+    uint32_t lt = 0, lp = 0, lf = 0, lpf = 0, lb = 0;
+    uint32_t w = 0, tries;
+    uint8_t flags = n ? b[0] : 0u;
+
+    for (tries = 0; tries < 3u; tries++) {
+        uint32_t gen = load_blocks;
+        lt  = load_ticks;
+        lf  = load_frames;
+        lp  = load_peak;
+        lpf = load_peak_frames;
+        lb  = gen;
+        if (load_blocks == gen) break;  /* no block completed inside the read */
+    }
+
+    br_body[w++] = BR_TELE_REV;
+    w = br_w32(br_body, w, lt);             /* the last block, 24 MHz ticks */
+    w = br_w32(br_body, w, lp);             /* the worst since the clear */
+    w = br_w16(br_body, w, lf);             /* frames in the last block */
+    w = br_w16(br_body, w, lpf);            /* frames in the worst block */
+    w = br_w32(br_body, w, lb);             /* blocks since the clear */
+    w = br_w32(br_body, w, midi_gap_peak);  /* worst undrained MIDI window */
+    w = br_w32(br_body, w, paint_peak);     /* worst single repaint */
+    w = br_w32(br_body, w, br_tele_ticks);  /* what the LAST of these cost */
+    br_body[w++] = (uint8_t)FM1_TICKS_PER_US;   /* 24: the crystal, not the core */
+    w = br_w32(br_body, w, FS);                 /* the budget's denominator */
+    w = br_w16(br_body, w, drone_bench_mips_x10());  /* mixed loop, tenths */
+    w = br_w16(br_body, w, drone_bench_peak_x10());  /* ALU loop, tenths */
+    br_body[w++] = drone_bench_level();
+    br_body[w++] = (uint8_t)BM_NLEVELS;
+    br_body[w++] = fm1_drone_split();       /* voices kept on this core */
+    br_body[w++] = (uint8_t)NV;
+    br_body[w++] = fm1_cpu1_state();        /* 0 never started, 1 up, 2/3 bad */
+    w = br_w32(br_body, w, fm1_c1_trace);
+    w = br_w32(br_body, w, fm1_ms);         /* uptime, for "is this the same run" */
+    br_body[w++] = (uint8_t)(patch_dirty ? 1u : 0u);
+
+    /* CLEARED AFTER SAMPLING, never instead of it. One round trip is then
+     * both "what did the last window cost" and "start a new window", which
+     * is what a watch loop wants and what keeps the clear from needing a
+     * second frame of its own in the middle of a measurement. */
+    if (flags & BR_T_CLEAR)
+        telemetry_clear();
+
+    br_send(BR_R_TELE, br_body, w);
+
+    /* Measured last, and reported NEXT time, because the send is most of it
+     * and the send has to have happened. */
+    br_tele_ticks = fm1_ticks() - t0;
+}
+
 /* WHAT CHANGED SINCE THE HOST LAST HEARD, as runs of patch bytes.
  *
  * Deltas over the patch image rather than (parameter, value) pairs, because
@@ -350,6 +499,7 @@ static void bridge_service(void)
     case BR_C_LOAD_DATA:  br_load_data(br_body, bn);  break;
     case BR_C_LOAD_END:   br_load_end(br_body, bn);   break;
     case BR_C_SUBSCRIBE:  br_subscribe(br_body, bn);  break;
+    case BR_C_TELEMETRY:  br_telemetry(br_body, bn);  break;
     default: break;                 /* a command from a newer host: ignored */
     }
 }
