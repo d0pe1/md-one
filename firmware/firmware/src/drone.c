@@ -612,11 +612,11 @@ static void draw_keys(uint32_t lit)
                     lit >> k & 1u ? C_ACC : C_BLACK);
         else
             w++;
-    /* In bands, not in one go. This repaints on every note on and off, which
-     * is precisely while MIDI is arriving, and 240 x 28 is 13440 bytes --
-     * nine milliseconds of SPI in a single transfer that ui_pump cannot
-     * interrupt. See cv_blit_rows in ui.c. */
-    cv_blit_rows(0, Y_KEYS);
+    /* This repaints on every note on and off, which is precisely while MIDI
+     * is arriving, and 240 x 28 is 13440 bytes -- nine milliseconds of SPI.
+     * lcd.c splits it into fourteen transfers of 1024 (LCD_CHUNK) so the
+     * pump gets fourteen chances to drain the queue inside it. */
+    cv_blit(0, Y_KEYS);
 }
 
 /* ---- main */

@@ -107,36 +107,23 @@ static void draw_text_cached(uint8_t slot, int32_t x, int32_t y, int32_t w,
                              const felucca_font_t *f, const char *s,
                              uint16_t col, int align);
 
-/* --- blitting a tall canvas without going deaf ----------------------------
+/* --- blitting without going deaf ------------------------------------------
  *
  * ui_pump drains the MIDI queue from inside lcd_sync, which is what lets a
- * repaint stop making the instrument deaf. But lcd_sync is called ONCE PER
- * TRANSFER, before fm1_lcd_wait -- so the pump runs at the START of a wait
- * and then the CPU spins out the rest of that transfer with nothing
- * servicing anything. The yield rate is the TRANSFER rate, not a time.
+ * repaint stop making the instrument deaf. The hole that leaves -- lcd_sync
+ * yields once per transfer, so a long transfer is a long silence -- is now
+ * closed in lcd.c, where LCD_CHUNK caps every lcd_data at 1024 bytes.
  *
- * That is fine for lcd_fill, which already goes out a row at a time, and
- * for draw_text_box, whose cell is 1536 bytes. It is not fine for a
- * full-width canvas: the envelope curve is 240 x 64, one lcd_data of 30720
- * bytes, and at the panel's 12 MHz (lcd.c: BAUD 4) that is 20.5 ms in which
- * ui_pump is not called once. An arriving note waits out all of it.
+ * This file used to carry that cap itself, as eight-row bands around the
+ * three tall canvases. It was in the wrong place and it fixed the wrong
+ * paths: the measured gap stayed at 5.555 ms with nobody touching the
+ * instrument, because the biggest transfer on the boot page is not a canvas
+ * at all but a draw_text_box cell -- HOME's CPU/REC rows, 234 x 16, 7488
+ * bytes, repainted by ui_tick twenty times a second. A per-call-site cap
+ * only ever covers the call sites someone thought of.
  *
- * Bands of 8 rows make it 3840 bytes a transfer -- 2.6 ms, and eight places
- * for the pump to run. The pixels are identical and the cost is eight extra
- * window commands, about 56 us against the 20.5 ms they break up.
- *
- * This is the shape the vendor SDK uses for the whole screen (lcd.c's note
- * on screen.c's 16-row dirty bands); here it is only the blit. */
-#define CV_BAND 8u
-
-static void cv_blit_rows(uint32_t x, uint32_t y)
-{
-    uint32_t r;
-    for (r = 0; r < cv_h; r += CV_BAND) {
-        uint32_t n = cv_h - r < CV_BAND ? cv_h - r : CV_BAND;
-        lcd_blit(x, y + r, cv_w, n, cv_px + r * cv_w);
-    }
-}
+ * So the bands are gone and these are plain blits again. Nothing here needs
+ * to know how big a transfer is allowed to be. */
 
 /* --- small text helpers ---------------------------------------------------
  * There is no stdio here. These are the whole of our string formatting. */
@@ -1836,9 +1823,9 @@ static void ui_body_env_n(int mod)
     cv_env_seg(x, top, x + wd, sy,  cvr, line);  x += wd;    /* decay   */
     cv_line(x, sy,  x + ENV_SUS_W, sy, line);    x += ENV_SUS_W;
     cv_env_seg(x, sy,  x + wr, bot, cvr, line);              /* release */
-    /* In bands: 30720 bytes is 20.5 ms of SPI and ui_pump yields once per
-     * transfer, so one blit here is one 20.5 ms hole in the MIDI service. */
-    cv_blit_rows(0, Y_BODY);
+    /* 240 x 64 is 30720 bytes, 20.5 ms of SPI. lcd.c cuts that into thirty
+     * transfers of 1024 so ui_pump runs thirty times across it. */
+    cv_blit(0, Y_BODY);
 
     /* Which segment the voice is in now. On a drone an envelope is often
      * minutes long, so this is a real question rather than a decoration.
@@ -2181,9 +2168,9 @@ static void ui_body_eq(void)
         cv_rect(cx[b], b == sel ? 0 : mid - 4, 1, b == sel ? EQ_CV_H : 8, col);
     }
     /* The tallest canvas in the instrument -- 240 x 70, 33600 bytes, 22.4 ms
-     * -- and it repaints on every detent of four knobs. Same reason as the
-     * envelope curve: one transfer is one gap in the MIDI service. */
-    cv_blit_rows(0, Y_BODY);
+     * -- and it repaints on every detent of four knobs. lcd.c sends it as
+     * thirty-three transfers of 1024, each one a place the pump can run. */
+    cv_blit(0, Y_BODY);
 
     {
         static const char *const BAND[EQ_BANDS] = { "LOW", "MID", "HIGH" };

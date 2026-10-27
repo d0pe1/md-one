@@ -58,13 +58,52 @@ static void lcd_cmd(uint8_t c)
     fm1_lcd_deselect();
 }
 
+/* --- the longest a transfer may be IS the longest we may go deaf ----------
+ *
+ * lcd_sync runs the yield hook ONCE PER TRANSFER, and it runs it at the
+ * START of the wait -- so the CPU then spins out the whole of that transfer
+ * with nothing draining MIDI and nothing reading the encoders. The yield
+ * rate is the transfer rate, not a time, and the worst MIDI gap is simply
+ * the largest single lcd_data plus the CPU work either side of it.
+ *
+ * This was first fixed per call site, by banding the three tall canvases in
+ * ui.c at eight rows. It left the measured gap at 5.555 ms, idle, on the
+ * boot page, because the cap was put where someone had noticed the problem
+ * rather than where transfers are made: HOME's CPU/REC rows are 234 x 16
+ * text cells, one lcd_data of 7488 bytes (4.99 ms at 12 MHz), repainted
+ * twenty times a second by ui_tick, and no band ever touched them.
+ *
+ * So the cap lives here instead, on every transfer on every path -- the
+ * header, the knob row, the meters, the scope, the boot splash, and the
+ * next drawing routine, which does not have to know about any of this.
+ *
+ * 1024 bytes is 1024 / 1.5 MB/s = 683 us. There is no point going much
+ * below that: the other half of a gap is the CPU building the next cell
+ * (cv_begin's clear plus cv_text), which measures ~0.56 ms and is not
+ * shortened by splitting the SPI side further.
+ *
+ * The panel does not mind being fed a window in pieces -- lcd_fill has
+ * always done exactly this, one row per transfer with CS toggling between
+ * them. The last chunk is still left running, so lcd_data keeps its
+ * contract: the caller gets the bus back before the pixels have landed. */
+#ifndef LCD_CHUNK
+#define LCD_CHUNK 1024u
+#endif
+
 static void lcd_data(const void *p, uint32_t n)
 {
+    const uint8_t *q = (const uint8_t *)p;
+
     if (!n)
         return;                    /* SPI_CNT = 0 never completes */
-    lcd_sync();
-    fm1_lcd_send_data(p, n);
-    lcd_busy = 1;                  /* completed by lcd_sync */
+    while (n) {
+        uint32_t m = n > LCD_CHUNK ? LCD_CHUNK : n;
+        lcd_sync();
+        fm1_lcd_send_data(q, m);
+        lcd_busy = 1;              /* completed by lcd_sync */
+        q += m;
+        n -= m;
+    }
 }
 
 static void lcd_window(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
