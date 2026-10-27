@@ -1317,10 +1317,28 @@ device figure for the channel as it stands is **~12.7%**.
 > to 238,726 cycles: **+21,888 a block, +171 per network sample, +86 per
 > audio frame**, for a channel now at **861 cycles per network sample, 431
 > per frame, 7.9% of budget, ~15.8% on the device**. It is a **+24.8%** rise
-> on the most expensive FX block there is, and against the 104,500 emulator
-> cycles §6.2 calls "the total for everything", four reverb channels of it
-> is 87,552 — so **four simultaneous reverbs no longer leave room for any
-> control on this list.** One, two or three do.
+> on the most expensive FX block there is.
+>
+> **The four-channel arithmetic is not the worst case, because four reverbs
+> cannot be loaded.** `FM1_RV_MAX` is **2** and `fx_rack_type_ok` refuses the
+> third — a cap that exists for precisely this reason, four channels having
+> measured 139.7% of budget ("not expensive, impossible") and asserted by
+> `test_mix.cc`. The worst load the rack will build is **two**, so the
+> shaping costs 43,776 of the 104,500, not 87,552.
+>
+> **Measured on hardware** rather than inferred — firmware `FM-1_971`,
+> telemetry rev 3, three voices sounding, reverbs loaded over the channel-5
+> CC page:
+>
+> | load | peak block | of budget | late blocks |
+> |---|---|---|---|
+> | 3 voices, 2 reverbs | 81,924 ticks | **58.8%** | 0 in 1,123 |
+> | 3 voices, 4 reverbs *requested* | 82,645 ticks | **59.3%** | 0 in 3,177 |
+>
+> The two rows agreeing within noise **is** the evidence that the third and
+> fourth channels were refused: asking for four costs what two cost. Budget
+> 139,319 ticks; `UAC missed` 0; worst core-1 wait 7 ticks. There is room on
+> this list.
 >
 > Where it goes: thirty quantisers a network sample now carry a residue —
 > twelve line writes (`fx_rv_packe`) and eighteen Q12 multiplies
