@@ -85,8 +85,10 @@ enum {
      * and fm1_drone_c.h mirrors them as literals. The static_asserts in
      * fm1_drone_c.cc are what caught that, and are why they exist.
      *
-     * MD_* (the nine destinations) survives: it is now the per-voice half of
-     * the target map, and the accumulator the matrix writes into. */
+     * MD_* (the sixteen destinations -- nine when this was written, and
+     * MD_NDEST is the only number worth quoting) survives: it is now the
+     * per-voice half of the target map, and the accumulator the matrix
+     * writes into. */
 
     /* Appended rather than slotted in beside the filters where they belong
      * logically, because every index below is mirrored as a literal in
@@ -242,9 +244,16 @@ static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
  * Flat, but GROUPED: the categories below are contiguous runs, which is what
  * lets SHIFT jump the encoder a whole run at a time the way it already
  * jumps the shape list. A hundred and thirty-nine entries is far too many to
- * scroll one step at a time; FM1_MTCAT_BASE below is the ladder SHIFT walks,
+ * scroll one step at a time; FM1_MTJUMP below is the ladder SHIFT walks,
  * and it lists every INSTANCE, not only every category, because one stop per
- * category would put fifteen clicks between FX1 and FX2.
+ * category would put a whole FX channel's run -- MT_FX_N, sixteen clicks --
+ * between FX1 and FX2.
+ *
+ * FM1_MTCAT_BASE is NOT that ladder, and this comment named it as one until
+ * the modulation audit. It is the six CATEGORY bases, used to spell a target
+ * and to find which category a byte falls in; the SHIFT stops are
+ * FM1_MTJUMP, which is fourteen entries long because there are fourteen
+ * instances.
  *
  * There is no name TABLE. A target's name is composed -- "V2 F1CUT",
  * "ALL PITCH", "FX3 DECAY" -- because a hundred strings that are all a
@@ -284,8 +293,8 @@ static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
  *
  * There is no name list beside it either. Slot 2 is DECAY on a reverb,
  * FEEDBK on a delay and BITS on a crusher, so the only honest label comes
- * from FM1_FX_PN[type][slot] with the CHANNEL'S CURRENT TYPE -- which is
- * what the FX page already does. The three strings that used to live here
+ * from fm1_fx_pname(type, slot, room) with the CHANNEL'S CURRENT STATE --
+ * which is what the FX page already does. The three strings that used to live here
  * ("P1", "P2", "MIX") were wrong twice over: they named a position rather
  * than a parameter, and the position they named was not the one the engine
  * moved. The literal 16 rather than FM1_FX_NPARM because that macro is
@@ -306,7 +315,7 @@ enum {
     MT_ABASE = MT_VBASE + FM1_MD_VOICES * MD_NDEST,     /* ALL,     16     */
     MT_FBASE = MT_ABASE + MD_NDEST,                      /* FX1..4, 16each */
     MT_MBASE = MT_FBASE + FM1_FX_CHANS * MT_FX_N,        /* MIX1..4, 2each */
-    MT_GBASE = MT_MBASE + FM1_MIX_CHANS * MT_MIX_N,      /* MASTER, SPREAD */
+    MT_GBASE = MT_MBASE + FM1_MIX_CHANS * MT_MIX_N, /* MASTER, SPREAD, GAIN */
     MT_NTARGET = MT_GBASE + MT_GLO_N
 };
 
@@ -329,12 +338,16 @@ static const uint8_t FM1_MTCAT_BASE[MTC_NCAT] = {
  *
  * One stop per INSTANCE, not per category, and that is the whole of what
  * sixteen FX slots cost the navigation. Six category stops were right for
- * fifty-nine targets: the widest run was nine. The FX run is sixty-four now,
- * so a ladder of categories would put sixty-three clicks between FX1 and
- * FX2 and make the coarse control useless exactly where the new targets
- * live. Fourteen stops put at most fifteen clicks between any target and the
- * nearest one, which is what the run WIDTH is -- the same distance the voice
- * destinations have always been from their own base.
+ * fifty-nine targets: the widest run was nine. A channel's FX run is
+ * MT_FX_N -- sixteen -- so a ladder of categories would put SIXTEEN clicks
+ * between FX1 and FX2 and make the coarse control useless exactly where the
+ * new targets live. (This said sixty-three, which is the whole FX block of
+ * four channels less one and not a distance between two adjacent stops; the
+ * comment two hundred lines up said fifteen. Both were wrong, in different
+ * directions, about the same number.) Fourteen stops put at most fifteen
+ * clicks between any target and the nearest one, which is one less than the
+ * run WIDTH -- the same distance the voice destinations have always been
+ * from their own base.
  *
  * Strictly increasing, every entry the first target of its instance, and no
  * gap wider than the widest run. test_pages.c asserts all three, because
@@ -400,10 +413,11 @@ static const char *const FM1_MDEST_NAME[MD_NDEST] = {
     "FM", "MOD", "F1RES", "F2RES", "DRIVE", "S1P2", "S2P2"
 };
 /* NO FM1_MTFX_NAME. An effect slot has no fixed name -- see MT_FX_N above.
- * The UI spells an FX target from FM1_FX_PN[type][sub] in fm1_route.h,
- * reading the channel's own TYPE, exactly as the FX page labels the same
- * slot. A slot the loaded type does not use reads "----" there, and the
- * target display says so rather than inventing a name for it. */
+ * The UI spells an FX target from fm1_fx_pname() in fm1_route.h, reading the
+ * channel's own TYPE and -- on a reverb -- its ROOM, exactly as the FX page
+ * labels the same slot. A slot the loaded type does not use reads "----"
+ * there, and so does the one of DAMP / SHIMMR that the current room leaves
+ * inert; the target display says so rather than inventing a name for it. */
 static const char *const FM1_MTMIX_NAME[MT_MIX_N] = { "LVL", "PAN" };
 static const char *const FM1_MTGLO_NAME[MT_GLO_N] = { "MASTER", "SPREAD", "GAIN" };
 

@@ -299,6 +299,19 @@ static uint8_t ui_fx_type(uint8_t n)
                      % FX_NTYPES);
 }
 
+/* AND WHICH ROOM IT IS IN, raw 0..127 as the knob reads.
+ *
+ * The TYPE is no longer enough to say what a slot is CALLED. On a reverb,
+ * DAMP is inert in the SHIMMER room (the damping is pinned) and SHIMMR is
+ * inert in every other room (there is no shifter), so fm1_fx_pname takes the
+ * room as well -- see fm1_route.h for why the answer is a dash rather than a
+ * change to the engine. Slot 1 is ROOM for every reverb, which is G_FX_P(2):
+ * the P numbers on the panel are one-based and the slot indices are not. */
+static uint8_t ui_fx_room(uint8_t n)
+{
+    return (uint8_t)fm1_drone_get_global((uint16_t)G_FX(n, G_FX_P(2)));
+}
+
 /* A MATRIX TARGET -- "V2 F1CUT", "ALL PITCH", "FX3 DECAY", "MIX2 LVL",
  * "MASTER".
  *
@@ -382,7 +395,8 @@ static void ui_modtgt(uint8_t t, char *s)
         ui_str(s, &i, FM1_MDEST_NAME[d.sub]);
         break;
     case MTC_FX: {
-        const char *nm = FM1_FX_PN[ui_fx_type(d.inst)][d.sub];
+        const char *nm = fm1_fx_pname(ui_fx_type(d.inst), d.sub,
+                                      ui_fx_room(d.inst));
         ui_str(s, &i, "FX");
         s[i++] = (char)('1' + d.inst);
         s[i++] = ' ';
@@ -602,8 +616,7 @@ static uint8_t ui_fx_room_of(int id)
     for (n = 0; n < FM1_FX_CHANS; n++) {
         int off = id - G_FX(n, 0);
         if (off >= G_FX_P1 && off < G_FX_P1 + FM1_FX_NPARM)
-            return (uint8_t)fm1_drone_get_global(
-                       (uint16_t)G_FX(n, G_FX_P(2)));
+            return ui_fx_room(n);
     }
     return 64;
 }
@@ -821,7 +834,8 @@ static const char *ui_label(int id)
 
                 if (off >= G_FX_P1 && off < G_FX_P1 + FM1_FX_NPARM)
 
-                    return FM1_FX_PN[t][off - G_FX_P1];
+                    return fm1_fx_pname(t, (uint8_t)(off - G_FX_P1),
+                                        ui_fx_room(fn));
 
             }
         }
@@ -1900,7 +1914,11 @@ static void ui_body_fxrows(void)
             uint8_t  pk = (uint8_t)(r * FM1_KNOBS + k);
             int32_t  x  = 6 + (int32_t)k * 58;
             char     val[20];
-            const char *nm = FM1_FX_PN[t][pk];
+            /* fm1_fx_pname, not FM1_FX_PN: on a reverb one of DAMP and
+             * SHIMMR is always inert and the dash is what says so. The
+             * `used` test below already greys a dashed slot and suppresses
+             * its value, so the whole of the fix is which lookup this is. */
+            const char *nm = fm1_fx_pname(t, pk, ui_fx_room(ch));
             int      used = nm[0] != '-';
 
             draw_text_cached((uint8_t)(16 + r * 2), x, y, 56, &FONT_S,

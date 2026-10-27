@@ -398,7 +398,7 @@
 
     <figure>
       <svg viewBox="0 0 1000 330" role="img"
-           aria-label="Four shared LFOs and a per-voice drift generator feed nine destinations through depth and source pairs. The envelope is not available as a source.">
+           aria-label="Four shared LFOs, four modulation envelopes, the VCA envelope and a per-voice drift generator feed sixteen destinations per voice through source, curve and amount rows.">
         <defs>
           <marker id="ar3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <polygon points="0,1 10,5 0,9" fill="currentColor"/>
@@ -421,62 +421,75 @@
           <text x="30" y="143" fill="currentColor" font-size="13" font-weight="600">DRIFT</text>
           <text x="30" y="158" fill="currentColor" font-size="10" opacity="0.6">one per voice, free-running</text>
 
-          <g fill="none" stroke="#c62828" stroke-width="1.2" stroke-dasharray="4 3">
-            <rect x="16" y="180" width="156" height="44" rx="2"/>
+          <g fill="none" stroke="currentColor" stroke-width="1.2">
+            <rect x="16" y="178" width="156" height="46" rx="2"/>
           </g>
-          <text x="30" y="203" fill="#c62828" font-size="13" font-weight="600">ENVELOPE</text>
-          <text x="30" y="218" fill="#c62828" font-size="10">not a source</text>
-          <g stroke="#c62828" stroke-width="1.7">
-            <line x1="196" y1="194" x2="216" y2="212"/>
-            <line x1="216" y1="194" x2="196" y2="212"/>
-          </g>
+          <text x="30" y="200" fill="currentColor" font-size="13" font-weight="600">VCA · EN1–4</text>
+          <text x="30" y="216" fill="currentColor" font-size="10" opacity="0.6">envelopes, as sources</text>
 
           <g fill="none" stroke="currentColor" stroke-width="1.2">
             <rect x="300" y="32" width="186" height="192" rx="2"/>
           </g>
           <text x="314" y="56" fill="currentColor" font-size="13" font-weight="600">MATRIX</text>
-          <text x="314" y="76" fill="currentColor" font-size="10" opacity="0.6">9 destinations, each a</text>
-          <text x="314" y="89" fill="currentColor" font-size="10" opacity="0.6">DEPTH + SOURCE pair</text>
-          <text x="314" y="114" fill="currentColor" font-size="10" opacity="0.6">depth is bipolar: centre</text>
+          <text x="314" y="76" fill="currentColor" font-size="10" opacity="0.6">32 rows, each a SOURCE +</text>
+          <text x="314" y="89" fill="currentColor" font-size="10" opacity="0.6">TARGET + CURVE + AMOUNT</text>
+          <text x="314" y="114" fill="currentColor" font-size="10" opacity="0.6">amount is bipolar: centre</text>
           <text x="314" y="127" fill="currentColor" font-size="10" opacity="0.6">is off, either side inverts</text>
-          <text x="314" y="152" fill="currentColor" font-size="10" opacity="0.6">per voice, so one LFO can</text>
-          <text x="314" y="165" fill="currentColor" font-size="10" opacity="0.6">reach four voices at four</text>
-          <text x="314" y="178" fill="currentColor" font-size="10" opacity="0.6">different depths</text>
+          <text x="314" y="152" fill="currentColor" font-size="10" opacity="0.6">a row names its voice, so</text>
+          <text x="314" y="165" fill="currentColor" font-size="10" opacity="0.6">one LFO can reach three</text>
+          <text x="314" y="178" fill="currentColor" font-size="10" opacity="0.6">voices at three amounts</text>
 
           <g stroke="currentColor" stroke-width="1.1" marker-end="url(#ar3)">
-            <line x1="172" y1="68" x2="298" y2="96"/>
-            <line x1="172" y1="142" x2="298" y2="130"/>
+            <line x1="172" y1="68" x2="298" y2="92"/>
+            <line x1="172" y1="142" x2="298" y2="128"/>
+            <line x1="172" y1="201" x2="298" y2="164"/>
           </g>
 
           <text x="560" y="22" fill="currentColor" font-size="10" opacity="0.6">DESTINATIONS</text>
           <g fill="none" stroke="currentColor" stroke-width="1.1">
-            <rect x="560" y="32" width="124" height="28" rx="2"/>
-            <rect x="560" y="66" width="124" height="28" rx="2"/>
-            <rect x="560" y="100" width="124" height="28" rx="2"/>
-            <rect x="560" y="134" width="124" height="28" rx="2"/>
-            <rect x="560" y="168" width="124" height="28" rx="2"/>
-            <rect x="700" y="32" width="124" height="28" rx="2"/>
-            <rect x="700" y="66" width="124" height="28" rx="2"/>
-            <rect x="700" y="100" width="124" height="28" rx="2"/>
-            <rect x="700" y="134" width="124" height="28" rx="2"/>
+            <rect x="560" y="32" width="96" height="28" rx="2"/>
+            <rect x="668" y="32" width="96" height="28" rx="2"/>
+            <rect x="776" y="32" width="96" height="28" rx="2"/>
+            <rect x="884" y="32" width="96" height="28" rx="2"/>
+            <rect x="560" y="66" width="96" height="28" rx="2"/>
+            <rect x="668" y="66" width="96" height="28" rx="2"/>
+            <rect x="776" y="66" width="96" height="28" rx="2"/>
+            <rect x="884" y="66" width="96" height="28" rx="2"/>
+            <rect x="560" y="100" width="96" height="28" rx="2"/>
+            <rect x="668" y="100" width="96" height="28" rx="2"/>
+            <rect x="776" y="100" width="96" height="28" rx="2"/>
+            <rect x="884" y="100" width="96" height="28" rx="2"/>
+            <rect x="560" y="134" width="96" height="28" rx="2"/>
+            <rect x="668" y="134" width="96" height="28" rx="2"/>
+            <rect x="776" y="134" width="96" height="28" rx="2"/>
+            <rect x="884" y="134" width="96" height="28" rx="2"/>
           </g>
-          <g fill="currentColor">
-            <text x="574" y="51">PITCH</text>
-            <text x="574" y="85">TIMBRE</text>
-            <text x="574" y="119">COLOR</text>
-            <text x="574" y="153">LEVEL</text>
-            <text x="574" y="187">PAN</text>
-            <text x="714" y="51">F1 CUT</text>
-            <text x="714" y="85">F2 CUT</text>
-            <text x="714" y="119">SLOT 1</text>
-            <text x="714" y="153">SLOT 2</text>
+          <g fill="currentColor" font-size="11">
+            <text x="570" y="51">PITCH</text>
+            <text x="678" y="51">TIMBRE</text>
+            <text x="786" y="51">COLOR</text>
+            <text x="894" y="51">LEVEL</text>
+            <text x="570" y="85">F1CUT</text>
+            <text x="678" y="85">F2CUT</text>
+            <text x="786" y="85">S1P1</text>
+            <text x="894" y="85">S2P1</text>
+            <text x="570" y="119">PAN</text>
+            <text x="678" y="119">FM</text>
+            <text x="786" y="119">MOD</text>
+            <text x="894" y="119">F1RES</text>
+            <text x="570" y="153">F2RES</text>
+            <text x="678" y="153">DRIVE</text>
+            <text x="786" y="153">S1P2</text>
+            <text x="894" y="153">S2P2</text>
           </g>
+          <text x="560" y="180" fill="currentColor" font-size="10" opacity="0.6">MD_NDEST = 16 per voice. A row can also point at ALL three voices at once,</text>
+          <text x="560" y="194" fill="currentColor" font-size="10" opacity="0.6">at any of 16 slots on each of the 4 FX channels, at a mix channel's LVL or</text>
+          <text x="560" y="208" fill="currentColor" font-size="10" opacity="0.6">PAN, or at MASTER / SPREAD / GAIN — 139 targets in all.</text>
           <g stroke="currentColor" stroke-width="1.1" marker-end="url(#ar3)">
-            <line x1="486" y1="112" x2="558" y2="46"/>
-            <line x1="486" y1="116" x2="558" y2="80"/>
-            <line x1="486" y1="122" x2="558" y2="114"/>
-            <line x1="486" y1="128" x2="558" y2="148"/>
-            <line x1="486" y1="134" x2="558" y2="182"/>
+            <line x1="486" y1="116" x2="558" y2="46"/>
+            <line x1="486" y1="122" x2="558" y2="80"/>
+            <line x1="486" y1="128" x2="558" y2="114"/>
+            <line x1="486" y1="134" x2="558" y2="148"/>
           </g>
 
           <g fill="none" stroke="#a96a00" stroke-width="1.2">
@@ -485,8 +498,8 @@
           <text x="314" y="274" fill="#a96a00" font-size="12" font-weight="600">FM · MOD</text>
           <text x="314" y="291" fill="currentColor" font-size="10" opacity="0.6">drift → pitch, drift → timbre</text>
           <path d="M94 164 L94 277 L298 277" stroke="#a96a00" stroke-width="1.2" fill="none" marker-end="url(#ark)"/>
-          <text x="506" y="274" fill="currentColor" font-size="10.5" opacity="0.72">A second, finer route to two of the same</text>
-          <text x="506" y="289" fill="currentColor" font-size="10.5" opacity="0.72">destinations. Attenuverters — they add.</text>
+          <text x="512" y="274" fill="currentColor" font-size="10.5" opacity="0.72">A second, finer route to two of the same</text>
+          <text x="512" y="289" fill="currentColor" font-size="10.5" opacity="0.72">destinations. Attenuverters — they add.</text>
         </g>
       </svg>
       <figcaption>
@@ -496,11 +509,17 @@
     </figure>
 
     <div class="gap">
-      <strong>There is no key-synchronous modulation anywhere in this instrument.</strong>
-      The drift free-runs with no reset entry point, the LFOs are shared so retriggering one
-      would jolt the other three, and the envelope — the only per-voice thing that <em>could</em>
-      be key-synced — is not a matrix source. "Press a key and have the filter open over twenty
-      seconds" is impossible by construction, with <code>F1 CUT</code> sitting right there.
+      <strong>Key-synchronous modulation arrived with the global matrix, and this paragraph
+      used to deny it existed.</strong>
+      It was true once: the drift free-ran with no reset entry point, the LFOs were shared so
+      retriggering one would jolt the other three, and the envelope — the only per-voice thing
+      that <em>could</em> be key-synced — was not a matrix source. "Press a key and have the
+      filter open over twenty seconds" was impossible by construction, with <code>F1 CUT</code>
+      sitting right there. It is now a single row: source <code>EN1</code>, target
+      <code>V1 F1CUT</code>, with the envelope's <code>TRIG</code> set to that voice. Four
+      modulation envelopes and the VCA envelope are matrix sources, and both the envelopes and
+      the LFOs carry a <code>TRIG</code> that is either <code>FREE</code> or one of the three
+      voices (<code>ENT_*</code> in <code>fm1_params.h</code>).
     </div>
   </section>
 

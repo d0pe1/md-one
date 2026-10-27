@@ -475,6 +475,58 @@ static inline uint32_t fm1_fx_delay_stage(int32_t samples, uint32_t cur)
  * swallow whatever gets appended next. */
 #define FX_IS_VERB(t)   ((t) == FX_VERB)
 
+/* WHAT A SLOT IS CALLED, ONCE THE CHANNEL'S OWN STATE IS TAKEN INTO ACCOUNT.
+ *
+ * FM1_FX_PN above answers "what does slot k mean on type t", and for nine of
+ * the ten types that is the whole question. The reverb has a second one: two
+ * of its sixteen slots are live only in SOME ROOMS, because the SHIMMER room
+ * is not a fourth geometry but a character laid over the plate.
+ *
+ *   DAMP   (slot 3) -- fx_chan_set_slot_q8 case 3 refuses to touch rv_klp
+ *                      when the room is SHIMMER; SHIMMER's damping is PINNED
+ *                      to FM1_RV_KLPS.
+ *   SHIMMR (slot 5) -- case 5 refuses to touch rv_shim when the room is
+ *                      anything else; there is no octave shifter to set.
+ *
+ * So on a reverb exactly one of those two knobs is always inert, and until
+ * this function existed the panel drew both of them live, with a percentage
+ * under each, in every room. That is the DELAY'S DEAD DAMP KNOB AGAIN -- the
+ * one that reached fx_chan_set_p3, which acts only for FX_LP and FX_HP, so
+ * the delay's damping stayed at its init value for every patch ever dialled
+ * while the screen printed a number for it. Shipping that fault a second
+ * time with the cause already written down three screens up would be hard to
+ * defend.
+ *
+ * THE DASH, NOT A FIX TO THE ENGINE. Making the dead knob do something was
+ * the other option and it is the wrong one twice over. SHIMMER's pinned
+ * damping is what makes its tail saturate instead of running away -- it is
+ * the reason that room sounds like itself -- and FM1_RV_RT60CS's SHIMMER row
+ * was MEASURED with klp pinned, so unpinning it would silently invalidate
+ * seventeen calibrated anchors and the decay time the panel prints from
+ * them. Inventing a use for SHIMMR in a hall has no such excuse but no
+ * meaning either. The honest statement is the one the panel already has a
+ * convention for: "----", the same four characters every slot a type does
+ * not use is drawn with, greyed, with no value under it.
+ *
+ * THE STORED BYTE IS UNTOUCHED, deliberately. c->p[3] keeps whatever DAMP
+ * was last set to while the room is SHIMMER, and case 1 re-applies it the
+ * moment the room moves away -- so a dash is a knob that is not connected
+ * right now, not a knob whose setting has been thrown away.
+ *
+ * `room_knob` is the RAW slot-1 byte, not a room index: every caller has the
+ * knob to hand and fm1_fx_room is the one place that maps it. */
+static inline const char *fm1_fx_pname(uint8_t type, uint8_t slot,
+                                       uint8_t room_knob)
+{
+    if (type >= FX_NTYPES || slot >= FM1_FX_NPARM) return "----";
+    if (FX_IS_VERB(type)) {
+        uint8_t room = fm1_fx_room(room_knob);
+        if (slot == 3 && room == RV_SHIMMER) return "----";
+        if (slot == 5 && room != RV_SHIMMER) return "----";
+    }
+    return FM1_FX_PN[type][slot];
+}
+
 #define DEST_IS_FX(d)   ((d) >= DEST_FX1  && (d) < DEST_FX1  + FM1_FX_CHANS)
 #define DEST_IS_MIX(d)  ((d) >= DEST_MIX1 && (d) < DEST_MIX1 + FM1_MIX_CHANS)
 #define DEST_FX_IDX(d)  ((uint32_t)((d) - DEST_FX1))

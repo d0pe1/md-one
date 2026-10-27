@@ -229,9 +229,12 @@ drift, depth bipolar.
 
 Folding the comb into the filter is what keeps this list short: COMB TUNE / FB
 / MIX stop being three separate destinations and become the filter's existing
-cutoff, resonance and mix. Nine destinations is **three Pages of four** (with
-one spare), which lands cleanly on the `UX_DESIGN.md` taxonomy instead of
-fighting it.
+cutoff, resonance and mix. That first list was nine destinations -- **three
+Pages of four** with one spare -- which landed cleanly on the `UX_DESIGN.md`
+taxonomy instead of fighting it. It has since grown to **sixteen** per voice
+(`MD_NDEST`, four Pages of four) and the matrix reaches 139 targets in all,
+because the per-voice destinations are only one of six categories: see
+`fm1_params.h` for the target map.
 
 ---
 

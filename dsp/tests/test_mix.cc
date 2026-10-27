@@ -3670,6 +3670,202 @@ static void test_voice_dest_reach(void)
     }
 }
 
+/* --- UNPLUGGING A ROW MUST PUT THE KNOB BACK, FOR EVERY DESTINATION -------
+ *
+ * The gates in the render block all have the same shape -- run the setter
+ * while the row is live -- and the ones WITHOUT an `else` latch: the setter
+ * is called for the last time on the last block the row was routed, and the
+ * parameter stays wherever the modulation left it for ever after. F1RES and
+ * the two slot P2s had their `else` and the four others did not, so pulling
+ * an LFO off a cutoff mid-sweep left the filter detuned by however much the
+ * LFO happened to be deflected at that instant.
+ *
+ * NO SnapParams AFTER CLEARING, and that is the whole reason the fault
+ * survived a test that looked like this one. SnapParams walks every
+ * parameter and re-applies it through ApplyParam, which pushes the base
+ * through the setter -- so it repairs the latch and the measurement reads
+ * zero whether the gate restores or not. The player does not call
+ * SnapParams; they clear a SOURCE and keep playing. So does this.
+ *
+ * Only the SOURCE is cleared, for the same reason: that is the one byte the
+ * gesture touches. Rewriting the TARGET as well would route the row at a
+ * different destination for a block, and rewriting the AMOUNT would take
+ * the depth to zero, which is a different test. */
+static void test_mod_unroute_restores(void)
+{
+    printf("\nunplugging a matrix row restores the voice parameter\n");
+
+    static fm1::Drone d;
+    static int16_t buf[FM1_BLOCK * 2];
+    int j, b;
+    int latched = 0;
+
+    for (j = 0; j < VOBS_N; j++) {
+        int32_t base[VOBS_N], now[VOBS_N];
+
+        voice_dest_scene(d);
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+        voice_obs(d.VoiceState(0), base);
+
+        mod_slot(d, 0, MD_SRC_LFO1, mt_voice(0, VOBS_DEST[j]), MC_LIN, 127);
+        d.SnapParams();
+        for (b = 0; b < 37; b++) {      /* an odd count, so the LFO stops
+                                         * somewhere other than its centre */
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+        }
+
+        /* THE GESTURE: the SOURCE goes to NONE and nothing else happens. */
+        d.SetGlobal((fm1_gidx_t)G_MD(0, G_MD_SRC), (uint8_t)MD_SRC_NONE);
+
+        for (b = 0; b < 4; b++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+        }
+        voice_obs(d.VoiceState(0), now);
+
+        printf("    %-5s base %6ld  after unrouting %6ld%s\n",
+               VOBS_NAME[j], (long)base[j], (long)now[j],
+               now[j] == base[j] ? "" : "   LATCHED");
+        if (now[j] != base[j]) latched++;
+        ok(now[j] == base[j],
+           "clearing the SOURCE leaves the parameter on its own value",
+           "the gate has no else branch, so the setter latched");
+    }
+
+    printf("    %d of %d destinations latched\n", latched, VOBS_N);
+}
+
+/* --- THE TARGET BYTE WRAPS NEGATIVE IN THE Q8 STORE ----------------------
+ *
+ * SetGlobal keeps every global as Q8 in an int16_t, so any TARGET of 128 or
+ * more is `value << 8` past 32767 and lands negative -- 139, the largest
+ * target that exists, is stored as -29952. It survives on two independent
+ * facts: an arithmetic `>> 8` takes -29952 back to -117 whose low byte is
+ * 139, and K_MODTGT is UNSMOOTHED so the accumulator is assigned the wrapped
+ * value rather than slewed towards it.
+ *
+ * fm1_drone.cc static_asserts the first. The second has no compile-time
+ * handle -- fm1_gparam_is_smoothed is a plain inline shared with C -- so it
+ * is measured here instead: the whole target range is written and read back,
+ * and a row is pointed at the LAST target and required to still reach the
+ * thing it names. A slewed TARGET would fail the second half even though
+ * every byte round-tripped. */
+static void test_mod_target_wrap(void)
+{
+    printf("\nthe matrix TARGET byte survives the Q8 int16_t global store\n");
+
+    static fm1::Drone d;
+    static int16_t buf[FM1_BLOCK * 2];
+    int t, bad = 0, wrapped = 0;
+
+    d.Init();
+    for (t = 0; t < MT_NTARGET; t++) {
+        d.SetGlobal((fm1_gidx_t)G_MD(0, G_MD_TGT), (uint8_t)t);
+        if (d.GetGlobal((fm1_gidx_t)G_MD(0, G_MD_TGT)) != (uint8_t)t) bad++;
+        if ((t << 8) > 32767) wrapped++;
+    }
+    printf("    %d targets, %d of them stored negative, %d read back wrong\n",
+           MT_NTARGET, wrapped, bad);
+    ok(bad == 0, "every target byte round-trips through the Q8 store",
+       "the int16_t wrap no longer reverses -- widen gtgt_/gacc_");
+
+    /* AND THE LAST ONE STILL ROUTES. MT_NTARGET - 1 is the global GAIN, the
+     * single target furthest past the wrap. */
+    {
+        int32_t quiet, loud;
+
+        voice_dest_scene(d);
+        d.SetGlobal(G_GAIN, 0);
+        d.SnapParams();
+        quiet = mean_peak_of(d, buf, 30);
+
+        voice_dest_scene(d);
+        d.SetGlobal(G_GAIN, 0);
+        mod_slot(d, 0, MD_SRC_LFO1, MT_NTARGET - 1, MC_LIN, 127);
+        d.SnapParams();
+        loud = mean_peak_of(d, buf, 30);
+
+        printf("    target %d (the last one) at GAIN 0: unrouted peak %ld, "
+               "LFO1 -> it %ld\n", MT_NTARGET - 1, (long)quiet, (long)loud);
+        ok(loud > quiet,
+           "the highest target still reaches what it names",
+           "the wrapped target byte does not arrive at the engine");
+    }
+}
+
+/* --- A KNOB THAT CANNOT CHANGE THE SOUND MUST NOT LOOK LIKE ONE THAT CAN --
+ *
+ * On a reverb, two of the sixteen slots are live only in SOME rooms.
+ * fx_chan_set_slot_q8 case 3 refuses to touch rv_klp when the room is
+ * SHIMMER (its damping is pinned to FM1_RV_KLPS), and case 5 refuses to
+ * touch rv_shim when the room is anything else (there is no shifter). Both
+ * still store c->p[k], and FM1_FX_PN labels both for every room -- so in
+ * SHIMMER the DAMP knob printed a percentage and did nothing, and in
+ * ROOM/PLATE/HALL the SHIMMR knob did the same.
+ *
+ * That is the DELAY'S DEAD DAMP KNOB a second time, which this project has
+ * already shipped once. fm1_fx_pname is the fix: the label now depends on
+ * the ROOM the way FM1_FX_PN already depends on the TYPE, and the dead one
+ * reads "----" -- the same four characters, the same greying, that every
+ * slot a type does not use has always used.
+ *
+ * THE TEST IS THE EQUIVALENCE, not the label. For every room it MOVES the
+ * knob and watches the coefficient it is supposed to steer, then requires
+ * the label to be dashed exactly when the coefficient did not move. Pinning
+ * a third slot, or unpinning one of these, fails this without anyone having
+ * to remember to update a table. */
+static void test_fx_label_matches_behaviour(void)
+{
+    printf("\na reverb slot is labelled only where it does something\n");
+
+    static fm1::fx_chan_t c;
+    uint8_t room;
+
+    for (room = 0; room < RV_NROOM; room++) {
+        static const uint8_t SLOT[2] = { 3, 5 };
+        int i;
+
+        for (i = 0; i < 2; i++) {
+            uint8_t k = SLOT[i];
+            int32_t a, b;
+            int live, dashed;
+            const char *nm;
+
+            fm1::fx_chan_init(&c);
+            fm1::fx_chan_set_type(&c, FX_VERB);
+            fm1::fx_chan_set_slot_q8(&c, 1, (int32_t)(room * 32) << 8);
+
+            fm1::fx_chan_set_slot_q8(&c, k, 10 << 8);
+            a = (k == 3) ? c.rv_klp : c.rv_shim;
+            fm1::fx_chan_set_slot_q8(&c, k, 120 << 8);
+            b = (k == 3) ? c.rv_klp : c.rv_shim;
+
+            live   = (a != b);
+            nm     = fm1_fx_pname(FX_VERB, k, (uint8_t)(room * 32));
+            dashed = (nm[0] == '-');
+
+            printf("    %-7s slot %u  %-6s  coefficient %s\n",
+                   FM1_RVROOM_NAME[room], (unsigned)k, nm,
+                   live ? "moves" : "pinned");
+
+            ok(live != dashed,
+               "the label is dashed exactly when the knob is inert",
+               "a reverb knob is drawn live in a room where it does nothing");
+
+            /* THE STORED BYTE SURVIVES THE DASH. A dashed knob is one that
+             * is not connected in this room, not one whose setting has been
+             * discarded -- case 1 re-applies both from c->p the moment the
+             * room moves. A dash that lost the value would be a worse lie
+             * than the one being fixed. */
+            ok(c.p[k] == 120,
+               "a dashed slot still remembers what it was set to",
+               "changing room would come back to the wrong value");
+        }
+    }
+}
+
 /* --- WHICH EFFECT SLOT A MATRIX ROW ACTUALLY MOVES ------------------------
  *
  * Every other global-matrix test asks "did something move", and something
@@ -5091,6 +5287,9 @@ int main(void)
     test_fx_does_not_modulate();
     test_matrix_reach();
     test_voice_dest_reach();
+    test_mod_unroute_restores();
+    test_mod_target_wrap();
+    test_fx_label_matches_behaviour();
     test_fx_target_slots();
     test_voice_independence();
     test_delay_long();

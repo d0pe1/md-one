@@ -37,7 +37,7 @@ Feasibility is settled. Everything below was measured, not assumed.
 | Firmware boots and sounds | **proven** | runs in `fm1-live`, all brick checks pass |
 | FM feasibility | **measured** | 7,553 cycles/operator; 12 voices × 6 ops = 37.7% — `BRAIDS_PORT.md` |
 | Playable UX | **built** | nine menus, every parameter on a page, slewed so CC does not zipper |
-| Modulation | **built** | four LFOs into nine destinations per voice; 0.2% of budget idle |
+| Modulation | **built** | four LFOs, four envelopes, the VCA and the drift into sixteen destinations per voice (139 matrix targets in all); 0.2% of budget idle |
 | Hardware | **running MD-One** | flashed 2026-10-22; identity `FM-1_971` confirmed by the installer |
 
 The 20.7% is the engine as it stands: four voices, two filters, metering, an

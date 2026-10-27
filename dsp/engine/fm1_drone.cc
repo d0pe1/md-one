@@ -113,6 +113,40 @@ static_assert(MT_FX_N == FM1_FX_NPARM,
  * its maximum. Sixteen slots on four channels is the growth that gets
  * anywhere near this; 256 is still more than double what is used. */
 static_assert(MT_NTARGET <= 256, "a matrix target no longer fits in a byte");
+
+/* AND THE TARGET BYTE WRAPS ON THE WAY IN, WHICH IS LOAD-BEARING.
+ *
+ * SetGlobal stores every global as Q8 in an int16_t -- gtgt_ and gacc_ are
+ * int16_t[NGPARAM] -- so a TARGET of 128 or more is `value << 8` past 32767
+ * and lands NEGATIVE. 139, the largest target that exists today, is stored
+ * as -29952.
+ *
+ * It works, and it works by the coincidence of TWO INDEPENDENT FACTS that
+ * were written down nowhere until this assertion. One: the arithmetic
+ * `>> 8` that reads it back gives -117, whose low byte is 139 again, so the
+ * round trip is exact for as long as a target fits in a byte at all. Two:
+ * K_MODTGT is UNSMOOTHED (fm1_gparam_is_smoothed), so gacc_ is ASSIGNED the
+ * wrapped value rather than slewed towards it -- a slew would walk the
+ * accumulator across the whole signed range on every target change and
+ * route the row through a hundred wrong destinations on the way, audibly.
+ *
+ * So the assertion is the round trip itself, evaluated on the largest
+ * target that exists. It fails the build the first time MT_NTARGET passes
+ * 256, which is the point at which the fix is a wider store -- not a bigger
+ * comment. Fact two has no compile-time handle (fm1_gparam_is_smoothed is a
+ * plain inline shared with C); it is asserted in test_mod_target_wrap. */
+static_assert((int)(uint8_t)(((int16_t)((MT_NTARGET - 1) << 8)) >> 8)
+                  == MT_NTARGET - 1,
+              "the matrix TARGET no longer survives the Q8 int16_t global "
+              "store -- widen gtgt_/gacc_ to int32_t");
+/* And the shift that undoes the wrap must be ARITHMETIC. This is the half
+ * the byte bound above does not cover: on a toolchain where `>>` on a
+ * negative int16_t shifted in zeros, targets 0..127 would be fine and
+ * 128..139 would silently route somewhere else, with nothing anywhere
+ * saying why. Two implementations compiled from this tree. */
+static_assert((((int16_t)-29952) >> 8) == -117,
+              "a negative Q8 global does not survive an arithmetic >> 8 -- "
+              "targets past 127 will route to the wrong destination");
 static_assert(LFO_NMODES - 1 == 6,
               "LFO mode count changed -- update G_LFO*_MODE max in fm1_params.h");
 
@@ -1398,10 +1432,31 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
                  * comb's delay -- is recomputed. So they are gated on being
                  * routed at all, and ModOf returns after one compare when
                  * they are not. */
+                /* THE `else` IS THE OTHER HALF OF THE GATE. Without it the
+                 * setter runs for the last time on the last block the row
+                 * was live and the cutoff stays wherever the LFO stopped --
+                 * unplug a source mid-sweep and the filter is left detuned
+                 * by up to the full modulation depth. A cutoff is better off
+                 * than a resonance (acc carries a fine fraction, so the knob
+                 * CAN push a repair through ApplyParam) but only if the
+                 * player moves it, and they have no reason to: the panel
+                 * reads the value they set.
+                 *
+                 * The base is `acc >> 1`, which is exactly what ApplyParam's
+                 * P_F1_CUT case writes -- the slewed Q8 knob in the filter's
+                 * 1/128 semitone. Comparing against f->cut_p, which
+                 * fm1_filter_set_cut_p stores, means a slewing knob still
+                 * reaches the filter every block while a settled one costs
+                 * one load and one compare. */
                 if (ModOf(d, MD_F1CUT))
                     fm1_filter_set_cut_p(&d.f[0], EffCutP(d, P_F1_CUT, MD_F1CUT));
+                else if (d.f[0].cut_p != ((int32_t)d.acc[P_F1_CUT] >> 1))
+                    fm1_filter_set_cut_p(&d.f[0], (int32_t)d.acc[P_F1_CUT] >> 1);
+
                 if (ModOf(d, MD_F2CUT))
                     fm1_filter_set_cut_p(&d.f[1], EffCutP(d, P_F2_CUT, MD_F2CUT));
+                else if (d.f[1].cut_p != ((int32_t)d.acc[P_F2_CUT] >> 1))
+                    fm1_filter_set_cut_p(&d.f[1], (int32_t)d.acc[P_F2_CUT] >> 1);
 
                 /* RESONANCE, the dearest destination in the voice and the
                  * most strongly gated because of it: at 24 dB
@@ -1410,16 +1465,22 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
                  * real cost per voice per block -- and it is paid only by a
                  * patch that asks for it.
                  *
-                 * THE `else` IS NOT DECORATION. Every gate in this block
-                 * LATCHES: the setter is called while the row is live and
-                 * never again once it goes quiet, so unrouting leaves the
-                 * filter wherever the LFO happened to be. For a CUTOFF that
-                 * has always been so and is left alone here -- it is existing
-                 * behaviour with its own tests. For RESONANCE it would be
-                 * unrecoverable: P_F1_RES carries no fine fraction, so
-                 * ApplyParam short-circuits on an unchanged byte and putting
-                 * the knob back where it already reads would do nothing. The
-                 * player would have to move it away and back.
+                 * THE `else` IS NOT DECORATION. A gate without one LATCHES:
+                 * the setter is called while the row is live and never again
+                 * once it goes quiet, so unrouting leaves the filter wherever
+                 * the LFO happened to be. For RESONANCE it is unrecoverable:
+                 * P_F1_RES carries no fine fraction, so ApplyParam
+                 * short-circuits on an unchanged byte and putting the knob
+                 * back where it already reads would do nothing. The player
+                 * would have to move it away and back.
+                 *
+                 * EVERY GATE IN THIS BLOCK HAS ONE NOW. Four of them did not
+                 * -- the two cutoffs and the two slot P1s -- and the only
+                 * thing that made those less severe than a resonance is that
+                 * a player who happened to move the knob could push a repair
+                 * through. They had no reason to: the panel went on reading
+                 * the value they set while the filter ran somewhere else.
+                 * test_mod_unroute_restores measures all eight.
                  *
                  * So the base is restored the one block the modulation stops,
                  * and f->res -- which fm1_filter_set_res stores -- is then
@@ -1469,11 +1530,41 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
                         else if (d.sl[k].p2 != d.p[P_SL(k, P_SL_P2)])
                             fm1_slot_set_p2(&d.sl[k], d.p[P_SL(k, P_SL_P2)]);
 
-                        if (ModOf(d, SDEST1[k]) == 0) continue;
-                        /* Q8 throughout, so a modulated slot keeps the fine
+                        /* P1 -- a comb's TUNE, a resonator's FREQUENCY, a
+                         * drive's or a fold's amount.
+                         *
+                         * Q8 throughout, so a modulated slot keeps the fine
                          * base it was tuned to instead of being rounded to
                          * the nearest knob step every block. +-64 steps of
-                         * modulation is +-(64 << 8) here. */
+                         * modulation is +-(64 << 8) here.
+                         *
+                         * And the `else`, for the reason the three gates
+                         * above have one. This one latched: a row into a
+                         * comb's TUNE, unplugged mid-sweep, left the comb
+                         * tuned to wherever the LFO stopped -- measured at
+                         * p1_q8 16384 before and 31222 after, which is most
+                         * of an octave of detune that the panel did not
+                         * admit to. The base is d.acc, the same Q8 slewed
+                         * value ApplyParam's P_SL_P1 case writes, and the
+                         * compare is against p1_q8, which
+                         * fm1_slot_set_p1_q8 stores -- so a slewing knob
+                         * still arrives every block and a settled one costs
+                         * one load and one compare.
+                         *
+                         * `retune` either way: ApplyParam follows its own
+                         * set_p1_q8 with ApplyPitch because a comb's delay
+                         * is derived from the voice's phase increment AND
+                         * its tune, so putting the tune back without
+                         * re-deriving the delay would restore the number and
+                         * not the sound. */
+                        if (ModOf(d, SDEST1[k]) == 0) {
+                            if (d.sl[k].p1_q8 != (int32_t)d.acc[P_SL(k, P_SL_P1)]) {
+                                fm1_slot_set_p1_q8(&d.sl[k],
+                                    (int32_t)d.acc[P_SL(k, P_SL_P1)]);
+                                retune = 1;
+                            }
+                            continue;
+                        }
                         {
                             int32_t x = (int32_t)d.acc[P_SL(k, P_SL_P1)]
                                       + ((ModOf(d, SDEST1[k]) * (64 << 8)) >> 15);

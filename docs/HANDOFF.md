@@ -148,10 +148,13 @@ CURVE / AMOUNT`, one per knob on one page (MOD → MATRIX), ALGORITHM walking
 the rows in a seven-row window with a live bar per row.
 
 - Sources: `---`, LFO1-4, DRIFT, VCA, EN1-4 (`MD_SRC_*`).
-- Targets: a flat byte, **59 of them**, grouped so SHIFT + the target knob
-  jumps a category — 3 voices × 9 destinations, an **ALL VOICES** run of 9,
-  4 FX channels × (P1, P2, MIX), 4 mix buses × (LEVEL, PAN), MASTER and
-  SPREAD. `fm1_modtgt_decode()` owns the layout; nothing else may.
+- Targets: a flat byte, **139 of them** (`MT_NTARGET` is 140 counting NONE),
+  grouped so SHIFT + the target knob jumps an INSTANCE — 3 voices × 16
+  destinations (`MD_NDEST`), an **ALL VOICES** run of 16, 4 FX channels × 16
+  slots (`MT_FX_N`), 4 mix buses × (LEVEL, PAN), and MASTER / SPREAD / GAIN.
+  `fm1_modtgt_decode()` owns the layout; nothing else may. The SHIFT stops
+  are `FM1_MTJUMP` (14 of them, one per instance), **not** `FM1_MTCAT_BASE`,
+  which is the six category bases.
 - **PUSH, not pull.** `ModBlock()` runs once a block, before any voice, and
   sums every slot into `DroneVoice::mod[]` and `Drone::gmod_`. A use site
   reads one array entry. Pulling — which is what the per-voice block it

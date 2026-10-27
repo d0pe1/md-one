@@ -598,6 +598,11 @@ Folding the comb into the filter is what keeps this list short. COMB TUNE / FB
 RES and MIX, which already needed to be modulatable. Nine destinations rather
 than twelve.
 
+Nine was the first list. It is **sixteen** now (`MD_NDEST` in `fm1_params.h`)
+-- four Pages of four -- and the per-voice destinations are one category of
+six in a 139-target map that also reaches ALL, the four FX channels, the four
+mix channels and the global trio.
+
 ### LFO — Modulators *(Subject: LFO 1–4)*
 
 | Page | KNOB1 | KNOB2 | KNOB3 | KNOB4 | ALGORITHM |
