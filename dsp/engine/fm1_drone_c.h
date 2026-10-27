@@ -116,7 +116,9 @@ extern "C" {
 #define FD_MD_SRC_DRIFT   5
 #define FD_MD_SRC_ENV     6
 #define FD_MD_SRC_EN1     7
-#define FD_MD_SRC_COUNT  11
+#define FD_MD_SRC_VEL    11
+#define FD_MD_SRC_KEY    12
+#define FD_MD_SRC_COUNT  13
 
 /* What a matrix slot can reach inside ONE voice. Sixteen of these, and the
  * target map below addresses them per voice and all at once.
@@ -316,7 +318,13 @@ extern "C" {
 
 void fm1_drone_init(void);
 
-void fm1_drone_note_on(uint8_t voice, uint8_t note);
+/* `vel` is the MIDI note-on velocity, 1..127, and it is a REQUIRED argument
+ * rather than an optional one: a velocity that defaults is a velocity a
+ * caller forgets, and the one thing MD_SRC_VEL cannot survive is a note that
+ * arrives claiming to be as hard as the last one. Callers that are not a
+ * MIDI note -- the boot patch, a patch load, the panel's own keys -- pass
+ * 100, which is what drone.c already transmits for a panel key. */
+void fm1_drone_note_on(uint8_t voice, uint8_t note, uint8_t vel);
 void fm1_drone_note_off(uint8_t voice);
 void fm1_drone_strike(uint8_t voice);
 

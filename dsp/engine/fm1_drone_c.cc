@@ -115,6 +115,8 @@ static_assert(FD_MD_SRC_NONE  == MD_SRC_NONE,   "mod source mirror drifted");
 static_assert(FD_MD_SRC_DRIFT == MD_SRC_DRIFT,  "mod source mirror drifted");
 static_assert(FD_MD_SRC_ENV   == MD_SRC_ENV,    "mod source mirror drifted");
 static_assert(FD_MD_SRC_EN1   == MD_SRC_EN1,    "mod source mirror drifted");
+static_assert(FD_MD_SRC_VEL   == MD_SRC_VEL,    "mod source mirror drifted");
+static_assert(FD_MD_SRC_KEY   == MD_SRC_KEY,    "mod source mirror drifted");
 static_assert(FD_MD_SRC_COUNT == MD_SRC_COUNT,  "mod source mirror drifted");
 /* The matrix. Every one of these is a literal on the C side and an enum on
  * the C++ side, and the target bases are the ones worth asserting: they are
@@ -184,7 +186,8 @@ void fm1_drone_init(void)
  * The one thing a caller may NOT do any more is read state back between the
  * call and the next block -- fm1_drone_env_stage() right after a note_on
  * reports the stage the note has not reached yet. Nothing in drone.c does. */
-void fm1_drone_note_on(uint8_t v, uint8_t n) { g_drone.NoteOn(v, n); }
+void fm1_drone_note_on(uint8_t v, uint8_t n, uint8_t vel)
+{ g_drone.NoteOn(v, n, vel); }
 void fm1_drone_note_off(uint8_t v)           { g_drone.NoteOff(v); }
 void fm1_drone_strike(uint8_t v)             { g_drone.Strike(v); }
 uint8_t fm1_drone_mix_meter(uint8_t c)       { return g_drone.MixMeter(c); }

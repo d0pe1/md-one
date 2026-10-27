@@ -184,6 +184,18 @@ static void app_audio(int32_t *out, uint32_t n)
 #define SOLO_NONE 0xFFu
 #define KEY0      53u                  /* key 0 = F3, as Dinghy */
 
+/* THE VELOCITY OF A NOTE NOBODY PLAYED.
+ *
+ * The panel's keys are buttons with no force sensor, and the boot patch and
+ * a patch load are not keypresses at all -- but every one of them calls
+ * fm1_drone_note_on, and MD_SRC_VEL now reads what they pass. 100 because
+ * that is what this instrument has always TRANSMITTED for a panel key
+ * (midi_send, below), so the note it hears and the note it sends agree; and
+ * because it is not 127 -- a patch load that came up at full velocity would
+ * open a VEL-to-cutoff row wider than any note the player can reach, which
+ * is exactly the "it boots brighter than I can play it" surprise. */
+#define UI_VEL    100u
+
 static struct {
     uint8_t note[NV];
     uint8_t on[NV];                    /* the user's mute state */
@@ -388,7 +400,12 @@ void drone_bench_apply(uint8_t lvl)
                                   chain ? 90u : 64u); }
 
         st.note[v] = (uint8_t)(36 + v * 5);
-        fm1_drone_note_on(v, st.note[v]);
+        /* NOT A PLAYED NOTE, so there is no velocity to carry: this builds a
+         * patch. UI_VEL -- the same 100 the panel's own keys play and
+         * transmit -- so a VEL row behaves identically whether the note came
+         * from this button or from a key, and a patch never comes up
+         * accented. */
+        fm1_drone_note_on(v, st.note[v], UI_VEL);
         fm1_drone_set_gate(v, 1);
     }
     /* The old peak describes the old patch, and the old screen figures the
@@ -623,7 +640,12 @@ static void patch_apply(const patch_t *q)
         }
         st.note[v] = q->note[v];
         st.on[v] = q->on[v];
-        fm1_drone_note_on(v, st.note[v]);       /* pitch, then gate below */
+        /* A PATCH LOAD. patch_t stores a note per voice and no velocity --
+         * adding one would grow the struct and cost a PATCH_MAGIC bump for a
+         * byte describing a keypress that happened before the patch was
+         * saved. UI_VEL, so a restored patch sounds as it did when every
+         * note in it was placed from the panel. */
+        fm1_drone_note_on(v, st.note[v], UI_VEL); /* pitch, then gate below */
     }
     /* Land everything at once. Restoring a patch and then hearing 42
      * parameters per voice slide into place over 45 ms is a glitch, not a
@@ -729,7 +751,12 @@ static void midi_service(void)
         } else if (msg == 0x90u && d2 && ch < NV) {
             st.note[ch] = d1;
             st.on[ch] = 1;
-            fm1_drone_note_on(ch, d1);
+            /* d2 IS THE VELOCITY, and this is the one call site that has a
+             * real one. It was read into d2 and thrown away; MD_SRC_VEL is
+             * the thing that was missing on the other end of it. The branch
+             * condition above already guarantees d2 != 0 -- a zero-velocity
+             * note-on is a note-off and leaves through the branch below. */
+            fm1_drone_note_on(ch, d1, d2);
             apply_gates();
             /* HOME is the only page that shows a note. The keyboard strip
              * updates itself from `lit != lit_drawn` whatever page is open,
@@ -831,7 +858,7 @@ static void app_main(void)
         fm1_drone_set_param(v, FD_P_SL(0, FD_P_SL_MIX),  (uint8_t)(28 + v * 10));
         fm1_drone_set_param(v, FD_P_LEVEL,       (uint8_t)(104 - v * 12));
         fm1_drone_set_param(v, FD_P_PAN,         (uint8_t)(26 + v * 26));
-        fm1_drone_note_on(v, st.note[v]);
+        fm1_drone_note_on(v, st.note[v], UI_VEL);   /* a patch, not a note */
     }
     /* The boot patch is not a knob turn either: without this the instrument
      * powers on at the table defaults and slides into its own preset over
@@ -896,9 +923,15 @@ static void app_main(void)
                     /* SHIFT + key sets the note WITHOUT unmuting, so routing
                      * can be auditioned silently. */
                     if (!ui_shift) st.on[sv] = 1;
-                    fm1_drone_note_on(sv, st.note[sv]);
+                    /* The panel's keys do not measure anything -- they are
+                     * buttons -- so they play at the fixed velocity they
+                     * have always TRANSMITTED on the next line. One
+                     * constant, used in both places, so the note the
+                     * instrument hears and the note it sends can never
+                     * disagree about how hard it was. */
+                    fm1_drone_note_on(sv, st.note[sv], UI_VEL);
                     apply_gates();
-                    midi_send(0x90u + sv, st.note[sv], 100);
+                    midi_send(0x90u + sv, st.note[sv], UI_VEL);
                     ui_touched();
                     break;
                 }

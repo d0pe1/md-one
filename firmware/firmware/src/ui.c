@@ -30,6 +30,26 @@
 #include "fm1_slot.h"
 #include "fm1_fpole.h"
 
+/* THE MODULATION SOURCE LIST AND THE KNOB THAT HAS TO REACH ALL OF IT.
+ *
+ * This project has already paid once for a stale maximum: the SOURCE knob
+ * stopped at a literal 5 while the list had grown to eleven, so VCA and the
+ * four modulation envelopes printed as "---" and could not be selected.
+ * VEL and KEY were appended after that was fixed and needed no literal
+ * touched anywhere, because the clamp in ui_value_str below and the knob's
+ * maximum in FM1_GDEF are both spelled MD_SRC_COUNT.
+ *
+ * At FILE scope, not beside the case: the pi32v2 clang this firmware builds
+ * with does not take _Static_assert as a block item, which is where usb.c's
+ * three live too. The half that cannot be checked here -- that FM1_GDEF's
+ * maximum is still MD_SRC_COUNT - 1, a designated initializer and so not a
+ * constant expression -- is checked at runtime by test_pages' "the knob
+ * reaches every source" and test_mix's S2. */
+_Static_assert(sizeof FM1_MODSRC_NAME / sizeof FM1_MODSRC_NAME[0]
+               == MD_SRC_COUNT, "a modulation source has a name but no number");
+_Static_assert(MD_SRC_KEY < MD_SRC_COUNT,
+               "the last source is past the knob's maximum");
+
 /* The latched note of a voice. Owned by drone.c, which is the instrument;
  * this file only draws it. Declared here because a unity build compiles
  * ui.c first. */
@@ -753,6 +773,8 @@ static void ui_fmt(int id, char *out)
      * made a correctly routed slot read as an empty one. The same 5 was in
      * the parameter maxima, so they could not be selected either. */
     case K_MODSRC:
+        /* The two _Static_asserts at the top of this file guard the list
+         * this clamp indexes. */
         ui_str(out, &i, FM1_MODSRC_NAME[v < MD_SRC_COUNT ? v : 0]);
         out[i] = 0;
         break;

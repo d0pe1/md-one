@@ -330,6 +330,10 @@ void Drone::Init(uint32_t seed)
         /* and the same for its Braids noise, for the same reason */
         d.rng = seed ^ (0x21u + v * 0x85EBCA6Bu);
         d.note = 36 + 12 * v;          /* spread across octaves by default */
+        /* The same 100 every non-MIDI note uses, so a VEL row on an engine
+         * that has not been played yet reads as an ordinary note rather than
+         * as silence or as an accent. */
+        d.vel = 100;
         d.gate = 0;
         d.strikes = 0;
         d.osc.set_shape((braids::MacroOscillatorShape)d.p[P_SHAPE]);
@@ -441,7 +445,7 @@ void Drone::ApplyPitch(uint8_t v)
  * The voice bound check stays HERE rather than in the drain: a bad index is
  * the caller's mistake and there is no reason to carry it across the seam.
  */
-void Drone::NoteOn(uint8_t voice, uint8_t note)
+void Drone::NoteOn(uint8_t voice, uint8_t note, uint8_t vel)
 {
     if (voice >= FM1_VOICES) return;
     /* CLAMPED, not dropped and not masked. The entry carries seven bits, so
@@ -453,7 +457,13 @@ void Drone::NoteOn(uint8_t voice, uint8_t note)
      * from either caller: a MIDI data byte is 0..127 by construction and the
      * panel's keys are a fixed table. */
     if (note > 127u) note = 127u;
-    PushNote(NEV_NOTE_ON, voice, note);
+    /* Clamped for the same reason and to the same seven bits. A velocity of
+     * zero is NOT special-cased into a note-off here: a 0x90 with d2 == 0 is
+     * already routed to the note-off branch by drone.c, so a zero reaching
+     * this far is a caller that meant a silent strike, and silently turning
+     * it into a release would be the engine second-guessing the panel. */
+    if (vel > 127u) vel = 127u;
+    PushNote(NEV_NOTE_ON, voice, note, vel);
 }
 
 void Drone::NoteOff(uint8_t voice)
@@ -481,16 +491,25 @@ void Drone::Strike(uint8_t voice)
  * than staying behind is SetGate's edge test, which has to be here now: it
  * compares against v_[].gate, and v_[].gate is on this side of the seam.
  */
-void Drone::ApplyNote(uint16_t e)
+void Drone::ApplyNote(uint32_t e)
 {
     uint8_t kind  = (uint8_t)((e >> 10) & 7u);
     uint8_t voice = (uint8_t)((e >>  7) & 7u);
     uint8_t arg   = (uint8_t)(e & 127u);
+    uint8_t vel   = (uint8_t)((e >> 13) & 127u);
     DroneVoice &d = v_[voice];
 
     switch (kind) {
     case NEV_NOTE_ON:
         d.note = (int16_t)arg;
+        /* SAMPLED HERE, with the note, which is the whole contract of
+         * MD_SRC_VEL: the matrix reads it in the block prologue a few lines
+         * further down Render, so a velocity written in the producer would
+         * be visible to the matrix a block EARLY -- paired with the previous
+         * note. Written on NEV_NOTE_ON and on no other kind, for the reason
+         * `strikes` below is: a mute, a solo or a re-strike is not a note
+         * and carries no velocity to speak of. */
+        d.vel  = vel;
         d.gate = 1;
         /* THE NOTE AS AN EVENT, for everything that cannot see one in the
          * gate. Bumped here and nowhere else: NEV_NOTE_ON is the only kind
@@ -1281,6 +1300,29 @@ int32_t Drone::ModSrc(uint8_t src, uint8_t vi) const
      * voices doing their own thing (that is what DRIFT is for). */
     if (src >= MD_SRC_EN1 && src < MD_SRC_EN1 + FM1_MOD_ENVS)
         return menv_out_[src - MD_SRC_EN1];
+
+    /* THE NOTE'S OWN TWO SOURCES. Per-voice like DRIFT and the VCA envelope,
+     * and for the stronger reason: a velocity belongs to a note, and a note
+     * belongs to a voice. One row aimed at ALL VOICES gives each voice its
+     * own last velocity rather than three copies of voice 1's.
+     *
+     * Neither is read from a running accumulator and neither has a rate.
+     * They step at the note and are constant between notes, which is what
+     * "sampled and held" means and is exactly why a key-tracked cutoff lands
+     * with the note instead of gliding into it. */
+    if (src == MD_SRC_VEL)
+        return MD_VEL_Q15(v_[vi].vel);          /* unipolar, 0..32766 */
+
+    if (src == MD_SRC_KEY) {
+        /* Bipolar about MD_KEY_CENTRE. The clamp is reachable: the top of
+         * the MIDI range is 67 semitones above C4 and full scale is 64, so
+         * the last three and a bit octaves of an 88-key controller would
+         * otherwise wrap the Q15. */
+        int32_t k = MD_KEY_Q15(v_[vi].note);
+        if (k >  32767) k =  32767;
+        if (k < -32767) k = -32767;
+        return k;
+    }
 
     return lfo_out_[src - 1];
 }

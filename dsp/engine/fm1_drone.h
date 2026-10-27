@@ -123,6 +123,13 @@ struct DroneVoice {
     int16_t      tgt[NPARAM];   /* Q8, as acc */
     int16_t      acc[NPARAM];   /* Q8; 127 << 8 = 32512, inside int16 */
     int16_t      note;          /* MIDI note, 0..127 */
+    /* THE VELOCITY OF THE NOTE THAT IS SOUNDING, 0..127, written by the
+     * drain and read by nothing but ModSrc. Held, not slewed: it is a
+     * property of the note, so it changes when the note does and at no other
+     * time. `note` above is already exactly this for the key tracking -- VEL
+     * only needs a field because, unlike the note, velocity had nowhere to
+     * live at all. */
+    uint8_t      vel;
     int16_t      pitch_base;    /* note+octave+detune+spread, before drift */
     /* Where the pitch actually IS, which during a glide is behind
      * pitch_base. Separate because the comb tunes from the base and must not
@@ -189,7 +196,15 @@ class Drone {
 
     /* MIDI note on: sets pitch, strikes, opens the gate. 14 of Braids' shapes
      * are silent without the strike. */
-    void NoteOn(uint8_t voice, uint8_t note);
+    /* `vel` DEFAULTS, and only here. The C entry point fm1_drone_note_on --
+     * the one the firmware uses, and the only path a played note takes --
+     * requires it, so nothing that can carry a real velocity is allowed to
+     * drop it. The default exists for the fifty-odd host rigs and probes
+     * that play a note to make a sound and have no opinion about how hard:
+     * making each of them say `100` would be fifty edits that assert
+     * nothing. 100 is what drone.c transmits for its own keys, so "an
+     * internal strike" is one velocity everywhere. */
+    void NoteOn(uint8_t voice, uint8_t note, uint8_t vel = 100);
     void NoteOff(uint8_t voice);
 
     /* Silence or restore a voice WITHOUT re-striking it. NoteOn re-excites the
@@ -433,10 +448,26 @@ class Drone {
      * counter was added to preserve. So the events are queued, in order, and
      * applied in order.
      *
-     * ONE ENTRY IS ONE HALFWORD: kind in bits 12..10, voice in 9..7, note or
-     * gate in 6..0. Thirteen bits, so the whole event is a single aligned
-     * store -- the producer never publishes a half-written event, whatever
-     * the interrupt does.
+     * ONE ENTRY IS ONE WORD: kind in bits 12..10, voice in 9..7, note or
+     * gate in 6..0, VELOCITY in 19..13. Twenty bits, so the whole event is
+     * still a single aligned store -- the producer never publishes a
+     * half-written event, whatever the interrupt does.
+     *
+     * IT WAS A HALFWORD, and velocity is why it is not. Thirteen bits left
+     * three spare and a velocity is seven, so the choices were to widen the
+     * entry or to carry velocity in a parallel byte array beside it. The
+     * parallel array is 1 KiB cheaper (1024 halfwords + 1024 bytes against
+     * 1024 words) and gives up the property the paragraph above is about:
+     * two stores to publish one event, so the single-store atomicity becomes
+     * an ordering argument about a second array. With 82 KiB of the 96 KiB
+     * RAM region free, 2 KiB is not worth an invariant. Note-off, gate and
+     * strike entries carry a zero velocity they never read; a dead field in
+     * three of four kinds is cheaper than a kind-dependent layout.
+     *
+     * NOTHING ABOUT THE SIZING MOVED, because the sizing is in ENTRIES and
+     * the entry COUNT is unchanged -- see the re-derivation below, which is
+     * the same 608 against the same FM1_NQ of 1024. What changed is 2 KiB of
+     * .bss, from FM1_NQ * 2 to FM1_NQ * 4.
      *
      * HOW BIG, AND WHY OVERFLOW IS UNREACHABLE RATHER THAN HANDLED. The
      * same shape of argument usb.c's EP1_ROOM makes for a dropped packet:
@@ -456,10 +487,19 @@ class Drone {
      *     and apply_gates calls SetGate for every voice: 1 + FM1_VOICES = 4
      *     entries.
      *
-     * 152 x 4 = 608. FM1_NQ is 1024 -- the next power of two, so the wrap
-     * is a mask rather than a division -- which leaves 416 spare for the
-     * panel, where the largest single gesture is a patch load at
-     * FM1_VOICES notes + FM1_VOICES gates.
+     * 152 x (1 + FM1_VOICES) = 152 x 4 = 608. FM1_NQ is 1024 -- the next
+     * power of two, so the wrap is a mask rather than a division -- which
+     * leaves 416 spare for the panel, where the largest single gesture is a
+     * patch load at FM1_VOICES notes + FM1_VOICES gates.
+     *
+     * RE-DERIVED AFTER THE ENTRY GREW, because the entry size is the one
+     * thing in that chain that changed. Every step of it counts MESSAGES and
+     * ENTRIES and none of it counts bytes: a USB frame still carries 16
+     * events, a block still spans at most 6 frame starts, EP1_ROOM still
+     * leaves at most 56 in the ring, and a message still costs at most
+     * 1 + FM1_VOICES entries. 608 <= 1024 holds unchanged, and test_mix's N9
+     * prints both numbers so a future change to either is caught rather than
+     * argued about.
      *
      * THE DRAIN IS NOT BUDGETED, and that is the other half of why the
      * bound holds. The parameter drain caps itself because a bit left set
@@ -504,7 +544,7 @@ class Drone {
         NEV_STRIKE                  /* arg unused */
     };
 
-    uint16_t   nq_[FM1_NQ];
+    uint32_t   nq_[FM1_NQ];
     /* Free-running, masked only at the point of use. uint16 wraps at 65536,
      * which is a whole multiple of FM1_NQ, so (nq_w_ - nq_r_) is the exact
      * fill across the wrap -- the same trick mi_w / mi_r use. */
@@ -512,7 +552,7 @@ class Drone {
     uint16_t   nq_r_;
     uint16_t   nq_drop_;
 
-    void PushNote(uint8_t kind, uint8_t voice, uint8_t arg)
+    void PushNote(uint8_t kind, uint8_t voice, uint8_t arg, uint8_t vel = 0)
     {
         uint16_t w = nq_w_;
         if ((uint16_t)(w - nq_r_) >= FM1_NQ) {
@@ -523,16 +563,17 @@ class Drone {
             if (nq_drop_ != 0xFFFFu) nq_drop_++;
             return;
         }
-        nq_[w & FM1_NQ_MASK] = (uint16_t)(((uint32_t)kind  << 10) |
-                                          ((uint32_t)voice <<  7) |
-                                           (uint32_t)arg);
+        nq_[w & FM1_NQ_MASK] = ((uint32_t)vel   << 13) |
+                               ((uint32_t)kind  << 10) |
+                               ((uint32_t)voice <<  7) |
+                                (uint32_t)arg;
         FM1_PUBLISH();              /* the entry, THEN the index */
         nq_w_ = (uint16_t)(w + 1u);
     }
 
     /* Put one queued event into force. The ISR side, and the only place a
      * note reaches a DSP structure. */
-    void ApplyNote(uint16_t e);
+    void ApplyNote(uint32_t e);
 
     /* Apply everything queued since the last block, in order. Called at the
      * top of Render, before DrainPending. */

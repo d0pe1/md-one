@@ -8435,6 +8435,241 @@ static void test_no_mid_block_note(void)
     }
 }
 
+/* --- VELOCITY AND KEY AS MATRIX SOURCES ----------------------------------
+ *
+ * The acid case, which is the case that asked for this: a bassline wants
+ * velocity on a cutoff for the accent and the note number on a cutoff for
+ * key tracking, and it wants them ASSIGNABLE -- so the test plays the same
+ * patch through the same matrix row twice and only changes the thing the
+ * source is supposed to carry.
+ *
+ * Measured at the filter, not at the source. test_mod_env_moves_cutoff is
+ * the shape: a source that reads correctly and a cutoff that does not move
+ * is the defect this family of tests exists for, so nothing here asserts on
+ * ModSrc's return value and everything asserts on f[0].cut_p.
+ */
+static int32_t ns_cut(int src, uint8_t note, uint8_t vel)
+{
+    static fm1::Drone d;
+    static int16_t buf[FM1_BLOCK * 2];
+
+    d.Init();
+    d.SetGlobal(G_SPREAD, 0);
+    d.SetParam(0, P_F1_TYPE, F_LP);
+    /* MID, not low: KEY is bipolar and the half of it below the centre has
+     * to have somewhere to go, or a clamp at zero would hide a sign error. */
+    d.SetParam(0, P_F1_CUT, 64);
+    d.SetParam(0, P_GLIDE, 0);
+    mod_slot(d, 0, src, mt_voice(0, MD_F1CUT), MC_LIN, 127);
+    d.NoteOn(0, note, vel);
+    d.SetGate(0, 1);
+    d.SnapParams();
+    for (int b = 0; b < 8; b++) {
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+    }
+    return d.VoiceState(0).f[0].cut_p;
+}
+
+static void test_note_sources(void)
+{
+    static int16_t buf[FM1_BLOCK * 2];
+
+    printf("\nvelocity and key as modulation sources\n");
+
+    /* --- S1. APPENDING, so a stored SOURCE byte still names what it named.
+     * A patch saved before this change holds bytes 0..10, and every one of
+     * them has to mean the source it meant -- which is the whole reason
+     * PATCH_MAGIC does not move for this. Spelled as literals on purpose:
+     * reading them from the macros would assert that the macros equal
+     * themselves. */
+    ok(MD_SRC_NONE == 0 && MD_SRC_LFO1 == 1 && MD_SRC_DRIFT == 5 &&
+       MD_SRC_ENV == 6 && MD_SRC_EN1 == 7 &&
+       MD_SRC_VEL == 11 && MD_SRC_KEY == 12 && MD_SRC_COUNT == 13,
+       "S1: the new sources are APPENDED, old bytes keep their meaning",
+       "a source was inserted rather than appended: every stored patch now "
+       "names a different modulator and PATCH_MAGIC would have to move");
+
+    /* --- S2. THE KNOB REACHES THEM. The bug this project already paid for
+     * once: a stale maximum left five sources printable but unselectable.
+     * ui.c's display clamp is _Static_assert'd against MD_SRC_COUNT; the
+     * knob's maximum is a designated initializer and has to be checked
+     * here. */
+    {
+        int bad_max = 0, bad_name = 0;
+        for (int s = 0; s < FM1_MD_SLOTS; s++)
+            if (FM1_GDEF[G_MD(s, G_MD_SRC)].max != MD_SRC_COUNT - 1) bad_max++;
+        for (int n = 0; n < MD_SRC_COUNT; n++)
+            if (!FM1_MODSRC_NAME[n] || !FM1_MODSRC_NAME[n][0]) bad_name++;
+        printf("    SOURCE knob maximum %d, MD_SRC_COUNT - 1 is %d; "
+               "top two names \"%s\" \"%s\"\n",
+               (int)FM1_GDEF[G_MD(0, G_MD_SRC)].max, MD_SRC_COUNT - 1,
+               FM1_MODSRC_NAME[MD_SRC_VEL], FM1_MODSRC_NAME[MD_SRC_KEY]);
+        ok(bad_max == 0 && bad_name == 0,
+           "S2: every SOURCE knob reaches every source, and all are named",
+           "the maximum is stale, so the sources at the top of the list "
+           "cannot be selected -- the same defect as the literal 5");
+    }
+
+    /* --- S3. THE ACID CASE. One row: SOURCE VELOCITY, TARGET V1 F1CUT,
+     * LIN, full AMOUNT. Two notes, same pitch, different velocity. */
+    {
+        int32_t c40  = ns_cut(MD_SRC_VEL, 45, 40);
+        int32_t c120 = ns_cut(MD_SRC_VEL, 45, 120);
+        printf("    VEL -> V1 F1CUT: velocity 40 gives cut_p %ld, "
+               "velocity 120 gives cut_p %ld (%ld apart, %ld semitones)\n",
+               (long)c40, (long)c120, (long)(c120 - c40),
+               (long)((c120 - c40) / 128));
+        ok(c120 > c40 + 1024,
+           "S3: velocity on a cutoff is an accent",
+           "a hard note and a soft one reach the same cutoff: velocity is "
+           "not reaching the matrix");
+        /* UNIPOLAR, and the direction is the one a player expects: harder
+         * is brighter at a positive AMOUNT. The quiet note must also sit
+         * ABOVE the unmodulated knob is not required -- 0 is the bottom of
+         * a unipolar source -- but it must not sit below it. */
+        ok(c40 >= 64 * 128,
+           "    and it is unipolar: a soft note never closes past the knob",
+           "velocity went negative, so the source is bipolar");
+    }
+
+    /* --- S4. KEY TRACKING, and it has to PIVOT. Two notes an octave either
+     * side of the centre: below it closes, above it opens. */
+    {
+        int32_t lo  = ns_cut(MD_SRC_KEY, MD_KEY_CENTRE - 24, 100);
+        int32_t mid = ns_cut(MD_SRC_KEY, MD_KEY_CENTRE,      100);
+        int32_t hi  = ns_cut(MD_SRC_KEY, MD_KEY_CENTRE + 12, 100);
+        long slope  = (long)(hi - lo) / 36;     /* cut_p per semitone */
+        printf("    KEY -> V1 F1CUT, centre note %d: note %d cut_p %ld, "
+               "note %d cut_p %ld, note %d cut_p %ld\n",
+               MD_KEY_CENTRE, MD_KEY_CENTRE - 24, (long)lo,
+               MD_KEY_CENTRE, (long)mid, MD_KEY_CENTRE + 12, (long)hi);
+        printf("    slope %ld cut_p per semitone, 128 would be exactly 1:1 "
+               "(%ld%%)\n", slope, slope * 100 / 128);
+        ok(lo < mid && mid < hi,
+           "S4: key number on a cutoff tracks the keyboard",
+           "the cutoff does not follow the note");
+        ok(mid == 64 * 128,
+           "    and it pivots about the centre, which is where it is off",
+           "the centre note is not the pivot, so KEY is a transpose rather "
+           "than a tracking");
+        /* 63/64, because the AMOUNT byte's positive half reaches 63. */
+        ok(slope >= 120 && slope <= 128,
+           "    and full AMOUNT is ~100% tracking, a semitone per semitone",
+           "the scale factor is not MD_KEY_Q15's 512");
+    }
+
+    /* --- S5. NEITHER SLEWS, AND THE GLIDE DOES NOT DRAG THEM.
+     *
+     * The decision, stated as a test: on a glide the PITCH slides and the
+     * key tracking STEPS. A filter that glided with the note would land the
+     * accent somewhere after the note, which is the one thing an acid line
+     * cannot have. */
+    {
+        static fm1::Drone d;
+        int32_t c1, c2;
+        int32_t p1, p2;
+
+        d.Init();
+        d.SetGlobal(G_SPREAD, 0);
+        d.SetParam(0, P_F1_TYPE, F_LP);
+        d.SetParam(0, P_F1_CUT, 64);
+        d.SetParam(0, P_GLIDE, 110);        /* slow: ~hundreds of ms */
+        mod_slot(d, 0, MD_SRC_KEY, mt_voice(0, MD_F1CUT), MC_LIN, 127);
+        d.NoteOn(0, MD_KEY_CENTRE - 24, 100);
+        d.SetGate(0, 1);
+        d.SnapParams();
+        mb_block(d, buf);
+
+        d.NoteOn(0, MD_KEY_CENTRE + 12, 100);
+        mb_block(d, buf);                   /* the block the note lands on */
+        c1 = d.VoiceState(0).f[0].cut_p;
+        p1 = d.VoiceState(0).pitch_now;
+        for (int b = 0; b < 24; b++) mb_block(d, buf);
+        c2 = d.VoiceState(0).f[0].cut_p;
+        p2 = d.VoiceState(0).pitch_now;
+
+        printf("    with GLIDE 110: cut_p %ld then %ld, "
+               "pitch_now %ld then %ld\n",
+               (long)c1, (long)c2, (long)p1, (long)p2);
+        ok(c1 == c2,
+           "S5: a key-tracked cutoff lands with the note, it does not glide",
+           "the cutoff is still moving blocks after the note: KEY is being "
+           "read from the gliding pitch instead of the note");
+        ok(p1 != p2,
+           "    while the pitch really is still gliding underneath it",
+           "the glide did nothing, so the test proved nothing");
+    }
+
+    /* --- S6. SAMPLED AT NOTE-ON AND HELD. Not re-read, not decayed, and
+     * not disturbed by the three events that are not notes. */
+    {
+        static fm1::Drone d;
+        uint8_t v0;
+
+        d.Init();
+        d.NoteOn(0, 45, 40);
+        mb_block(d, buf);
+        v0 = d.VoiceState(0).vel;
+        for (int b = 0; b < 16; b++) mb_block(d, buf);
+        ok(d.VoiceState(0).vel == 40 && v0 == 40,
+           "S6: velocity is sampled at the note and held",
+           "it moved between notes");
+
+        d.SetGate(0, 0);
+        d.SetGate(0, 1);
+        d.Strike(0);
+        d.NoteOff(0);
+        mb_block(d, buf);
+        ok(d.VoiceState(0).vel == 40,
+           "    and a mute, a solo, a re-strike and a note-off do not touch it",
+           "something that is not a note rewrote the velocity");
+
+        d.NoteOn(0, 45, 120);
+        mb_block(d, buf);
+        ok(d.VoiceState(0).vel == 120,
+           "    and the next note replaces it",
+           "the held velocity is stuck");
+    }
+
+    /* --- S7. VELOCITY RIDES THE QUEUE, IN ORDER, AND IS APPLIED BY THE
+     * DRAIN. The entry grew from a halfword to a word to carry it, so the
+     * properties the queue was built for are re-asserted ON an event that
+     * carries one: two notes inside one window are two events with two
+     * velocities, the LAST one wins, and `strikes` is bumped twice. */
+    {
+        static fm1::Drone d;
+        uint8_t s0;
+
+        d.Init();
+        d.NoteOn(0, 45, 100);
+        mb_block(d, buf);
+        s0 = d.VoiceState(0).strikes;
+
+        d.NoteOn(0, 50, 30);
+        d.NoteOn(0, 55, 127);
+        /* Nothing has been applied yet: the producer only enqueues. */
+        ok(d.VoiceState(0).vel == 100 && d.VoiceState(0).note == 45,
+           "S7: a queued velocity is not in force before the block",
+           "NoteOn wrote the voice from the main loop, which is the tear "
+           "the queue exists to stop");
+        mb_block(d, buf);
+        printf("    two notes in one window: note %d at velocity %u, "
+               "%u strikes\n", (int)d.VoiceState(0).note,
+               (unsigned)d.VoiceState(0).vel,
+               (unsigned)(uint8_t)(d.VoiceState(0).strikes - s0));
+        ok(d.VoiceState(0).note == 55 && d.VoiceState(0).vel == 127,
+           "    and one block applies both in order, newest last",
+           "the velocities reordered or the entry lost its top bits");
+        ok(d.VoiceState(0).strikes == (uint8_t)(s0 + 2u),
+           "    and both still struck, counted in the drain",
+           "widening the entry lost a strike");
+        ok(d.NoteDrops() == 0,
+           "    and the widened entry did not change the sizing",
+           "the ring refused an event");
+    }
+}
+
 int main(void)
 {
     /* FIRST, because docs/dsp/REVERB.md T1 says so: nothing else in this
@@ -8502,6 +8737,7 @@ int main(void)
     test_change_cost();
     test_no_mid_block_apply();
     test_no_mid_block_note();
+    test_note_sources();
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "passed",
            failures, failures == 1 ? "" : "s");

@@ -229,11 +229,62 @@ enum {
  * you cannot change it without changing how loud the voice is. These four
  * are free to be shapes. */
 #define MD_SRC_EN1   7
-#define MD_SRC_COUNT 11
+/* VELOCITY and KEY: the two things a note carries that the matrix could not
+ * see. APPENDED, like every late addition in this file, so every SOURCE byte
+ * already written into a saved patch still names the source it named -- 0..10
+ * are untouched, and the only thing that grows is the top of the range. That
+ * is also why this needs no PATCH_MAGIC bump: nothing about the SHAPE of a
+ * patch changes, and the one place the maximum is read -- FM1_GDEF's
+ * `MD_SRC_COUNT - 1` below -- is computed from this constant rather than
+ * stored.
+ *
+ * BOTH ARE SAMPLED AT NOTE-ON AND HELD. Neither slews and neither is allowed
+ * to: a key-tracked cutoff has to LAND with the note. The voice's GLIDE
+ * deliberately does not drag them, which is the same decision ApplyPitch
+ * already made for the filters' and the comb's key -- those track
+ * `pitch_base`, not the gliding `pitch_now`, because a resonator chasing the
+ * note is a different instrument from one the note slides against. So on a
+ * glide the pitch slides and the key tracking steps, and that is the house
+ * convention rather than a new one.
+ *
+ * VEL is UNIPOLAR, 0..32767 for MIDI 1..127, for the reason VCA is: a
+ * velocity has no negative half. Positive AMOUNT = harder is brighter, which
+ * is the accent; negative AMOUNT = harder is darker, which is sometimes what
+ * you want on a resonance.
+ *
+ * KEY is BIPOLAR ABOUT A FIXED CENTRE OF MIDI 60, because key tracking that
+ * does not pivot is a transpose. Below C4 a positive AMOUNT closes, above it
+ * opens. The centre is FIXED, not a parameter: a per-slot centre does not fit
+ * in a four-byte row, and a global one would grow `patch_t` and cost the
+ * PATCH_MAGIC bump this change otherwise avoids. The scale is chosen so the
+ * knob reads in a unit a player knows -- see MD_KEY_Q15 below. */
+#define MD_SRC_VEL   11
+#define MD_SRC_KEY   12
+#define MD_SRC_COUNT 13
 static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
     "---", "LFO1", "LFO2", "LFO3", "LFO4", "DRIFT", "VCA",
-    "EN1", "EN2", "EN3", "EN4"
+    "EN1", "EN2", "EN3", "EN4", "VEL", "KEY"
 };
+
+/* MIDI 1..127 into unipolar Q15. 127 * 258 = 32766, one short of full scale
+ * and monotonic in one multiply -- no division, which is the house rule. */
+#define MD_VEL_Q15(v)  ((int32_t)(v) * 258)
+
+/* The note the key tracking pivots about. C4, the note every synth that
+ * quotes a key-tracking percentage quotes it at. */
+#define MD_KEY_CENTRE  60
+
+/* Semitones from the centre into bipolar Q15, clamped by the caller.
+ *
+ * 512 rather than "spread 0..127 over the range", and the 512 is the whole
+ * point: EffCutP scales a full-scale source to +-8192 of the filter's
+ * 1/128-semitone cutoff unit, i.e. +-64 semitones. 32768 / 64 = 512, so ONE
+ * SEMITONE OF KEY IS ONE SEMITONE OF CUTOFF at full positive AMOUNT -- the
+ * 100% key tracking of every other synth, landing on the top of the knob
+ * instead of at some arbitrary two-thirds of it. (Exactly 63/64 of it: the
+ * AMOUNT byte's positive half reaches 63, not 64.) Full scale is reached at
+ * five and a third octaves either side, which is wider than the keyboard. */
+#define MD_KEY_Q15(n)  (((int32_t)(n) - MD_KEY_CENTRE) * 512)
 
 /* --- what a modulation slot can reach ------------------------------------
  *
