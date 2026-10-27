@@ -58,6 +58,30 @@ static volatile uint32_t load_ticks;    /* the last block */
 static volatile uint32_t load_peak;     /* the worst since it was cleared */
 static volatile uint32_t load_frames;   /* how many frames that block was */
 
+/* --- and what the SCREEN costs the player --------------------------------
+ *
+ * The same argument, pointed at the other half of the instrument. The audio
+ * ISR's cost is measured; the UI's was not, and "the envelope page slews my
+ * MIDI" is a complaint about a number nobody had.
+ *
+ * GAP is the one that matters: the longest interval between two drains of
+ * the MIDI in-queue. usb_poll runs from the 10 kHz timer ISR, so the queue
+ * keeps FILLING while the screen paints -- nothing is lost until it is 64
+ * deep -- but midi_service is what hands a note to the engine, and it only
+ * runs from the main loop and from ui_pump. A note that arrives inside the
+ * gap is applied at the END of it, which is exactly the lateness being
+ * reported.
+ *
+ * PAINT is the worst single repaint, so the gap can be attributed. Both in
+ * 24 MHz ticks; ui.c prints them in milliseconds on the BENCH page, and
+ * SHIFT+HOME clears them with the CPU peak.
+ *
+ * Written from the main loop and from ui_pump, which is the main loop
+ * re-entered -- never from an ISR, so no lock and no volatile is owed. */
+static uint32_t midi_gap_peak;          /* worst ticks between two drains */
+static uint32_t midi_gap_t0;            /* when the last drain happened */
+static uint32_t paint_peak;             /* worst ticks in one repaint */
+
 static void app_audio(int32_t *out, uint32_t n)
 {
     uint32_t t0 = fm1_ticks(), dt;
@@ -288,6 +312,8 @@ void drone_bench_apply(uint8_t lvl)
         fm1_drone_set_gate(v, 1);
     }
     load_peak = 0;              /* the old peak describes the old patch */
+    midi_gap_peak = 0;          /* and the old screen figures the old page */
+    paint_peak = 0;
 }
 
 /* A voice sounds if it is unmuted and nothing else is soloed. Applied with
@@ -546,7 +572,11 @@ static void draw_keys(uint32_t lit)
                     lit >> k & 1u ? C_ACC : C_BLACK);
         else
             w++;
-    cv_blit(0, Y_KEYS);
+    /* In bands, not in one go. This repaints on every note on and off, which
+     * is precisely while MIDI is arriving, and 240 x 28 is 13440 bytes --
+     * nine milliseconds of SPI in a single transfer that ui_pump cannot
+     * interrupt. See cv_blit_rows in ui.c. */
+    cv_blit_rows(0, Y_KEYS);
 }
 
 /* ---- main */
@@ -589,6 +619,19 @@ static void ui_touched(void)
 static void midi_service(void)
 {
     uint8_t stt, d1, d2, v;
+
+    /* How long the queue went undrained. Taken on ENTRY, before anything is
+     * read, because the question is how long a message that was already
+     * waiting had to wait -- not how long this call took.
+     *
+     * The first gap is skipped: midi_gap_t0 is zero until the first drain,
+     * and measuring from the reset vector would report the whole of boot. */
+    {
+        uint32_t now = fm1_ticks();
+        if (midi_gap_t0 && now - midi_gap_t0 > midi_gap_peak)
+            midi_gap_peak = now - midi_gap_t0;
+        midi_gap_t0 = now;
+    }
 
     while (midi_get(&stt, &d1, &d2)) {
         uint8_t ch = stt & 0x0Fu, msg = stt & 0xF0u;
@@ -782,11 +825,16 @@ static void app_main(void)
         if (b & (1u << UI_B_MIX))  { fm1_nav_press(&ui_nav, M_MIX,  (int)ui_shift); redraw_req = 1; }
         if (b & (1u << UI_B_GLO))  { fm1_nav_press(&ui_nav, M_GLO,  (int)ui_shift); redraw_req = 1; }
         if (b & (1u << UI_B_HOME)) {
-            /* SHIFT clears the peak as well as returning to page 1. A peak
+            /* SHIFT clears the peaks as well as returning to page 1. A peak
              * that can only ever be the worst since power-on stops meaning
              * anything the moment you touch a knob -- you need to be able to
-             * set a patch up and then ask what IT costs. */
-            if (ui_shift) load_peak = 0;
+             * set a patch up and then ask what IT costs.
+             *
+             * All three of them, for the same reason: the MIDI gap and the
+             * repaint peak are "what does THIS page cost", and a figure from
+             * whichever page you happened to pass through on the way answers
+             * a question nobody asked. */
+            if (ui_shift) { load_peak = 0; midi_gap_peak = 0; paint_peak = 0; }
             fm1_nav_press(&ui_nav, M_HOME, (int)ui_shift);
             redraw_req = 1;
         }
@@ -931,7 +979,13 @@ static void app_main(void)
          * the next one instead of being swallowed by it. */
         pump_arm();
         if (lit != lit_drawn) { lit_drawn = lit; draw_keys(lit); }
-        if (redraw_req)       { redraw_req = 0; ui_draw(); }
+        if (redraw_req) {
+            uint32_t t0 = fm1_ticks(), dt;
+            redraw_req = 0;
+            ui_draw();
+            dt = fm1_ticks() - t0;
+            if (dt > paint_peak) paint_peak = dt;
+        }
 
         /* The meters have to move on their own -- nothing presses a button to
          * make a drone get louder. 20 Hz is fast enough to read a peak and
@@ -942,8 +996,11 @@ static void app_main(void)
          * alone. ui_tick redraws only the live part of whichever page is
          * open. */
         if (fm1_ms - t_meter > 50u) {
+            uint32_t t0 = fm1_ticks(), dt;
             t_meter = fm1_ms;
             ui_tick();
+            dt = fm1_ticks() - t0;
+            if (dt > paint_peak) paint_peak = dt;
         }
         pump_disarm();
 

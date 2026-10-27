@@ -107,6 +107,37 @@ static void draw_text_cached(uint8_t slot, int32_t x, int32_t y, int32_t w,
                              const felucca_font_t *f, const char *s,
                              uint16_t col, int align);
 
+/* --- blitting a tall canvas without going deaf ----------------------------
+ *
+ * ui_pump drains the MIDI queue from inside lcd_sync, which is what lets a
+ * repaint stop making the instrument deaf. But lcd_sync is called ONCE PER
+ * TRANSFER, before fm1_lcd_wait -- so the pump runs at the START of a wait
+ * and then the CPU spins out the rest of that transfer with nothing
+ * servicing anything. The yield rate is the TRANSFER rate, not a time.
+ *
+ * That is fine for lcd_fill, which already goes out a row at a time, and
+ * for draw_text_box, whose cell is 1536 bytes. It is not fine for a
+ * full-width canvas: the envelope curve is 240 x 64, one lcd_data of 30720
+ * bytes, and at the panel's 12 MHz (lcd.c: BAUD 4) that is 20.5 ms in which
+ * ui_pump is not called once. An arriving note waits out all of it.
+ *
+ * Bands of 8 rows make it 3840 bytes a transfer -- 2.6 ms, and eight places
+ * for the pump to run. The pixels are identical and the cost is eight extra
+ * window commands, about 56 us against the 20.5 ms they break up.
+ *
+ * This is the shape the vendor SDK uses for the whole screen (lcd.c's note
+ * on screen.c's 16-row dirty bands); here it is only the blit. */
+#define CV_BAND 8u
+
+static void cv_blit_rows(uint32_t x, uint32_t y)
+{
+    uint32_t r;
+    for (r = 0; r < cv_h; r += CV_BAND) {
+        uint32_t n = cv_h - r < CV_BAND ? cv_h - r : CV_BAND;
+        lcd_blit(x, y + r, cv_w, n, cv_px + r * cv_w);
+    }
+}
+
 /* --- small text helpers ---------------------------------------------------
  * There is no stdio here. These are the whole of our string formatting. */
 
@@ -1284,6 +1315,11 @@ static void ui_body_shapes(void)
  * describes the old patch -- and a peak that cannot be cleared stops
  * meaning anything the moment you touch anything.
  */
+/* Seven rows now rather than six, so the pitch is 17 px -- the same one
+ * ui_body_rows uses, and the one that fits seven FONT_S lines between Y_BODY
+ * and Y_KEYS exactly (90 + 6*17 + 16 = 208). */
+#define BM_ROW 17
+
 /* "094.4" -- three digits, a point and a tenth, from a value in tenths. */
 static void ui_mips(uint32_t x10, char *s, uint32_t *i)
 {
@@ -1317,7 +1353,7 @@ static void ui_body_bench(void)
     i += 3;
     ui_str(line, &i, " %");
     line[i] = 0;
-    draw_text_box(8, Y_BODY + 22, 232, &FONT_S, line, C_MID, 0);
+    draw_text_box(8, Y_BODY + BM_ROW, 232, &FONT_S, line, C_MID, 0);
 
     i = 0; line[0] = 0;
     ui_str(line, &i, "PEAK ");
@@ -1325,7 +1361,7 @@ static void ui_body_bench(void)
     i += 3;
     ui_str(line, &i, " %");
     line[i] = 0;
-    draw_text_box(8, Y_BODY + 40, 232, &FONT_S, line,
+    draw_text_box(8, Y_BODY + 2 * BM_ROW, 232, &FONT_S, line,
                   pk >= 90u ? C_RED : (pk >= 60u ? C_ACC : C_GREEN), 0);
 
     /* What the chip actually runs at, measured against the 24 MHz crystal
@@ -1338,7 +1374,7 @@ static void ui_body_bench(void)
     ui_str(line, &i, "ALU ");
     ui_mips(drone_bench_peak_x10(), line, &i);
     line[i] = 0;
-    draw_text_box(8, Y_BODY + 58, 232, &FONT_S, line, C_ON, 0);
+    draw_text_box(8, Y_BODY + 3 * BM_ROW, 232, &FONT_S, line, C_ON, 0);
 
     /* THE SECOND CORE. This line used to show the PLL register raw, which
      * reads 0 on this device and has said so for every build since -- it
@@ -1377,12 +1413,37 @@ static void ui_body_bench(void)
         for (sh = 28; sh >= 0; sh -= 4)
             line[i++] = "0123456789ABCDEF"[(fm1_c1_trace >> sh) & 0xFu];
         line[i] = 0;
-        draw_text_box(8, Y_BODY + 76, 232, &FONT_S, line,
+        draw_text_box(8, Y_BODY + 4 * BM_ROW, 232, &FONT_S, line,
                       cs == 1u ? C_GREEN : (cs ? C_RED : C_GREY), 0);
     }
 
-    draw_text_box(8, Y_BODY + 98, 232, &FONT_S,
-                  "ALGORITHM picks. SHIFT+HOME=PEAK", C_GREY, 0);
+    /* WHAT THE SCREEN COSTS THE PLAYER, which is the other half of a load
+     * figure and was never measured.
+     *
+     * GAP is the longest the MIDI in-queue went undrained: a note arriving
+     * inside that window is handed to the engine at the END of it, so this
+     * is the lateness, in milliseconds, that "the screen slews my timing"
+     * means. PAINT is the worst single repaint beside it, so a gap can be
+     * attributed to the screen rather than guessed at.
+     *
+     * TO READ IT: open GLO/BENCH, press SHIFT+HOME to zero both, go to the
+     * page under suspicion, play for a few seconds, come back. Nothing else
+     * clears them, so they survive the walk between pages.
+     *
+     * Both are 24 MHz ticks; ui_mips prints tenths, so tenths of a
+     * millisecond is ticks / 2400. */
+    i = 0; line[0] = 0;
+    ui_str(line, &i, "GAP ");
+    ui_mips(midi_gap_peak / 2400u, line, &i);
+    ui_str(line, &i, "PAINT ");
+    ui_mips(paint_peak / 2400u, line, &i);
+    line[i] = 0;
+    draw_text_box(8, Y_BODY + 5 * BM_ROW, 232, &FONT_S, line,
+                  midi_gap_peak > 24000u * 5u ? C_RED
+                  : (midi_gap_peak > 24000u * 2u ? C_ACC : C_GREEN), 0);
+
+    draw_text_box(8, Y_BODY + 6 * BM_ROW, 232, &FONT_S,
+                  "ALGORITHM PICKS  SHIFT+HOME=0", C_GREY, 0);
 }
 
 /* Where this node's signal goes. Routing is a property of a thing, so it sits
@@ -1655,6 +1716,61 @@ static void cv_env_seg(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
     }
 }
 
+/* --- the live stage highlight, on its own --------------------------------
+ *
+ * The curve is a picture of the envelope's PARAMETERS and changes only when
+ * a knob moves. The highlight under it is a picture of where the envelope
+ * IS, and on a modulation envelope triggered by a voice it changes several
+ * times a note. Those two things were drawn together, so moving a word cost
+ * a 30720-byte curve blit -- and the modulation envelope pages live in the
+ * LFO menu, which ui_tick repaints at 20 Hz whether or not anything moved.
+ *
+ * Twenty-five milliseconds of blocking SPI, twenty times a second, to
+ * animate five labels. That is the whole of the reported fault: ui_pump
+ * kept the queue from OVERFLOWING, and could do nothing about the latency,
+ * because the gap it has to bridge is one transfer long and the transfer
+ * was 20.5 ms.
+ *
+ * So the labels are drawn by themselves, and the ones that did not change
+ * are not drawn at all. A stage move repaints TWO cells -- the one losing
+ * the highlight and the one taking it -- 3072 bytes, 2 ms, with the pump
+ * running between them.
+ *
+ * ui_env_stage_drawn is what they were last drawn for. UI_ENV_STAGE_ALL
+ * forces all five, which is what a full body repaint wants. */
+#define UI_ENV_STAGE_ALL 0xFFu
+static uint8_t ui_env_stage_drawn = UI_ENV_STAGE_ALL;
+
+static void ui_env_labels(uint8_t stage, uint8_t prev)
+{
+    /* The five SEGMENTS, in the order the curve draws them, each sitting
+     * under the part of the shape it names.
+     *
+     * IDLE is deliberately not among them. It is a state -- the voice is
+     * not sounding -- not a segment, so it labels nothing in the picture
+     * above and would be a sixth cell pointing at empty space. Leaving it
+     * out gives the five real ones 48 px each instead of 40, and an idle
+     * voice simply lights nothing, which says "not running" without a
+     * word for it.
+     *
+     * The strings are the same ones the knob row shows (FM1_ABBREV in
+     * fm1_pages.h): one segment, one name, however you look at it. */
+    static const char *const NAME[5] = { "ATT", "HLD", "DEC", "SUS", "REL" };
+    uint8_t k;
+
+    for (k = 0; k < 5u; k++) {
+        uint8_t s = (uint8_t)(k + FD_ENV_ATTACK);
+        /* Untouched cells keep the pixels they already have. Nothing else
+         * draws here, and draw_text_box clears its own cell to black, so
+         * there is no stale ink to chase. */
+        if (prev != UI_ENV_STAGE_ALL && s != stage && s != prev)
+            continue;
+        draw_text_box((int32_t)k * 48, Y_BODY + ENV_CV_H + 6, 48, &FONT_S,
+                      NAME[k], s == stage ? C_ACC : C_TRACK, 1);
+    }
+    ui_env_stage_drawn = stage;
+}
+
 static void ui_body_env_n(int mod)
 {
     uint8_t v = ui_voice();
@@ -1720,30 +1836,31 @@ static void ui_body_env_n(int mod)
     cv_env_seg(x, top, x + wd, sy,  cvr, line);  x += wd;    /* decay   */
     cv_line(x, sy,  x + ENV_SUS_W, sy, line);    x += ENV_SUS_W;
     cv_env_seg(x, sy,  x + wr, bot, cvr, line);              /* release */
-    cv_blit(0, Y_BODY);
+    /* In bands: 30720 bytes is 20.5 ms of SPI and ui_pump yields once per
+     * transfer, so one blit here is one 20.5 ms hole in the MIDI service. */
+    cv_blit_rows(0, Y_BODY);
 
     /* Which segment the voice is in now. On a drone an envelope is often
-     * minutes long, so this is a real question rather than a decoration. */
-    {
-        /* The five SEGMENTS, in the order the curve draws them, each sitting
-         * under the part of the shape it names.
-         *
-         * IDLE is deliberately not among them. It is a state -- the voice is
-         * not sounding -- not a segment, so it labels nothing in the picture
-         * above and would be a sixth cell pointing at empty space. Leaving it
-         * out gives the five real ones 48 px each instead of 40, and an idle
-         * voice simply lights nothing, which says "not running" without a
-         * word for it.
-         *
-         * The strings are the same ones the knob row shows (FM1_ABBREV in
-         * fm1_pages.h): one segment, one name, however you look at it. */
-        static const char *const NAME[5] = { "ATT", "HLD", "DEC", "SUS", "REL" };
-        uint8_t k;
-        for (k = 0; k < 5u; k++)
-            draw_text_box((int32_t)k * 48, Y_BODY + ENV_CV_H + 6, 48, &FONT_S,
-                          NAME[k],
-                          (k + FD_ENV_ATTACK) == stage ? C_ACC : C_TRACK, 1);
-    }
+     * minutes long, so this is a real question rather than a decoration.
+     * All five, because the curve above has just been repainted and the
+     * cells went with it. */
+    ui_env_labels(stage, UI_ENV_STAGE_ALL);
+}
+
+/* The one part of this page that moves on its own, on the 20 Hz tick.
+ *
+ * It repaints nothing at all while the stage holds -- which on a drone is
+ * most of the time, an envelope here being minutes long -- and two cells
+ * when it moves. No extra rate limit: the tick is already 20 Hz, nobody
+ * reads a highlight faster than that, and what was starving MIDI was the
+ * SIZE of each repaint rather than how many there were. */
+static void ui_env_tick(void)
+{
+    uint8_t stage = fm1_drone_env_stage_mod(ui_nav.sel[SUBJ_ENV]);
+
+    if (stage == ui_env_stage_drawn)
+        return;
+    ui_env_labels(stage, ui_env_stage_drawn);
 }
 
 static void ui_body_env(void) { ui_body_env_n(-1); }
@@ -2063,7 +2180,10 @@ static void ui_body_eq(void)
         uint16_t col = (b == sel) ? C_ACC : C_TRACK;
         cv_rect(cx[b], b == sel ? 0 : mid - 4, 1, b == sel ? EQ_CV_H : 8, col);
     }
-    cv_blit(0, Y_BODY);
+    /* The tallest canvas in the instrument -- 240 x 70, 33600 bytes, 22.4 ms
+     * -- and it repaints on every detent of four knobs. Same reason as the
+     * envelope curve: one transfer is one gap in the MIDI service. */
+    cv_blit_rows(0, Y_BODY);
 
     {
         static const char *const BAND[EQ_BANDS] = { "LOW", "MID", "HIGH" };
@@ -2472,9 +2592,18 @@ static void ui_tick(void)
     case M_HOME:
         ui_draw_load(Y_BODY + (int32_t)UI_VOICES * 22 - 2);
         break;
+    case M_LFO:
+        /* The four MODULATION ENVELOPES live in this menu too, and their
+         * body is not live the way an LFO column is. It is a picture of
+         * parameters with one highlight moving on it, so repainting the
+         * whole thing here redrew a 30720-byte curve twenty times a second
+         * to move a word -- which is what made the ENV page starve MIDI.
+         * Asked of the page's body, not of the menu, so the LFO pages keep
+         * the full-body tick they actually need. */
+        if (fm1_nav_page(&ui_nav)->body == PB_ENV) { ui_env_tick(); break; }
+        /* fall through */
     case M_MIX:
-    case M_LFO:     /* the modulator columns move without anyone touching a knob */
-    case M_MOD:
+    case M_MOD:     /* the modulator columns move without anyone touching a knob */
         ui_draw_body(0);
         break;
     default:

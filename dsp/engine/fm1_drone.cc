@@ -289,6 +289,7 @@ void Drone::Init(uint32_t seed)
         menv_out_[n] = 0;
         menv_trig_[n] = ENT_FREE;
         menv_loop_[n] = 0;
+        menv_strike_[n] = 0;
     }
 
     for (uint8_t v = 0; v < FM1_VOICES; v++) {
@@ -305,6 +306,7 @@ void Drone::Init(uint32_t seed)
         d.rng = seed ^ (0x21u + v * 0x85EBCA6Bu);
         d.note = 36 + 12 * v;          /* spread across octaves by default */
         d.gate = 0;
+        d.strikes = 0;
         d.osc.set_shape((braids::MacroOscillatorShape)d.p[P_SHAPE]);
         ApplyPitch(v);
     }
@@ -410,6 +412,11 @@ void Drone::NoteOn(uint8_t voice, uint8_t note)
     if (voice >= FM1_VOICES) return;
     v_[voice].note = (int16_t)note;
     v_[voice].gate = 1;
+    /* THE NOTE AS AN EVENT, for everything that cannot see one in the gate.
+     * Bumped here and nowhere else: this is the only entry point that means
+     * "a note was struck", which is exactly what SetGate below does NOT
+     * mean -- a mute or a solo moves the gate without a note existing. */
+    v_[voice].strikes++;
     /* A voice that has never sounded has nowhere to glide FROM, and sliding
      * up from note 0 on the first keypress is not portamento, it is a
      * swoop nobody asked for. */
@@ -1967,13 +1974,51 @@ void Drone::Render(int16_t *out, uint32_t n)
         for (uint8_t n = 0; n < FM1_MOD_ENVS; n++) {
             fm1_env_t *e = &menv_[n];
             uint8_t want;
+            uint8_t struck = 0;
 
             /* FREE means it runs on its own: gated once and then left to
              * LOOP, or held at the end if it is not looping. */
             want = menv_trig_[n] == ENT_FREE
                  ? 1u
                  : v_[menv_trig_[n] - ENT_V1].gate;
-            if (want != e->gate) fm1_env_gate(e, want);
+
+            /* THE NOTE FIRST, THE GATE LEVEL SECOND -- and the order is the
+             * whole fix.
+             *
+             * This was `if (want != e->gate) fm1_env_gate(e, want)` alone,
+             * which can only see a TRANSITION. In DRONE mode, the default,
+             * a note latches and the gate NEVER FALLS -- the firmware does
+             * not send a note-off at all, which is why the engine has no
+             * ENV_M_DRONE case anywhere -- so after the first note the
+             * inequality was never true again and the envelope sat where it
+             * had settled, for the rest of the patch. The voice's own VCA
+             * envelope escaped because NoteOn re-gates it unconditionally.
+             * Reported as "EN1 fires once and never again"; broken since
+             * modulation-envelope triggers existed.
+             *
+             * A STRIKE COUNTER rather than widening the gate test, because
+             * the thing that was missing is an EVENT and a level cannot be
+             * made into one. It also fixes the case the old code could
+             * never have reached even in a releasing mode: a retrigger
+             * while the gate is still high -- legato, or a second note
+             * before the first is lifted -- which has to restart the
+             * envelope and did not.
+             *
+             * The level test is KEPT, as the else, and is still load
+             * bearing twice: it is what makes the gate FALLING reach
+             * fm1_env_gate(e, 0) so ANALOG and DIGITAL still release, and
+             * it is what lets an un-MUTE re-open an envelope on a voice
+             * that is sounding without a new note. FREE never changes its
+             * strike, so it keeps taking exactly this path and is gated
+             * once, as before. */
+            if (menv_trig_[n] != ENT_FREE) {
+                uint8_t s = v_[menv_trig_[n] - ENT_V1].strikes;
+                struck = (uint8_t)(s != menv_strike_[n]);
+                menv_strike_[n] = s;
+            }
+
+            if (struck)               fm1_env_gate(e, 1);
+            else if (want != e->gate) fm1_env_gate(e, want);
 
             /* LOOP restarts it when it arrives, which is what turns an
              * envelope into a shape generator rather than a one-shot. A

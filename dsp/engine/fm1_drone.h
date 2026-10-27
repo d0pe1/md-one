@@ -114,6 +114,26 @@ struct DroneVoice {
     uint32_t     rng;
     uint8_t      gate;          /* sounding at all */
 
+    /* HOW MANY NOTES THIS VOICE HAS BEEN STRUCK, wrapping freely.
+     *
+     * The gate above is a LEVEL and cannot answer "was there a note just
+     * now". In DRONE mode -- the default, and the instrument's own idea of
+     * itself -- a note latches and the gate never falls, so every note
+     * after the first is invisible to anything watching for an edge. The
+     * VCA envelope never noticed because NoteOn re-gates it
+     * unconditionally; the four modulation envelopes, which are shared and
+     * so cannot be re-gated from inside a voice's note, did.
+     *
+     * A COUNTER rather than a flag, because the reader runs once a block
+     * and a flag would have to be cleared by someone -- and whoever cleared
+     * it would decide which of four modulation envelopes got to see it.
+     * Each reader keeps its own copy of what it last saw and compares, so
+     * any number of them observe the same note independently, and a note
+     * arriving twice within one block is still one restart rather than a
+     * lost one. uint8_t wraps after 256 notes, which is harmless: the test
+     * is inequality, never ordering. */
+    uint8_t      strikes;
+
     /* WHAT THE MATRIX IS DELIVERING TO THIS VOICE, Q15 bipolar, one entry
      * per MD_* destination. Rewritten once a block by ModBlock().
      *
@@ -473,6 +493,9 @@ class Drone {
     q15_t      menv_out_[FM1_MOD_ENVS];
     uint8_t    menv_trig_[FM1_MOD_ENVS];    /* ENT_*, what gates it */
     uint8_t    menv_loop_[FM1_MOD_ENVS];
+    /* DroneVoice::strikes as this envelope last saw it. Its own copy, so
+     * four envelopes on one voice each see that voice's note. */
+    uint8_t    menv_strike_[FM1_MOD_ENVS];
 
     /* HAAS: a few milliseconds of delay on one channel. Below the echo
      * threshold the ear fuses the two and localises toward the earlier one,

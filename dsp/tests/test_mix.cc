@@ -5314,6 +5314,266 @@ static void test_mod_envs(void)
     }
 }
 
+/* --- AN ENVELOPE ON A CUTOFF HAS TO MOVE THE CUTOFF ----------------------
+ *
+ * The gesture off the panel: EN1 from the modulators, TRIG set to V1, a row
+ * with SOURCE EN1 and TARGET V1 F1CUT at full AMOUNT. Reported from the
+ * device as "it doesn't want to move".
+ *
+ * test_mod_envs already built very nearly this scene and then asserted the
+ * wrong end of it -- that the ENVELOPE was running -- which it was. Nothing
+ * looked at the filter. test_matrix_reach proves a destination is REACHABLE
+ * but samples it on ONE block, so a destination that is written and undone
+ * within the same block reads as reached. What neither does is watch a
+ * cutoff ACROSS blocks while a source climbs, which is the only way a
+ * fight between the gate and its restore branch shows up.
+ */
+static void test_mod_env_moves_cutoff(void)
+{
+    fm1::Drone d;
+    static int16_t buf[FM1_BLOCK * 2];
+    int32_t first = 0, last = 0, lo = 0, hi = 0;
+    int b;
+
+    printf("\nan envelope source moves a filter cutoff over time\n");
+
+    d.Init();
+    d.SetParam(0, P_F1_TYPE, F_LP);
+    d.SetParam(0, P_F1_CUT,  30);       /* low, so the sweep has room up */
+    d.SetGlobal(G_EN(0, G_EN_TRIG), ENT_V1);
+    d.SetGlobal(G_EN(0, G_EN_ATK),  70);    /* slow enough to watch */
+    d.SetGlobal(G_EN(0, G_EN_DEC),  90);
+    d.SetGlobal(G_EN(0, G_EN_SUS), 127);
+    mod_slot(d, 0, MD_SRC_EN1, mt_voice(0, MD_F1CUT), MC_LIN, 127);
+    d.NoteOn(0, 45);
+    d.SetGate(0, 1);
+    d.SnapParams();
+
+    for (b = 0; b < 48; b++) {
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+        last = d.VoiceState(0).f[0].cut_p;
+        if (b == 0) { first = last; lo = hi = last; }
+        if (last < lo) lo = last;
+        if (last > hi) hi = last;
+        if (b < 8 || (b % 8) == 0)
+            printf("    block %2d  EN1 %6d   F1 cut_p %6ld\n",
+                   b, (int)d.EnvValue(0), (long)last);
+    }
+
+    printf("    cut_p first %ld last %ld, span %ld\n",
+           (long)first, (long)last, (long)(hi - lo));
+    ok(d.EnvValue(0) > 20000, "EN1 triggered by V1 is running",
+       "the envelope never started, so nothing downstream can move");
+    ok(hi - lo > 256, "an envelope on F1CUT moves the cutoff",
+       "the cutoff never moved: the matrix reaches it and something "
+       "puts it straight back");
+
+
+    /* THE LIVE GESTURE: the same patch reached from the panel instead of
+     * from a patch load -- the voice is already droning and the row is
+     * assigned under it, with no SnapParams to re-apply everything. */
+    {
+        fm1::Drone e;
+        int32_t elo = 0, ehi = 0, now;
+        e.Init();
+        e.SetParam(0, P_F1_TYPE, F_LP);
+        e.SetParam(0, P_F1_CUT,  30);
+        e.NoteOn(0, 45);
+        e.SetGate(0, 1);
+        e.SnapParams();
+        for (b = 0; b < 8; b++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            e.Render(buf, FM1_BLOCK);
+        }
+        /* now the player walks the matrix page */
+        e.SetGlobal(G_EN(0, G_EN_TRIG), ENT_V1);
+        e.SetGlobal(G_EN(0, G_EN_ATK),  70);
+        e.SetGlobal(G_EN(0, G_EN_DEC),  90);
+        e.SetGlobal(G_EN(0, G_EN_SUS), 127);
+        mod_slot(e, 0, MD_SRC_EN1, mt_voice(0, MD_F1CUT), MC_LIN, 127);
+        for (b = 0; b < 48; b++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            e.Render(buf, FM1_BLOCK);
+            now = e.VoiceState(0).f[0].cut_p;
+            if (b == 0) elo = ehi = now;
+            if (now < elo) elo = now;
+            if (now > ehi) ehi = now;
+            if (b < 6 || (b % 8) == 0)
+                printf("    live  block %2d  EN1 %6d  AMT acc %5d  "
+                       "mod %6ld  cut_p %6ld\n",
+                       b, (int)e.EnvValue(0),
+                       (int)e.CurrentGlobal((fm1_gidx_t)G_MD(0, G_MD_AMT)),
+                       (long)e.VoiceState(0).mod[MD_F1CUT], (long)now);
+        }
+        printf("    live span %ld\n", (long)(ehi - elo));
+        ok(ehi - elo > 256, "assigned live from the panel, it still moves",
+           "the cutoff is stuck when the row is plugged in under a "
+           "sounding voice");
+    }
+}
+
+/* --- A MODULATION ENVELOPE FOLLOWS THE NOTE, NOT THE GATE LEVEL ----------
+ *
+ * Reported from the device: EN1 with its trigger on V1 fires ONCE and never
+ * again, while the voice's own VCA envelope retriggers on every note.
+ *
+ * The service loop compared a LEVEL -- `want != e->gate`, where want is the
+ * voice's gate -- so it only ever saw a TRANSITION. In DRONE mode, which is
+ * the default and the instrument's own idea of itself, a note latches and
+ * the gate NEVER FALLS (fm1_env.h: "a note is a decision to sound, not a
+ * gesture held down"); the engine never sees a note-off at all, because
+ * DRONE and ANALOG differ only in what the firmware does with a key
+ * release. So after the first note the inequality is never true again and
+ * the modulation envelope is stuck wherever it settled. The VCA envelope
+ * escapes because Drone::NoteOn calls fm1_env_gate(&d.env, 1)
+ * UNCONDITIONALLY, and that forces stage = ENV_ATTACK whatever the gate.
+ *
+ * WHY NOTHING CAUGHT IT. Every existing modulation-envelope test drives the
+ * voice in a way where the gate DOES fall, or plays exactly one note:
+ * test_mod_envs gates V3 once and asserts the envelope merely started,
+ * test_mod_env_moves_cutoff above plays one note, and the matrix tests use
+ * LFO and DRIFT sources, which have no gate. A second note on a latched
+ * voice -- the single most ordinary thing anyone does with this instrument
+ * -- was not in any of them. SUSTAIN also has to be BELOW full for a
+ * retrigger to be visible at all: fm1_env_gate restarts the attack from
+ * wherever the level is, so at the shipped SUSTAIN 127 a restart is a step
+ * of zero and even a correct engine shows nothing. That is the same blind
+ * spot SetGate's comment already records for the voice envelope.
+ */
+static void test_mod_env_retrigger(void)
+{
+    static int16_t buf[FM1_BLOCK * 2];
+    int b;
+
+    printf("\na modulation envelope restarts on every note\n");
+
+    /* --- DRONE: the engine simply never sees a note-off -------------- */
+    {
+        fm1::Drone d;
+        int32_t settled, after, voice_before, voice_after;
+        d.Init();
+        d.SetGlobal(G_EN(0, G_EN_TRIG), ENT_V1);
+        d.SetGlobal(G_EN(0, G_EN_ATK), 40);
+        d.SetGlobal(G_EN(0, G_EN_DEC), 60);
+        /* SUSTAIN below full, or a restart is a step of zero and invisible. */
+        d.SetGlobal(G_EN(0, G_EN_SUS), 20);
+        d.SetParam(0, P_SUSTAIN, 20);
+        d.SnapParams();
+
+        d.NoteOn(0, 45);
+        for (b = 0; b < 70; b++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+        }
+        settled      = d.EnvValue(0);
+        voice_before = d.EnvStage(0);
+
+        /* THE GESTURE: a second note, with NO note-off between -- which is
+         * exactly what DRONE mode delivers to the engine. */
+        d.NoteOn(0, 50);
+        voice_after = d.EnvStage(0);
+        for (b = 0; b < 6; b++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+        }
+        after = d.EnvValue(0);
+
+        printf("    DRONE  EN1 settled %6ld, six blocks after note 2 %6ld\n",
+               (long)settled, (long)after);
+        printf("    DRONE  voice env stage %d -> %d (ENV_ATTACK is %d)\n",
+               (int)voice_before, (int)voice_after, (int)ENV_ATTACK);
+        ok(voice_after == ENV_ATTACK,
+           "the voice's own envelope restarts on the second note",
+           "the voice envelope did not restart, so the scene is wrong");
+        ok(after > settled + 1000,
+           "and so does a modulation envelope bound to that voice",
+           "EN1 is stuck: the trigger follows the gate LEVEL, and in DRONE "
+           "mode the gate never falls, so there is no second edge");
+    }
+
+    /* --- the releasing modes still release, and still retrigger ------- */
+    {
+        fm1::Drone d;
+        int32_t held, released, retrig;
+        d.Init();
+        d.SetGlobal(G_EN(0, G_EN_TRIG), ENT_V1);
+        d.SetGlobal(G_EN(0, G_EN_ATK), 40);
+        d.SetGlobal(G_EN(0, G_EN_DEC), 60);
+        d.SetGlobal(G_EN(0, G_EN_SUS), 90);
+        d.SetGlobal(G_EN(0, G_EN_REL), 30);
+        d.SnapParams();
+
+        d.NoteOn(0, 45);
+        for (b = 0; b < 70; b++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+        }
+        held = d.EnvValue(0);
+
+        d.NoteOff(0);               /* ANALOG / DIGITAL send this */
+        for (b = 0; b < 40; b++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+        }
+        released = d.EnvValue(0);
+
+        d.NoteOn(0, 50);
+        for (b = 0; b < 20; b++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+        }
+        retrig = d.EnvValue(0);
+
+        printf("    RELEASING  held %6ld, after note-off %6ld, "
+               "after note 2 %6ld\n",
+               (long)held, (long)released, (long)retrig);
+        ok(held > 20000, "a held modulation envelope reaches its sustain",
+           "it never got there");
+        ok(released < held / 4, "a note-off still releases it",
+           "the gate no longer falls: the release is unreachable again");
+        ok(retrig > released + 5000, "and the next note starts it again",
+           "it did not restart after a release");
+    }
+
+    /* --- FREE is unchanged, and LOOP still loops ---------------------- */
+    {
+        fm1::Drone d;
+        int32_t free_run;
+        int dipped = 0, prev = 0;
+        d.Init();
+        d.SetGlobal(G_EN(0, G_EN_TRIG), ENT_FREE);
+        d.SetGlobal(G_EN(0, G_EN_ATK),  50);
+        d.SetGlobal(G_EN(0, G_EN_SUS), 127);
+        /* EN2 loops, with a sustain of zero so it can actually arrive. */
+        d.SetGlobal(G_EN(1, G_EN_TRIG), ENT_FREE);
+        /* Slow enough that a cycle spans many blocks: these are sampled
+         * once a block, so a loop faster than 5.8 ms is invisible here
+         * however correctly it runs. */
+        d.SetGlobal(G_EN(1, G_EN_ATK),  55);
+        d.SetGlobal(G_EN(1, G_EN_DEC),  55);
+        d.SetGlobal(G_EN(1, G_EN_SUS),   0);
+        d.SetGlobal(G_EN(1, G_EN_LOOP),  1);
+        d.SnapParams();
+        for (b = 0; b < 400; b++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+            {
+                int now = d.EnvValue(1);
+                if (b > 4 && now < prev - 2000) dipped++;
+                prev = now;
+            }
+        }
+        free_run = d.EnvValue(0);
+        printf("    FREE EN1 %6ld after 400 blocks;  LOOP EN2 restarted "
+               "%d times\n", (long)free_run, dipped);
+        ok(free_run > 30000, "a FREE modulation envelope still runs with no note",
+           "FREE stopped working");
+        ok(dipped >= 2, "and a LOOPing one still restarts itself",
+           "LOOP stopped working");
+    }
+}
+
 /* --- the matrix must not be aliased onto the patchbay ---------------------
  *
  * A global parameter index is a uint16_t and the matrix lives at the top of
@@ -7264,6 +7524,8 @@ int main(void)
     test_cables();
     test_comb_polarity();
     test_mod_envs();
+    test_mod_env_moves_cutoff();
+    test_mod_env_retrigger();
     test_rack();
     test_delay();
     test_verb();
