@@ -3896,6 +3896,65 @@ static void test_voice_dest_reach(void)
  * gesture touches. Rewriting the TARGET as well would route the row at a
  * different destination for a block, and rewriting the AMOUNT would take
  * the depth to zero, which is a different test. */
+/* --- A BYPASSED FILTER IS NOT GIVEN COEFFICIENTS -------------------------
+ *
+ * The per-block gate used to ask only whether the matrix row was ROUTED. A
+ * row aimed at the cutoff of a filter set to F_OFF therefore re-solved
+ * coefficients every block for a filter that renders nothing.
+ *
+ * Two halves, and the second is the one that matters: skipping the work is
+ * easy, and skipping it in a way the player cannot recover from is the trap
+ * test_mod_unroute_restores below exists to catch. So the modulation must be
+ * back on the FIRST block after the filter is switched on, not the next time
+ * the knob happens to move. */
+static void test_bypassed_filter_no_coeffs(void)
+{
+    fm1::Drone d;
+    static int16_t buf[FM1_BLOCK * 2];
+    int32_t first;
+    int moved_off = 0, moved_on = 0, b;
+
+    printf("\na bypassed filter gets no coefficients\n");
+
+    /* F1 OFF, and a full-depth LFO aimed straight at its cutoff. */
+    voice_dest_scene(d);
+    d.SetParam(0, P_F1_TYPE, F_OFF);
+    mod_slot(d, 0, MD_SRC_LFO1, mt_voice(0, MD_F1CUT), MC_LIN, 127);
+    d.SnapParams();
+
+    for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+    d.Render(buf, FM1_BLOCK);
+    first = d.VoiceState(0).f[0].cut_p;
+
+    for (b = 0; b < 240; b++) {
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+        if (d.VoiceState(0).f[0].cut_p != first) moved_off = 1;
+    }
+    printf("    F1 OFF, LFO full depth on F1CUT: cut_p %s over 240 blocks\n",
+           moved_off ? "MOVED" : "never moved");
+    ok(!moved_off,
+       "a filter in bypass is never given a cutoff",
+       "the matrix re-solves coefficients for a filter that does not run");
+
+    /* Now switch it on. The very next block must pick the modulation up. */
+    d.SetParam(0, P_F1_TYPE, F_LP);
+    d.SnapParams();
+    for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+    d.Render(buf, FM1_BLOCK);
+    first = d.VoiceState(0).f[0].cut_p;
+    for (b = 0; b < 240; b++) {
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+        if (d.VoiceState(0).f[0].cut_p != first) moved_on = 1;
+    }
+    printf("    F1 switched to LP:               cut_p %s\n",
+           moved_on ? "moves again" : "STILL STUCK");
+    ok(moved_on,
+       "switching the filter on hands the modulation straight back",
+       "the skip latches: a bypassed filter stays deaf after it is enabled");
+}
+
 static void test_mod_unroute_restores(void)
 {
     printf("\nunplugging a matrix row restores the voice parameter\n");
@@ -8706,6 +8765,7 @@ int main(void)
     test_fx_does_not_modulate();
     test_matrix_reach();
     test_voice_dest_reach();
+    test_bypassed_filter_no_coeffs();
     test_mod_unroute_restores();
     test_mod_target_wrap();
     test_fx_label_matches_behaviour();

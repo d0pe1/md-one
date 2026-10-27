@@ -371,6 +371,20 @@ void drone_bench_apply(uint8_t lvl)
         st.on[v] = on;
         if (!on) { fm1_drone_set_gate(v, 0); continue; }
 
+        /* SUSTAIN, BECAUSE A BENCHMARK MUST NOT INHERIT ONE.
+         *
+         * This was the one parameter the bench left to the live patch, and
+         * RenderVoiceRange skips a voice outright at fm1_env_idle(). So a
+         * patch sustaining at zero -- which is an ordinary plucked sound,
+         * not a pathological one -- left BENCH printing three voices while
+         * measuring two, and the difference showed up as a 30-point cost
+         * for "note arrival" that was really the third voice waking up.
+         *
+         * 127 is the engine's own default, so this sets the bench to what
+         * an untouched instrument would do rather than to a figure chosen
+         * to look good. */
+        fm1_drone_set_param(v, FD_P_SUSTAIN, 127u);
+
         /* TRIPLE SAW -- index 9, and the index matters twice over.
          *
          * It is three oscillators, so it is a fair worst case, and it is

@@ -1829,15 +1829,32 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
                  * fm1_filter_set_cut_p stores, means a slewing knob still
                  * reaches the filter every block while a settled one costs
                  * one load and one compare. */
-                if (ModOf(d, MD_F1CUT))
-                    fm1_filter_set_cut_p(&d.f[0], EffCutP(d, P_F1_CUT, MD_F1CUT));
-                else if (d.f[0].cut_p != ((int32_t)d.acc[P_F1_CUT] >> 1))
-                    fm1_filter_set_cut_p(&d.f[0], (int32_t)d.acc[P_F1_CUT] >> 1);
+                /* A FILTER IN BYPASS GETS NO COEFFICIENTS.
+                 *
+                 * The gate below asked only whether the row was ROUTED,
+                 * never whether the filter RUNS, so a matrix slot aimed at
+                 * the cutoff of a filter set to OFF re-solved coefficients
+                 * every block for something that renders nothing.
+                 *
+                 * Safe because only the MODULATED offset can go stale:
+                 * ApplyParam keeps writing the knob's own value through
+                 * P_F1_CUT whatever the mode, and this gate is re-evaluated
+                 * every block, so the modulation is back on the first block
+                 * after the mode leaves F_OFF. That is 5.8 ms, against a
+                 * mode change which is already a discontinuity. */
+                if (d.f[0].mode != F_OFF) {
+                    if (ModOf(d, MD_F1CUT))
+                        fm1_filter_set_cut_p(&d.f[0], EffCutP(d, P_F1_CUT, MD_F1CUT));
+                    else if (d.f[0].cut_p != ((int32_t)d.acc[P_F1_CUT] >> 1))
+                        fm1_filter_set_cut_p(&d.f[0], (int32_t)d.acc[P_F1_CUT] >> 1);
+                }
 
-                if (ModOf(d, MD_F2CUT))
-                    fm1_filter_set_cut_p(&d.f[1], EffCutP(d, P_F2_CUT, MD_F2CUT));
-                else if (d.f[1].cut_p != ((int32_t)d.acc[P_F2_CUT] >> 1))
-                    fm1_filter_set_cut_p(&d.f[1], (int32_t)d.acc[P_F2_CUT] >> 1);
+                if (d.f[1].mode != F_OFF) {
+                    if (ModOf(d, MD_F2CUT))
+                        fm1_filter_set_cut_p(&d.f[1], EffCutP(d, P_F2_CUT, MD_F2CUT));
+                    else if (d.f[1].cut_p != ((int32_t)d.acc[P_F2_CUT] >> 1))
+                        fm1_filter_set_cut_p(&d.f[1], (int32_t)d.acc[P_F2_CUT] >> 1);
+                }
 
                 /* RESONANCE, the dearest destination in the voice and the
                  * most strongly gated because of it: at 24 dB
