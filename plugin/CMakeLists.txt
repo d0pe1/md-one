@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# MD-One Bridge -- a VST3 and a standalone that talk to an M-VAVE FM-1 running
+# this repository's firmware.
+#
+# LICENCE. JUCE under its free terms is GPL-3.0, so everything under plugin/ is
+# GPL-3.0-only -- the same licence as firmware/. JUCE is NEVER vendored into
+# this repository: it is fetched at configure time into the build tree, which
+# .gitignore keeps out of git. dsp/ is MIT and nothing here flows into it; the
+# dependency only ever points this way.
+#
+# BUILDING on the machine this was written on (cmake is not on PATH):
+#
+#   set CM="C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\
+#           Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+#   %CM% -S plugin -B plugin/build -G "Visual Studio 17 2022" -A x64
+#   %CM% --build plugin/build --config Release
+#
+# JUCE is cloned by FetchContent. To reuse a clone you already have, pass
+#   -DFETCHCONTENT_SOURCE_DIR_JUCE=C:/path/to/JUCE
+# or set FM1_JUCE_PATH.
+
+cmake_minimum_required(VERSION 3.22)
+
+project(MDOneBridge VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if(MSVC)
+    # The runtime has to match JUCE's, and the static CRT is what makes a VST3
+    # loadable on a machine with no Visual Studio on it.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+# --- JUCE ---------------------------------------------------------------------
+
+set(FM1_JUCE_PATH "" CACHE PATH "An existing JUCE checkout to use instead of cloning one")
+set(FM1_JUCE_TAG  "8.0.15" CACHE STRING "The JUCE tag to fetch when none is supplied")
+
+include(FetchContent)
+
+if(FM1_JUCE_PATH AND EXISTS "${FM1_JUCE_PATH}/CMakeLists.txt")
+    message(STATUS "MD-One: using the JUCE at ${FM1_JUCE_PATH}")
+    add_subdirectory("${FM1_JUCE_PATH}" "${CMAKE_BINARY_DIR}/juce-build" EXCLUDE_FROM_ALL)
+else()
+    message(STATUS "MD-One: fetching JUCE ${FM1_JUCE_TAG} (this is a large download)")
+    FetchContent_Declare(JUCE
+        GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+        GIT_TAG        ${FM1_JUCE_TAG}
+        GIT_SHALLOW    TRUE)
+    FetchContent_MakeAvailable(JUCE)
+endif()
+
+# --- the protocol, with no JUCE in it -----------------------------------------
+#
+# Separate so it can be tested without a plugin host, and so that the one part
+# of this that has to match the firmware byte for byte has no GUI framework
+# anywhere near it.
+
+add_library(mdone_protocol STATIC
+    src/Fm1Protocol.cpp
+    src/Fm1Telemetry.cpp
+    src/Fm1ParameterDirectory.cpp)
+target_include_directories(mdone_protocol PUBLIC src)
+set_target_properties(mdone_protocol PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+add_executable(mdone_protocol_selftest tests/protocol_selftest.cpp)
+target_link_libraries(mdone_protocol_selftest PRIVATE mdone_protocol)
+
+enable_testing()
+add_test(NAME protocol_selftest COMMAND mdone_protocol_selftest)
+
+# --- the plugin ---------------------------------------------------------------
+
+juce_add_plugin(MDOneBridge
+    PRODUCT_NAME                "MD-One Bridge"
+    COMPANY_NAME                "fm1-laboratory"
+    BUNDLE_ID                   "org.fm1laboratory.mdonebridge"
+    PLUGIN_MANUFACTURER_CODE    Fm1L
+    PLUGIN_CODE                 Md1b
+    FORMATS                     VST3 Standalone
+    VST3_CATEGORIES             Fx Analyzer
+    # The instrument is class-compliant USB audio and the DAW already has its
+    # output as an ordinary input, so this is an insert that passes audio
+    # through untouched. It never asks the host for MIDI: the device is
+    # reached over its own SysEx port, not the host's MIDI graph.
+    IS_SYNTH                    FALSE
+    NEEDS_MIDI_INPUT            FALSE
+    NEEDS_MIDI_OUTPUT           FALSE
+    IS_MIDI_EFFECT              FALSE
+    EDITOR_WANTS_KEYBOARD_FOCUS TRUE
+    COPY_PLUGIN_AFTER_BUILD     FALSE)
+
+juce_generate_juce_header(MDOneBridge)
+
+target_sources(MDOneBridge PRIVATE
+    src/PluginProcessor.cpp
+    src/PluginEditor.cpp
+    src/Fm1Bridge.cpp
+    src/Fm1Librarian.cpp)
+
+target_compile_definitions(MDOneBridge PUBLIC
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_VST3_CAN_REPLACE_VST2=0
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+    JUCE_STRICT_REFCOUNTEDPOINTER=1)
+
+# --- a host, loading the result -----------------------------------------------
+#
+# "It built" is not "a host loaded it". This console app is a real VST3 host:
+# it scans the bundle, instantiates through the factory, runs audio, opens the
+# editor and round-trips the project state.
+
+juce_add_console_app(mdone_vst3_load_test PRODUCT_NAME "mdone_vst3_load_test")
+target_sources(mdone_vst3_load_test PRIVATE tests/vst3_load_test.cpp)
+target_compile_definitions(mdone_vst3_load_test PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_MODAL_LOOPS_PERMITTED=1
+    JUCE_PLUGINHOST_VST3=1
+    JUCE_PLUGINHOST_VST=0
+    JUCE_PLUGINHOST_AU=0)
+target_link_libraries(mdone_vst3_load_test PRIVATE
+    juce::juce_audio_processors
+    juce::juce_audio_utils
+    juce::juce_gui_basics
+    PUBLIC
+    juce::juce_recommended_config_flags)
+add_dependencies(mdone_vst3_load_test MDOneBridge_VST3)
+
+# --- the transport, against the real instrument -------------------------------
+#
+# The same Fm1Bridge the plugin runs, with no plugin around it, so a transport
+# fault and a plugin fault can be told apart. Reads only.
+
+juce_add_console_app(mdone_device_probe PRODUCT_NAME "mdone_device_probe")
+target_sources(mdone_device_probe PRIVATE tests/device_probe.cpp src/Fm1Bridge.cpp src/Fm1Librarian.cpp)
+target_compile_definitions(mdone_device_probe PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0)
+target_link_libraries(mdone_device_probe PRIVATE
+    mdone_protocol
+    juce::juce_audio_devices
+    PUBLIC
+    juce::juce_recommended_config_flags)
+
+target_link_libraries(MDOneBridge PRIVATE
+    mdone_protocol
+    juce::juce_audio_devices
+    juce::juce_audio_processors
+    juce::juce_audio_utils
+    juce::juce_gui_basics
+    PUBLIC
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_lto_flags
+    juce::juce_recommended_warning_flags)

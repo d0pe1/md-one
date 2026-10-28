@@ -13,6 +13,13 @@
 *.elf
 *.dis
 
+# The plugin's build tree. This is where CMake puts the MSVC project files, the
+# JUCE clone FetchContent pulls down and the built .vst3 -- none of which is
+# ours to commit. JUCE IS NEVER VENDORED: it is GPL-3.0 under its free terms
+# and lives in the build tree or outside the repository entirely, so that
+# nothing in dsp/ can ever end up with a GPL dependency by accident.
+/plugin/build/
+
 # Artifacts: firmware packages, flash dumps, rendered audio, screenshots.
 #
 # Kept out of git deliberately. artifacts/firmwares/ holds OTHER PEOPLE'S
