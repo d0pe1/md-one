@@ -814,7 +814,8 @@ void Fm1Bridge::serviceDynamicRefresh()
         if (now < it->second)
             continue;
         const int blk = static_cast<int> (it->first >> 8);
-        const int inst = static_cast<int> (it->first & 0xFF);
+        const int raw8 = static_cast<int> (it->first & 0xFF);
+        const int inst = raw8 == 0xFF ? -1 : raw8;      // -1 = the whole block
         dynamicDue.erase (it);
         doDescribe (blk, inst);
         return;                 // one per cycle; the rest keep
@@ -832,52 +833,56 @@ bool Fm1Bridge::writeParamNow (const Address& a, uint8_t value, uint8_t& clamped
     const uint8_t b[4] = { a.block, a.instance, a.control, value };
     send (cmdParamSet, b, 4);
 
-    uint8_t cmd = 0;
-    std::vector<uint8_t> body;
     // 150 ms, not the seconds a dump or a walk gets. br_param is a table
     // lookup and a setter; the instrument's worst MIDI gap under this very
-    // load measures 2.7 ms and its worst blocking repaint 17 ms, so a reply
-    // that has not come in 150 ms is a frame the device never saw -- and
-    // every millisecond spent discovering that is a millisecond no other
-    // parameter moves. A duplicate write is harmless (the same value lands
-    // twice); a stalled lane is not. The next cycle retries the bit.
-    if (! await (cmd, body, 150))
+    // load measures a few milliseconds and its worst blocking repaint 17 ms,
+    // so a reply that has not come in 150 ms is a frame the device never saw
+    // -- and every millisecond spent discovering that is a millisecond no
+    // other parameter moves. A duplicate write is harmless (the same value
+    // lands twice); a stalled lane is not. The next cycle retries the bit.
+    //
+    // A REPLY FOR ANOTHER TRIPLE IS SKIPPED, NOT AN ERROR. Draining before a
+    // send cannot catch a reply that is still on the wire at that instant, so
+    // after one timeout the next request would otherwise read the previous
+    // one's answer -- and then the one after that, for ever, each reported as
+    // a desync. Stepping over it costs one frame and resynchronises in one
+    // round trip. Measured: "asked about (0,1,7), answered about (0,2,14)"
+    // cascading through a whole drag before this loop existed.
+    const auto deadline = juce::Time::currentTimeMillis() + 150;
+    for (;;)
     {
-        logLine ("param (" + juce::String (a.block) + "," + juce::String (a.instance)
-                 + "," + juce::String (a.control) + "): no answer in 150 ms");
+        uint8_t cmd = 0;
+        std::vector<uint8_t> body;
+        const auto left = deadline - juce::Time::currentTimeMillis();
+        if (left <= 0 || ! await (cmd, body, static_cast<int> (left)))
+        {
+            logLine ("param (" + juce::String (a.block) + "," + juce::String (a.instance)
+                     + "," + juce::String (a.control) + "): no answer in 150 ms");
+            const juce::ScopedLock sl (lock);
+            ++state.paramErrors;
+            return false;
+        }
+        if (cmd == repAck)
+        {
+            logLine ("param (" + juce::String (a.block) + "," + juce::String (a.instance)
+                     + "," + juce::String (a.control) + "): "
+                     + ackText (body.empty() ? 0xFF : body[0]));
+            const juce::ScopedLock sl (lock);
+            ++state.paramErrors;
+            return false;
+        }
+        if (cmd != repParam || body.size() < 4)
+            continue;                   // a telemetry frame, or something late
+        if (body[0] == a.block && body[1] == a.instance && body[2] == a.control)
+        {
+            clamped = body[3];
+            break;
+        }
+        // Somebody else's answer, arriving after its asker gave up.
         const juce::ScopedLock sl (lock);
-        ++state.paramErrors;
-        return false;
-    }
-    if (cmd == repAck)
-    {
-        logLine ("param (" + juce::String (a.block) + "," + juce::String (a.instance)
-                 + "," + juce::String (a.control) + "): "
-                 + ackText (body.empty() ? 0xFF : body[0]));
-        const juce::ScopedLock sl (lock);
-        ++state.paramErrors;
-        return false;
-    }
-    if (cmd != repParam || body.size() < 4)
-    {
-        const juce::ScopedLock sl (lock);
-        ++state.paramErrors;
-        return false;
-    }
-    if (body[0] != a.block || body[1] != a.instance || body[2] != a.control)
-    {
-        // Asked about one parameter, answered about another: the two ends are
-        // out of step and applying this would write the wrong control.
-        logLine ("param: asked about (" + juce::String (a.block) + ","
-                 + juce::String (a.instance) + "," + juce::String (a.control)
-                 + "), answered about (" + juce::String ((int) body[0]) + ","
-                 + juce::String ((int) body[1]) + "," + juce::String ((int) body[2]) + ")");
-        const juce::ScopedLock sl (lock);
-        ++state.paramErrors;
-        return false;
+        ++state.staleReplies;
     }
 
-    clamped = body[3];
     {
         const juce::ScopedLock sl (lock);
         ++state.paramWrites;
@@ -953,7 +958,19 @@ void Fm1Bridge::applyChangeFrame (const std::vector<uint8_t>& body)
             // a knob sweep does not buy one per 25 ms.
             const auto* b = d.block (e.addr.block);
             if (b != nullptr && b->hasDynamicControls)
+            {
                 scheduleDynamicRefresh (e.addr.block, e.addr.instance);
+                // AND WHATEVER ELSE NAMES THOSE SLOTS. 64 of the matrix
+                // target map's 140 members name an FX slot and follow that
+                // channel's TYPE, so a type change restates the matrix too --
+                // and a narrow walk of the FX block does not carry the
+                // matrix's label set. Found by asking which blocks draw on a
+                // set the device flagged dynamic, so this host never has to
+                // know what MODTGT is.
+                for (const auto& ob : d.blocks())
+                    if (ob.id != b->id && d.usesDynamicLabels (ob.id))
+                        scheduleDynamicRefresh (ob.id, -1);
+            }
         }
     }
 
@@ -1059,10 +1076,20 @@ void Fm1Bridge::run()
                 {
                     const juce::ScopedLock sl (lock);
                     speaks = state.info.speaksParameterAddress();
+                    // THE DIGEST DECIDES WHEN BOTH ENDS HAVE ONE. It covers
+                    // every byte a host could cache -- names, ranges, offsets,
+                    // label sets and their members -- so a match means the
+                    // cache is current without a walk to prove it. The older
+                    // shape comparison stays for a firmware that sends no
+                    // revision.
                     haveCache = dir.isAuthoritative()
                              && dir.info().bytes == state.info.bytes
                              && dir.info().magic == state.info.magic
-                             && dir.info().blocks == state.info.blocks;
+                             && dir.info().blocks == state.info.blocks
+                             && (dir.info().descriptorRevision == 0
+                                 || state.info.descriptorRevision == 0
+                                 || dir.info().descriptorRevision
+                                        == state.info.descriptorRevision);
                     if (haveCache)
                         for (const auto& b : dir.blocks())
                             if (b.hasDynamicControls)

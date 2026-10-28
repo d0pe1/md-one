@@ -64,6 +64,7 @@ enum Reply : uint8_t
 // INFO byte 8, appended the way every telemetry rev is. A device without it
 // sends an 8-byte INFO and this host must not assume a 10-byte one.
 inline constexpr uint8_t kFeatParam = 0x01u;    // DESCRIBE / PARAM_GET / PARAM_SET
+inline constexpr uint8_t kFeatEnum  = 0x02u;    // ... and BR_D_ESET label sets
 
 // br_telemetry's one flag: zero the peaks AFTER sampling them.
 inline constexpr uint8_t kTeleClear = 0x01u;
@@ -102,12 +103,23 @@ struct DeviceInfo
     // Appended INFO bytes. Absent on a device older than the parameter
     // address, which is why they are flagged rather than defaulted.
     bool hasFeatures = false;
-    int  features    = 0;   // kFeatParam, ...
+    int  features    = 0;   // kFeatParam | kFeatEnum, ...
     int  blocks      = 0;   // how many parameter blocks DESCRIBE will walk
+
+    // A DIGEST OF EVERYTHING A HOST COULD CACHE -- every field record, block
+    // record, triple, range, kind, flag, offset, name, label set and member
+    // name. The firmware computes it by running the real emitters with the
+    // frame buffer swapped for a CRC, so there is no second declaration to
+    // forget to bump. 0 on a firmware that does not send one.
+    int  descriptorRevision = 0;
 
     bool speaksParameterAddress() const
     {
         return hasFeatures && (features & kFeatParam) != 0 && blocks > 0;
+    }
+    bool sendsEnumLabels() const
+    {
+        return hasFeatures && (features & kFeatEnum) != 0;
     }
 
     // patch_t in firmware/firmware/src/drone.c:

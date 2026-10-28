@@ -137,6 +137,17 @@ struct PatchField
     int length = 0;
 };
 
+// br_desc_eset's flag byte.
+inline constexpr uint8_t kEsetDynamic = 0x01;   // members follow the loaded TYPEs
+
+// One enumeration's member names, assembled from however many records it took.
+struct EnumSet
+{
+    std::vector<std::string> names;
+    bool dynamic = false;       // 64 of the matrix's 140 targets name an FX
+                                // slot and move with that channel's TYPE
+};
+
 struct ParameterEntry
 {
     Address     addr;
@@ -149,13 +160,41 @@ struct ParameterEntry
     std::string name;               // the device's label, possibly dynamic
     std::string blockName;
 
+    // Filled from the block record, so a host does not have to know that an
+    // EQ band belongs to a voice: a voice-major block numbers its instances
+    // voice-major, and `per` is how many of them each voice owns.
+    int voice = -1;                 // -1 when the block is not per-voice
+    int sub   = 0;                  // the instance within that voice, or the
+                                    // plain instance for a global block
+    int instancesInBlock = 1;
+
+    // THE ENUMERATION'S MEMBERS, spelled the way the panel spells them.
+    //
+    // The device sends label SETS (BR_D_ESET) and a control says which set it
+    // draws from; the sets are joined to the controls here, so `MODSRC = 4`
+    // renders as `MODSRC = LFO1`. A firmware from before label sets ends its
+    // CTRL record after the name, `enumSet` reads as 0, and every enumeration
+    // degrades to its integer -- which is what an older instrument will
+    // always do and is why nothing here requires the labels to exist.
+    int enumSet = 0;                // the set id, or 0 for "not an enumeration"
+    std::vector<std::string> enumLabels;
+    bool hasLabels() const { return ! enumLabels.empty(); }
+    std::string labelFor (int value) const;
+
     bool isDynamic() const { return (flags & kCtrlDynamic) != 0; }
     bool isInert() const { return (flags & kCtrlInert) != 0; }
 
-    // What a host should show. The block, the slot and then the device's
-    // label: "FX1 S02 DECAY". The first two never move, so a host that
-    // ignores a rename still shows WHICH control this is, and the label is
-    // the only part a TYPE change can touch.
+    // What a host should show, built from what the device said rather than
+    // from a layout table:
+    //
+    //   V2 EQ3 FREQ     a voice-major block -- the voice, then the device's
+    //                   own label, which already names the band
+    //   FX1 TYPE        a global block whose label already names the channel
+    //   FX1 S11 DECAY   ... except a DYNAMIC slot, which keeps its slot
+    //                   number, because that label is the one thing a TYPE
+    //                   change can move and Ableton Live will not re-read it
+    //   MD6 SOURCE      a global block whose label does not name the instance
+    //   MASTER          a block with exactly one instance names nothing
     std::string displayName() const;
 
     // Every control on this instrument is a uint8 clamped to `max`, so every
@@ -202,6 +241,14 @@ public:
     const std::map<std::string, PatchField>& fields() const { return fieldMap; }
     const PatchField* field (const std::string& name) const;
 
+    const std::map<int, EnumSet>& enumSets() const { return esets; }
+    int labelledControlCount() const;
+
+    // Does any control in this block draw on a label set whose members move
+    // with the patch? Used to decide what else has to be re-read when an
+    // effect TYPE changes, without this host knowing what MODTGT is.
+    bool usesDynamicLabels (int blockId) const;
+
     int indexForAddress (const Address& a) const;
 
     // A patch byte -> the entry that owns it. Covers both the control's own
@@ -221,11 +268,14 @@ public:
 
 private:
     void indexEverything();
+    bool takeEset (const std::vector<uint8_t>& payload, bool* changed = nullptr);
+    void joinLabels();
 
     DeviceInfo nfo;
     std::vector<ParameterEntry> entries;
     std::vector<BlockInfo> blockList;
     std::map<std::string, PatchField> fieldMap;
+    std::map<int, EnumSet> esets;
     std::map<uint32_t, int> addrToIndex;
     std::vector<int> offsetToIndex;     // -1, or index; parallel to the image
     std::vector<char> offsetIsFine;

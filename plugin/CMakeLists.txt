@@ -61,7 +61,8 @@ endif()
 add_library(mdone_protocol STATIC
     src/Fm1Protocol.cpp
     src/Fm1Telemetry.cpp
-    src/Fm1ParameterDirectory.cpp)
+    src/Fm1ParameterDirectory.cpp
+    src/Fm1Layout.cpp)
 target_include_directories(mdone_protocol PUBLIC src)
 set_target_properties(mdone_protocol PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -99,7 +100,8 @@ target_sources(MDOneBridge PRIVATE
     src/PluginEditor.cpp
     src/Fm1Bridge.cpp
     src/Fm1Librarian.cpp
-    src/Fm1DeviceProfile.cpp)
+    src/Fm1DeviceProfile.cpp
+    src/Fm1SynthPages.cpp)
 
 target_compile_definitions(MDOneBridge PUBLIC
     JUCE_WEB_BROWSER=0
@@ -146,7 +148,8 @@ target_sources(mdone_automation_test PRIVATE
     src/PluginEditor.cpp
     src/Fm1Bridge.cpp
     src/Fm1Librarian.cpp
-    src/Fm1DeviceProfile.cpp)
+    src/Fm1DeviceProfile.cpp
+    src/Fm1SynthPages.cpp)
 target_compile_definitions(mdone_automation_test PRIVATE
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0

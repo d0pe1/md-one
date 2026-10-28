@@ -32,9 +32,13 @@
 // comparison printed. Nothing here writes flash: PARAM_SET takes the path a CC
 // takes, and LOAD calls patch_apply. settings_save is never sent.
 
+#include "../src/PluginEditor.h"
 #include "../src/PluginProcessor.h"
 
 #include <juce_events/juce_events.h>
+
+#include <cmath>
+#include <functional>
 
 using namespace juce;
 
@@ -392,7 +396,160 @@ int main()
         }
     }
 
-    std::printf ("\n  --- 5. putting the instrument back ---\n");
+    std::printf ("\n  --- 5. does a WIDGET in the editor move the instrument? ---\n");
+    {
+        // The editor a host would open, built against the real parameter set.
+        std::unique_ptr<AudioProcessorEditor> ed (proc->createEditor());
+        check (ed != nullptr, "the editor opened against 494 parameters");
+
+        if (ed != nullptr)
+        {
+            // Every rotary and slider in the whole editor, across every tab.
+            std::vector<fm1::ParamSlider*> sliders;
+            std::vector<ComboBox*> combos;
+            std::vector<ToggleButton*> toggles;
+            TabbedComponent* tc = nullptr;
+            std::function<void (Component*)> walk = [&] (Component* c)
+            {
+                for (int i = 0; i < c->getNumChildComponents(); ++i)
+                {
+                    auto* k = c->getChildComponent (i);
+                    if (auto* s = dynamic_cast<fm1::ParamSlider*> (k)) sliders.push_back (s);
+                    else if (auto* cb = dynamic_cast<ComboBox*> (k)) combos.push_back (cb);
+                    else if (auto* tb = dynamic_cast<ToggleButton*> (k)) toggles.push_back (tb);
+                    if (auto* t = dynamic_cast<TabbedComponent*> (k)) tc = t;
+                    walk (k);
+                }
+            };
+
+            // EVERY TAB, not just the visible one. A TabbedComponent keeps
+            // only the current page in the hierarchy, so one walk counts one
+            // tab -- and visiting them all also proves each page builds and
+            // can be switched to without falling over.
+            walk (ed.get());
+            int tabsVisited = 0, grandTotal = 0;
+            if (tc != nullptr)
+            {
+                for (int i = 0; i < tc->getNumTabs(); ++i)
+                {
+                    tc->setCurrentTabIndex (i);
+                    pump (40);
+                    sliders.clear(); combos.clear(); toggles.clear();
+                    walk (ed.get());
+                    const int n = (int) sliders.size() + (int) combos.size()
+                                + (int) toggles.size();
+                    grandTotal += n;
+                    std::printf ("    tab %-10s %3d rotaries  %3d drop-downs  %3d switches\n",
+                                 tc->getTabNames()[i].toRawUTF8(),
+                                 (int) sliders.size(), (int) combos.size(),
+                                 (int) toggles.size());
+                    ++tabsVisited;
+                }
+                // Back to the first synth tab, and re-walk so the drag below
+                // grabs something that is actually on screen.
+                tc->setCurrentTabIndex (0);
+                pump (40);
+                sliders.clear(); combos.clear(); toggles.clear();
+                walk (ed.get());
+            }
+            std::printf ("    %d tabs, %d widgets across them\n", tabsVisited, grandTotal);
+            check (tabsVisited >= 11, "every tab built and could be switched to");
+            check (! sliders.empty(), "there are knobs to grab");
+            check (! combos.empty(), "there are drop-downs to choose from");
+            check (! toggles.empty(), "there are switches to flip");
+
+            if (! sliders.empty())
+            {
+                // DRIVE ONE THE WAY A MOUSE DOES. setValue with a synchronous
+                // notification is exactly what Slider::mouseDrag ends up
+                // calling, so this goes through SliderParameterAttachment ->
+                // setValueNotifyingHost -> the processor's dirty bit -> the
+                // pump. Nothing is bypassed.
+                auto* s = sliders.front();
+                auto& knobParam = s->parameter();
+                const double lo = s->getMinimum(), hi = s->getMaximum();
+                const double startedAt = s->getValue();
+                std::printf ("    grabbing \"%s\"\n", knobParam.getName (64).toRawUTF8());
+
+                br.requestTelemetryClear();
+                waitFor ([&] { return false; }, 1200);
+                const int writesBefore = br.snapshot().paramWrites;
+                const int echoesBefore = proc->echoesSuppressed();
+
+                const auto t0 = Time::currentTimeMillis();
+                const int dragSeconds = 6;
+                int moves = 0;
+                while (Time::currentTimeMillis() - t0 < dragSeconds * 1000)
+                {
+                    // A full sweep every 600 ms -- faster than a hand, so the
+                    // integer under the knob really does change on most ticks
+                    // and this is a worst case rather than a gentle one.
+                    const double phase = (double) (Time::currentTimeMillis() - t0) / 300.0;
+                    const double v = lo + (hi - lo) * (0.5 + 0.5 * std::sin (phase));
+                    s->setValue (v, sendNotificationSync);
+                    ++moves;
+                    pump (4);           // faster than any hand or any mouse
+                }
+                s->setValue (hi, sendNotificationSync);
+                waitFor ([&] { return false; }, 900);
+
+                const auto snap = br.snapshot();
+                const int wrote = snap.paramWrites - writesBefore;
+                std::printf ("    dragged \"%s\" %d times over %d s -> %d PARAM_SET "
+                             "frames (%.0f/s)\n",
+                             knobParam.getName (64).toRawUTF8(),
+                             moves, dragSeconds, wrote, (double) wrote / dragSeconds);
+                std::printf ("    echoes suppressed during the drag: %d\n",
+                             proc->echoesSuppressed() - echoesBefore);
+
+                if (snap.teleValid)
+                {
+                    const auto& t = snap.tele;
+                    const uint32_t gapUs = t.ticksToMicros (t.get ("midi_gap_peak"));
+                    std::printf ("    THE INSTRUMENT'S COUNTERS WHILE DRAGGING:\n");
+                    std::printf ("      worst MIDI gap   %u us (%.3f ms)\n",
+                                 gapUs, gapUs / 1000.0);
+                    std::printf ("      late blocks      %u (in %u)   gaps over 1 ms %u\n",
+                                 t.get ("late_blocks"), t.get ("load_blocks"),
+                                 t.get ("gap_big"));
+                    std::printf ("      dropped %u   held (NAKed) %u   worst repaint %u us\n",
+                                 t.get ("midi_drop"), t.get ("midi_held"),
+                                 t.ticksToMicros (t.get ("paint_peak")));
+                    check (t.get ("late_blocks") == 0,
+                           "no audio block went out late while dragging");
+                    check (t.get ("midi_drop") == 0, "nothing was dropped while dragging");
+                }
+
+                check (wrote > 0, "dragging the widget sent PARAM_SET frames");
+                check (wrote < moves,
+                       "and the dirty set coalesced: fewer frames than moves");
+
+                // THE PROOF THAT IT REACHED THE INSTRUMENT, through the
+                // independent DUMP path rather than through the reply.
+                // Found by ADDRESS, which is what the slider actually knows.
+                const int idx = dir.indexForAddress (knobParam.address());
+                int reached = -1, wanted = knobParam.intValue();
+                if (idx >= 0)
+                {
+                    const int off = dir[idx].patchOffset;
+                    br.requestDump();
+                    waitFor ([&] { return false; }, 2200);
+                    const auto img = br.snapshot().patch;
+                    if (off >= 0 && off < (int) img.size())
+                        reached = img[(size_t) off];
+                }
+                std::printf ("    the widget holds %d; the instrument's patch byte "
+                             "reads %d\n", wanted, reached);
+                check (wanted >= 0 && reached == wanted,
+                       "THE KNOB MOVED THE INSTRUMENT");
+
+                s->setValue (startedAt, sendNotificationSync);
+                waitFor ([&] { return false; }, 400);
+            }
+        }
+    }
+
+    std::printf ("\n  --- 6. putting the instrument back ---\n");
     {
         br.requestLoad (backup);
         waitFor ([&] { return false; }, 2500);

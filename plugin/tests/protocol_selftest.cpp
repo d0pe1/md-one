@@ -12,6 +12,7 @@
 // It proves the offsets, the packing and the arithmetic agree end to end. It
 // proves nothing whatsoever about the instrument.
 
+#include "../src/Fm1Layout.h"
 #include "../src/Fm1ParameterDirectory.h"
 #include "../src/Fm1Protocol.h"
 #include "../src/Fm1Telemetry.h"
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 static int failures = 0;
 
@@ -277,25 +279,38 @@ static void testDescriptorStream()
     // fine_off = fine.off + (ctrl.off - p.off) = 501 + (8 - 7) = 502.
     CHECK (e.fineOffset == 502);
     CHECK (e.numSteps() == 128);
-    CHECK (e.displayName() == "VOICE1 S01 TIMBRE");
+    // The VOICE block is voice-major with per == 1, so instance 0 is voice 1
+    // and the device's own label needs no instance prefix added to it.
+    CHECK (e.voice == 0 && e.sub == 0);
+    CHECK (e.displayName() == "V1 TIMBRE");
+    CHECK (d[d.indexForAddress ({ 0, 1, 1 })].voice == 1);
+    CHECK (d[d.indexForAddress ({ 0, 1, 1 })].displayName() == "V2 TIMBRE");
 
     // A global has no fraction and must not be given one.
     const int g = d.indexForAddress ({ 5, 0, 0 });
     CHECK (g >= 0 && d[g].patchOffset == 193 && d[g].fineOffset == -1);
-    CHECK (d[g].displayName() == "FX1 S00 TYPE");
+    // "TYPE" does not begin with the block name, so the channel is prefixed.
+    CHECK (d[g].voice == -1 && d[g].sub == 0);
+    CHECK (d[g].displayName() == "FX1 TYPE");
 
     // An inert slot is still a stable address. It is named honestly, not
     // hidden: dropping it would make the published set depend on device state.
     const int inert = d.indexForAddress ({ 5, 0, 14 });
     CHECK (inert >= 0 && d[inert].isInert() && d[inert].isDynamic());
+    // A DYNAMIC slot keeps its slot number, because that label is the one
+    // thing a TYPE change moves and Ableton Live will not re-read it.
     CHECK (d[inert].displayName() == "FX1 S14 (unused)");
+    CHECK (d[d.indexForAddress ({ 5, 0, 9 })].displayName() == "FX1 S09 MIX");
+    // No labels from any firmware yet, so an enumeration reads as its number.
+    CHECK (! d[g].hasLabels());
+    CHECK (d[g].labelFor (3) == "3");
 
     // A CHANGE byte -> a named control, coarse and fine told apart.
     bool fine = true;
     CHECK (d.indexForOffset (8, &fine) == i && ! fine);
     CHECK (d.indexForOffset (502, &fine) == i && fine);
-    CHECK (d.describeOffset (8) == "VOICE1 S01 TIMBRE");
-    CHECK (d.describeOffset (502) == "VOICE1 S01 TIMBRE (fine)");
+    CHECK (d.describeOffset (8) == "V1 TIMBRE");
+    CHECK (d.describeOffset (502) == "V1 TIMBRE (fine)");
     // Bytes no triple names are named by the FIELD records instead.
     CHECK (d.describeOffset (0) == "magic");
     CHECK (d.describeOffset (2) == "note[1]");
@@ -367,6 +382,243 @@ static void testDynamicMerge()
     d.mergeDescriptors (widened, rej3);
     CHECK (rej3);
     CHECK (d[slot].maxValue == 127);
+}
+
+// --- the label sets ---------------------------------------------------------
+
+// br_desc_eset: set id, flags, total, first, n, then n length-prefixed names.
+static void eset (std::vector<uint8_t>& s, int id, int flags, int total, int first,
+                  std::vector<const char*> names)
+{
+    std::vector<uint8_t> p { (uint8_t) id, (uint8_t) flags, (uint8_t) total,
+                             (uint8_t) first, (uint8_t) names.size() };
+    for (const char* n : names)
+    {
+        const size_t k = std::strlen (n);
+        p.push_back ((uint8_t) k);
+        p.insert (p.end(), n, n + k);
+    }
+    s.push_back (0x04);
+    s.push_back ((uint8_t) p.size());
+    s.insert (s.end(), p.begin(), p.end());
+}
+
+// A CTRL record with the label-set id appended AFTER the name, which is where
+// the firmware puts it and the case the name's length prefix exists for.
+static void ctrlWithSet (std::vector<uint8_t>& s, int blk, int inst, int c, int mx,
+                         int dv, int kind, int flags, int off, const char* name,
+                         int setId)
+{
+    std::vector<uint8_t> p { (uint8_t) blk, (uint8_t) inst, (uint8_t) c, (uint8_t) mx,
+                             (uint8_t) dv, (uint8_t) kind, (uint8_t) flags,
+                             (uint8_t) (off & 0xFF), (uint8_t) (off >> 8) };
+    const size_t k = std::strlen (name);
+    p.push_back ((uint8_t) k);
+    p.insert (p.end(), name, name + k);
+    p.push_back ((uint8_t) setId);
+    s.push_back (0x02);
+    s.push_back ((uint8_t) p.size());
+    s.insert (s.end(), p.begin(), p.end());
+}
+
+static void testEnumLabels()
+{
+    std::vector<uint8_t> s;
+    layout (s);
+    blockRec (s, 9, 0, 0, 2, 2, "MD");
+    // A SET THAT ARRIVES IN TWO RECORDS. The 140-member target map does not
+    // fit one, so it is reassembled BY INDEX -- and the second record is sent
+    // first here to prove the host does not rely on arrival order.
+    eset (s, 14, 0x01, 4, 2, { "FX1", "FX2" });
+    eset (s, 14, 0x01, 4, 0, { "---", "V1 PITCH" });
+    eset (s, 1, 0x00, 2, 0, { "OFF", "ON" });
+    ctrlWithSet (s, 9, 0, 0, 3, 0, 25, 0, 372, "TARGET", 14);
+    ctrlWithSet (s, 9, 0, 1, 1, 0, 2, 0, 373, "LOOP", 1);
+    ctrlWithSet (s, 9, 1, 0, 3, 0, 25, 0, 374, "TARGET", 14);
+    ctrlWithSet (s, 9, 1, 1, 1, 0, 2, 0, 375, "LOOP", 1);
+
+    fm1::ParameterDirectory d;
+    CHECK (d.buildFromDescriptors (realInfo(), s));
+    CHECK (d.enumSets().size() == 2);
+    CHECK (d.labelledControlCount() == 4);
+
+    const int t0 = d.indexForAddress ({ 9, 0, 0 });
+    CHECK (t0 >= 0 && d[t0].hasLabels());
+    CHECK (d[t0].enumSet == 14);
+    CHECK (d[t0].labelFor (0) == "---");
+    CHECK (d[t0].labelFor (1) == "V1 PITCH");
+    CHECK (d[t0].labelFor (2) == "FX1");        // out-of-order record, right slot
+    CHECK (d[t0].labelFor (3) == "FX2");
+    // A value past the end of the set falls back to its number rather than to
+    // an empty box.
+    CHECK (d[t0].labelFor (9) == "9");
+
+    // Every instance of a control shares one set: 32 matrix slots naming the
+    // same targets is one list on the wire, not thirty-two.
+    const int t1 = d.indexForAddress ({ 9, 1, 0 });
+    CHECK (t1 >= 0 && d[t1].enumLabels == d[t0].enumLabels);
+
+    // A labelled control is a drop-down WHATEVER its range: labels prove it is
+    // an enumeration, which the range alone cannot.
+    CHECK (fm1::Layout::automaticWidget (d[t0]) == fm1::Widget::combo);
+    CHECK (d.usesDynamicLabels (9));
+
+    // A MERGE THAT RENAMES MEMBERS. An FX TYPE change restates 64 of the
+    // target map's members; the merge has to take the new words without
+    // touching any address.
+    std::vector<uint8_t> re;
+    eset (re, 14, 0x01, 4, 0, { "---", "V1 PITCH" });
+    eset (re, 14, 0x01, 4, 2, { "FX1 FEEDBK", "FX2" });
+    bool rejected = true;
+    const int renamed = d.mergeDescriptors (re, rejected);
+    CHECK (! rejected);
+    CHECK (renamed > 0);
+    CHECK (d[t0].labelFor (2) == "FX1 FEEDBK");
+    CHECK (d[t1].labelFor (2) == "FX1 FEEDBK");     // the other instance too
+    CHECK (d[t0].patchOffset == 372);               // and nothing moved
+
+    // A merge that restates the SAME words is not a rename, so a host is not
+    // told its parameter names changed when they did not.
+    bool rej2 = false;
+    CHECK (d.mergeDescriptors (re, rej2) == 0);
+    CHECK (! rej2);
+
+    // A FIRMWARE FROM BEFORE LABEL SETS ends its CTRL record after the name.
+    // That must read as "no set", not as a parse failure.
+    std::vector<uint8_t> old;
+    layout (old);
+    blockRec (old, 9, 0, 0, 1, 1, "MD");
+    ctrl (old, 9, 0, 0, 3, 0, 25, 0, 372, "TARGET");
+    fm1::ParameterDirectory legacy;
+    CHECK (legacy.buildFromDescriptors (realInfo(), old));
+    CHECK (legacy.size() == 1);
+    CHECK (legacy[0].enumSet == 0 && ! legacy[0].hasLabels());
+    CHECK (legacy[0].labelFor (2) == "2");
+    CHECK (legacy.labelledControlCount() == 0);
+}
+
+// --- the arrangement --------------------------------------------------------
+
+// The instrument's real block table, so the layout rules are exercised
+// against the shape they were written for. Counts and flags only -- the
+// NAMES are what the rules key on and they are the device's.
+static std::vector<uint8_t> wholeInstrumentStream()
+{
+    struct B { const char* name; int flags, per, ninst, nctl; };
+    const B blocks[] = {
+        { "VOICE",  0x01, 1,  3, 31 }, { "EQ",     0x01, 3,  9,  5 },
+        { "OUT",    0x01, 4, 12,  2 }, { "SL",     0x01, 2,  6,  4 },
+        { "GLOBAL", 0x00, 0,  1,  4 }, { "FX",     0x00, 0,  4, 25 },
+        { "LFO",    0x00, 0,  4,  8 }, { "EN",     0x00, 0,  4,  9 },
+        { "MIX",    0x00, 0,  4,  2 }, { "MD",     0x00, 0, 32,  4 },
+    };
+
+    std::vector<uint8_t> s;
+    layout (s);
+    int off = 7;
+    int id = 0;
+    for (const auto& b : blocks)
+    {
+        blockRec (s, id, b.flags, b.per, b.ninst, b.nctl, b.name);
+        for (int inst = 0; inst < b.ninst; ++inst)
+            for (int c = 0; c < b.nctl; ++c)
+            {
+                // A handful of real maxima, so the widget rules are tested
+                // against the ranges that actually exist: a two-value switch,
+                // a ten-way selector, a 140-way target and a 0..127 sweep.
+                int mx = 127;
+                if (std::string (b.name) == "MD")
+                    mx = (c == 0 ? 12 : c == 1 ? 139 : c == 2 ? 5 : 127);
+                else if (c == 0 && std::string (b.name) == "FX") mx = 9;
+                else if (c == 25 && std::string (b.name) == "VOICE") mx = 1;
+                ctrl (s, id, inst, c, mx, 0, 0, 0, off++, "C");
+            }
+        ++id;
+    }
+    return s;
+}
+
+static void testLayout()
+{
+    fm1::ParameterDirectory d;
+    CHECK (d.buildFromDescriptors (realInfo(), wholeInstrumentStream()));
+    CHECK (d.size() == 494);
+
+    fm1::Layout lay;
+    lay.build (d);
+
+    // EVERY CONTROL IS REACHABLE. A control no rule claims is not dropped --
+    // it goes to OTHER -- so this is the check that says the rules and the
+    // firmware still agree rather than that nothing was lost.
+    CHECK (lay.unplacedCount() == 0);
+
+    std::vector<std::string> names;
+    for (const auto& t : lay.tabs())
+        names.push_back (t.name);
+    const std::vector<std::string> want {
+        "VOICE", "ENV", "MOD", "MATRIX", "FX", "MIX", "GLOBAL" };
+    CHECK (names == want);
+
+    auto tabNamed = [&] (const char* n) -> const fm1::Tab*
+    {
+        for (const auto& t : lay.tabs())
+            if (t.name == n)
+                return &t;
+        return nullptr;
+    };
+
+    // The EDIT menu is per-voice, and the plugin learns that from the block
+    // records rather than being told.
+    const auto* voice = tabNamed ("VOICE");
+    CHECK (voice != nullptr && voice->perVoice && voice->voices == 3);
+    CHECK (voice->groups.size() == 8);          // the device's eight EDIT pages
+    CHECK (voice->groups[0].name == "OSC");
+    CHECK (voice->groups[4].name == "FILTER 2");
+
+    // One selector for the whole FX tab: a channel is one channel whether you
+    // are looking at its routing or its sixteen slots.
+    const auto* fx = tabNamed ("FX");
+    CHECK (fx != nullptr && fx->sharedInstance && fx->instances == 4);
+    CHECK (! fx->perVoice);
+
+    // The four matrix rules share one (empty) group name, so they land in one
+    // group of 128 and the page splits it into rows by slot. Four rules
+    // rather than one because each names a different widget.
+    const auto* mtx = tabNamed ("MATRIX");
+    CHECK (mtx != nullptr && mtx->isMatrix);
+    CHECK (mtx->groups.size() == 1);
+    CHECK (mtx->groups[0].entries.size() == 128);
+    CHECK (mtx->groups[0].instances == 32);
+
+    // MOD carries two blocks of four, so neither can own the tab's selector.
+    const auto* mod = tabNamed ("MOD");
+    CHECK (mod != nullptr && ! mod->sharedInstance && ! mod->perVoice);
+    CHECK (mod->groups.size() == 2);
+
+    // The widget rules, against real ranges.
+    using W = fm1::Widget;
+    auto widgetAt = [&] (fm1::Address a)
+    { return fm1::Layout::automaticWidget (d[d.indexForAddress (a)]); };
+    CHECK (widgetAt ({ 0, 0, 25 }) == W::toggle);   // VOICE MONO, max 1
+    CHECK (widgetAt ({ 5, 0, 0 }) == W::combo);     // FX TYPE, max 9
+    CHECK (widgetAt ({ 0, 0, 1 }) == W::knob);      // a 0..127 sweep
+    // TARGET has 140 members: the range alone would make it a knob, and the
+    // MATRIX rules override it to a drop-down for exactly that reason.
+    CHECK (widgetAt ({ 9, 0, 1 }) == W::knob);
+    bool targetIsCombo = false;
+    for (const auto& g : mtx->groups)
+        for (size_t k = 0; k < g.entries.size(); ++k)
+            if (d[g.entries[k]].addr.control == 1 && g.widgets[k] == W::combo)
+                targetIsCombo = true;
+    CHECK (targetIsCombo);
+
+    // An empty or positional directory lays out as nothing at all, rather
+    // than as a window full of widgets for parameters no host published.
+    fm1::ParameterDirectory flat;
+    flat.buildFromInfo (realInfo());
+    fm1::Layout none;
+    none.build (flat);
+    CHECK (none.isEmpty());
 }
 
 // --- the loop ---------------------------------------------------------------
@@ -558,6 +810,8 @@ int main()
     testParamIds();
     testDescriptorStream();
     testDynamicMerge();
+    testEnumLabels();
+    testLayout();
     testNoFeedbackLoop();
     testChangeFrame();
     testTelemetry();

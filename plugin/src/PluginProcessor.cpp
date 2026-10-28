@@ -186,6 +186,7 @@ void Fm1BridgeProcessor::descriptorsChanged (bool namesChanged)
     // the device values use -- which the destructor cancels, so a rename
     // landing as the plugin closes cannot reach a dead processor.
     namesMoved.store (true);
+    descriptorGen.fetch_add (1);
     triggerAsyncUpdate();
 }
 
@@ -310,6 +311,21 @@ void Fm1BridgeProcessor::handleAsyncUpdate()
         auto* p = owned[static_cast<size_t> (w.first)];
         if (p->intValue() == w.second)
             continue;                   // already there; do not wake the host for nothing
+
+        // A SET DIRTY BIT MEANS THE HOST HAS MOVED ON. The device scans for
+        // changes every 25 ms, so while a knob is being dragged its reports
+        // are always a little behind: by the time "30" arrives the hand is at
+        // 35. Writing 30 into the parameter here would drag the knob
+        // backwards under the user's finger, and the 35 would be lost.
+        //
+        // The bit is exactly the right test: it is set only while the host
+        // holds a value the instrument has not been told about yet, so the
+        // device's opinion is older BY CONSTRUCTION. deviceValue has already
+        // been updated by the caller, so the pump still sees the
+        // disagreement and still sends 35 on the next cycle -- the value is
+        // not dropped, only the backwards step is.
+        if (dirty[static_cast<size_t> (w.first)].load() != 0)
+            continue;
         // setValueNotifyingHost, on the message thread, which is where a VST3
         // host expects performEdit to come from. It calls our own listener
         // back; that is fine and is the point -- the bit it raises finds

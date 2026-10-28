@@ -10,6 +10,7 @@
 //   mdone_device_probe [seconds]
 
 #include "../src/Fm1Bridge.h"
+#include "../src/Fm1Layout.h"
 #include "../src/Fm1Librarian.h"
 
 #include <juce_events/juce_events.h>
@@ -97,6 +98,48 @@ int main (int argc, char** argv)
                 std::printf ("              block %-8s id %2d  %2d inst x %2d ctl%s\n",
                              b.name.c_str(), b.id, b.ninst, b.nctl,
                              b.hasDynamicControls ? "   (dynamic labels)" : "");
+            // THE ARRANGEMENT, against the real instrument. The selftest
+            // checks the rules against a synthetic block table; this checks
+            // them against the one the device actually has, which is the only
+            // way a firmware that grew a control shows up as drift.
+            fm1::Layout lay;
+            lay.build (d);
+            std::printf ("  layout      %d tabs, %d control(s) matched no rule\n",
+                         (int) lay.tabs().size(), lay.unplacedCount());
+            for (const auto& t : lay.tabs())
+            {
+                int n = 0;
+                juce::StringArray gs;
+                for (const auto& g : t.groups)
+                {
+                    n += (int) g.entries.size();
+                    gs.add (String (g.name.empty() ? "(rows)" : g.name) + " "
+                            + String ((int) g.entries.size()));
+                }
+                std::printf ("              %-8s %3d  %s%s%s\n",
+                             t.name.c_str(), n,
+                             t.perVoice ? "[voice] " : "",
+                             t.sharedInstance ? (t.instanceNoun + " 1..x  ").c_str()
+                                              : (t.isMatrix ? "[matrix] " : ""),
+                             gs.joinIntoString (", ").toRawUTF8());
+            }
+
+            // THE ENUMERATION LABELS. Without them a modulation matrix is a
+            // wall of numbers; with them it says what it routes.
+            std::printf ("  labels      %d set(s), %d of %d controls labelled\n",
+                         (int) d.enumSets().size(), d.labelledControlCount(), d.size());
+            for (const auto& kv : d.enumSets())
+            {
+                juce::StringArray sample;
+                for (size_t i = 0; i < kv.second.names.size() && sample.size() < 6; ++i)
+                    sample.add (kv.second.names[i]);
+                std::printf ("              set %2d  %3d member(s)%s  %s%s\n",
+                             kv.first, (int) kv.second.names.size(),
+                             kv.second.dynamic ? "  DYNAMIC" : "         ",
+                             sample.joinIntoString (", ").toRawUTF8(),
+                             kv.second.names.size() > 6 ? ", ..." : "");
+            }
+
             std::printf ("              first few, by address:\n");
             for (int i = 0; i < jmin (4, d.size()); ++i)
                 std::printf ("                (%2d,%2d,%2d) %-7s %-22s max %3d  %d steps\n",

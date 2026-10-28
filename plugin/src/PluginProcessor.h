@@ -120,6 +120,18 @@ public:
     int publishedParameterCount() const { return static_cast<int> (owned.size()); }
     const std::vector<fm1::Fm1Parameter*>& fm1Parameters() const { return owned; }
 
+    // The directory the published parameters were BUILT from, which is the
+    // only one the editor may lay out against: the live one can describe a
+    // set this instance did not publish, and laying out against that would
+    // mean widgets for parameters no host knows about.
+    const fm1::ParameterDirectory& parameterDirectory() const { return dir; }
+
+    fm1::Fm1Parameter* parameterForAddress (const fm1::Address& a) const
+    {
+        const auto it = addrToParam.find (a.toInt());
+        return it == addrToParam.end() ? nullptr : owned[static_cast<size_t> (it->second)];
+    }
+
     // The profile the published set was built from, and whether the device has
     // since told us about a different one. A parameter set cannot change after
     // construction -- JUCE hands the host one list and the VST3 wrapper caches
@@ -132,6 +144,11 @@ public:
     // Proof, not assertion. See the loop argument at the top of this file.
     int echoesSuppressed() const { return echoes.load(); }
     int hostWritesRequested() const { return writesRequested.load(); }
+
+    // Bumped whenever a label really moved, so the editor can rebuild the
+    // widgets that carry them -- a drop-down's items are filled when it is
+    // built, and a dynamic set renames members rather than controls.
+    int descriptorGeneration() const { return descriptorGen.load(); }
 
     // Re-walk the whole instrument and rewrite the cached profile.
     void rescanParameters();
@@ -164,6 +181,7 @@ private:
     std::atomic<bool> reopenNeeded { false };
     std::atomic<bool> profileSaveFailed { false };
     std::atomic<bool> namesMoved { false };
+    std::atomic<int> descriptorGen { 0 };
 
     std::vector<fm1::Fm1Parameter*> owned;          // not owning: the processor is
     std::map<uint32_t, int> addrToParam;            // address -> index into `owned`

@@ -847,6 +847,82 @@ private:
 };
 
 // ===========================================================================
+// First run: there is nothing to show, and saying so beats an empty window
+// ===========================================================================
+
+class Fm1BridgeEditor::NoParametersPage : public Component
+{
+public:
+    explicit NoParametersPage (Fm1BridgeProcessor& p) : proc (p)
+    {
+        headline.setFont (Font (FontOptions (20.0f, Font::bold)));
+        headline.setJustificationType (Justification::centred);
+        headline.setColour (Label::textColourId, Colours::white);
+        headline.setText ("No controls yet", dontSendNotification);
+        addAndMakeVisible (headline);
+
+        body.setJustificationType (Justification::centredTop);
+        body.setColour (Label::textColourId, Colour (0xffb8c2ca));
+        addAndMakeVisible (body);
+
+        rescan.setButtonText ("Read the parameters from the device");
+        rescan.onClick = [this] { proc.rescanParameters(); };
+        addAndMakeVisible (rescan);
+
+        addAndMakeVisible (spinner);
+        spinner.setJustificationType (Justification::centred);
+        spinner.setColour (Label::textColourId, Colours::grey);
+    }
+
+    void refresh (const fm1::Fm1Bridge::Snapshot& s)
+    {
+        const bool connected = s.status == fm1::Fm1Bridge::Status::connected;
+        rescan.setEnabled (connected);
+
+        // THE WHOLE EXPLANATION, in the place the controls would have been.
+        // A host asks a plugin for its parameter list exactly once, when the
+        // plugin is created, so a set learned afterwards cannot be handed
+        // over until the next time -- and a window that just sat there empty
+        // would read as a broken plugin rather than a one-time cost.
+        String t;
+        t << "A host asks a plugin for its controls once, when it loads it.\n"
+             "This plugin has to read them from the MD-One first, and it has "
+             "never managed to.\n\n";
+        if (! connected)
+            t << "The instrument is not reachable right now -- " << s.detail << "\n\n"
+              << "Connect it (or free its MIDI port) and this will happen on its own.";
+        else if (s.descriptorsValid)
+            t << "The parameters have now been read and cached to\n"
+              << proc.profileFile().getFullPathName() << "\n\n"
+              << "CLOSE AND REOPEN THIS PLUGIN (or reload the project) and all "
+              << "494 controls will be here.";
+        else
+            t << "Reading them now...";
+        body.setText (t, dontSendNotification);
+
+        spinner.setText (connected && ! s.descriptorsValid ? "working" : "",
+                         dontSendNotification);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (40);
+        r.removeFromTop (jmax (0, r.getHeight() / 2 - 150));
+        headline.setBounds (r.removeFromTop (34));
+        r.removeFromTop (10);
+        body.setBounds (r.removeFromTop (150));
+        rescan.setBounds (r.removeFromTop (30).withSizeKeepingCentre (280, 30));
+        r.removeFromTop (8);
+        spinner.setBounds (r.removeFromTop (20));
+    }
+
+private:
+    Fm1BridgeProcessor& proc;
+    Label headline, body, spinner;
+    TextButton rescan;
+};
+
+// ===========================================================================
 
 Fm1BridgeEditor::Fm1BridgeEditor (Fm1BridgeProcessor& p)
     : AudioProcessorEditor (&p), proc (p)
@@ -857,25 +933,66 @@ Fm1BridgeEditor::Fm1BridgeEditor (Fm1BridgeProcessor& p)
     detailLine.setColour (Label::textColourId, Colours::lightgrey);
     addAndMakeVisible (detailLine);
 
+    addAndMakeVisible (tabs);
+    tabs.setOutline (0);
+    buildSynthTabs();
+
     devicePage = new DevicePage (proc);
     libraryPage = new LibraryPage (proc);
     telemetryPage = new TelemetryPage (proc);
     parameterPage = new ParameterPage (proc);
 
     const auto bg = Colour (0xff1e2126);
+    tabs.addTab ("All", bg, parameterPage, true);
     tabs.addTab ("Device", bg, devicePage, true);
-    tabs.addTab ("Parameters", bg, parameterPage, true);
     tabs.addTab ("Librarian", bg, libraryPage, true);
     tabs.addTab ("Telemetry", bg, telemetryPage, true);
-    addAndMakeVisible (tabs);
 
     proc.bridge().addChangeListener (this);
     startTimerHz (8);
     refresh();
 
     setResizable (true, true);
-    setResizeLimits (720, 480, 2000, 1400);
-    setSize (940, 640);
+    setResizeLimits (820, 520, 2400, 1600);
+    setSize (1060, 720);
+}
+
+void Fm1BridgeEditor::buildSynthTabs()
+{
+    // Built from the directory the PUBLISHED parameters came from, never the
+    // live one: a widget for a parameter the host does not know about would
+    // be a knob that moves nothing it can record.
+    builtForParameterCount = proc.publishedParameterCount();
+    synthPages.clear();
+    matrixPages.clear();
+
+    const auto bg = Colour (0xff1e2126);
+
+    if (proc.publishedParameterCount() == 0)
+    {
+        tabs.addTab ("MD-One", bg, new NoParametersPage (proc), true);
+        return;
+    }
+
+    layout.build (proc.parameterDirectory());
+
+    auto lookup = [this] (const fm1::Address& a) { return proc.parameterForAddress (a); };
+
+    for (const auto& t : layout.tabs())
+    {
+        if (t.isMatrix)
+        {
+            auto* page = new fm1::MatrixPage (t, proc.parameterDirectory(), lookup);
+            matrixPages.push_back (page);
+            tabs.addTab (String (t.name), bg, page, true);
+        }
+        else
+        {
+            auto* page = new fm1::SynthPage (t, proc.parameterDirectory(), lookup);
+            synthPages.push_back (page);
+            tabs.addTab (String (t.name), bg, page, true);
+        }
+    }
 }
 
 Fm1BridgeEditor::~Fm1BridgeEditor()
@@ -929,8 +1046,47 @@ void Fm1BridgeEditor::refresh()
     statusLine.setText (head, dontSendNotification);
     detailLine.setText (s.detail, dontSendNotification);
 
-    devicePage->refresh (s);
-    libraryPage->refresh();
-    telemetryPage->refresh (s);
-    parameterPage->refresh (s);
+    if (devicePage != nullptr)
+    {
+        devicePage->refresh (s);
+        libraryPage->refresh();
+        telemetryPage->refresh (s);
+        parameterPage->refresh (s);
+    }
+
+    // A first run that has just learned its parameters still cannot show them
+    // -- the host has the old, empty list -- so the page that explains that
+    // is the one that gets updated.
+    if (proc.publishedParameterCount() == 0)
+    {
+        if (auto* np = dynamic_cast<NoParametersPage*> (tabs.getTabContentComponent (0)))
+            np->refresh (s);
+        return;
+    }
+
+    // An FX label follows the channel's loaded TYPE. The parameter's own name
+    // is already updated by the processor; the captions just have to notice.
+    for (auto* p : synthPages)
+        p->refreshCaptions();
+    for (auto* p : matrixPages)
+        p->refreshCaptions();
+
+    // A LABEL SET moving is more than a caption: a drop-down's items are
+    // filled when it is built, so the matrix's target list has to be rebuilt
+    // rather than relabelled. Only on a real change -- the generation counter
+    // is bumped by the processor when a merge found a name that actually
+    // moved, not on every refresh.
+    const int gen = proc.descriptorGeneration();
+    if (gen != seenDescriptorGeneration)
+    {
+        seenDescriptorGeneration = gen;
+        const auto live = proc.bridge().directory();
+        if (live.isAuthoritative() && live.size() == proc.publishedParameterCount())
+        {
+            for (auto* p : synthPages)
+                p->rebuild (live);
+            for (auto* p : matrixPages)
+                p->rebuild (live);
+        }
+    }
 }

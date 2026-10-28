@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "Fm1Layout.h"
+#include "Fm1SynthPages.h"
 #include "PluginProcessor.h"
 
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -29,16 +31,25 @@ private:
     class LibraryPage;
     class TelemetryPage;
     class ParameterPage;
+    class NoParametersPage;
 
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void timerCallback() override;
     void refresh();
+    void buildSynthTabs();
 
     Fm1BridgeProcessor& proc;
 
     juce::Label statusLine;
     juce::Label detailLine;
     juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
+    juce::TooltipWindow tooltips { this, 600 };
+
+    fm1::Layout layout;
+    std::vector<fm1::SynthPage*> synthPages;    // owned by the TabbedComponent
+    std::vector<fm1::MatrixPage*> matrixPages;
+    int builtForParameterCount = -1;
+    int seenDescriptorGeneration = 0;
 
     DevicePage* devicePage = nullptr;
     LibraryPage* libraryPage = nullptr;

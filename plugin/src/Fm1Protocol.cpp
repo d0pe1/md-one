@@ -101,6 +101,8 @@ DeviceInfo parseInfo (const std::vector<uint8_t>& b)
         nfo.features = b[8];
         nfo.blocks = b[9];
     }
+    if (b.size() >= 12)
+        nfo.descriptorRevision = b[10] | (b[11] << 8);
     return nfo;
 }
 

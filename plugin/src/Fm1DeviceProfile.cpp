@@ -12,7 +12,7 @@ namespace
 // that lays it out differently is the same silent failure as a patch from the
 // wrong firmware.
 constexpr uint32_t kMagic   = 0x314D4450u;      // "PDM1"
-constexpr uint32_t kVersion = 1u;
+constexpr uint32_t kVersion = 2u;
 } // namespace
 
 bool DeviceProfile::matches (const DeviceInfo& live) const
@@ -24,7 +24,14 @@ bool DeviceProfile::matches (const DeviceInfo& live) const
         && info.params == live.params
         && info.globals == live.globals
         && info.blocks == live.blocks
-        && info.features == live.features;
+        && info.features == live.features
+        // THE DIGEST, when both ends have one. It covers every byte a host
+        // could cache, so a profile that matches it does not need a walk to
+        // prove it is current -- which is the whole point of the firmware
+        // computing it from the real emitters rather than from a constant
+        // somebody has to remember to bump.
+        && (info.descriptorRevision == 0 || live.descriptorRevision == 0
+            || info.descriptorRevision == live.descriptorRevision);
 }
 
 juce::File defaultProfileFile()
@@ -58,6 +65,7 @@ bool saveProfile (const juce::File& f, const DeviceProfile& p, juce::String& err
     out.writeInt (p.info.bytes);
     out.writeInt (p.info.features);
     out.writeInt (p.info.blocks);
+    out.writeInt (p.info.descriptorRevision);
     out.writeInt (static_cast<int> (p.stream.size()));
     out.write (p.stream.data(), p.stream.size());
 
@@ -87,7 +95,7 @@ DeviceProfile loadProfile (const juce::File& f, juce::String& error)
     }
 
     juce::MemoryInputStream in (mb, false);
-    if (in.getTotalLength() < 44
+    if (in.getTotalLength() < 48
         || static_cast<uint32_t> (in.readInt()) != kMagic
         || static_cast<uint32_t> (in.readInt()) != kVersion)
     {
@@ -105,6 +113,7 @@ DeviceProfile loadProfile (const juce::File& f, juce::String& error)
     nfo.bytes    = in.readInt();
     nfo.features = in.readInt();
     nfo.blocks   = in.readInt();
+    nfo.descriptorRevision = in.readInt();
     nfo.hasFeatures = true;
 
     const int n = in.readInt();

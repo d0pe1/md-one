@@ -92,6 +92,7 @@ public:
         int  paramWrites = 0;           // PARAM_SET frames actually sent
         int  paramClamps = 0;           // ... that came back changed
         int  paramErrors = 0;
+        int  staleReplies = 0;      // a reply that arrived after its asker gave up
 
         juce::StringArray log;              // newest last, bounded
         juce::StringArray recentChanges;    // newest last, bounded

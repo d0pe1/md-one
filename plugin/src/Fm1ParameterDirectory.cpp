@@ -34,6 +34,8 @@ bool readName (const std::vector<uint8_t>& p, size_t at, std::string& out)
 constexpr uint8_t kTagBlock = 0x01;
 constexpr uint8_t kTagCtrl  = 0x02;
 constexpr uint8_t kTagField = 0x03;
+constexpr uint8_t kTagEset  = 0x04;     // a label set, possibly over several records
+constexpr uint8_t kEsetNone = 0x00;
 
 struct Record
 {
@@ -107,18 +109,41 @@ uint32_t juceStringHash (const std::string& s)
 
 // --- entries ---------------------------------------------------------------
 
+std::string ParameterEntry::labelFor (int value) const
+{
+    if (value >= 0 && value < static_cast<int> (enumLabels.size()))
+        return enumLabels[static_cast<size_t> (value)];
+    return std::to_string (value);
+}
+
 std::string ParameterEntry::displayName() const
 {
-    // "FX1 S02 DECAY". The block and the slot are the address in words and
-    // cannot move; only the label can, and only on a dynamic slot.
-    std::string head = blockName.empty() ? fmt ("B%d", addr.block) : blockName;
-    char buf[64];
-    std::snprintf (buf, sizeof buf, "%s%d S%02d ", head.c_str(),
-                   addr.instance + 1, addr.control);
-    std::string out (buf);
-    if (isInert())
-        return out + "(unused)";
-    return out + (name.empty() ? fmt ("c%d", addr.control) : name);
+    const std::string blk = blockName.empty() ? fmt ("B%d", addr.block) : blockName;
+    const std::string label = isInert() ? "(unused)"
+                            : (name.empty() ? fmt ("c%d", addr.control) : name);
+
+    // Does the device's own label already name the instance? Every static
+    // label in this firmware does -- "EQ1 FREQ", "LFO1 RATE", "FX1 TYPE" --
+    // and the dynamic FX slots do not, because fm1_fx_pname has no channel to
+    // name. Tested rather than assumed, so a firmware that changes its mind
+    // about that produces a redundant prefix rather than a wrong one.
+    const bool labelNamesInstance =
+        label.size() >= blk.size() && label.compare (0, blk.size(), blk) == 0;
+
+    std::string out;
+    if (voice >= 0)
+        out += "V" + std::to_string (voice + 1) + " ";
+    if (! labelNamesInstance && instancesInBlock > 1)
+        out += blk + std::to_string (sub + 1) + " ";
+
+    // A DYNAMIC slot keeps its slot number. That label is the one thing a
+    // TYPE change can move, and Ableton Live does not re-read parameter names
+    // after creating a device -- so the number is what keeps a stale "DECAY"
+    // from being mistaken for a different slot.
+    if (isDynamic())
+        out += fmt ("S%02d ", addr.control);
+
+    return out + label;
 }
 
 // --- building --------------------------------------------------------------
@@ -128,6 +153,7 @@ void ParameterDirectory::clear()
     entries.clear();
     blockList.clear();
     fieldMap.clear();
+    esets.clear();
     addrToIndex.clear();
     offsetToIndex.clear();
     offsetIsFine.clear();
@@ -191,7 +217,18 @@ bool ParameterDirectory::buildFromDescriptors (const DeviceInfo& info,
             e.patchOffset = p[7] | (p[8] << 8);
             if (! readName (p, 9, e.name))
                 return false;
+            // THE LABEL SET ID, APPENDED AFTER THE NAME -- which is the case
+            // the name's length prefix exists for. A firmware from before
+            // label sets simply ends the record here, and this reads as "no
+            // set" rather than as a parse failure.
+            const size_t afterName = 9 + 1 + p[9];
+            e.enumSet = afterName < p.size() ? p[afterName] : kEsetNone;
             entries.push_back (std::move (e));
+        }
+        else if (r.tag == kTagEset)
+        {
+            if (! takeEset (p))
+                return false;
         }
         // Any other tag is from a newer instrument and is skipped by its own
         // length, which is the whole reason the records carry one.
@@ -205,8 +242,24 @@ bool ParameterDirectory::buildFromDescriptors (const DeviceInfo& info,
     for (auto& e : entries)
     {
         const auto* b = block (e.addr.block);
-        if (b != nullptr)
-            e.blockName = b->name;
+        if (b == nullptr)
+            continue;
+        e.blockName = b->name;
+        e.instancesInBlock = b->ninst;
+        // VOICE-MAJOR, as the block record says it is. `per` is how many
+        // instances each voice owns, so an EQ band's voice is inst / 3 and a
+        // cable's is inst / 4 -- arithmetic the device hands over rather than
+        // a stride this host would otherwise have to know.
+        if ((b->flags & kBlockVoice) != 0 && b->per > 0)
+        {
+            e.voice = e.addr.instance / b->per;
+            e.sub = e.addr.instance % b->per;
+            e.instancesInBlock = b->per;
+        }
+        else
+        {
+            e.sub = e.addr.instance;
+        }
     }
     for (auto& b : blockList)
         for (const auto& e : entries)
@@ -231,6 +284,8 @@ bool ParameterDirectory::buildFromDescriptors (const DeviceInfo& info,
                 e.fineOffset = ff->offset + d;
         }
     }
+
+    joinLabels();
 
     raw = stream;
     built = true;
@@ -259,8 +314,23 @@ int ParameterDirectory::mergeDescriptors (const std::vector<uint8_t>& stream, bo
     }
 
     int renamed = 0;
+    bool labelsMoved = false;
     for (const auto& r : recs)
     {
+        // A LABEL SET CAN MOVE EVEN THOUGH A RANGE CANNOT. 64 of the matrix
+        // target map's 140 members name an FX slot, so an effect TYPE change
+        // renames them -- the device flags that set BR_EF_DYNAMIC for exactly
+        // this reason, and a merge that ignored these records would leave the
+        // matrix pointing at effects that are no longer loaded.
+        if (r.tag == kTagEset)
+        {
+            if (! takeEset (r.payload, &labelsMoved))
+            {
+                rejected = true;
+                return renamed;
+            }
+            continue;
+        }
         if (r.tag != kTagCtrl)
             continue;                       // blocks and fields cannot have moved
         const auto& p = r.payload;
@@ -299,6 +369,15 @@ int ParameterDirectory::mergeDescriptors (const std::vector<uint8_t>& stream, bo
         e.kind = p[5];
         e.flags = p[6];
         e.defValue = p[4];
+        const size_t afterName = 9 + 1 + p[9];
+        if (afterName < p.size())
+            e.enumSet = p[afterName];
+    }
+
+    if (labelsMoved)
+    {
+        joinLabels();
+        ++renamed;      // at least one member name really moved
     }
     return renamed;
 }
@@ -365,6 +444,86 @@ const BlockInfo* ParameterDirectory::block (int id) const
         if (b.id == id)
             return &b;
     return nullptr;
+}
+
+bool ParameterDirectory::takeEset (const std::vector<uint8_t>& p, bool* changed)
+{
+    // A SET, IN AS MANY RECORDS AS IT TAKES. `total` is how many members it
+    // has, `first` where this record starts and `n` how many it carries, so
+    // the 140-member matrix target map arrives over several frames and is
+    // reassembled BY INDEX rather than by arrival order.
+    if (p.size() < 5)
+        return false;
+    const int id = p[0];
+    const int total = p[2];
+    const int first = p[3];
+    const int n = p[4];
+    auto& set = esets[id];
+    set.dynamic = (p[1] & kEsetDynamic) != 0;
+    if (static_cast<int> (set.names.size()) < total)
+        set.names.resize (static_cast<size_t> (total));
+    size_t at = 5;
+    for (int k = 0; k < n; ++k)
+    {
+        std::string nm;
+        if (! readName (p, at, nm))
+            return false;
+        const int idx = first + k;
+        if (idx >= 0 && idx < total)
+        {
+            // Reported rather than assumed: a dynamic set is re-read every
+            // time an effect TYPE moves, and most of those re-reads find the
+            // same words. Telling a host its parameter names changed when
+            // they did not is noise a host may act on.
+            if (changed != nullptr && set.names[static_cast<size_t> (idx)] != nm)
+                *changed = true;
+            set.names[static_cast<size_t> (idx)] = std::move (nm);
+        }
+        at += 1 + p[at];
+    }
+    return true;
+}
+
+void ParameterDirectory::joinLabels()
+{
+    // THE LABELS, JOINED TO THE CONTROLS THAT USE THEM. Keyed by set rather
+    // than copied per control by the device, because every instance of a
+    // control shares its enumeration -- 32 matrix slots naming the same 140
+    // targets is one list on the wire, not thirty-two.
+    for (auto& e : entries)
+    {
+        if (e.enumSet == kEsetNone)
+            continue;
+        const auto it = esets.find (e.enumSet);
+        if (it == esets.end())
+            continue;
+        e.enumLabels = it->second.names;
+        // A set shorter than the control's range leaves the top values
+        // unnamed; labelFor() falls back to the number for those rather than
+        // showing an empty box.
+    }
+}
+
+bool ParameterDirectory::usesDynamicLabels (int blockId) const
+{
+    for (const auto& e : entries)
+    {
+        if (e.addr.block != blockId || e.enumSet == kEsetNone)
+            continue;
+        const auto it = esets.find (e.enumSet);
+        if (it != esets.end() && it->second.dynamic)
+            return true;
+    }
+    return false;
+}
+
+int ParameterDirectory::labelledControlCount() const
+{
+    int n = 0;
+    for (const auto& e : entries)
+        if (e.hasLabels())
+            ++n;
+    return n;
 }
 
 const PatchField* ParameterDirectory::field (const std::string& name) const

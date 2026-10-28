@@ -5,8 +5,11 @@
 A VST3 and a standalone that talk to an M-VAVE FM-1 running this repository's
 firmware, over the USB MIDI SysEx bridge in `firmware/firmware/src/bridge.c`.
 
-It does five things:
+It does six things:
 
+* **a real interface** — knobs, sliders, drop-downs and switches, clustered
+  into tabs that mirror the instrument's own menus. See
+  [The interface](#the-interface),
 * **all 494 parameters, automatable** — enumerated from the device's own
   descriptors and addressed by `(block, instance, control)`, never by position
   in a walk. See [Parameters](#parameters),
@@ -100,11 +103,13 @@ plugin\build\mdone_automation_test_artefacts\Release\mdone_automation_test.exe
 
 **This one writes to the instrument.** It backs the patch up first and restores
 it byte-for-byte at the end. It drives the real `Fm1BridgeProcessor` and checks
-four things, each by a path independent of the one being tested: that a host
+five things, each by a path independent of the one being tested: that a host
 move reaches the instrument (confirmed by a separate `DUMP`), what a dense lane
 costs the instrument's own MIDI gap, that a clamp comes back and stops there,
-and that a real `45 CHANGE` frame reaches the host without provoking a single
-write back. Nothing here writes flash.
+that a real `45 CHANGE` frame reaches the host without provoking a single write
+back, and that **dragging a widget in the editor moves the instrument** — it
+opens the real editor, visits every tab, grabs a rotary, drags it, and confirms
+the result in the patch image. Nothing here writes flash.
 
 ## What it will not do
 
@@ -145,6 +150,215 @@ While *Follow the device* is on and a device is connected, the project's copy
 tracks the instrument, so saving the project saves what you were hearing.
 Recalling from the librarian turns it off, because a recalled patch is not what
 the instrument is playing and following would throw it straight back away.
+
+## The interface
+
+494 controls will not fit on one screen and should not try. The instrument
+already answered the question of how to cluster them: it has menus, and the
+owner knows them. So **the tabs mirror the device's menu model** from
+`dsp/engine/fm1_pages.h` rather than inventing a second organisation nobody
+has learned.
+
+| device menu | plugin tab | controls | selector |
+|---|---|---|---|
+| EDIT | **VOICE** | 162 (54 per voice) | voice 1–3 |
+| ENV | **ENV** | 24 (8 per voice) | voice 1–3 |
+| LFO | **MOD** | 68 | per group: LFO 1–4, EN 1–4 |
+| MOD | **MATRIX** | 128 | — (a 32-row table) |
+| FX | **FX** | 100 (25 per channel) | FX 1–4 |
+| MIX | **MIX** | 10 | — (all four channels at once) |
+| GLO | **GLOBAL** | 2 | — |
+
+Groups inside a tab are the device's **pages**, in the device's order, so
+somebody who knows the instrument finds things where they expect them: VOICE
+has OSC, PITCH, FILTER 1, SLOTS, FILTER 2, EQ, AMP, ROUTE. Controls are laid
+out four to a row, because four is `FM1_KNOBS` — a row here is a row of the
+instrument's own knobs.
+
+Plus **All** (every parameter, searchable, with the loop counters), **Device**,
+**Librarian** and **Telemetry**.
+
+### It is described in one place
+
+Everything about the arrangement is the `kRules` table at the top of
+`src/Fm1Layout.cpp`. Moving a group to another tab, splitting one, renaming a
+tab or re-clustering the lot is a line there and nothing anywhere else — which
+matters, because a separate session is reworking the instrument's own menus and
+this will have to follow.
+
+A rule matches on **block name + control-index range**, which is two thirds of
+the `(block, instance, control)` address the firmware guarantees stable. Keying
+the layout on the published address is keying on the contract; it is not the
+same as copying `FM1_PDEF`'s contents here, which would go stale the first time
+a parameter was added.
+
+**A control that matches no rule is not dropped and not guessed at** — it lands
+in an `OTHER` tab under its block's name, visible and editable, and the count
+is reported in the UI and by `mdone_device_probe`. A firmware that inserts a
+control shows it in the wrong-ish place rather than hiding it. Against the real
+instrument today: 7 tabs, **0 controls unmatched**.
+
+Everything else is **discovered, never declared**. That an EQ band belongs to a
+voice comes from the block record's voice-major flag and its `per` count; that
+the FX tab needs one channel selector shared by both its groups comes from both
+groups being drawn from one multi-instance block.
+
+### What you can grab
+
+| | |
+|---|---|
+| **rotary + typable box** | anything with a real sweep (`max > 24`) |
+| **horizontal slider** | the matrix AMOUNT, so depths compare down the column |
+| **drop-down** | anything with ≤ 24 reachable values, and anything with labels |
+| **switch** | the 16 two-value controls |
+
+**Typing works everywhere.** Every rotary and slider carries an *editable*
+value box, and it parses through the parameter's own `getValueForText`, so what
+you can type is exactly what the parameter accepts — including `on`/`off` for a
+switch. Double-click returns a control to the device's own default.
+
+The widget is chosen from the device's numbers with no table of parameter
+meanings anywhere: labels present → drop-down (labels prove it is an
+enumeration), `max == 1` → switch, `max <= 24` → drop-down, otherwise a rotary.
+The `24` is the only number in the layout file that is not the device's; it
+sits above every selector this firmware has (the widest is `FX TYPE` and
+`OUT TO` at ten) and below every sweepable range (the narrowest is `DETUNE` at
+a hundred and one). A rule may override it — the matrix does, because `TARGET`
+has 140 members and the range alone would have made it a knob.
+
+Every widget is bound with a JUCE **parameter attachment**, so a drag goes
+through `setValueNotifyingHost` — the same door host automation comes through,
+and the same door the coalescing, the back-pressure and the echo suppression
+are already behind. The host's automation lane and the widget cannot disagree.
+
+### Enumerations and their labels
+
+The firmware now sends them, and the plugin reads them. A `BR_D_ESET` record
+carries a **label set** — set id, flags, member count, a starting index and as
+many length-prefixed names as fit — and each `CTRL` record names the set it
+draws from in a byte **appended after its name**. Sets arrive in as many
+records as they take and are reassembled **by index**, not by arrival order.
+
+Against the instrument today: **17 sets, 184 of the 494 controls labelled**.
+
+| | |
+|---|---|
+| `V1 SHAPE` | `CSAW, MORPH, SAW SQUARE, SINE TRIANGLE, BUZZ, …` — 48 Braids waveforms |
+| `MD1 TARGET` | `---, V1 PITCH, V1 TIMBRE, V1 COLOR, V1 LEVEL, V1 F1CUT, …` — 140 members |
+| `MD1 SOURCE` | `---, LFO1, LFO2, LFO3, LFO4, DRIFT, …` |
+| `V1 EQ1 MODE` | `SHELF` / `HIGHPASS` |
+
+A labelled control becomes a drop-down **whatever its range** — labels prove it
+is an enumeration where a range cannot — so `SHAPE` stopped being a 48-detent
+knob the moment the labels arrived, with no edit here. The one exception is a
+two-value control, which stays a **switch** and shows the device's word for
+whichever position it is in: a bare checkbox would be unreadable for an EQ band
+whose two positions are called `SHELF` and `HIGHPASS`.
+
+Sets are keyed by set, not copied per control: 32 matrix slots naming the same
+140 targets is one list on the wire, joined to all 32 here.
+
+**A set can be dynamic.** 64 of the target map's 140 members name an FX slot and
+follow that channel's loaded TYPE, so the device flags that set `BR_EF_DYNAMIC`.
+When a TYPE moves, the plugin re-walks the FX instance **and** every other block
+that draws on a dynamic set — found by asking the directory, so this host never
+has to know what `MODTGT` is. A drop-down's items are filled when it is built,
+so a set that really changed rebuilds those widgets rather than just relabelling
+them; a re-read that finds the same words changes nothing and tells the host
+nothing.
+
+**Absent labels degrade to the integer.** A firmware from before label sets ends
+its `CTRL` record after the name, which reads as "no set" rather than as a parse
+failure, and every enumeration shows its number. That path is covered by the
+selftest.
+
+`INFO` also grew a **descriptor revision** — a digest of every byte a host could
+cache, computed by the firmware from the real emitters. The profile cache
+compares it, so a cache can be proved current without a walk; a firmware that
+sends none falls back to comparing the shape.
+
+### The matrix
+
+32 slots × 4 is a table, not a wall of 128 knobs: one row per slot, source and
+target side by side so a routing reads left to right the way it is spoken, the
+curve next to them and the amount as a bar you can compare down the column. The
+rows scroll; the slot number is pinned at the left.
+
+### What the first run looks like
+
+A host asks a plugin for its parameters **once**, when it creates it, so a set
+learned afterwards cannot be handed over until next time. On a machine with no
+cached profile the plugin therefore has nothing to show — and an empty window
+reads as a broken plugin.
+
+So instead of an empty window there is one page that says so: what is
+happening, whether the instrument is reachable, a button to read the parameters
+now, and — once the walk has succeeded and been cached — *"close and reopen
+this plugin and all 494 controls will be here."* It is paid once.
+
+### What it costs the instrument
+
+A hand dragging a knob generates the same storm automation does, and it goes
+down the same path: the attachment sets an atomic dirty bit, and only the
+latest value per parameter is ever sent.
+
+Measured on the instrument — one rotary dragged for six seconds at a rate no
+mouse could match, telemetry window cleared first, figures read from the
+device's own counters:
+
+| | |
+|---|---|
+| widget moves | 843 in 6 s |
+| `PARAM_SET` frames | **207** — 75 % coalesced away |
+| **worst MIDI gap** | **2.240 ms** |
+| late audio blocks | **0** in 1 237 |
+| gaps over 1 ms | **0** |
+| dropped / held (NAKed) | **0 / 0** |
+| worst repaint | 7.3 ms |
+
+For comparison, an eight-parameter automation sweep at 315 frames/s in the same
+run reported a **3.006 ms** gap. Both are dominated by the instrument's own
+redraw: `br_param` sets `midi_dirty`, so **the instrument repaints on every
+parameter a host writes**, and a repaint is 7–17 ms of blocking SPI depending
+on what is on the screen. Runs where the gap reached 11 ms were runs where the
+repaint did. That is the ceiling on write throughput, and it is on the device's
+side of the cable.
+
+A stale-echo guard was needed to get there. The device scans for changes every
+25 ms, so while a knob is being dragged its reports are always a little behind:
+by the time `30` arrives the hand is at `35`. Writing `30` into the parameter
+would drag the knob backwards under the user's finger. A parameter with its
+dirty bit still set is one the host has moved on from, so the device's opinion
+is older by construction and is not applied to the widget — `deviceValue` still
+takes it, so nothing is lost and the pump still sends `35`. Before the guard a
+six-second drag suppressed 35 echoes and sent 104 frames; after it, 1 and 207.
+
+### Where the device's menus did not suit a plugin
+
+Feedback for whoever reworks the instrument's UI:
+
+* **`LFO` is not an LFO menu.** It holds the four LFOs *and* the four
+  modulation envelopes — it is the MODULATORS menu, named after half its
+  contents. The plugin calls that tab `MOD`.
+* **…which collides with the menu actually called `MOD`**, which is the
+  modulation matrix. Two menus, one obvious name, and the one that gets it is
+  the one it fits worse. `MOD` → `MATRIX`, `LFO` → `MOD`, would read better on
+  both the device and here.
+* **`HOME` really is empty.** `FM1_PG_HOME` is four `PG_NONE` knobs and a
+  default body — it maps to nothing at all in a plugin. The owner's instinct is
+  supported by the page table.
+* **`GLO` maps to a nearly-empty tab** (2 controls: `SPREAD`, `HAAS` — `MASTER`
+  and `OUT GAIN` sit on MIX/SUM where the device's own comment says they
+  belong). It has room to absorb something.
+* **SELECT and banks are four-knob workarounds, and a plugin has no such
+  constraint.** "One EQ page, three bands, SELECT between them" and "one FX
+  page, four banks of four" both collapse to a single group here — all three
+  bands, all sixteen slots, visible at once. The *Subject* idea survives only
+  where there is genuinely too much to show (voice, FX channel, LFO number);
+  below that it is machinery the plugin does not need. Worth knowing before
+  investing further in it on the device's side.
+* **`MASTER` is on two menus on purpose** (MIX/SUM and GLO/GLOBAL). The plugin
+  mirrors that; one parameter with two widgets, kept in step by the attachment.
 
 ## Parameters
 
@@ -212,10 +426,9 @@ every kind past it is misread. `max` needs no table, is right for all 494
 rather than for a remembered subset, and gives the enumerations exactly the
 step count they have.
 
-**What the device does not send is labels for enumeration *members*** — only
-the control's own name. So a host shows `MODSRC = 4`, not `MODSRC = LFO1`.
-That is a candidate for a future descriptor field; inventing the words here
-would be the mirrored table again.
+The device also sends **labels for enumeration members** now, so a host shows
+`MODSRC = LFO1` rather than `MODSRC = 4`. See
+[Enumerations and their labels](#enumerations-and-their-labels).
 
 ### The 64 dynamic FX labels
 
@@ -365,14 +578,16 @@ auto-restore this plugin refuses to do with patches.
 
 ### What the firmware still does not say
 
-Nothing blocking. Two things would help:
+Both of the gaps named here last round have since been filled by the firmware
+and are now read by this plugin: **enumeration member labels** (`BR_D_ESET`)
+and a **descriptor revision** in `INFO`. Nothing is blocking.
 
-* **Labels for enumeration members** (see above), so `MODSRC` could read
-  `LFO1` instead of `4`.
-* A **descriptor-set revision** in the `INFO` reply. The profile cache is
-  currently validated by comparing every count that could move an offset,
-  which works, but a revision would let a host know its cache is stale without
-  walking to find out.
+One small thing remains. A narrow re-walk of a block that uses a dynamic label
+set re-sends the whole set — the matrix target map is 140 members and about
+1.4 KB — when only the 64 FX entries can have moved. A way to ask for part of a
+set, or a per-set revision, would make a TYPE change cheaper. It costs a few
+frames today and only when an effect type changes, so it is an optimisation
+rather than a fix.
 
 ## Licence
 
@@ -397,6 +612,9 @@ plugin/
     Fm1Telemetry.{h,cpp}           the rev-6 frame, offsets mirrored from fm1_bridge.py.
     Fm1ParameterDirectory.{h,cpp}  the descriptor stream, the address, the id.
     Fm1Parameter.h                 one control as a host parameter. Always discrete.
+    Fm1Layout.{h,cpp}              THE ONE PLACE THE TABS ARE DESCRIBED.
+    Fm1Controls.h                  knob / slider / drop-down / switch + attachment.
+    Fm1SynthPages.{h,cpp}          the tabs and the matrix table, drawn.
     Fm1DeviceProfile.{h,cpp}       the cached walk, and why it has to exist.
     Fm1Bridge.{h,cpp}              MIDI ports, the thread, the state machine.
     Fm1Librarian.{h,cpp}           .mdpatch files on disk.
@@ -406,7 +624,7 @@ plugin/
     protocol_selftest.cpp          no device, no JUCE. Carries the id proof.
     device_probe.cpp               the transport against the real instrument.
     vst3_load_test.cpp             a host, loading the built .vst3.
-    automation_test.cpp            parameters against the real instrument.
+    automation_test.cpp            parameters AND widgets against the real instrument.
 ```
 
 `.mdpatch` files are the 687 raw bytes and nothing else — byte-for-byte what
