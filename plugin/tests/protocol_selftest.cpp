@@ -555,8 +555,12 @@ static void testLayout()
     std::vector<std::string> names;
     for (const auto& t : lay.tabs())
         names.push_back (t.name);
+    // THE INSTRUMENT'S BUTTON ORDER: its top row left to right, then the
+    // three menu keys on its bottom row. PATCH is not a tab -- HOME and
+    // STORE are the device's overview and save screen, and a plugin has the
+    // host's title bar and the Librarian tab for both of those jobs.
     const std::vector<std::string> want {
-        "VOICE", "ENV", "MOD", "MATRIX", "FX", "MIX", "GLOBAL" };
+        "VOICE", "LFO", "ENV", "MENV", "FX", "GLOBAL", "MIX", "MATRIX" };
     CHECK (names == want);
 
     auto tabNamed = [&] (const char* n) -> const fm1::Tab*
@@ -590,10 +594,28 @@ static void testLayout()
     CHECK (mtx->groups[0].entries.size() == 128);
     CHECK (mtx->groups[0].instances == 32);
 
-    // MOD carries two blocks of four, so neither can own the tab's selector.
-    const auto* mod = tabNamed ("MOD");
-    CHECK (mod != nullptr && ! mod->sharedInstance && ! mod->perVoice);
-    CHECK (mod->groups.size() == 2);
+    // THE MODULATORS ARE TWO TABS NOW, and splitting them gave each one a
+    // selector it could not have had before.
+    //
+    // They were one tab called MOD carrying two different blocks of four --
+    // the LFOs and the modulation envelopes -- so neither could own the
+    // tab's selector and each group had to draw its own. That mirrored the
+    // device, where both lived behind a single key marked LFO; the panel
+    // has separate LFO and MENV keys now, and `oneBlock` consequently holds
+    // on each tab.
+    //
+    // The assertion is deliberately the OPPOSITE of the one it replaces:
+    // `sharedInstance` going true here is the whole benefit of the split
+    // reaching the plugin, not an incidental change.
+    const auto* lfo = tabNamed ("LFO");
+    CHECK (lfo != nullptr && lfo->sharedInstance && ! lfo->perVoice);
+    CHECK (lfo->instances == 4);
+    CHECK (lfo->groups.size() == 1);
+
+    const auto* menv = tabNamed ("MENV");
+    CHECK (menv != nullptr && menv->sharedInstance && ! menv->perVoice);
+    CHECK (menv->instances == 4);
+    CHECK (menv->groups.size() == 1);
 
     // The widget rules, against real ranges.
     using W = fm1::Widget;

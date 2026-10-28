@@ -48,7 +48,9 @@ static const char *const FM1_LFO_MODE_NAME[LFO_NMODES] = {
     "SINE", "TRI", "SAW", "RAMP", "SQR", "S&H", "SMOOTH"
 };
 
-#define FM1_LFOS 4
+/* FM1_LFOS lives in fm1_params.h, included above. It sizes the modulation
+ * target map's LFO category, which is declared there, so a copy here would
+ * be a second truth about the same number. */
 
 typedef struct {
     uint32_t phase;         /* full 32 bits span one cycle; wraps for free */

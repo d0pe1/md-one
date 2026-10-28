@@ -31,6 +31,9 @@
  *   5. The descriptor walk -- blocks, then instances, then controls, which
  *      is exactly what the bridge emits and what a host consumes -- reaches
  *      all 494 with a name on every one.
+ *   6. Every enumeration a host is shown has exactly `max + 1` NAMED
+ *      members. A max that lags its name table is recurring bug family 12,
+ *      and it has already cost five unreachable modulation sources.
  */
 #include <stdio.h>
 #include <string.h>
@@ -39,6 +42,7 @@
 #include "../engine/fm1_eq.h"      /* EQ_BANDS, to check FM1_EQ_NBAND */
 #include "../engine/fm1_lfo.h"     /* FM1_LFOS, to check FM1_NLFO */
 #include "../engine/fm1_route.h"   /* FM1_FX_PN / FM1_FX_PKIND, fm1_fx_pname */
+#include "../engine/fm1_enum.h"   /* the label sets: which kinds are enumerations */
 #include "../engine/fm1_drone_c.h"
 
 static int failures = 0;
@@ -504,6 +508,150 @@ static void test_descriptor_walk(void)
     printf("\n");
 }
 
+/* --- 6. the label sets ----------------------------------------------------- */
+
+/* A HOST SHOWING "SOURCE = 4" IS A HOST THAT CANNOT BE USED.
+ *
+ * A VST3 publishes each of the 494 as a discrete target with `max + 1` steps
+ * and has no way to name a step, so every enumeration on the instrument --
+ * MODSRC, MODTGT, MODCRV, LFOMODE, LFOPOL, ENTRIG, ONOFF, the filter modes,
+ * the FX types -- reads as a bare integer. fm1_enum.h is the device's answer,
+ * and this is the claim it has to keep.
+ *
+ * THE CLAIM: for every one of the 494 parameters whose kind is an
+ * enumeration, the set has EXACTLY `max + 1` members and every one of them
+ * has a name. Not "about the right number" -- exactly, because the two ways
+ * it can be wrong are both silent:
+ *
+ *   TOO FEW NAMES and the host offers a step the device will clamp away,
+ *   or indexes off the end of an array for the label.
+ *
+ *   TOO FEW STEPS and members that exist, are implemented and are named
+ *   become UNSELECTABLE. That is recurring bug family 12, and it is not
+ *   hypothetical: the per-voice matrix declared `max 5` for its SOURCE while
+ *   MD_SRC_COUNT was 11, so VCA and all four modulation envelopes were
+ *   implemented, named, documented as sources -- and unreachable from every
+ *   page, for as long as they existed. Nobody noticed because nobody ever
+ *   looks at a maximum. This is the test that looks at it.
+ *
+ * Driven off the real block walk and the real FM1_PDEF / FM1_GDEF maxima,
+ * so a kind that gains a member and a max that does not follow it is a
+ * failure here rather than a greyed-out row on the device. */
+static void test_enum_sets(void)
+{
+    int blk, labelled = 0, bad_count = 0, unnamed = 0, toolong = 0;
+    int first = 0;
+
+    printf("every enumeration's member count is its parameter's max + 1\n");
+
+    for (blk = 0; blk < FM1_NBLOCK; blk++) {
+        const fm1_block_t *b = &FM1_BLOCK[blk];
+        int inst, ctl;
+        for (inst = 0; inst < b->ninst; inst++)
+            for (ctl = 0; ctl < b->nctl; ctl++) {
+                uint8_t voice; uint16_t idx;
+                const fm1_pdef_t *d;
+                uint16_t n;
+                uint8_t band, v;
+
+                if (!fm1_block_addr((uint8_t)blk, (uint8_t)inst, (uint8_t)ctl,
+                                    &voice, &idx)) continue;
+                d = FM1_BLOCK_IS_VOICE(blk) ? &FM1_PDEF[idx] : &FM1_GDEF[idx];
+
+                /* The FX slots are declared K_NUM here and resolve their real
+                 * kind from the loaded TYPE (FM1_FX_PKIND). None of those
+                 * kinds is an enumeration -- they are 0..127 controls that
+                 * print a word -- which is exactly why a label set can never
+                 * collide with the BR_CF_DYNAMIC contract. Checked below. */
+                n = fm1_enum_count(d->kind);
+                if (!n) continue;
+                labelled++;
+
+                if (n != (uint16_t)d->max + 1u) {
+                    bad_count++;
+                    if (!first) { first = 1;
+                        sprintf(msg, "(%s,%d,%d) %s: max %d wants %d members, "
+                                     "kind %d has %d",
+                                b->name, inst, ctl, d->name, d->max,
+                                d->max + 1, d->kind, n); }
+                }
+
+                /* K_MODTGT is COMPOSED rather than stored -- 203 names made
+                 * from a prefix and one of seven suffix lists, which is why
+                 * there is deliberately no table of them -- so it has a count
+                 * and no per-member string here. ui_modtgt spells it. */
+                if (d->kind == K_MODTGT) continue;
+
+                band = (uint8_t)(FM1_BLOCK_IS_VOICE(blk) && b->per
+                                 ? inst % b->per : inst);
+                for (v = 0; (uint16_t)v < n; v++) {
+                    const char *nm = fm1_enum_name(d->kind, band, v);
+                    int len = 0;
+                    if (!nm || !nm[0]) {
+                        unnamed++;
+                        if (!first) { first = 1;
+                            sprintf(msg, "(%s,%d,%d) %s: member %d has no name",
+                                    b->name, inst, ctl, d->name, v); }
+                        continue;
+                    }
+                    while (nm[len]) len++;
+                    if (len > 16) toolong++;
+                }
+            }
+    }
+
+    sprintf(msg, "%d of %d labelled controls have the wrong member count",
+            bad_count, labelled);
+    ok("every labelled control's max + 1 is its set's size",
+       bad_count == 0, msg);
+    sprintf(msg, "%d members came back without a name", unnamed);
+    ok("every member of every set has a name", unnamed == 0, msg);
+    sprintf(msg, "%d member names are longer than BR_NAME_MAX (16)", toolong);
+    ok("no member name is truncated on the wire", toolong == 0, msg);
+
+    /* A set is only useful if it covers the enumerations a player meets.
+     * 494 parameters, and the labelled ones should be the enum-valued ones
+     * rather than a handful that happened to be easy. */
+    sprintf(msg, "%d of %d parameters carry a label set",
+            labelled, FD_VOICES * FD_NPARAM + FD_NGPARAM);
+    ok("the enum-valued parameters are labelled", labelled > 0, msg);
+    printf("  %-56s    %s\n", "", msg);
+
+    /* NO FX SLOT RESOLVES TO AN ENUMERATION, and this is the assertion that
+     * keeps the labels out of the dynamic contract. A slot's kind follows
+     * the channel's loaded TYPE; if one of those kinds ever became an
+     * enumeration, its label set would be a SNAPSHOT with no way to say so
+     * and no narrow refresh. The day that changes, this fires. */
+    {
+        int bad = 0, t, s;
+        for (t = 0; t < FX_NTYPES; t++)
+            for (s = 0; s < FM1_FX_NPARM; s++)
+                if (fm1_enum_count(FM1_FX_PKIND[t][s])) bad++;
+        sprintf(msg, "%d (type, slot) kinds are enumerations", bad);
+        ok("no dynamic FX slot kind carries a label set", bad == 0, msg);
+    }
+
+    /* And the composed one, which is the biggest enumeration on the
+     * instrument and the one with no table behind it. Its count has to be
+     * the target map's own size or a host's TARGET knob stops short of
+     * targets the matrix can reach -- the same failure as the matrix SOURCE
+     * above, one level up. */
+    {
+        int n = (int)fm1_enum_count(K_MODTGT);
+        sprintf(msg, "K_MODTGT has %d members, MT_NTARGET is %d",
+                n, MT_NTARGET);
+        ok("the matrix TARGET set is the whole target map",
+           n == MT_NTARGET, msg);
+        /* A member index is a byte on the wire and in a patch, and so are
+         * the ESET record's `total` and `first`. 256 members would write a
+         * `total` of 0 and a host would read an empty set rather than a
+         * broken one, so the ceiling is 255 and not 256. */
+        sprintf(msg, "MT_NTARGET is %d, the wire's ceiling is 255", MT_NTARGET);
+        ok("the target map still fits a byte", MT_NTARGET <= 255, msg);
+    }
+    printf("\n");
+}
+
 /* --- the patch byte each triple names ------------------------------------- */
 
 /* A descriptor that named a control and could not say WHICH BYTE of the patch
@@ -602,6 +750,7 @@ int main(void)
     test_bad_triples();
     test_stride_history();
     test_descriptor_walk();
+    test_enum_sets();
     test_patch_offsets();
 
     printf("%d failures\n", failures);

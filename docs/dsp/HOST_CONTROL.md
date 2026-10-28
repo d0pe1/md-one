@@ -286,7 +286,7 @@ proto 1.
 
 | Command | Reply | What it does |
 |---|---|---|
-| `01` HELLO | `41` INFO | proto, `PATCH_MAGIC`, `NV`, `NPARAM`, `NGPARAM` (16-bit), `sizeof(patch_t)` (16-bit), features, block count |
+| `01` HELLO | `41` INFO | proto, `PATCH_MAGIC`, `NV`, `NPARAM`, `NGPARAM` (16-bit), `sizeof(patch_t)` (16-bit), features, block count, **descriptor revision (16-bit)** |
 | `02` DUMP | `42` DATA × 7, `43` END | the whole 687-byte patch, taken fresh via `patch_store`, CRC16 at the end |
 | `03`/`04`/`05` LOAD | `44` ACK | staged whole, CRC-checked, magic-checked, then `patch_apply` — nothing is applied until the image checks |
 | `06` SUBSCRIBE | `44` ACK, then `45` CHANGE | 25 ms poll, byte-run deltas over the patch image, ≤ 96 delta bytes per frame |
@@ -298,7 +298,10 @@ proto 1.
 
 Unknown commands are ignored (`default: break`), so a plugin probing for more
 gets silence — which is why INFO's new feature byte exists: it is how a host
-tells a device that has `0A`–`0C` from one that will not answer them.
+tells a device that has `0A`–`0C` from one that will not answer them. Bit 1
+of the same byte (`BR_FEAT_ENUM`) says the descriptor stream carries `04`
+ESET label sets and that INFO bytes 10–11 are a descriptor revision; a host
+that reads nine bytes and stops sees exactly what it saw before.
 
 ### 3.1 The parameter address, and the descriptor dump
 
@@ -349,9 +352,193 @@ a name it does know — the same append-only rule the telemetry frame follows:
 
 ```
 01 BLOCK  id, flags, per, ninst, nctl, namelen, name...
-02 CTRL   id, inst, ctl, max, def, kind, cflags, off16, namelen, name...
+02 CTRL   id, inst, ctl, max, def, kind, cflags, off16, namelen, name..., set
 03 FIELD  off16, len16, namelen, name...
+04 ESET   set, eflags, total, first, n, (namelen, name...) x n
 ```
+
+### The enumeration member labels
+
+**Closed.** A VST3 publishes all 494 as discrete automation targets with
+`max + 1` steps and has no way to name a step, so `MODSRC`, `MODTGT`,
+`MODCRV`, `LFOMODE`, `LFOPOL`, `ENTRIG`, `ONOFF`, the filter modes, the FX
+types and the destinations all showed as bare integers. A modulation matrix
+page full of integers is unusable.
+
+`04` ESET carries the names, and **a `02` CTRL gains one byte after its
+name** naming the set its values come from — 0 for a control that is not an
+enumeration. Appended after the name is exactly the case the length prefix
+exists for: a host written before this reads the name, reaches the record's
+`LEN` and skips the byte. Both halves are exercised by
+`fm1_bridge.py --selftest` against synthetic records, including a control
+record built the old way, with no set byte, parsing back as "no set".
+
+**A set is sent once per reply, not once per control.** Thirty-two matrix
+slots share one 13-name `SOURCE` list and one 140-name `TARGET` list; twelve
+voice cables and sixteen FX cables share one 10-name destination list.
+Inlining the members into each control record would have put about 52 KB on
+a wire whose whole walk is 9. Only the sets the reply's own controls
+reference are sent, so `DESCRIBE FX 1` carries the FX type list and the
+destination list and nothing else. A long set is **chunked** — a record's
+`LEN` is one byte — and `first` is the member index each record starts at.
+
+**Which kinds are enumerations** is `dsp/engine/fm1_enum.h`, MIT, shared with
+`dsp/tests/test_blocks.cc` and with `ui_fmt`. The panel's thirteen
+name-array lookups moved into it, so a label on the wire and a label on the
+screen are now one lookup rather than two that agree today. The rule is
+`max + 1` **named** members, one per value — which takes in `K_ONOFF`
+through `K_MODTGT` and deliberately leaves out `K_ROOM`, `K_FXPOLE`,
+`K_DMODE`, `K_BITS`, `K_SRATE` and `K_CURVE`: those are 128-step controls
+that happen to print a word, and handing a host 128 labels for a reverb's
+`DECAY` would be a lie about what the control is.
+
+**No new name table exists anywhere.** The sets point at `FM1_FMODE_NAME`,
+`FM1_FXNAME`, `FM1_DESTNAME`, `FM1_LFO_MODE_NAME`, `FM1_MODSRC_NAME`,
+`FM1_SLOT_NAME`, `FM1_FPOLE_NAME`, `FM1_ENVMODE_NAME`, `FM1_ENTRIG_NAME`,
+`FM1_LFOPOL_NAME`, `FM1_MODCRV_NAME`, `FM1_EQ_MODE_NAME` and
+`FM1_SHAPE_NAME`. The one pair that had no array — `ON` / `OFF`, spelled
+inline in `ui_fmt` as a ternary — became `FM1_ONOFF_NAME` so that it too has
+one spelling.
+
+Measured on the device, 17 sets and 265 member names:
+
+| set | members | |
+|---|---|---|
+| 1 ONOFF | 2 | OFF, ON |
+| 2 SHAPE | 48 | CSAW, MORPH, SAW SQUARE … |
+| 3 FTYPE | 5 | OFF, LOWPASS, BANDPASS, HIGHPASS, NOTCH |
+| 4 FXTYPE | 10 | OFF, CHORUS, FOLD, DRIVE, WIDTH, LOWPASS, HIGHPASS, CRUSH, DELAY, REVERB |
+| 5 DEST | 10 | ---, FX1–FX4, CH1–CH4, SUM |
+| 6 LFOMODE | 7 | SINE, TRI, SAW, RAMP, SQR, S&H, SMOOTH |
+| 7 MODSRC | 13 | ---, LFO1–4, DRIFT, VCA, EN1–4, VEL, KEY |
+| 8 SLOT | 5 | OFF, DRIVE, RESO, COMB, FOLD |
+| 9 POLES | 3 | 6DB, 12DB, 24DB |
+| 10 ENVMODE | 3 | DRONE, ANALOG, DIGITAL |
+| 11 ENTRIG | 4 | FREE, V1, V2, V3 |
+| 12 LFOPOL | 3 | BI, POS, NEG |
+| 13 MODCRV | 6 | LIN, EXP, LOG, S, UNI, ABS |
+| 14 MODTGT | **140** | ---, V1 PITCH … MASTER, SPREAD, GAIN — **snapshot** |
+| 15/16/17 EQMODE | 2 each | SHELF/HIGHPASS, PEAK/NOTCH, SHELF/LOWPASS |
+
+184 of the 494 controls reference one. The EQ is three sets rather than one
+because the three bands run different mode lists, which is what keeps the
+whole EQ to one bit per band instead of a type menu.
+
+**A set id is NOT a wire constant, deliberately.** A block id is, because a
+host stores one in a project file for years. A set id is stored by nobody: it
+is meaningful only inside a reply, beside the descriptor revision the same
+INFO carries, and a host whose revision moved has thrown its cache away
+before it could misread one. So the ids are opaque and free to be
+renumbered, which deletes a "never renumber" rule from a list that would
+otherwise have to grow an entry every time a kind did.
+
+### `MODTGT`'s 140 computed names
+
+`MT_NTARGET` is the biggest enumeration here and the only one with no array
+behind it: `fm1_modtgt_decode()` owns the layout and a name is **composed** —
+`V2 F1CUT`, `ALL PITCH`, `FX3 DECAY`, `MIX2 LVL`, `MASTER`.
+
+**All 140 are enumerated, through `ui_modtgt` — the panel's own composer,
+the same call the MATRIX page draws with.** The alternative was publishing
+the *recipe* (the category bases, the run widths, the suffix lists) and
+letting the host compose, and it is the worse one: it makes the plugin
+reimplement a composer with five special cases in it — `ALL`'s prefix, a
+voice slot's name taken from *that voice's* loaded `SL TYPE`, the `-P16-`
+form for a slot the loaded type does not use, one-based slot numbering
+against zero-based indices — and every one of those is a fresh chance for
+the plugin to spell a target differently from the panel. A label that
+disagrees with the panel is worse than no label. It costs about 1.5 KB, once
+per reply, and only when the `MD` block is in scope.
+
+**And it is a snapshot, flagged as one.** 64 of the 203 name an FX slot and
+follow that channel's loaded `TYPE`; 12 more name a voice's insert slot and
+follow its `SL TYPE`. The set carries `BR_EF_DYNAMIC` (`eflags` bit 0) —
+the same contract `BR_CF_DYNAMIC` already states for the 64 FX control
+records. A host re-reads `DESCRIBE MD` when a TYPE moves, which a subscribed
+host already sees as a CHANGE byte; that is 128 records and three sets, not
+the whole walk. Measured: `FX1 TYPE` driven through REVERB, DELAY, CHORUS and
+OFF renames member 66 `FX1 ROOM` → `FX1 RATE` → `FX1 RATE` → `FX1 -P2-`,
+exactly as the panel renames the slot.
+
+**No static set can be a snapshot by accident.** `test_blocks.cc` asserts
+that not one of the kinds an FX slot resolves to through `FM1_FX_PKIND` is
+an enumeration, so a label set and the dynamic contract cannot collide. The
+day a slot's kind becomes one, that assertion fires.
+
+### The descriptor revision
+
+**Closed.** A plugin caches the walk to disk and could not tell whether the
+cache still describes the firmware in front of it. INFO's counts cannot
+answer: a renamed control, a moved default, a kind that became an
+enumeration or a parameter swapped for another in the same slot change none
+of `NPARAM`, `NGPARAM` or `sizeof(patch_t)`, and every one of them makes a
+cached profile wrong in the worst way — the wrong knob moves.
+
+**INFO bytes 10–11 carry a 16-bit revision, and it is a digest of the walk
+itself rather than a number anybody has to remember to bump.**
+`br_desc_rev()` sets a flag that swaps `br_desc_put`'s frame buffer for a
+CRC and then runs the *real* emitters over the whole instrument, seeded with
+`BR_PROTO`, `PATCH_MAGIC`, `sizeof(patch_t)` and the block count. So the
+revision is a function of every byte a host could cache: the six field
+records, each block's id, flags, per, counts and name, each control's
+triple, max, default, kind, flags, offset, name and set reference, and every
+label set with every member name in it. There is no second declaration to
+forget, which is the whole argument — **a revision that can go stale
+silently is worse than none, because a host trusts it.**
+
+What it does **not** cover is the snapshot half, and it is excluded by
+construction rather than by a rule somebody has to apply: while digesting,
+`br_ctrl_kind` skips the live FX lookups and a dynamic slot contributes its
+*declared* name and kind plus the `BR_CF_DYNAMIC` bit, and `br_desc_eset`
+emits a dynamic set's header (id, flags, member count) without its members.
+Turning a knob therefore cannot move the revision — which is what makes it
+safe to compute once and cache — and the records it leaves out are exactly
+the ones the protocol already tells a host not to cache. Growing the target
+map still moves it: `total` is in the digest.
+
+Both halves measured on the device:
+
+| | revision |
+|---|---|
+| as shipped | `072F` |
+| `FX1 TYPE` driven through REVERB, DELAY, CHORUS, OFF | `072F` at every one |
+| one control renamed (`SPREAD` → `SPRED`), nothing else, reflashed | **`2605`** |
+
+Every count in INFO is identical across that rename — 3 voices, 62, 308, 687
+bytes, 10 blocks, magic `0xE7`. The thing the counts cannot see, the
+revision does.
+
+### What the labels cost
+
+Measured on the device, with CC flowing on channel 8 at about 500 Hz so the
+MIDI gap means something (with nothing arriving it reports idle time):
+
+| | bytes | frames | wall | worst MIDI gap |
+|---|---|---|---|---|
+| whole instrument, before | 9,371 | 84 | 0.152 s | 3.04–3.11 ms |
+| whole instrument, after | **12,270** | **110** | **0.198 s** | **3.01–3.11 ms** |
+| `FX` block, before / after | 1,885 / 2,103 | 17 / 19 | 0.031 / 0.034 s | |
+| `FX 1` — the TYPE-change refresh | 524 / **667** | 5 / 6 | 0.009 / 0.012 s | |
+| `MD` block — the 140 targets | 2,341 / **3,937** | 21 / 36 | 0.038 / 0.065 s | |
+
+The target map has since gone **140 → 203** (the modulators as destinations).
+The `MODTGT` set's own cost, counted off the packer rather than measured on
+the device: **13 records / 1,362 bytes → 18 records / 1,975 bytes**, so the
+`MD` block is about **4,550** and the whole walk about **12,880** — up 5%.
+The worst MIDI gap is unchanged by construction and for the reason below:
+the cap is a *single* record, which is still 112 member bytes, and five more
+records are five more drains rather than a longer one. The longest composed
+name went 10 → 11 characters (`LFO1 ENERGY`), still inside `BR_NAME_MAX`.
+
+**The walk grew 31% and the worst MIDI gap did not move**, which is the
+number that was worth protecting and the reason it held: `br_desc_flush`
+drains MIDI once per frame, so the gap is bounded by a *single* send and not
+by the length of the walk. 26 more frames is 26 more drains, not a longer
+one. 0 dropped events and 0 late audio blocks throughout.
+
+Of the 2,899 added bytes, 494 are the one set-reference byte on each control
+and the rest are the sets themselves — about 1,540 for `MODTGT` and about
+1,100 for the sixteen static ones, each sent once.
 
 **One CTRL record per parameter, not per (block, control)**, because the tables
 leave no choice: the names differ per instance (`EQ1 FREQ` / `EQ2 FREQ`), the
@@ -441,10 +628,12 @@ original surface changed, and bumping it would make a host that checks
 `proto == 1` refuse a device it can still talk to. The capability is announced
 by INFO byte 8 instead.
 
-Measured on the device: a whole-instrument DESCRIBE is **9,371 record bytes
-over 84 DESC frames, 0.15 s**. One FX channel — the refresh a TYPE change
-costs — is **521 bytes over 5 frames**. The whole `FX` block is 1,885 bytes
-over 17; `MD`, the largest, is 2,341 over 21. Nothing of this is in the live
+Measured on the device: a whole-instrument DESCRIBE is **12,270 record bytes
+over 110 DESC frames, 0.20 s** with the label sets in it (9,371 over 84,
+0.15 s without — see "What the labels cost" below). One FX channel — the
+refresh a TYPE change costs — is **667 bytes over 6 frames**. The whole `FX`
+block is 2,103 bytes over 19; `MD`, the largest now that it carries the
+140-member target list, is 3,937 over 36. Nothing of this is in the live
 path: it is read once when a plugin opens, and per channel when a TYPE moves.
 
 ~~**The patch field order is not reported either.**~~ **Closed.** It used to
@@ -681,12 +870,24 @@ and that every triple in them is distinct.
   compile error, `fm1_cc_pages_cover_the_globals`.)
 - **`MD_NDEST` (9 → 16) and the `MT_*` target bases** (`MT_ABASE` 28 → 49,
   `MT_FBASE` 37 → 65, `MT_MBASE` 101 → 129, `MT_GBASE` 109 → 137,
-  `MT_NTARGET` 60 → 112 → 140 — all in one day). A matrix TARGET byte is
-  arithmetic, never a table lookup: decode it with `fm1_modtgt_decode`'s
-  formula using device-reported bases.
+  `MT_NTARGET` 60 → 112 → 140 — all in one day), and then **140 → 203**
+  when the modulators themselves became destinations. That last one is
+  APPENDED and the bases above it did not move: `MT_LBASE` 140 (LFO1..4 ×
+  RATE/AMT/PHASE/JIT/ENERGY), `MT_EBASE` 160 (EN1..4 × ATK/HOLD/DEC/SUS/
+  REL/ACRV/RCRV), `MT_CBASE` 188 (VCA1..3 × ATK/HOLD/DEC/SUS/REL). A stored
+  TARGET byte written before it still names what it named, which is why
+  there is no `PATCH_MAGIC` bump with it. A matrix TARGET byte is
+  arithmetic, never a table lookup — and a plugin no longer has to do that
+  arithmetic at all: **label set 14 names all 203 of them**, composed by the
+  device through `ui_modtgt`, the panel's own composer. Do not reimplement
+  the decode; read the set. It is a snapshot (`BR_EF_DYNAMIC`), so re-read
+  `DESCRIBE MD` when an FX or slot TYPE moves.
 - **`FM1_FX_PN` / `FM1_FX_PKIND` labels**, which depend on the channel's
   current TYPE. An FX slot has no fixed name; a plugin showing "FX1 P7" must
   re-read the label whenever TYPE changes.
+- **The label set ids themselves.** They are device-assigned and opaque, and
+  are valid only beside the descriptor revision INFO reports in the same
+  reply. Cache the two together; walk again when the revision moves.
 
 ### The one latent CC-map hazard
 
@@ -721,7 +922,14 @@ belongs.
    DAW's transport-stop writes FX4 and LFO1.~~ **Done on the pages, and
    consciously *not* done on channel 16** — see "the channel-16 caveat" in §2.
    A host should automate on channels 5–7.
-5. A **global `fine[]` block** in `patch_t`, or an explicit decision that
+5. ~~**Enumeration member labels**, so a host shows `SOURCE = LFO1` rather
+   than `SOURCE = 4`.~~ **Done.** `04` ESET plus one appended byte on each
+   `02` CTRL, §3.1. 17 sets, 265 names, all of them the instrument's own,
+   including the matrix's 140 composed targets.
+6. ~~A **descriptor-set revision**, so a cached profile can be validated
+   without walking the instrument.~~ **Done.** INFO bytes 10–11, a digest of
+   the walk itself rather than a constant that can go stale, §3.1.
+7. A **global `fine[]` block** in `patch_t`, or an explicit decision that
    global sub-step resolution is panel-only — and `HasFineGlobal` bounded so
    it stops claiming it for 22 enum parameters. *Open.* Note the pages make
    this more visible, not less: all 308 globals are now host-writable at 7

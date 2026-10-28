@@ -54,9 +54,16 @@ The grid, as MD-One uses it (the overlay carries these; the stock silkscreen
 underneath says something else and is not a constraint):
 
 ```
-  EDIT  SHIFT ENV   LFO   FX    GLO
-  HOME  SAVE  MIX   MOD   MUTE  HIT
+  EDIT  LFO   ENV   MENV  FX    GLO
+  SHIFT PATCH MIX   MTX   MUTE  HIT
 ```
+
+Two things fall out of that order and both are worth keeping:
+
+* **The top row is the signal path, left to right** — the oscillator and its
+  voice, what moves it, its contour, what else moves it, the rack, the output.
+* **Column 4 is modulation** — the modulation envelopes above, the matrix that
+  routes them below.
 
 ---
 
@@ -96,15 +103,15 @@ repeated presses. SHIFT + the button returns to page 1.
 | Position | MD-One | Press | SHIFT + press |
 | --- | --- | --- | --- |
 | top 1 | **EDIT** | Oscillator menu → next page | page 1 |
-| top 2 | **SHIFT** | *(dedicated modifier)* | — |
+| top 2 | **LFO** | The four LFOs → next page | page 1 |
 | top 3 | **ENV** | Envelope menu (AHDSR) → next page | page 1 |
-| top 4 | **LFO** | LFO menu → next page | page 1 |
+| top 4 | **MENV** | The four modulation envelopes → next page | page 1 |
 | top 5 | **FX** | Effect channels → next page | page 1 |
-| top 6 | **GLO** | Global menu → next page | page 1 |
-| bot 1 | **HOME** | Overview | — |
-| bot 2 | **SAVE** | Patch menu | save to current slot |
-| bot 3 | **MIX** | Mixer (one page) | — |
-| bot 4 | **MOD** | Modulation routing → next page | page 1 |
+| top 6 | **GLO** | Global menu → next page | page 1 **and zero the peaks** |
+| bot 1 | **SHIFT** | *(dedicated modifier)* | — |
+| bot 2 | **PATCH** | Overview, then STORE | **write the patch** |
+| bot 3 | **MIX** | Mixer → next page | page 1 |
+| bot 4 | **MTX** | The modulation matrix | page 1 |
 | bot 5 | **MUTE** | mute / unmute Subject voice | **solo** |
 | bot 6 | **HIT** | strike all voices | strike Subject only |
 
@@ -114,14 +121,60 @@ long press.
 **The overlay is the panel.** The stock silkscreen reads
 `FX SEL ENV LFO EDIT GLO / HOME SAVE ARP SEQ PLAY REC`, which belongs to
 M-VAVE's firmware and has no claim on this one. The layout above is chosen for
-MD-One and the printed overlay carries it — the two most-used menus (EDIT and
-MIX) sit at the outer edges where the thumbs land, and SHIFT keeps the
-top-row-second position because a held modifier has to be reachable without
-leaving the knobs.
+MD-One and the printed overlay carries it — EDIT sits at the outer edge where
+the thumb lands, and MUTE and HIT take the bottom-right pair where the playing
+hand already is.
 
-> SHIFT's position is the one worth revisiting after an hour of playing. The
-> alternative is bottom-left, the Elektron FUNC position, which some hands
-> will prefer. It is a line in the overlay artwork either way.
+### SHIFT's position — open decision 1, now closed
+
+It was top 2 and it is **bot 1**, the Elektron FUNC position. Section 10 said
+to decide this by playing rather than on paper, and playing decided it.
+
+**Invariant 4 is restated, not weakened: SHIFT is only ever SHIFT, and there
+is exactly one modifier on this panel.** The alternative on the table was a
+*second* modifier on the HOME key beside the existing one. It was rejected
+because the only thing making SHIFT learnable is that it is the one of its
+kind — a surface carrying both `SHIFT+x` and `HOME+x` has two modifier
+alphabets to remember and a third (`SHIFT+HOME+x`) somebody will eventually
+ask for. Moving the single modifier to the better key costs no rule at all.
+
+What the move buys beyond reach: **`SHIFT+PATCH` — the save, and the only way
+a patch is ever written — is now two adjacent keys under one hand** instead of
+a diagonal across both rows.
+
+### What happened to HOME, and what the freed key bought
+
+HOME had a dedicated button for one page of text, and SAVE had one for a page
+that **drew nothing at all** — a header, four dashes and 118 px of black. They
+are one subject seen twice: what is loaded, and whether it is written down. So
+they are one menu, `PATCH`, with pages `HOME` and `STORE`, and the instrument
+still boots into the same overview it always did.
+
+That freed top 2. It went to **MENV**, splitting the four modulation envelopes
+out of the LFO menu — where they had been making a key marked LFO open two
+pages of envelopes, in plain breach of invariant 2. The plugin had already
+been working around it: `plugin/src/Fm1Layout.cpp` carried the note *"the
+device calls this menu LFO and then puts the four modulation envelopes in it;
+MOD is what it actually is."* Both ends now use the same two names.
+
+> **Recorded because it was argued and lost.** The other candidate for that
+> key was the FILTER block of EDIT — reached far more often than the
+> modulation envelopes are. If top 2 ever feels wasted, that is the thing to
+> try, and see the note below on why EDIT was not split to get it.
+
+**MOD became MTX** for the matching reason: it holds the matrix and nothing
+else, and a key called MOD next to a key called MENV was two names for one
+idea.
+
+### EDIT is not split, and that is deliberate
+
+EDIT is eight pages deep — by far the deepest menu — and the obvious
+reorganisation is to cut it in two. It should not be. **Its page order is the
+signal path**: BRAIDS, PITCH, F1, SLOT, F2, EQ, AMP, ROUTE. Because PRESETS
+turns the page, one press of EDIT and one sweep of that encoder walks a voice
+from oscillator to output. A seam anywhere in that run puts a hand-change in
+the middle of the sweep, and *regrouping* it — tone on one key, output on
+another — destroys the order outright. The depth is the price of the sweep.
 
 ---
 
@@ -580,42 +633,72 @@ Defaults are an organ: quick attack, no hold, full sustain, short release. An
 instrument you switch on should make a sound when you press a key rather than
 fading in politely, and SUSTAIN at full means DECAY does nothing until asked.
 
-### MOD — Modulation routing *(Subject: voice 1–4)*
+### MTX — The modulation matrix *(Subject: slot 1–32)*
 
 | Page | KNOB1 | KNOB2 | KNOB3 | KNOB4 |
 | --- | --- | --- | --- | --- |
-| 1 **MOD A** | → PITCH | → TIMBRE | → COLOR | → LEVEL |
-| 2 **MOD B** | → F1 CUT | → F1 RES | → F2 CUT | → F2 RES |
-| 3 **MOD C** | → PAN | — | — | — |
+| 1 **MATRIX** | SOURCE | TARGET | CURVE | AMOUNT |
 
-A knob sets the **depth** into that destination, bipolar. **SHIFT + knob**
-selects the **source** for that destination: LFO1–4, or none. So each page
-shows four of the nine modulatable inputs, with its source and depth visible
-together — the routing *is* the page, rather than a matrix to navigate.
+**One page, thirty-two slots, four knobs.** SELECT picks the slot — it is an
+instance, like a voice or a band, which is what SELECT means everywhere else —
+and the table is drawn in a seven-row window with a live bar per row.
 
-Folding the comb into the filter is what keeps this list short. COMB TUNE / FB
-/ MIX were three destinations of their own; they are now the filter's CUTOFF,
-RES and MIX, which already needed to be modulatable. Nine destinations rather
-than twelve.
+This replaced three pages of nine fixed destinations where a knob set a depth
+and the source lived under SHIFT. Two things were wrong with that, and only
+one of them was the shape: the single most important fact about a routing —
+what is driving it — was invisible until you held a modifier; and the
+destinations were fixed and per-voice, so nothing could reach an effect, a mix
+bus or the master.
 
-Nine was the first list. It is **sixteen** now (`MD_NDEST` in `fm1_params.h`)
--- four Pages of four -- and the per-voice destinations are one category of
-six in a 139-target map that also reaches ALL, the four FX channels, the four
-mix channels and the global trio.
+Targets are a flat byte, **139 of them**, grouped so SHIFT + the target knob
+jumps a whole instance. `fm1_modtgt_decode()` owns that layout and nothing
+else may.
 
-### LFO — Modulators *(Subject: LFO 1–4)*
+**SHIFT is genuinely unused on this page**, which is the invariant doing its
+job: four knobs, four controls, nothing borrowed.
+
+> The menu was called **MOD** until the panel was reorganised. It holds the
+> matrix and nothing else, and sitting next to a key called MENV it was two
+> names for one idea.
+
+### LFO — Four shaped modulators *(Subject: LFO 1–4)*
 
 | Page | KNOB1 | KNOB2 | KNOB3 | KNOB4 | ALGORITHM |
 | --- | --- | --- | --- | --- | --- |
-| 1 **SHAPE** | RATE | AMOUNT | PHASE | — | mode |
+| 1 **LFO** | RATE | AMOUNT | PHASE | POLARITY | wave |
+| 2 **MOVE** | JITTER | ENERGY | TRIGGER | WAVE | — |
 
-One LFO per page, selected with SELECT. Modes: TRIANGLE, SAW, RAMP, SQUARE,
-SAMPLE&HOLD, SMOOTH RANDOM. S&H is a mode rather than a separate module —
-same cost, one less concept, and you can have four of them.
+One LFO per page, selected with SELECT. Waves: SINE, TRIANGLE, SAW, RAMP,
+SQUARE, SAMPLE&HOLD, SMOOTH RANDOM. S&H is a wave rather than a separate
+module — same cost, one less concept, and you can have four of them.
 
 LFOs are **global**, shared by all voices, because per-voice independence
 already exists: the drift is per-voice and free-running. Shared LFOs give the
-opposite and more useful thing — coherent movement across all four voices.
+opposite and more useful thing — coherent movement across every voice.
+
+The body draws all four as live columns. A modulator you cannot see is one you
+have to guess at, and at the slow end of this range a full cycle takes a
+hundred seconds — so guessing is not a thing anyone does twice. Showing all
+four together also surfaces what the numbers hide: whether two of them happen
+to be moving in step.
+
+### MENV — Four modulation envelopes *(Subject: envelope 1–4)*
+
+| Page | KNOB1 | KNOB2 | KNOB3 | KNOB4 | ALGORITHM |
+| --- | --- | --- | --- | --- | --- |
+| 1 **EN** | ATTACK | DECAY | SUSTAIN | RELEASE | trigger |
+| 2 **EN SHP** | HOLD | ATK CURVE | REL CURVE | LOOP | trigger |
+
+Laid out like ADSR and HOLD because they are the same controls and should not
+need learning twice, and drawn with the same curve.
+
+**These were pages 3 and 4 of the LFO menu**, which is why they now have a key
+of their own. The grouping had a real argument behind it — these and the LFOs
+are both *modulators*, where ENV is the contour wired to a voice's amplitude,
+and what decides the menu is not whether a thing is an envelope but whether it
+is wired to the loudness. That argument is still true. What it does not
+survive is a **button**: a key marked LFO that opens an envelope breaks
+invariant 2 as surely as a knob labelled CUTOFF that sets a delay ratio.
 
 ### GLO — Global *(no Subject)*
 
@@ -628,16 +711,33 @@ Stereo width is **not** here. It is an effect type on an FX channel, so it can
 be placed anywhere in the patch — on one voice's send, or across the whole
 mix — rather than being a single global setting at the end of the chain.
 
-### SAVE — Patch *(no Subject)*
+### PATCH — The instrument, and whether it is written down *(no Subject)*
 
-| Page | KNOB1 | KNOB2 | KNOB3 | KNOB4 | PRESETS |
-| --- | --- | --- | --- | --- | --- |
-| 1 **PATCH** | — | — | — | — | slot |
+| Page | KNOB1 | KNOB2 | KNOB3 | KNOB4 |
+| --- | --- | --- | --- | --- |
+| 1 **HOME** | — | — | — | — |
+| 2 **STORE** | — | — | — | — |
 
-### HOME — Overview *(no Subject)*
+No knobs on either: everything here is a readout, and a knob that edited
+something on an overview page would make it an edit page with a picture.
 
-Not editable. All four voices at once: note, shape, level, mute/solo state —
-the page you return to to see the whole instrument.
+**HOME** is the page the device boots into and the one that is on screen while
+you are playing rather than editing. Every voice at once: note, shape, a live
+meter, and — when a voice is silent — *why*. `MUTE`, `SOLO` on the voice
+causing it, or `----` for an unplugged destination. Those are three different
+problems with three different fixes and a silent voice looks identical in all
+of them. Underneath: headroom, and the unsaved marker in words.
+
+**STORE** is the decision, not a file browser — there is one slot, because a
+patch is ~687 bytes and the settings sector is 256 (section 10, open decision
+4). It says whether the sound on the instrument right now survives the power
+being pulled, how to make it survive, and **why that is not automatic**: a
+flash erase masks interrupts for 17.4 ms and a drone never stops to let it
+happen, so the write is audible every time. A player who knows that saves
+between phrases; one who does not thinks the instrument glitched.
+
+> **HOME and SAVE used to be two buttons.** HOME spent one on a single page of
+> text; SAVE spent one on a page that drew nothing whatsoever. See section 4.
 
 ---
 
@@ -665,6 +765,121 @@ the page you return to to see the whole instrument.
 * A value being edited inverts for 400 ms, so you can see which knob moved.
 * `----` means the knob is inactive on this page.
 * Bipolar values show a sign; unipolar never does.
+
+### The value column is seven characters
+
+`FONT_S` is **monospace at 8 px** — `FONT_S_ADV` is 8 for every glyph, whatever
+the "proportional" in `felucca_font_t`'s comment suggests — and `COL_W` is 60.
+So seven characters fit and the eighth is clipped. Every format below is sized
+to that.
+
+**Four significant figures, then a unit.** Three cannot show a fine edit: a
+1/128-semitone step at 1 kHz is half a hertz, invisible in `1.0k` and one digit
+in `1046Hz`. Four figures plus a two-character unit is exactly seven.
+
+```
+  12.95Hz   130.7Hz   1316Hz   13.26k      cutoff, across its range
+  9.531ms   253.4ms   2.453s   32.40s      an envelope segment
+```
+
+### Where a fraction goes
+
+> **A fraction of a *step* is only ever shown on a value that has no unit of
+> its own. Where there is a real unit, the fraction goes *inside* it.**
+
+`064.4` on TIMBRE is honest — a step is the only unit TIMBRE has. The same
+suffix on a cutoff was not. A cutoff's unit is the hertz; the engine resolves
+it to 1/128 of a semitone, and what a player wants to read is the frequency the
+gesture produced, not how far between two table entries it landed.
+
+This replaced a suffix that appended `.37` to an **already formatted** value,
+unit and all — so a cutoff read `12.5k.37`: eight characters in a
+seven-character column, two decimal points, and a fraction-of-a-step stapled to
+a frequency. It was clipped on every unit-bearing control.
+
+### The screen quantised what the engine does not
+
+Every unit formatter now reads the **Q8 accumulator** rather than the byte, and
+interpolates its table the same way the engine interpolates its own. Turning
+SHIFT + CUTOFF through one semitone reads
+
+```
+  414.5Hz -> 420.9Hz -> 427.2Hz -> 433.6Hz -> 440.0Hz
+```
+
+where it used to read `415Hz` four times and then jump.
+
+> **The interpolation is not the problem, and it is worth recording that it
+> was measured rather than assumed.** `fm1_tpt_g` lerps `tan(pi·fc/fs)`
+> between 129 per-semitone table entries. Against the shipped table that is
+> accurate to **0.72 cents across the whole musical range** — 0.67 at 13 Hz,
+> 0.74 at 1.7 kHz — rising to 7.5 cents only at 18 kHz, where nobody is
+> hearing pitch. The engine's cutoff resolution is **0.78 cents**. What a
+> player felt as stepping was the screen showing whole semitones and the knob
+> moving in them.
+
+### Every page draws something
+
+**Seven of the twenty-three pages used to draw nothing at all** — PITCH, F1,
+SLOT, F2, AMP, GLOBAL and the old SAVE page each matched no branch in
+`ui_draw_body` and left the whole 118 px body black. More than a third of the
+instrument was a header, four values and an empty screen. One of them, SLOT,
+had a comment in `fm1_pages.h` *promising* a picture ("the body draws the
+chain with the selected stage marked") that was never written.
+
+The rule now: **a page body answers the question its knobs are for.**
+
+| Page | The body |
+| --- | --- |
+| **HOME** | the three voices — note, shape, why one is not being heard, a live meter each — then headroom and the unsaved marker |
+| **STORE** | saved or not, how to write it, and that a write drops audio for 17 ms |
+| **PITCH** | each voice's pitch and detune in cents and hertz, and **the beat period of every pair** |
+| **F1 / F2** | the response cartoon, with the *other* filter ghosted behind it and the audible sum on top |
+| **SLOT** | the voice chain end to end, boxed on the selected slot |
+| **AMP** | level, output meter, pan position, drive, destination |
+| **GLOBAL** | master, sum meter, and the stereo field as one picture of SPREAD against HAAS |
+
+The PITCH page is the one worth singling out. This is a three-voice drone
+machine, and what a few cents of detune produces is not a pitch — it is a
+**beat**, a slow swell as two waves walk past each other. Two voices seven
+cents apart at C3 beat once every four seconds. That rate *is* the sound the
+DETUNE knob sets, and the screen used to say `064` and leave the player to
+count it by ear. It is now printed as a period per pair, because "4.2 s" is
+something you can hear and count and "0.24 Hz" is something you then have to
+divide — the same choice `ui_rate` already makes for a slow LFO.
+
+### What a repaint costs, and the rule that keeps it affordable
+
+A repaint blocks the main loop on SPI, and the main loop is the only thing
+draining MIDI. So **every picture is a latency decision.**
+
+Two caches make the live pages affordable, and both are generalisations of
+fixes that already existed for one page each:
+
+* **A bar only paints the pixels that changed.** A meter has `w`
+  distinguishable states, so quantise to the pixel, remember the last fill,
+  and repaint only the span between old and new. A steady drone costs nothing.
+* **A canvas is only rebuilt when its subject moved.** A body computes a
+  signature over the values *its picture depends on*; labels and readouts are
+  cheap and drawn every time. This retroactively fixes the EQ page, which blit
+  33,600 bytes — 22.4 ms of blocking SPI — on **every detent of four knobs**,
+  including the three that cannot change its shape.
+
+Measured on the device, HOME idling with nobody touching it, peaks cleared
+first:
+
+| | worst paint | worst MIDI gap |
+| --- | --- | --- |
+| before | 9.710 ms | 1.893 ms |
+| after | **2.188 ms** | 2.551 ms |
+
+and the page now carries three live meters where it carried two rows of text.
+0 late blocks in 8,997, 0 gaps over 1 ms, 0 UAC frames missed.
+
+> The gap went *up* slightly and that is expected: the old page made a few
+> large transfers, the new one makes many small fills, and each `lcd_fill`
+> costs a window command plus its data between pump calls. 2.551 ms is well
+> inside the 5.804 ms block.
 
 ## 7. LED conventions
 
@@ -710,8 +925,8 @@ Voice Subjects map to MIDI channels 1–4, LFO Subjects and Global to channel 16
 
 ## 10. Open decisions
 
-1. **SHIFT placement** — SEL proposed; HOME and FX are the alternatives.
-   Decide after playing, not before.
+1. ~~**SHIFT placement**~~ — **closed.** It is bot 1, the Elektron FUNC
+   position, decided by playing as this entry asked. See section 4.
 2. **The overlay artwork** is not drawn yet. The button map above is what it
    has to carry.
 3. **Haas widening** is specified but not built. When it lands a voice becomes

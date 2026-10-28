@@ -115,7 +115,7 @@ public:
     void requestDump();
 
     // WRITES NOTHING TO FLASH. br_load_end calls patch_apply and sets the
-    // shadow; settings_save is only reached by BR_C_SAVE or SHIFT+SAVE on the
+    // shadow; settings_save is only reached by BR_C_SAVE or SHIFT+PATCH on the
     // panel (verified in firmware/firmware/src/bridge.c and drone.c). It DOES
     // change what the instrument sounds like, immediately, so it stays a
     // button and never a timer.

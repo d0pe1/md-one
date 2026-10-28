@@ -294,17 +294,18 @@ static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
  *
  * Flat, but GROUPED: the categories below are contiguous runs, which is what
  * lets SHIFT jump the encoder a whole run at a time the way it already
- * jumps the shape list. A hundred and thirty-nine entries is far too many to
+ * jumps the shape list. Two hundred and two entries is far too many to
  * scroll one step at a time; FM1_MTJUMP below is the ladder SHIFT walks,
  * and it lists every INSTANCE, not only every category, because one stop per
  * category would put a whole FX channel's run -- MT_FX_N, sixteen clicks --
  * between FX1 and FX2.
  *
  * FM1_MTCAT_BASE is NOT that ladder, and this comment named it as one until
- * the modulation audit. It is the six CATEGORY bases, used to spell a target
- * and to find which category a byte falls in; the SHIFT stops are
- * FM1_MTJUMP, which is fourteen entries long because there are fourteen
- * instances.
+ * the modulation audit. It is the NINE CATEGORY bases, used to spell a
+ * target and to find which category a byte falls in; the SHIFT stops are
+ * FM1_MTJUMP, which is twenty-five entries long because there are
+ * twenty-five instances -- three voices, ALL, four FX channels, four mix
+ * buses, the globals, four LFOs, four envelopes and three VCAs.
  *
  * There is no name TABLE. A target's name is composed -- "V2 F1CUT",
  * "ALL PITCH", "FX3 DECAY" -- because a hundred strings that are all a
@@ -333,6 +334,14 @@ static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
 #define FM1_FX_CHANS   4
 #define FM1_MIX_CHANS  4
 
+/* AND HOW MANY MODULATORS, for the same reason and by the same rule. The
+ * LFO count used to live in fm1_lfo.h and the envelope count beside the
+ * G_EN block four hundred lines below; both are now sized INTO the target
+ * map above them, so both had to come up here. Neither file keeps a second
+ * copy -- fm1_lfo.h includes this one and reads FM1_LFOS from it. */
+#define FM1_LFOS       4
+#define FM1_MOD_ENVS   4
+
 /* The sub-lists the composed name draws its suffix from.
  *
  * AN FX TARGET'S SUB IS THE SLOT INDEX, all sixteen of them, and it has to
@@ -360,6 +369,85 @@ static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
 #define MT_GLO_GAIN   2      /* the output boost -- tremolo, swells, ducking */
 #define MT_GLO_N      3
 
+/* --- THE MODULATORS THEMSELVES, as destinations -------------------------
+ *
+ * An LFO whose RATE is swept by another LFO, an envelope whose DECAY grows
+ * as a second envelope opens, a VCA whose ATTACK follows a slow drift. This
+ * is the half of a modulation matrix that makes a drone machine MOVE rather
+ * than merely wobble, and none of it was reachable: the map stopped at the
+ * things the modulators were pointed AT.
+ *
+ * WHAT IS DELIBERATELY NOT HERE, and it is five controls:
+ *
+ *   LFO MODE   the wave. SINE, TRI, SAW, RAMP, SQR, S&H, SMOOTH.
+ *   LFO TRIG   FREE / V1 / V2 / V3.
+ *   LFO POL    BI / POS / NEG.
+ *   EN  TRIG   FREE / V1 / V2 / V3.
+ *   EN  LOOP   off / on.
+ *
+ * Every one of them is an ENUMERATION -- a set of named positions with
+ * nothing in between. The matrix does not step between values, it ADDS to
+ * an accumulator and pushes the sum, so a modulated enum is dragged through
+ * every member it passes: an LFO MODE swung from SINE to S&H would be a
+ * triangle, a saw, a ramp and a square on the way, each of them audible and
+ * none of them asked for. That is exactly the defect fm1_kind_is_smoothed
+ * below was written to stop a KNOB causing, and routing a slot at one would
+ * reintroduce it through the back door. dsp/tests/test_pages.c asks the
+ * same predicate about every target here, so the rule is enforced rather
+ * than described.
+ *
+ * (A LOOP or a TRIG that a matrix row could flip is a real want. It is a
+ * different mechanism -- a gate, not a continuous depth -- and it does not
+ * belong in a map whose rows are an attenuverter.)
+ *
+ * THE VCA ENVELOPE IS ITS OWN CATEGORY, NOT FIVE MORE MD_* DESTINATIONS,
+ * and that is load bearing. A voice target is MT_VBASE + voice * MD_NDEST,
+ * so growing MD_NDEST by five would move every V2 and V3 target five and
+ * ten places -- silently rewriting what the TARGET byte in every saved
+ * patch points at, and costing a PATCH_MAGIC bump and a migration. It would
+ * also take MD_NDEST to 21 and fire the SHIFT ladder's assertion below.
+ * Appending instead leaves every stored byte alone. */
+#define MT_LFO_RATE   0
+#define MT_LFO_AMT    1
+#define MT_LFO_PHASE  2
+#define MT_LFO_JIT    3
+#define MT_LFO_ENERGY 4
+#define MT_LFO_N      5      /* MODE, TRIG and POL are enums: see above */
+
+/* The modulation envelope's seven continuous controls. They are G_EN_ATK
+ * through G_EN_RCRV in that order, so a sub IS the G_EN offset and there is
+ * no table in between -- the typedef below holds that. TRIG and LOOP are
+ * offsets 7 and 8 and are enums, which is why the count stops at 7. */
+#define MT_EN_ATK   0
+#define MT_EN_HOLD  1
+#define MT_EN_DEC   2
+#define MT_EN_SUS   3
+#define MT_EN_REL   4
+#define MT_EN_ACRV  5
+#define MT_EN_RCRV  6
+#define MT_EN_N     7
+
+/* The per-voice VCA envelope's five. P_ATTACK .. P_RELEASE, contiguous in
+ * the voice table, so a sub is an offset from P_ATTACK -- again held by a
+ * typedef rather than by hope.
+ *
+ * NOT the VCA's MODE (ENV_M_*, an enumeration) and not its two CURVES: the
+ * curves are continuous and would be legitimate, but they are a per-voice
+ * pair that nothing has asked to move and every target costs a byte of a
+ * map with a hard 256 ceiling. The four modulation envelopes DO expose
+ * their curves, which is where a shape that changes as it runs belongs. */
+#define MT_VCA_ATK  0
+#define MT_VCA_HOLD 1
+#define MT_VCA_DEC  2
+#define MT_VCA_SUS  3
+#define MT_VCA_REL  4
+#define MT_VCA_N    5
+
+/* APPEND ONLY, FOREVER. A TARGET is one byte in a saved patch, so the only
+ * change that costs nothing is one that adds to the TOP. The three
+ * categories below sit above MT_GBASE for exactly that reason, and
+ * test_pages.c pins the six older bases as literals so an insertion is a
+ * failing test rather than a corrupted patch. */
 enum {
     MT_NONE  = 0,
     MT_VBASE = 1,                                       /* V1..V3, 16 each */
@@ -367,8 +455,18 @@ enum {
     MT_FBASE = MT_ABASE + MD_NDEST,                      /* FX1..4, 16each */
     MT_MBASE = MT_FBASE + FM1_FX_CHANS * MT_FX_N,        /* MIX1..4, 2each */
     MT_GBASE = MT_MBASE + FM1_MIX_CHANS * MT_MIX_N, /* MASTER, SPREAD, GAIN */
-    MT_NTARGET = MT_GBASE + MT_GLO_N
+    MT_LBASE = MT_GBASE + MT_GLO_N,                      /* LFO1..4, 5each */
+    MT_EBASE = MT_LBASE + FM1_LFOS * MT_LFO_N,           /* EN1..4,  7each */
+    MT_CBASE = MT_EBASE + FM1_MOD_ENVS * MT_EN_N,        /* VCA1..3, 5each */
+    MT_NTARGET = MT_CBASE + FM1_MD_VOICES * MT_VCA_N
 };
+
+/* THE WALL IS 256 AND THERE IS NO WARNING BEFORE IT. A target is a uint8_t
+ * on the wire, in the patch, in FM1_GDEF's `max` and in the descriptor's
+ * eset header, so the map simply wraps -- a target would route to whatever
+ * sits at `t - 256`. 203 leaves 53. A negative array size rather than
+ * static_assert, because this header is plain C89 as well as C++. */
+typedef char fm1_target_map_fits_a_byte[MT_NTARGET <= 255 ? 1 : -1];
 
 /* The GLOBAL targets -- everything from FX1 P1 up -- are one contiguous run
  * at the top, so the engine's global accumulator indexes straight off it.
@@ -376,13 +474,20 @@ enum {
 #define FM1_GMOD_BASE  MT_FBASE
 #define FM1_GMOD_N     (MT_NTARGET - MT_FBASE)
 
-/* The categories, in enum order. */
-enum { MTC_NONE, MTC_VOICE, MTC_ALL, MTC_FX, MTC_MIX, MTC_GLOBAL, MTC_NCAT };
+/* The categories, in enum order.
+ *
+ * MTC_* is a DECODE RESULT and is never stored, so unlike a target byte it
+ * could in principle be reordered. It is appended to anyway: ui_modtgt and
+ * ModPushGlobals both switch on it, and a reorder would be a silent change
+ * to two switches in two licences' worth of files for no gain. */
+enum { MTC_NONE, MTC_VOICE, MTC_ALL, MTC_FX, MTC_MIX, MTC_GLOBAL,
+       MTC_LFO, MTC_ENV, MTC_VCA, MTC_NCAT };
 static const char *const FM1_MTCAT_NAME[MTC_NCAT] = {
-    "---", "VOICE", "ALL", "FX", "MIX", "GLOBAL"
+    "---", "VOICE", "ALL", "FX", "MIX", "GLOBAL", "LFO", "ENV", "VCA"
 };
 static const uint8_t FM1_MTCAT_BASE[MTC_NCAT] = {
-    MT_NONE, MT_VBASE, MT_ABASE, MT_FBASE, MT_MBASE, MT_GBASE
+    MT_NONE, MT_VBASE, MT_ABASE, MT_FBASE, MT_MBASE, MT_GBASE,
+    MT_LBASE, MT_EBASE, MT_CBASE
 };
 
 /* WHERE SHIFT STOPS ON THE TARGET KNOB.
@@ -404,7 +509,8 @@ static const uint8_t FM1_MTCAT_BASE[MTC_NCAT] = {
  * gap wider than the widest run. test_pages.c asserts all three, because
  * this is a hand-written list standing in front of arithmetic bases and the
  * failure mode is a stop that lands mid-run and routes to the wrong thing. */
-#define FM1_MTJUMP_N (1 + FM1_MD_VOICES + 1 + FM1_FX_CHANS + FM1_MIX_CHANS + 1)
+#define FM1_MTJUMP_N (1 + FM1_MD_VOICES + 1 + FM1_FX_CHANS + FM1_MIX_CHANS \
+                      + 1 + FM1_LFOS + FM1_MOD_ENVS + FM1_MD_VOICES)
 static const uint8_t FM1_MTJUMP[FM1_MTJUMP_N] = {
     MT_NONE,
     MT_VBASE + 0 * MD_NDEST, MT_VBASE + 1 * MD_NDEST, MT_VBASE + 2 * MD_NDEST,
@@ -413,7 +519,20 @@ static const uint8_t FM1_MTJUMP[FM1_MTJUMP_N] = {
     MT_FBASE + 2 * MT_FX_N,  MT_FBASE + 3 * MT_FX_N,
     MT_MBASE + 0 * MT_MIX_N, MT_MBASE + 1 * MT_MIX_N,
     MT_MBASE + 2 * MT_MIX_N, MT_MBASE + 3 * MT_MIX_N,
-    MT_GBASE
+    MT_GBASE,
+    /* ELEVEN MORE STOPS, one per modulator, for the reason the FX channels
+     * got theirs: one stop per CATEGORY would put twenty clicks between
+     * LFO1 and the envelopes and twenty-eight between EN1 and the VCAs,
+     * which is the coarse control failing exactly where the new targets
+     * are. Eleven stops keep the widest run at seven -- the envelope's own
+     * width -- well under the FX channel's sixteen, so the ceiling the
+     * assertion below protects does not move. */
+    MT_LBASE + 0 * MT_LFO_N, MT_LBASE + 1 * MT_LFO_N,
+    MT_LBASE + 2 * MT_LFO_N, MT_LBASE + 3 * MT_LFO_N,
+    MT_EBASE + 0 * MT_EN_N,  MT_EBASE + 1 * MT_EN_N,
+    MT_EBASE + 2 * MT_EN_N,  MT_EBASE + 3 * MT_EN_N,
+    MT_CBASE + 0 * MT_VCA_N, MT_CBASE + 1 * MT_VCA_N,
+    MT_CBASE + 2 * MT_VCA_N
 };
 
 /* THE VOICE RUN IS NOW EXACTLY AS WIDE AS THE WIDEST FX RUN, and that is the
@@ -472,6 +591,25 @@ static const char *const FM1_MDEST_NAME[MD_NDEST] = {
 static const char *const FM1_MTMIX_NAME[MT_MIX_N] = { "LVL", "PAN" };
 static const char *const FM1_MTGLO_NAME[MT_GLO_N] = { "MASTER", "SPREAD", "GAIN" };
 
+/* THE MODULATORS' SUFFIXES, spelled exactly as their own pages spell them,
+ * so "LFO2 RATE" on the TARGET knob and RATE on the LFO page are the same
+ * word. Six characters at most, the knob column (fm1_pages.h) -- which is
+ * why the LFO's is "ENERGY" and the envelope's are the page's own short
+ * forms rather than ATTACK / DECAY / SUSTAIN / RELEASE.
+ *
+ * The VCA list is NOT shared with the envelope's: they differ by the two
+ * curves, and a shared list with a shorter count would be a table whose
+ * length is a lie the day somebody reads past it. */
+static const char *const FM1_MTLFO_NAME[MT_LFO_N] = {
+    "RATE", "AMT", "PHASE", "JIT", "ENERGY"
+};
+static const char *const FM1_MTEN_NAME[MT_EN_N] = {
+    "ATK", "HOLD", "DEC", "SUS", "REL", "ACRV", "RCRV"
+};
+static const char *const FM1_MTVCA_NAME[MT_VCA_N] = {
+    "ATK", "HOLD", "DEC", "SUS", "REL"
+};
+
 /* Split a target byte into category, instance and sub-index.
  *
  * `inst` is the voice / channel / bus, 0-based, and is 0 for the categories
@@ -486,7 +624,19 @@ static inline fm1_modtgt_t fm1_modtgt_decode(uint8_t t)
     r.cat = MTC_NONE; r.inst = 0; r.sub = 0;
     if (t == MT_NONE || t >= MT_NTARGET) return r;
 
-    if (t >= MT_GBASE) {
+    if (t >= MT_CBASE) {
+        r.cat = MTC_VCA;
+        r.inst = (uint8_t)((t - MT_CBASE) / MT_VCA_N);
+        r.sub  = (uint8_t)((t - MT_CBASE) % MT_VCA_N);
+    } else if (t >= MT_EBASE) {
+        r.cat = MTC_ENV;
+        r.inst = (uint8_t)((t - MT_EBASE) / MT_EN_N);
+        r.sub  = (uint8_t)((t - MT_EBASE) % MT_EN_N);
+    } else if (t >= MT_LBASE) {
+        r.cat = MTC_LFO;
+        r.inst = (uint8_t)((t - MT_LBASE) / MT_LFO_N);
+        r.sub  = (uint8_t)((t - MT_LBASE) % MT_LFO_N);
+    } else if (t >= MT_GBASE) {
         r.cat = MTC_GLOBAL; r.sub = (uint8_t)(t - MT_GBASE);
     } else if (t >= MT_MBASE) {
         r.cat = MTC_MIX;
@@ -549,7 +699,8 @@ static const char *const FM1_MODCRV_NAME[MC_NCURVE] = {
 #define G_EN_RCRV    6
 #define G_EN_TRIG    7
 #define G_EN_LOOP    8
-#define FM1_MOD_ENVS 4
+/* FM1_MOD_ENVS moved up beside FM1_FX_CHANS: the target map sizes the EN
+ * category from it and is declared above this. */
 
 /* What starts one. FREE runs on its own; the rest follow a voice's gate, so
  * an envelope can shadow the voice it is shaping without being wired to it. */
@@ -856,6 +1007,30 @@ typedef char fm1_global_index_fits_a_halfword[NGPARAM <= 65534 ? 1 : -1];
 #define G_LFO_ENG    5      /* how far the random modes jump */
 #define G_LFO_TRIG   6      /* FREE, or restart with a voice */
 #define G_LFO_POL    7      /* LFP_* -- which half of the swing comes out */
+
+/* A MODULATION TARGET'S LFO SUB -> THE LFO CONTROL IT NAMES.
+ *
+ * A table and not arithmetic, because MODE sits at offset 3 in the middle
+ * of the five continuous controls and is deliberately not a target. The
+ * three skipped offsets -- MODE, TRIG, POL -- are the three enums, so this
+ * array IS the refusal, written down once where the engine reads it.
+ *
+ * Declared here rather than beside MT_LFO_N because it needs the G_LFO_*
+ * offsets, which the patchbay's layout puts below the target map. */
+static const uint8_t FM1_MTLFO_OFF[MT_LFO_N] = {
+    G_LFO_RATE, G_LFO_AMT, G_LFO_PHASE, G_LFO_JIT, G_LFO_ENG
+};
+
+/* THE ENVELOPE AND VCA SUBS ARE OFFSETS, NOT TABLE INDICES, and these hold
+ * it. G_EN_ATK..G_EN_RCRV are 0..6 with the two enums above them, so a
+ * target's sub is the G_EN offset unchanged; P_ATTACK..P_RELEASE are five
+ * contiguous voice parameters, so a VCA sub is an offset from P_ATTACK.
+ * Either arrangement is one insertion away from being false, and the
+ * failure would be a matrix row that moves the wrong knob rather than
+ * anything that looks like a bug. */
+typedef char fm1_mten_subs_are_g_en_offsets[MT_EN_N == G_EN_TRIG ? 1 : -1];
+typedef char fm1_mtvca_subs_are_contiguous
+    [(P_RELEASE - P_ATTACK + 1) == MT_VCA_N ? 1 : -1];
 
 /* POLARITY belongs to the SOURCE, not to the route. A negative depth in the
  * matrix already inverts a route, so an invert switch here as well would be

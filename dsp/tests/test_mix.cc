@@ -4035,10 +4035,17 @@ static void test_mod_target_wrap(void)
     ok(bad == 0, "every target byte round-trips through the Q8 store",
        "the int16_t wrap no longer reverses -- widen gtgt_/gacc_");
 
-    /* AND THE LAST ONE STILL ROUTES. MT_NTARGET - 1 is the global GAIN, the
-     * single target furthest past the wrap. */
+    /* AND ONE PAST THE WRAP STILL ROUTES. The global GAIN, which WAS the
+     * last target in the map and is now a hundred and forty down it -- the
+     * modulator categories were appended above it. It is kept as the probe
+     * rather than chased up to MT_NTARGET - 1 because what this test is
+     * about is the WRAP, which begins at 128 and never ends, and because
+     * the probe has to be something this scene can hear: the top of the map
+     * is now VCA3 RELEASE, and a latched drone never releases. Every one of
+     * the sixty-three above is swept in test_modulator_targets. */
     {
         int32_t quiet, loud;
+        const int probe = MT_GBASE + MT_GLO_GAIN;
 
         voice_dest_scene(d);
         d.SetGlobal(G_GAIN, 0);
@@ -4047,14 +4054,14 @@ static void test_mod_target_wrap(void)
 
         voice_dest_scene(d);
         d.SetGlobal(G_GAIN, 0);
-        mod_slot(d, 0, MD_SRC_LFO1, MT_NTARGET - 1, MC_LIN, 127);
+        mod_slot(d, 0, MD_SRC_LFO1, probe, MC_LIN, 127);
         d.SnapParams();
         loud = mean_peak_of(d, buf, 30);
 
-        printf("    target %d (the last one) at GAIN 0: unrouted peak %ld, "
-               "LFO1 -> it %ld\n", MT_NTARGET - 1, (long)quiet, (long)loud);
-        ok(loud > quiet,
-           "the highest target still reaches what it names",
+        printf("    target %d (GAIN, past the wrap) at GAIN 0: unrouted peak "
+               "%ld, LFO1 -> it %ld\n", probe, (long)quiet, (long)loud);
+        ok(probe >= 128 && loud > quiet,
+           "a target past the wrap still reaches what it names",
            "the wrapped target byte does not arrive at the engine");
     }
 }
@@ -8729,6 +8736,377 @@ static void test_note_sources(void)
     }
 }
 
+/* --- THE MODULATORS AS DESTINATIONS ---------------------------------------
+ *
+ * Sixty-three new targets: four LFOs x five continuous controls, four
+ * modulation envelopes x seven, three VCA envelopes x five. They are what
+ * makes a drone machine MOVE rather than merely wobble -- an LFO whose rate
+ * another LFO is sweeping is a different instrument from four LFOs running
+ * at the rates you set them to.
+ *
+ * TWO THINGS HAVE TO BE TRUE and neither is obvious from the map.
+ *
+ * ONE: every one of them is WIRED. A target in fm1_params.h is a byte and a
+ * name; the thing that makes it a control is a case in ModPushGlobals, and
+ * a missing case is a row that reads perfectly on the MATRIX page, draws a
+ * live bar, and moves nothing. That is the exact defect the FX targets had
+ * for as long as ModPushGlobals was one slot out -- the parameter DID move,
+ * so every assertion that asked "did something change" passed. So this
+ * sweep does not ask whether something changed; it asks it of EVERY TARGET
+ * ONE AT A TIME, against the same scene with the same row at its centre
+ * detent, which is the one configuration that is guaranteed silent.
+ *
+ * TWO: a cycle in the matrix must not run away. Until now every global
+ * target was a dead end -- an effect parameter or a level, read by
+ * something that did not feed the matrix back. A modulator is not a dead
+ * end, and `LFO1 -> LFO1 AMT` is one row.
+ */
+static void modtgt_scene(fm1::Drone &d)
+{
+    d.Init();
+    d.SetGlobal(G_SPREAD, 0);
+    for (uint8_t v = 0; v < FM1_VOICES; v++) {
+        d.SetParam(v, P_SHAPE, 3);
+        /* NOT the default DRONE, which latches and never releases: the VCA
+         * RELEASE target would be unobservable in it, and a target nothing
+         * can observe is a target this sweep cannot speak about. */
+        d.SetParam(v, P_ENV_MODE, ENV_M_ANALOG);
+        d.SetParam(v, P_ATTACK,  40);
+        d.SetParam(v, P_HOLD,    40);
+        d.SetParam(v, P_DECAY,   55);
+        d.SetParam(v, P_SUSTAIN, 40);
+        d.SetParam(v, P_RELEASE, 55);
+        d.SetParam(v, P_F1_TYPE, F_LP);
+        d.SetParam(v, P_F1_CUT,  70);
+        d.SetParam(v, P_F2_TYPE, F_LP);
+        d.SetParam(v, P_F2_CUT,  70);
+        d.NoteOn(v, (uint8_t)(45 + v * 5));
+    }
+    for (uint8_t n = 0; n < FM1_LFOS; n++) {
+        d.SetGlobal((fm1_gidx_t)G_LFO(n, G_LFO_MODE), LFO_TRI);
+        /* 118 is about 11.6 Hz on the table's 0.01 .. 20 Hz exponential,
+         * so three cycles fit in the 48 blocks below. JITTER and ENERGY are
+         * both decided AT A CYCLE BOUNDARY and at a drone-ish 1 Hz the run
+         * would not reach one -- the sweep would record "moves nothing"
+         * about two perfectly live targets. */
+        d.SetGlobal((fm1_gidx_t)G_LFO(n, G_LFO_RATE), (uint8_t)(118 + n));
+        d.SetGlobal((fm1_gidx_t)G_LFO(n, G_LFO_AMT),  100);
+        d.SetGlobal((fm1_gidx_t)G_LFO(n, G_LFO_PHASE), (uint8_t)(n * 16));
+        d.SetGlobal((fm1_gidx_t)G_LFO(n, G_LFO_JIT),   20);
+        d.SetGlobal((fm1_gidx_t)G_LFO(n, G_LFO_ENG),  100);
+    }
+    for (uint8_t n = 0; n < FM1_MOD_ENVS; n++) {
+        /* Bound to voice 1's gate, which this sweep drops half way through,
+         * so RELEASE and RCRV are traversed. LOOP stays off: a looping
+         * envelope re-gates itself from IDLE and the ping-pong that gives
+         * with a low gate would drown the thing being measured. */
+        d.SetGlobal((fm1_gidx_t)G_EN(n, G_EN_TRIG), ENT_V1);
+        d.SetGlobal((fm1_gidx_t)G_EN(n, G_EN_ATK),  40);
+        d.SetGlobal((fm1_gidx_t)G_EN(n, G_EN_HOLD), 40);
+        d.SetGlobal((fm1_gidx_t)G_EN(n, G_EN_DEC),  55);
+        d.SetGlobal((fm1_gidx_t)G_EN(n, G_EN_SUS),  40);
+        d.SetGlobal((fm1_gidx_t)G_EN(n, G_EN_REL),  55);
+        d.SetGlobal((fm1_gidx_t)G_EN(n, G_EN_ACRV), 90);
+        d.SetGlobal((fm1_gidx_t)G_EN(n, G_EN_RCRV), 90);
+    }
+    /* EIGHT ROWS CARRY THE MODULATORS INTO THE AUDIO. Without them an LFO's
+     * RATE is a number nothing reads, and a sweep over the new targets would
+     * be measuring whether an unrouted modulator is audible -- which it is
+     * not, whatever you do to it. Slots 8 and up are the ones under test. */
+    mod_slot(d, 0, MD_SRC_LFO1, mt_voice(0, MD_F1CUT), MC_LIN, 110);
+    mod_slot(d, 1, (MD_SRC_LFO1 + 1), mt_voice(1, MD_F1CUT), MC_LIN, 110);
+    mod_slot(d, 2, (MD_SRC_LFO1 + 2), mt_voice(2, MD_F1CUT), MC_LIN, 110);
+    mod_slot(d, 3, (MD_SRC_LFO1 + 3), MT_ABASE + MD_PITCH,   MC_LIN, 100);
+    mod_slot(d, 4, MD_SRC_EN1,  mt_voice(0, MD_F2CUT), MC_LIN, 110);
+    mod_slot(d, 5, (MD_SRC_EN1 + 1),  mt_voice(1, MD_F2CUT), MC_LIN, 110);
+    mod_slot(d, 6, (MD_SRC_EN1 + 2),  mt_voice(2, MD_F2CUT), MC_LIN, 110);
+    mod_slot(d, 7, (MD_SRC_EN1 + 3),  MT_ABASE + MD_TIMBRE,  MC_LIN, 100);
+}
+
+/* 48 blocks with the gates dropped at the half way mark, hashed. The drop is
+ * what puts both envelopes into RELEASE, which is where four of the twelve
+ * envelope targets live. */
+static uint32_t modtgt_run(fm1::Drone &d, int16_t *buf)
+{
+    uint32_t h = 2166136261u;
+    for (int b = 0; b < 48; b++) {
+        if (b == 24)
+            for (uint8_t v = 0; v < FM1_VOICES; v++) d.SetGate(v, 0);
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+        d.Render(buf, FM1_BLOCK);
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++)
+            h = (h ^ (uint32_t)(uint16_t)buf[i]) * 16777619u;
+    }
+    return h;
+}
+
+static void test_modulator_targets(void)
+{
+    printf("\nthe modulators are modulatable\n");
+
+    static fm1::Drone d;
+    static int16_t buf[FM1_BLOCK * 2];
+    int t, dead = 0, n = 0;
+
+    for (t = MT_LBASE; t < MT_NTARGET; t++) {
+        fm1_modtgt_t dd = fm1_modtgt_decode((uint8_t)t);
+        uint32_t centred, routed;
+        int pass;
+
+        for (pass = 0; pass < 2; pass++) {
+            modtgt_scene(d);
+            /* ENERGY IS A RANDOM-MODE CONTROL and says so in fm1_lfo.h:
+             * it scales how far S&H and SMOOTH jump, and a triangle does
+             * not read it at all. Measuring it against a triangle would
+             * record "does nothing" about the wiring when the truth is
+             * "does nothing in this mode". */
+            if (dd.cat == MTC_LFO && dd.sub == MT_LFO_ENERGY)
+                d.SetGlobal((fm1_gidx_t)G_LFO(dd.inst, G_LFO_MODE), LFO_SH);
+            /* VEL rather than an LFO: it is sampled at note-on and HELD, so
+             * the row is a steady offset. An LFO that happens to be near
+             * its centre when the run ends would prove nothing. */
+            mod_slot(d, 8, MD_SRC_VEL, t, MC_LIN, pass ? 127 : 64);
+            d.SnapParams();
+            if (pass) routed  = modtgt_run(d, buf);
+            else      centred = modtgt_run(d, buf);
+        }
+
+        n++;
+        if (centred == routed) {
+            char nm[8];
+            const char *cn = FM1_MTCAT_NAME[dd.cat];
+            const char *sn = dd.cat == MTC_LFO ? FM1_MTLFO_NAME[dd.sub]
+                           : dd.cat == MTC_ENV ? FM1_MTEN_NAME[dd.sub]
+                           :                     FM1_MTVCA_NAME[dd.sub];
+            (void)nm;
+            printf("    target %3d  %s%d %-6s  DEAD\n",
+                   t, cn, (int)dd.inst + 1, sn);
+            dead++;
+        }
+    }
+
+    printf("    %d modulator targets swept, %d of them move nothing\n",
+           n, dead);
+    ok(n == FM1_LFOS * MT_LFO_N + FM1_MOD_ENVS * MT_EN_N
+            + FM1_MD_VOICES * MT_VCA_N,
+       "the sweep covered every modulator target", "the map and the sweep "
+       "disagree about how many there are");
+    ok(dead == 0, "every modulator target moves the thing it names",
+       "a target is in the map, on the knob, and wired to nothing");
+}
+
+/* --- A CYCLE IN THE MATRIX --------------------------------------------------
+ *
+ * `LFO1 -> LFO1 AMT` is now one row, and so is a pair of LFOs feeding each
+ * other. The bound is in two halves and this tests both:
+ *
+ *   STRUCTURAL. ModBlock runs AFTER every modulator has produced this
+ *   block's value, so a push can only be read by the NEXT block. There is
+ *   no within-block iteration anywhere in the matrix, so a cycle is a
+ *   172 Hz recurrence over knob positions, not an algebraic loop.
+ *
+ *   ARITHMETIC. fm1_mod_push_q8 clamps base + modulation into the control's
+ *   own declared range before any setter sees it. That is the half with
+ *   teeth, and the first part below is what happens without it.
+ */
+static int lfo_wrap_signature(uint8_t amount, int blocks, int *worst_step)
+{
+    fm1_lfo_t l;
+    int i, last = 0, turns = 0, prev = 0;
+
+    *worst_step = 0;
+    fm1_lfo_init(&l, 0xBEEF1234u);
+    fm1_lfo_set_mode(&l, LFO_TRI);
+    fm1_lfo_set_rate(&l, 90);
+    fm1_lfo_set_amount(&l, amount);
+    for (i = 0; i < blocks; i++) {
+        int v = (int)fm1_lfo_block(&l);
+        int s = v > 0 ? 1 : (v < 0 ? -1 : 0);
+        int step = v > prev ? v - prev : prev - v;
+        if (i && step > *worst_step) *worst_step = step;
+        if (s && last && s != last) turns++;
+        if (s) last = s;
+        prev = v;
+    }
+    return turns;
+}
+
+static void test_modulator_feedback(void)
+{
+    printf("\na cycle in the matrix is bounded\n");
+
+    static fm1::Drone d;
+    static int16_t buf[FM1_BLOCK * 2];
+
+    /* 1. THE PATCH THAT WOULD HAVE EXPLODED, at the level where it can be
+     *    shown directly. fm1_lfo_block ends in
+     *
+     *        (q15_t)((v * (int32_t)l->amount) >> 7)
+     *
+     *    so an AMOUNT above 127 is a gain above one AND an int16_t cast
+     *    that WRAPS. 190 is exactly what an unclamped push produces from a
+     *    full-amount row on an LFO whose AMT knob is at 127: 127 + 63.
+     *    A triangle turns twice a cycle; a wrapped one turns at every peak
+     *    as well, and jumps most of the range doing it. */
+    {
+        int ref_step = 0, bad_step = 0;
+        int ref = lfo_wrap_signature(127, 600, &ref_step);
+        int bad = lfo_wrap_signature(190, 600, &bad_step);
+
+        printf("    raw LFO at AMOUNT 127: %d turns, worst block step %d\n",
+               ref, ref_step);
+        printf("    raw LFO at AMOUNT 190: %d turns, worst block step %d"
+               "   <- the unclamped push\n", bad, bad_step);
+        ok(bad > ref && bad_step > 40000,
+           "an unclamped AMOUNT wraps the LFO to the opposite rail",
+           "the hazard this clamp exists for is gone -- re-read "
+           "fm1_lfo_block before deleting the clamp");
+    }
+
+    /* 2. THE SAME PATCH THROUGH THE MATRIX, which is where it is bounded.
+     *    LFO1 at its own AMOUNT, and LFO1 and LFO2 at each other's: three
+     *    rows, two cycles, every one of them at full positive depth.
+     *
+     *    The claim is that the wave is SCALED, not RESHAPED. The clamped
+     *    amount can only fall between 64 and 127, so it never changes sign
+     *    and never exceeds unity -- the triangle keeps exactly its two
+     *    turns a cycle and its block-to-block step stays what the rate
+     *    allows. A wrap would show as both: extra turns, and a step of most
+     *    of the range. */
+    {
+        int b, turns = 0, last = 0, prev = 0, worst = 0, pinned = 0;
+        int quiet_turns = 0, quiet_worst = 0, biggest = 0;
+
+        modtgt_scene(d);
+        d.SetGlobal((fm1_gidx_t)G_LFO(0, G_LFO_AMT), 127);
+        d.SetGlobal((fm1_gidx_t)G_LFO(1, G_LFO_AMT), 127);
+        d.SnapParams();
+        for (b = 0, last = 0, prev = 0; b < 600; b++) {
+            int v, s, step;
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+            v = (int)d.LfoValue(0);
+            s = v > 0 ? 1 : (v < 0 ? -1 : 0);
+            step = v > prev ? v - prev : prev - v;
+            if (b && step > quiet_worst) quiet_worst = step;
+            if (s && last && s != last) quiet_turns++;
+            if (s) last = s;
+            prev = v;
+        }
+
+        modtgt_scene(d);
+        d.SetGlobal((fm1_gidx_t)G_LFO(0, G_LFO_AMT), 127);
+        d.SetGlobal((fm1_gidx_t)G_LFO(1, G_LFO_AMT), 127);
+        mod_slot(d,  8, MD_SRC_LFO1, MT_LBASE + 0 * MT_LFO_N + MT_LFO_AMT,
+                 MC_LIN, 127);
+        mod_slot(d,  9, MD_SRC_LFO1, MT_LBASE + 1 * MT_LFO_N + MT_LFO_AMT,
+                 MC_LIN, 127);
+        mod_slot(d, 10, (MD_SRC_LFO1 + 1), MT_LBASE + 0 * MT_LFO_N + MT_LFO_AMT,
+                 MC_LIN, 127);
+        d.SnapParams();
+        for (b = 0, last = 0, prev = 0; b < 600; b++) {
+            int v, s, step, mag;
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+            v = (int)d.LfoValue(0);
+            s = v > 0 ? 1 : (v < 0 ? -1 : 0);
+            step = v > prev ? v - prev : prev - v;
+            mag  = v < 0 ? -v : v;
+            if (b && step > worst) worst = step;
+            if (mag > biggest) biggest = mag;
+            if (s && last && s != last) turns++;
+            if (s) last = s;
+            prev = v;
+            if (peak_of(buf, FM1_BLOCK) >= 32767) pinned++;
+        }
+
+        printf("    LFO1 -> its own AMT, LFO1 <-> LFO2 AMT, all at full "
+               "depth, 600 blocks\n");
+        printf("    turns %d (unrouted %d), largest |value| %d, "
+               "worst block step %d (unrouted %d), %d pinned\n",
+               turns, quiet_turns, biggest, worst, quiet_worst, pinned);
+        /* THE TURN COUNT IS THE WRAP DETECTOR. A clamped amount can only
+         * land between 64 and 127, so it scales the triangle and never
+         * changes its sign -- the wave keeps exactly its two turns a cycle.
+         * An unclamped amount flips the sign at every peak, which is the
+         * 46-against-15 above. */
+        ok(turns == quiet_turns,
+           "the cycle scales the LFO, it does not reshape it",
+           "the amount left 0..127 and the output wrapped");
+        /* AND THE MAGNITUDE IS STILL THE LFO'S OWN. 32767 * 127 / 128 is
+         * what full AMOUNT reaches; nothing a cycle does may exceed it.
+         *
+         * The step is reported against the unrouted run rather than
+         * required to match it: modulating an AMPLITUDE legitimately
+         * steepens the slope, since the value is the wave times a gain
+         * that is itself moving. 40000 is the discriminator that matters --
+         * a wrap is most of the range in one block (63072 above) and no
+         * rate this LFO can run at comes near it. */
+        ok(biggest <= 32511 && worst < 40000,
+           "and stays inside the rails a full-amount LFO has anyway",
+           "a wrap is a discontinuity: the clamp is not holding");
+    }
+
+    /* 3. EVERYTHING AT ONCE. Rates, jitter, energies, an envelope's own
+     *    decay, a VCA's own attack -- twelve rows, every one of them a
+     *    cycle, running for twelve seconds of audio. This is not asking
+     *    for a number; it is asking whether the engine comes back, with a
+     *    signal that is still a signal. */
+    {
+        int b, pinned = 0, silent = 0;
+        int32_t peak = 0;
+
+        modtgt_scene(d);
+        mod_slot(d,  8, MD_SRC_LFO1, MT_LBASE + 0 * MT_LFO_N + MT_LFO_RATE,
+                 MC_LIN, 127);
+        mod_slot(d,  9, (MD_SRC_LFO1 + 1), MT_LBASE + 1 * MT_LFO_N + MT_LFO_RATE,
+                 MC_LIN, 0);
+        mod_slot(d, 10, (MD_SRC_LFO1 + 2), MT_LBASE + 3 * MT_LFO_N + MT_LFO_JIT,
+                 MC_LIN, 127);
+        mod_slot(d, 11, (MD_SRC_LFO1 + 3), MT_LBASE + 2 * MT_LFO_N + MT_LFO_ENERGY,
+                 MC_LIN, 127);
+        mod_slot(d, 12, (MD_SRC_LFO1 + 1), MT_LBASE + 0 * MT_LFO_N + MT_LFO_PHASE,
+                 MC_LIN, 127);
+        mod_slot(d, 13, MD_SRC_EN1,  MT_EBASE + 0 * MT_EN_N + MT_EN_DEC,
+                 MC_LIN, 127);
+        mod_slot(d, 14, (MD_SRC_EN1 + 1),  MT_EBASE + 1 * MT_EN_N + MT_EN_ATK,
+                 MC_LIN, 0);
+        mod_slot(d, 15, (MD_SRC_EN1 + 2),  MT_EBASE + 2 * MT_EN_N + MT_EN_SUS,
+                 MC_LIN, 127);
+        mod_slot(d, 16, (MD_SRC_EN1 + 3),  MT_EBASE + 3 * MT_EN_N + MT_EN_RCRV,
+                 MC_LIN, 127);
+        mod_slot(d, 17, MD_SRC_ENV,  MT_CBASE + 0 * MT_VCA_N + MT_VCA_ATK,
+                 MC_LIN, 0);
+        mod_slot(d, 18, MD_SRC_ENV,  MT_CBASE + 1 * MT_VCA_N + MT_VCA_DEC,
+                 MC_LIN, 127);
+        mod_slot(d, 19, MD_SRC_ENV,  MT_CBASE + 2 * MT_VCA_N + MT_VCA_SUS,
+                 MC_LIN, 127);
+        d.SnapParams();
+
+        for (b = 0; b < 2000; b++) {
+            int32_t p;
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            d.Render(buf, FM1_BLOCK);
+            p = peak_of(buf, FM1_BLOCK);
+            if (p > peak) peak = p;
+            if (p >= 32767) pinned++;
+            if (p == 0) silent++;
+            for (uint8_t k = 0; k < FM1_LFOS; k++) {
+                int v = (int)d.LfoValue(k);
+                if (v > 32767 || v < -32768) pinned += 1000;
+            }
+        }
+        printf("    twelve cycles at once, 2000 blocks: peak %ld, "
+               "%d pinned, %d silent\n", (long)peak, pinned, silent);
+        ok(peak <= 32767 && pinned == 0,
+           "a matrix full of cycles stays inside the rails",
+           "the feedback ran away");
+        ok(silent < 2000 / 4,
+           "and still makes a sound",
+           "the feedback collapsed the instrument to silence");
+    }
+}
+
 int main(void)
 {
     /* FIRST, because docs/dsp/REVERB.md T1 says so: nothing else in this
@@ -8798,6 +9176,8 @@ int main(void)
     test_no_mid_block_apply();
     test_no_mid_block_note();
     test_note_sources();
+    test_modulator_targets();
+    test_modulator_feedback();
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "passed",
            failures, failures == 1 ? "" : "s");

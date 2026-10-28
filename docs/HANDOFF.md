@@ -57,7 +57,7 @@ Flashing is routine and authorised.
 ## The loop
 
 ```bash
-wsl -d archlinux -- bash scripts/check-all.sh          # 12 checks; must be green
+wsl -d archlinux -- bash scripts/check-all.sh          # 18 checks; must be green
 python references\dinghy\tools\fm1_install.py firmware\build\dinghy.fwsc --yes
 ```
 
@@ -118,9 +118,127 @@ INSTRUCTION. The BENCH page measures 199 MIPS on a register-only loop (core
 DSP code averages about two cycles an instruction; the emulator counts one.
 Not fetch stalls, not a slow clock.
 
+## THE PANEL WAS REORGANISED. READ THIS BEFORE TOUCHING THE UI.
+
+The button map in your head is probably the old one. It is now:
+
+```
+  top   EDIT   LFO    ENV    MENV   FX     GLO
+  bot   SHIFT  PATCH  MIX    MTX    MUTE   HIT
+```
+
+Four changes, all in `docs/UX_DESIGN.md` sections 2 and 4 with the reasoning:
+
+1. **SHIFT moved from top 2 to bot 1**, the Elektron FUNC position — closing
+   open decision 1, which said to settle it by playing. **Invariant 4 is
+   restated, not broken: SHIFT is only ever SHIFT and there is exactly ONE
+   modifier.** A second modifier on HOME was considered and rejected.
+2. **HOME and SAVE merged into PATCH** (pages HOME, STORE). HOME had a button
+   for one page of text; SAVE had one for a page that drew nothing at all.
+   The device still boots into the same overview.
+3. **MENV took the freed key** — the four modulation envelopes split out of
+   the LFO menu, where they had been making a key marked LFO open two pages of
+   envelopes. The plugin had already renamed that menu to work around it.
+4. **MOD → MTX.** It holds the matrix and nothing else.
+
+**EDIT was deliberately NOT split.** Its eight pages are the signal path in
+order and PRESETS turns the page, so one press and one sweep walks a voice end
+to end. A seam puts a hand-change in the middle of that sweep.
+
+### Two gestures moved
+
+| was | is |
+|---|---|
+| `SHIFT+HOME` zeroes the peaks | **`SHIFT+GLO`** — GLO owns the BENCH page that shows them |
+| `SHIFT+SAVE` writes the patch | **`SHIFT+PATCH`** — same chord, and now two adjacent keys |
+
+### Seven pages used to draw nothing
+
+PITCH, F1, SLOT, F2, AMP, GLOBAL and the old SAVE page each matched no branch
+in `ui_draw_body` and left the whole 118 px body black — more than a third of
+the instrument. All seven have bodies now, and the `body` field in
+`fm1_page_t` is the only dispatch: **there is no `menu ==` inference left in
+`ui_draw_body`.** `ui_body_lfo` was deleted; it had been unreachable for some
+time because both LFO pages carry `PB_MODS`.
+
+### Two caches, and the rule behind them
+
+A repaint blocks the main loop on SPI and the main loop is the only thing
+draining MIDI, so **every picture is a latency decision.** Two generalisations
+of fixes that previously existed for one page each:
+
+- **`ui_bar` paints only the span between its old fill and its new one.** The
+  first version repainted both halves and measured 8.568 ms on an idle HOME —
+  barely better than what it replaced, because three 232 x 5 meters are
+  2,320 bytes each and a sounding drone moves all three most frames.
+- **`ui_pic_changed(sig)` rebuilds a canvas only when its subject moved.**
+  This retroactively fixes the EQ page, which blit 33,600 bytes — 22.4 ms —
+  on *every detent of four knobs*, and the ADSR curve's 30,720.
+
+**`ui_body_clear` must drop all three caches** (text, bar, picture). Missing
+one is the subtlest possible bug: the page would be correct on arrival if the
+value happened to differ and blank if it happened to match.
+
+Measured on `FM-1_971`, HOME idling, peaks cleared first:
+
+| | worst paint | worst MIDI gap | late blocks |
+|---|---|---|---|
+| before | 9.710 ms | 1.893 ms | 0 |
+| after | **2.188 ms** | 2.551 ms | 0 in 8,997 |
+
+> **The gap rose slightly and that is expected.** The old page made a few
+> large transfers; the new one makes many small fills, and each `lcd_fill`
+> costs a window command plus its data between pump calls. 2.551 ms is well
+> inside the 5.804 ms block, and `gaps over 1 ms` is still 0.
+
+### The value column is SEVEN characters, and that is why the fine display broke
+
+`FONT_S` is **monospace at 8 px** (`FONT_S_ADV` is 8 for every glyph, whatever
+`felucca_font_t`'s "proportional" comment says) and `COL_W` is 60. Seven fit;
+the eighth is clipped.
+
+The fine-edit display used to append `.37` — hundredths of a coarse STEP — to
+an **already formatted** value, unit and all. `12.5k` became `12.5k.37`: eight
+characters, two decimal points, a fraction-of-a-step stapled to a frequency,
+clipped on every unit-bearing control.
+
+**The rule now:** a fraction of a *step* is only ever shown on a value that has
+no unit of its own (`064.4` on TIMBRE). Where there is a real unit the fraction
+goes **inside** it, and every unit formatter reads the **Q8 accumulator**
+rather than the byte — `ui_sig4` gives four significant figures, which is what
+it takes to make half a hertz at 1 kHz move a digit.
+
+> **THE TUNING TABLE WAS NOT THE PROBLEM, and this was measured rather than
+> argued.** `fm1_tpt_g` lerps `tan(pi·fc/fs)` between 129 per-semitone
+> entries. Against the shipped table that is accurate to **0.72 cents across
+> the whole musical range**, reaching 7.5 cents only above 13 kHz. Engine
+> cutoff resolution is **0.78 cents**. What reads as stepping is the SCREEN
+> (fixed) and the KNOB — **one coarse detent is still one whole semitone,
+> 415 Hz to 440 Hz in a single click.** That one is a feel decision and is
+> open; see the note in the report.
+
+### Still true and worth knowing
+
+- **The screen is 240x240 RGB565**, an ST7789 over SPI1 at 12 MHz. Not mono,
+  not 128x64. There are exactly two fonts, `FONT_S` (16 px) and `FONT_L`
+  (32 px); `gfx.c` references a `tools/gen_font.py` that **does not exist in
+  this repo**, so a third weight needs that generator built first.
+- **`gfx.c` carries a six-palette colour system** (`PALETTES`, `C_HI`,
+  `C_AMB`, `C_GRAY`, `C_DIM`, `C_LINE`) that **nothing calls** — `ui.c` uses
+  its own hardcoded constants. It is inherited from the Felucca/Hügelton
+  lineage along with the file. Free groundwork if the UI ever wants themes.
+- **The power-on escape hatch that keeps core 1 down is `BTN_FX`**
+  (`platform.c:668`), which is the PHYSICAL top-1 key — the one the overlay
+  prints **EDIT** on. It has never been the key the overlay calls FX.
+- **Arriving at GLO/BENCH costs ~34 ms of paint** — seven uncached
+  `draw_text_box` rows — so the page masks the paint peak of whatever you
+  walked there to measure. Pre-existing, not fixed, and the reason to measure
+  through `fm1_bridge.py bench` instead, which reads telemetry without
+  touching the page.
+
 ## Current state
 
-Everything below is on the device and green (`12 passed, nothing failed`).
+Everything below is on the device and green (`18 passed, nothing failed`).
 
 **Signal path**
 
@@ -1031,7 +1149,7 @@ These have each bitten **more than once**. Check for them by reflex.
   resolution is 5.8 ms. A half-millisecond click is the VCA's job.
 - **The patch is not written on a timer.** A flash erase is ~50 ms with
   interrupts off and a drone never goes quiet, so the old idle autosave was a
-  guaranteed dropout. It now writes on SHIFT+SAVE or when every voice is muted,
+  guaranteed dropout. It now writes on SHIFT+PATCH or when every voice is muted,
   and the header shows `*` while unsaved.
 - **`PATCH_MAGIC` is `0xDB`** and was bumped three times in one session. Bump it
   whenever a stored byte changes meaning.

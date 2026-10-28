@@ -29,6 +29,16 @@
 #include "fm1_lfo.h"
 #include "fm1_slot.h"
 #include "fm1_fpole.h"
+/* WHICH DISPLAY KINDS ARE ENUMERATIONS, AND WHAT THEIR MEMBERS ARE CALLED.
+ *
+ * ui_fmt's switch below used to index the name arrays directly, a case per
+ * kind. The descriptor dump in bridge.c now has to spell the same members for
+ * a host -- a plugin showing "SOURCE = 4" is a plugin nobody can use -- and
+ * two switches over the same kinds are two chances to disagree about which
+ * array a kind reads. There is one, in dsp/engine/fm1_enum.h, and both ask
+ * it. A label on the wire and a label on the screen are now the same lookup,
+ * not two that happen to agree today. */
+#include "fm1_enum.h"
 
 /* THE MODULATION SOURCE LIST AND THE KNOB THAT HAS TO REACH ALL OF IT.
  *
@@ -76,8 +86,8 @@ static uint8_t rescue_count;
  * M-VAVE's entirely and ships with a printed overlay, so the only thing that
  * matters is that a button means the same thing everywhere.
  *
- *   overlay:   EDIT  SHIFT ENV   LFO   FX    GLO
- *              HOME  SAVE  MIX   MOD   MUTE  HIT
+ *   overlay:   EDIT  LFO   ENV   MENV  FX    GLO
+ *              SHIFT PATCH MIX   MTX   MUTE  HIT
  *   stock:     FX    SEL   ENV   LFO   EDIT  GLO
  *              HOME  SAVE  ARP   SEQ   PLAY  REC
  *
@@ -85,17 +95,65 @@ static uint8_t rescue_count;
  * menus sit at the outer edges where the thumbs land. That is exactly the
  * detail that would otherwise be rediscovered as a bug, so the names below
  * are the OVERLAY's and the ids are the panel's.
+ *
+ * TWO THINGS FALL OUT OF THIS ORDER AND BOTH ARE WORTH KEEPING:
+ *
+ *   - the TOP ROW IS THE SIGNAL PATH, left to right: the oscillator and its
+ *     voice, what moves it, its contour, what else moves it, the rack, the
+ *     output.
+ *   - COLUMN 4 IS MODULATION: the modulation envelopes above, the matrix
+ *     that routes them below.
+ *
+ * --- SHIFT MOVED, AND THAT IS THE POINT OF THIS MAP ----------------------
+ *
+ * SHIFT was top 2 and is now bot 1, which is the Elektron FUNC position and
+ * the one UX_DESIGN section 10 listed as open decision 1: "SHIFT placement
+ * -- SEL proposed; HOME and FX are the alternatives. Decide after playing,
+ * not before." It has now been decided by playing, which is what that
+ * document asked for.
+ *
+ * INVARIANT 4 IS RESTATED, NOT WEAKENED: **SHIFT IS ONLY EVER SHIFT.** It
+ * has no function of its own, on any page, and there is exactly ONE
+ * modifier on this panel.
+ *
+ * The alternative considered and rejected was making HOME a SECOND modifier
+ * beside the existing one. It was rejected because the whole reason SHIFT is
+ * learnable is that it is the only thing of its kind: a surface carrying
+ * SHIFT+x and HOME+x has two modifier alphabets to remember and a third
+ * (SHIFT+HOME+x) that somebody will eventually ask for. Moving the one
+ * modifier to the better key costs nothing and keeps the rule absolute.
+ *
+ * What the move buys beyond reach: SHIFT+PATCH -- the save, and the ONLY way
+ * a patch is ever written -- is now two adjacent keys under one hand instead
+ * of a diagonal across both rows.
+ *
+ * --- the freed key --------------------------------------------------------
+ *
+ * Moving SHIFT down and folding HOME into PATCH frees top 2. It went to
+ * MENV, splitting the four modulation envelopes out of the LFO menu, where
+ * they had been making the button marked LFO open two pages of envelopes.
+ *
+ * NOT RECORDED AS A WIN: the alternative was to spend that key on the FILTER
+ * block of EDIT, which is reached far more often than the modulation
+ * envelopes are. The owner chose MENV with that argument on the table. It is
+ * written down because if this key ever feels wasted, THAT is the thing to
+ * try instead, and the reasoning should not have to be rebuilt.
+ *
+ * NOTE for anyone reading the second-core notes in docs/HANDOFF.md: the
+ * power-on escape hatch that keeps core 1 down is `BTN_FX` in platform.c,
+ * which is the PHYSICAL top-1 key -- the one this overlay prints EDIT on. It
+ * has never been the key the overlay calls FX.
  */
 #define UI_B_EDIT   BTN_FX          /* top 1 */
-#define UI_B_SHIFT  BTN_SEL         /* top 2 -- the modifier, nothing else */
-#define UI_B_ENV    BTN_ENV         /* top 3 */
-#define UI_B_LFO    BTN_LFO         /* top 4 -- Phase 2 */
+#define UI_B_LFO    BTN_SEL         /* top 2 -- the four LFOs, and only those */
+#define UI_B_ENV    BTN_ENV         /* top 3 -- the VCA contour */
+#define UI_B_MENV   BTN_LFO         /* top 4 -- the modulation envelopes */
 #define UI_B_FX     BTN_EDIT        /* top 5 */
 #define UI_B_GLO    BTN_GLO         /* top 6 */
-#define UI_B_HOME   BTN_HOME        /* bot 1 */
-#define UI_B_SAVE   BTN_SAVE        /* bot 2 */
+#define UI_B_SHIFT  BTN_HOME        /* bot 1 -- the modifier, nothing else */
+#define UI_B_PATCH  BTN_SAVE        /* bot 2 -- HOME and SAVE, merged */
 #define UI_B_MIX    BTN_ARP         /* bot 3 */
-#define UI_B_MOD    BTN_SEQ         /* bot 4 -- Phase 2 */
+#define UI_B_MTX    BTN_SEQ         /* bot 4 -- the matrix */
 #define UI_B_MUTE   BTN_PLAY        /* bot 5 */
 #define UI_B_HIT    BTN_REC         /* bot 6 */
 
@@ -126,6 +184,23 @@ static uint8_t rescue_count;
 static void draw_text_cached(uint8_t slot, int32_t x, int32_t y, int32_t w,
                              const felucca_font_t *f, const char *s,
                              uint16_t col, int align);
+
+/* THE OTHER TWO CACHES, declared here for the same reason: ui_body_clear
+ * has to drop all three and it is defined above the two that were added
+ * last. A cache that survives the clear that painted over it is a page
+ * that draws correctly or blankly depending on what the previous page
+ * happened to be showing. */
+static void ui_bar_reset(void);
+static void ui_pic_reset(void);
+/* Used by the ADSR body, which sits above the definition. Without this
+ * declaration C invents `extern int ui_pic_changed()` at the first call and
+ * the real one then collides with it. */
+static int  ui_pic_changed(uint32_t sig);
+
+/* The USB capture endpoint's state row. Defined far below beside the other
+ * drawing helpers, used by the BENCH page far above it -- it moved there
+ * from HOME and the two are at opposite ends of this file. */
+static void ui_draw_uac(int32_t y);
 
 /* --- blitting without going deaf ------------------------------------------
  *
@@ -183,22 +258,84 @@ static void ui_i16(int32_t v, char *s)
  * so the screen reads them out of the same tables the DSP runs on and cannot
  * promise a value the engine does not deliver.
  *
- * Six characters, like the labels: the value column is the same width.
+ * --- THE COLUMN IS EXACTLY SEVEN CHARACTERS -------------------------------
+ *
+ * FONT_S is MONOSPACE at 8 px -- FONT_S_ADV is 8 for every glyph in the
+ * generated table, whatever the "proportional" in felucca_font_t's comment
+ * suggests -- and COL_W is 60. So seven fit and the eighth is clipped.
+ *
+ * That number is the whole of the layout budget here, and it is why the
+ * fine-edit display used to be broken: it appended ".37" to an ALREADY
+ * FORMATTED value, so "12.5k" became "12.5k.37" -- eight characters with
+ * two decimal points in them, clipped to "12.5k.3".
+ *
+ * --- WHERE A FRACTION GOES ------------------------------------------------
+ *
+ * The rule, and it is the whole fix:
+ *
+ *   A FRACTION OF A *STEP* IS ONLY EVER SHOWN ON A VALUE THAT HAS NO UNIT
+ *   OF ITS OWN. Where there is a real unit, the fraction goes INSIDE it.
+ *
+ * "064.37" on TIMBRE is honest -- a step is the only unit TIMBRE has. The
+ * same suffix on a cutoff was not: a cutoff's unit is the hertz, the engine
+ * already resolves it to 1/128 of a semitone (0.78 cents, measured), and
+ * what the player wants to read is the frequency that gesture produced, not
+ * how far between two table entries it landed.
+ *
+ * --- WHY FOUR SIGNIFICANT FIGURES -----------------------------------------
+ *
+ * Because three cannot show a fine edit. A 1/128-semitone step at 1 kHz is
+ * half a hertz: invisible in "1.0k", one digit in "1046Hz". Four figures
+ * plus a two-character unit is exactly the seven available.
  */
 
-/* A whole number and one decimal, with a unit: "12.5k", "253ms", "2.0s". */
-static void ui_dec1(uint32_t whole, uint32_t tenth, const char *unit, char *s)
+/* FOUR SIGNIFICANT FIGURES, THEN A UNIT.
+ *
+ * `milli` is the quantity in THOUSANDTHS of `unit` -- fine enough for every
+ * control on the instrument and still inside uint32 at the top of the range
+ * (19.9 kHz is 19,900,000).
+ *
+ *   9531 ms   -> "9.531s"    253400 um -> "253.4ms"
+ *   1046500   -> "1046Hz"    13430     -> "13.43Hz"
+ *
+ * The decimal point moves so the digit count does not, which is what keeps
+ * a column of values from changing width as it crosses a power of ten -- the
+ * same reason ui_u8 zero-pads. */
+static void ui_sig4(uint32_t milli, const char *unit, char *s)
 {
-    uint32_t i = 0;
-    if (whole >= 100u) s[i++] = (char)('0' + (whole / 100u) % 10u);
-    if (whole >= 10u)  s[i++] = (char)('0' + (whole / 10u) % 10u);
-    s[i++] = (char)('0' + whole % 10u);
-    /* Three digits already fills the column; a decimal point after them
-     * would push the unit off the end. */
-    if (whole < 100u) {
+    uint32_t i = 0, whole = milli / 1000u, d, frac, dp;
+
+    if (whole >= 1000u)     { dp = 0u; frac = 0u; }
+    else if (whole >= 100u) { dp = 1u; frac = (milli / 100u) % 10u; }
+    else if (whole >= 10u)  { dp = 2u; frac = (milli / 10u) % 100u; }
+    else                    { dp = 3u; frac = milli % 1000u; }
+
+    d = 1u;
+    while (whole / d >= 10u) d *= 10u;
+    while (d) { s[i++] = (char)('0' + (whole / d) % 10u); d /= 10u; }
+
+    if (dp) {
         s[i++] = '.';
-        s[i++] = (char)('0' + tenth % 10u);
+        d = dp == 1u ? 1u : (dp == 2u ? 10u : 100u);
+        while (d) { s[i++] = (char)('0' + (frac / d) % 10u); d /= 10u; }
     }
+    while (*unit) s[i++] = *unit++;
+    s[i] = 0;
+}
+
+/* A SIGNED quantity with one decimal and a unit: "+7.5C", "-12.0C". Used
+ * where the value is centred rather than absolute, so the sign carries
+ * meaning and must never be dropped. */
+static void ui_sig1_signed(int32_t tenths, const char *unit, char *s)
+{
+    uint32_t i = 0, m = (uint32_t)(tenths < 0 ? -tenths : tenths), d;
+
+    s[i++] = (char)(tenths < 0 ? '-' : '+');
+    d = 1u;
+    while ((m / 10u) / d >= 10u) d *= 10u;
+    while (d) { s[i++] = (char)('0' + ((m / 10u) / d) % 10u); d /= 10u; }
+    s[i++] = '.';
+    s[i++] = (char)('0' + m % 10u);
     while (*unit) s[i++] = *unit++;
     s[i] = 0;
 }
@@ -215,52 +352,78 @@ static void ui_dec1(uint32_t whole, uint32_t tenth, const char *unit, char *s)
  * K_HZ parameter is tuned through fm1_tpt -- the two voice cutoffs, the
  * three EQ bands and the rack's filters -- so they all shift together and
  * none of them needs a special case. */
-static void ui_hz(uint8_t pos, char *s)
+/* MILLI-HERTZ AT A WHOLE SEMITONE. Split out so the Q8 form below can read
+ * it twice and interpolate; the arithmetic is the one that was here. */
+static uint32_t ui_hz_milli(int32_t note)
 {
-    uint8_t note = (uint8_t)(pos + FM1_TPT_CUT_OFFSET);
     static const uint16_t kSemi[12] = {        /* 2^(n/12) in Q12 */
         4096, 4339, 4596, 4868, 5157, 5462,
         5786, 6129, 6492, 6877, 7286, 7719
     };
-    int32_t  semis = (int32_t)note - 69;
+    int32_t  semis = note - 69;
     int32_t  oct = semis / 12, rem = semis % 12;
-    uint32_t hz10;
+    uint32_t hzm;
 
     if (rem < 0) { rem += 12; oct -= 1; }
-    hz10 = (4400u * (uint32_t)kSemi[rem]) >> 12;      /* tenths of a Hz at 2^0 */
-    if (oct >= 0) hz10 <<= (uint32_t)oct;
-    else          hz10 >>= (uint32_t)(-oct);
-
-    if (hz10 >= 10000u)                                /* 1 kHz and up */
-        ui_dec1(hz10 / 10000u, (hz10 / 1000u) % 10u, "k", s);
-    else
-        ui_dec1(hz10 / 10u, hz10 % 10u, "Hz", s);
+    hzm = (440000u * (uint32_t)kSemi[rem]) >> 12;    /* milli-Hz at 2^0 */
+    if (oct >= 0) { if (oct > 6)   oct = 6;   hzm <<= (uint32_t)oct; }
+    else          { if (oct < -12) oct = -12; hzm >>= (uint32_t)(-oct); }
+    return hzm;
 }
 
-/* A whole number and a unit, no decimal: "40ms", "253ms". */
-static void ui_int_unit(uint32_t v, const char *unit, char *s)
-{
-    uint32_t i = 0, d = 10000u;
-    while (d > 1u && v < d) d /= 10u;
-    while (d) { s[i++] = (char)('0' + (v / d) % 10u); d /= 10u; }
-    while (*unit) s[i++] = *unit++;
-    s[i] = 0;
-}
-
-/* An envelope segment, from the time the table actually delivers.
+/* A CUTOFF, FROM ITS Q8 ACCUMULATOR RATHER THAN ITS BYTE.
  *
- * No decimal below a second: a tenth of a millisecond is beyond both the
- * block rate and anyone's hearing, and "3.0ms" spends two of six characters
- * saying nothing. */
-static void ui_ms_val(uint32_t ms, char *s)
+ * This took a uint8_t and so could only ever name a whole semitone -- which
+ * made the screen quantise a control the ENGINE does not. fm1_tpt_g
+ * interpolates within the semitone and the filter reads `acc >> 1`, so the
+ * real resolution is 1/128 of a semitone, 0.78 cents. Measured against the
+ * shipped table, that interpolation is accurate to 0.72 cents over the
+ * whole musical range (worse only above 13 kHz, where it reaches 7 cents
+ * and nobody is hearing pitch). So the stepping a player sees was never in
+ * the filter; it was in this function throwing the fraction away and in the
+ * knob moving a whole semitone a detent.
+ *
+ * Interpolating hertz where the engine interpolates tan is a different
+ * curve by about 0.7 cents, which is four orders of magnitude below what
+ * this column can show. */
+static void ui_hz(int32_t q8, char *s)
 {
-    if (ms >= 1000u) ui_dec1(ms / 1000u, (ms / 100u) % 10u, "s", s);
-    else             ui_int_unit(ms, "ms", s);
+    int32_t  pos = q8 >> 8, fr = q8 & 255;
+    uint32_t a, b, hzm;
+
+    if (pos < 0)   { pos = 0;   fr = 0; }
+    if (pos > 127) { pos = 127; fr = 0; }
+    a = ui_hz_milli(pos + FM1_TPT_CUT_OFFSET);
+    b = ui_hz_milli((pos < 127 ? pos + 1 : 127) + FM1_TPT_CUT_OFFSET);
+    hzm = a + (((b - a) * (uint32_t)fr) >> 8);
+
+    if (hzm >= 10000000u) ui_sig4(hzm / 1000u, "k", s);   /* 10 kHz and up */
+    else                  ui_sig4(hzm, "Hz", s);
 }
 
-static void ui_ms(uint8_t knob, char *s)
+/* A TIME, in MICRO-milliseconds -- thousandths of a millisecond, which is
+ * what ui_sig4 wants and what lets a fine edit move a digit. */
+static void ui_ms_val(uint32_t um, char *s)
 {
-    ui_ms_val(fm1_env_ms[knob & 127u], s);
+    if (um >= 1000000u) ui_sig4(um / 1000u, "s", s);
+    else                ui_sig4(um, "ms", s);
+}
+
+/* An envelope segment, from the time the table actually delivers --
+ * interpolated between entries, because fm1_env_ms[] is 128 points across
+ * 0.4 ms to 32 s and the engine reads the Q8 accumulator between them. One
+ * click near the top of that range moves a swell by seconds, which is
+ * exactly why these carry a fine layer at all. */
+static void ui_ms(int32_t q8, char *s)
+{
+    int32_t  i = q8 >> 8, fr = q8 & 255;
+    uint32_t a, b;
+
+    if (i < 0)   { i = 0;   fr = 0; }
+    if (i > 127) { i = 127; fr = 0; }
+    a = fm1_env_ms[i];
+    b = fm1_env_ms[i < 127 ? i + 1 : 127];
+    ui_ms_val(a * 1000u + (((b - a) * 1000u * (uint32_t)fr) >> 8), s);
 }
 
 /* HOLD is not timed like the other four, and printing it from the same table
@@ -275,33 +438,53 @@ static void ui_ms(uint8_t knob, char *s)
  *
  * Derived from the same fm1_env_a[] the engine counts with, so the two cannot
  * drift -- the discipline the generated tables already follow. */
-static void ui_hold(uint8_t knob, char *s)
+/* SAMPLES TO MICRO-MILLISECONDS without overflowing and without a 64-bit
+ * divide: um = samples * 1e6 / 44100 = samples * 10000 / 441, split so the
+ * product never leaves uint32 (32 s is 1.4 M samples, and 1.4e6 * 10000
+ * would not fit). */
+static uint32_t ui_samples_um(uint32_t samples)
 {
-    uint32_t a = fm1_env_a[knob & 127u];
-    uint32_t samples = (knob & 127u) ? (uint32_t)FM1_ENV_ONE / a : 0u;
-    ui_ms_val((samples * 1000u) / 44100u, s);
+    return (samples / 441u) * 10000u + ((samples % 441u) * 10000u) / 441u;
+}
+
+static void ui_hold(int32_t q8, char *s)
+{
+    int32_t  i = q8 >> 8, fr = q8 & 255;
+    uint32_t a, b;
+
+    if (i < 0)   { i = 0;   fr = 0; }
+    if (i > 127) { i = 127; fr = 0; }
+    a = i ? (uint32_t)FM1_ENV_ONE / fm1_env_a[i] : 0u;
+    b = (i < 127) ? (uint32_t)FM1_ENV_ONE / fm1_env_a[i + 1] : a;
+    ui_ms_val(ui_samples_um(a + (((b - a) * (uint32_t)fr) >> 8)), s);
 }
 
 /* An LFO rate. Below 1 Hz it is shown as the CYCLE LENGTH, because that is
  * how it is used here -- "a ten-second sweep" is a thing a player decides,
  * "0.1 Hz" is a thing they then have to divide. */
-static void ui_rate(uint8_t knob, char *s)
+static void ui_rate(int32_t q8, char *s)
 {
-    uint32_t mhz = fm1_lfo_mhz[knob & 127u];
-    if (mhz >= 1000u) {
-        ui_dec1(mhz / 1000u, (mhz / 100u) % 10u, "Hz", s);
-    } else {
-        uint32_t s10 = 10000u / (mhz ? mhz : 1u);      /* tenths of a second */
-        ui_dec1(s10 / 10u, s10 % 10u, "s", s);
-    }
+    int32_t  i = q8 >> 8, fr = q8 & 255;
+    uint32_t a, b, mhz;
+
+    if (i < 0)   { i = 0;   fr = 0; }
+    if (i > 127) { i = 127; fr = 0; }
+    a = fm1_lfo_mhz[i];
+    b = fm1_lfo_mhz[i < 127 ? i + 1 : 127];
+    mhz = a + (((b - a) * (uint32_t)fr) >> 8);
+
+    /* milli-hertz IS thousandths of a hertz, so ui_sig4 takes it directly. */
+    if (mhz >= 1000u) ui_sig4(mhz, "Hz", s);
+    else              ui_sig4(1000000u / (mhz ? mhz : 1u), "s", s);
 }
 
 /* A DELAY time, computed with the same fm1_fx_delay_q8 the engine reads its
- * taps with -- not a second copy of the mapping that could drift from it. */
-static void ui_dms(uint8_t knob, char *s)
+ * taps with -- not a second copy of the mapping that could drift from it.
+ * It always took Q8; it was only ever handed a byte shifted up. */
+static void ui_dms(int32_t q8, char *s)
 {
-    uint32_t samples = (uint32_t)(fm1_fx_delay_q8((int32_t)knob << 8) >> 8);
-    ui_ms_val((samples * 1000u) / 44100u, s);
+    uint32_t samples = (uint32_t)(fm1_fx_delay_q8(q8) >> 8);
+    ui_ms_val(ui_samples_um(samples), s);
 }
 
 /* THE DELAY'S SPREAD, as the division of TIME the right tap lands on:
@@ -321,7 +504,7 @@ static void ui_spread(uint8_t knob, char *s)
     uint32_t d10 = fm1_fx_dly_spread_d10(knob & 127u);
     s[0] = 'T';
     s[1] = '/';
-    ui_dec1(d10 / 10u, d10 % 10u, "", s + 2);
+    ui_sig4(d10 * 100u, "", s + 2);
 }
 
 /* WHAT IS LOADED IN AN EFFECT CHANNEL.
@@ -465,6 +648,36 @@ static void ui_modtgt(uint8_t t, char *s)
     case MTC_GLOBAL:
         ui_str(s, &i, FM1_MTGLO_NAME[d.sub]);
         break;
+    /* THE MODULATORS. "LFO2 RATE", "EN3 DEC", "VCA1 ATK" -- the same unit
+     * number plus parameter form as the voice and FX rows, and the suffix
+     * is the word that unit's own page uses so the target and the knob it
+     * moves are spelled identically.
+     *
+     * Nothing here is dynamic: an LFO control is a RATE whatever the LFO
+     * is doing, unlike an FX slot whose name follows the loaded TYPE. So
+     * these need no live lookup and the MODTGT set's BR_EF_DYNAMIC flag is
+     * still carried by the FX and voice-slot members alone. */
+    case MTC_LFO:
+        ui_str(s, &i, "LFO");
+        s[i++] = (char)('1' + d.inst);
+        s[i++] = ' ';
+        ui_str(s, &i, FM1_MTLFO_NAME[d.sub]);
+        break;
+    case MTC_ENV:
+        ui_str(s, &i, "EN");
+        s[i++] = (char)('1' + d.inst);
+        s[i++] = ' ';
+        ui_str(s, &i, FM1_MTEN_NAME[d.sub]);
+        break;
+    /* "VCA1", not "V1 ATK": a V1 prefix is already taken by the sixteen
+     * per-voice destinations above, and "V1 ATK" beside "V1 LEVEL" would
+     * read as another of them rather than as the envelope behind it. */
+    case MTC_VCA:
+        ui_str(s, &i, "VCA");
+        s[i++] = (char)('1' + d.inst);
+        s[i++] = ' ';
+        ui_str(s, &i, FM1_MTVCA_NAME[d.sub]);
+        break;
     default:
         ui_str(s, &i, "---");
         break;
@@ -477,8 +690,9 @@ static void ui_modtgt(uint8_t t, char *s)
 static void ui_srate(uint8_t knob, char *s)
 {
     uint32_t hz = fm1_crush_hz[knob & 127u];
-    if (hz >= 1000u) ui_dec1(hz / 1000u, (hz / 100u) % 10u, "k", s);
-    else             ui_int_unit(hz, "Hz", s);
+    /* hz IS thousandths of a kHz, so the k branch needs no rescaling. */
+    if (hz >= 10000u) ui_sig4(hz, "k", s);
+    else              ui_sig4(hz * 1000u, "Hz", s);
 }
 
 /* A CRUSH word length. The same expression the engine quantises with --
@@ -486,7 +700,8 @@ static void ui_srate(uint8_t knob, char *s)
  * copy of the arithmetic that could drift from it. */
 static void ui_bits(uint8_t knob, char *s)
 {
-    ui_int_unit((uint32_t)(2 + ((uint32_t)(knob & 127u) * 14u) / 127u), "b", s);
+    ui_sig4((uint32_t)(2 + ((uint32_t)(knob & 127u) * 14u) / 127u) * 1000u,
+            "b", s);
 }
 
 static const char *const UI_NOTE[12] = {
@@ -513,6 +728,25 @@ static uint32_t  ui_shift;          /* SHIFT held right now */
  * is the whole reason the selectors are per KIND rather than one cursor. */
 static uint8_t ui_voice(void) { return ui_nav.sel[SUBJ_VOICE]; }
 
+/* DOES THE PAGE ON SCREEN SHOW A NOTE? Asked by the MIDI service to decide
+ * whether an arriving note has to cost a repaint.
+ *
+ * It used to be `menu == M_HOME`, which was true while HOME was a menu of
+ * one page and exactly one page drew a note. Both halves of that have
+ * changed: HOME is a PAGE of the PATCH menu now, and PITCH draws the notes
+ * too -- it has to, because it is built on them.
+ *
+ * Asked of the BODY rather than the menu for the reason fm1_pages.h gives
+ * against inference: a test on the menu is a test on which button was
+ * pressed, and what matters here is what is being drawn. The keyboard strip
+ * updates itself from `lit != lit_drawn` on every page, so everywhere else
+ * a note still costs no repaint at all. */
+static int ui_page_shows_note(void)
+{
+    uint8_t b = fm1_nav_page(&ui_nav)->body;
+    return b == PB_HOME || b == PB_PITCH;
+}
+
 /* --- reading and writing a parameter --------------------------------------
  *
  * One pair of functions for both scopes, so every page edits the same way and
@@ -537,6 +771,28 @@ static uint8_t ui_get(int id)
     if (fm1_page_scope(&ui_nav) == SCOPE_GLOBAL)
         return fm1_drone_get_global((uint16_t)id);
     return fm1_drone_get_param(ui_voice(), (uint8_t)id);
+}
+
+/* THE WHOLE VALUE, byte and fraction, as the engine holds it.
+ *
+ * Everything with a real unit is formatted from THIS rather than from the
+ * byte. The display used to take the byte and then apologise for it with a
+ * ".37" suffix bolted onto the end of an already-formatted string -- which
+ * made "12.5k" into "12.5k.37", eight characters in a seven-character
+ * column, with two decimal points and a fraction-of-a-step stapled to a
+ * frequency.
+ *
+ * A parameter with no fine layer reports its byte shifted up, so callers
+ * need no special case and a control that cannot hold a fraction simply
+ * has one of zero. */
+static int32_t ui_get_q8(int id)
+{
+    if (id == PG_NONE) return 0;
+    if (!ui_has_fine(id)) return (int32_t)ui_get(id) << 8;
+    return ((int32_t)ui_get(id) << 8)
+         | (int32_t)(fm1_page_scope(&ui_nav) == SCOPE_GLOBAL
+                     ? fm1_drone_get_fine_global((uint16_t)id)
+                     : fm1_drone_get_fine(ui_voice(), (uint8_t)id));
 }
 
 static void ui_set(int id, uint8_t val)
@@ -663,15 +919,27 @@ static void ui_fmt(int id, char *out)
 {
     const fm1_pdef_t *d = fm1_page_def(&ui_nav, id);
     uint32_t i = 0;
-    uint8_t v;
+    uint8_t v, kind;
+    int32_t q8;
 
     out[0] = 0;
     if (!d) { ui_str(out, &i, "--"); out[i] = 0; return; }
     v = ui_get(id);
+    /* THE WHOLE VALUE. Every case below that has a real unit formats from
+     * this; the enums and the unitless ones keep using `v`. */
+    q8 = ui_get_q8(id);
+    kind = ui_kind(id, d);      /* resolved once: it walks the slots and the
+                                 * rack to answer, and the enum group below
+                                 * needs the same answer the switch took */
 
-    switch (ui_kind(id, d)) {
+    switch (kind) {
+    /* UNITLESS, so a fraction of a STEP is exactly the right thing to show
+     * -- this is the case the old suffix was right about and then applied
+     * everywhere else as well. One decimal, and only where a fraction can
+     * exist at all, so an ordinary control is unchanged. */
     case K_BIP:
-        ui_i16((int32_t)v - 64, out);
+        if (ui_has_fine(id)) ui_sig1_signed(((q8 - (64 << 8)) * 10) >> 8, "", out);
+        else                 ui_i16((int32_t)v - 64, out);
         break;
     /* The shape of a segment, by name: LIN in the middle, LOG below it and
      * EXP above. Through the engine's own mapping so the word on the screen
@@ -691,27 +959,35 @@ static void ui_fmt(int id, char *out)
      * which printed the raw offset and let the label call it cents -- so
      * DETUNE read +63 while the oscillator moved 49. A number with a unit
      * attached is a promise, and this one was not being kept. */
+    /* CENTS ARE A REAL UNIT, so the fraction goes inside them: "+7.5C",
+     * not "+007C.37". DETUNE is the control this matters most on -- a few
+     * cents is the whole sound of a detuned drone, and the beat period it
+     * produces is now drawn on the PITCH page beside it. */
     case K_CENTS:
-        ui_i16((int32_t)v - (int32_t)d->def, out);
-        i = 0;
-        while (out[i]) i++;
-        out[i++] = 'C';
-        out[i] = 0;
+        if (ui_has_fine(id)) {
+            ui_sig1_signed(((q8 - ((int32_t)d->def << 8)) * 10) >> 8, "C", out);
+        } else {
+            ui_i16((int32_t)v - (int32_t)d->def, out);
+            i = 0;
+            while (out[i]) i++;
+            out[i++] = 'C';
+            out[i] = 0;
+        }
         break;
     case K_OCT:
         ui_i16((int32_t)v - (int32_t)d->def, out);
         break;
     case K_HZ:
-        ui_hz(v, out);
+        ui_hz(q8, out);
         break;
     case K_MS:
         /* HOLD counts samples where the others settle exponentially, so it
          * is timed from a different quantity. See ui_hold. */
-        if (id == P_HOLD) ui_hold(v, out);
-        else              ui_ms(v, out);
+        if (id == P_HOLD) ui_hold(q8, out);
+        else              ui_ms(q8, out);
         break;
     case K_RATE:
-        ui_rate(v, out);
+        ui_rate(q8, out);
         break;
     case K_SRATE:
         ui_srate(v, out);
@@ -720,70 +996,50 @@ static void ui_fmt(int id, char *out)
         ui_bits(v, out);
         break;
     case K_DMS:
-        ui_dms(v, out);
+        ui_dms(q8, out);
         break;
+    /* EVERY PLAIN ENUMERATION, through the one resolver.
+     *
+     * These were thirteen cases, each indexing its own name array with its
+     * own clamp -- `v % F_NMODES` here, `v < ENT_NTRIG ? ... : "?"` there,
+     * and K_ONOFF spelled inline as a ternary with no array at all. The
+     * descriptor dump has to spell the same members for a host, and a second
+     * switch over the same kinds is a second chance to point a kind at the
+     * wrong array. fm1_enum.h is the single answer and both ask it, so a
+     * label on the wire and a label on this screen are one lookup.
+     *
+     * The clamp is uniform now: a value past the end reads "?" rather than
+     * wrapping round to the first member. Nothing can reach it -- every
+     * setter clamps to the parameter's max -- but "?" is the honest answer
+     * where `v % N` quietly names the wrong thing.
+     *
+     * `inst` is the BAND, and only K_EQMODE reads it: the three EQ bands run
+     * different mode lists, which is what keeps the whole EQ to one bit per
+     * band. The knob column shows the band the Subject selects, which is
+     * what ui_nav.sel[SUBJ_BAND] has always been here.
+     *
+     * K_SHAPE is deliberately NOT in this group even though it is an
+     * enumeration of forty-eight: the column shows its number and the body
+     * shows its name, because "WAVE PARAPHONIC" does not fit 60 px. A host
+     * has no such constraint and gets the names. */
     case K_ONOFF:
-        ui_str(out, &i, v ? "ON" : "OFF");
+    case K_FTYPE: case K_FXTYPE: case K_DEST:
+    case K_LFOMODE: case K_ENTRIG: case K_LFOPOL: case K_ENVMODE:
+    case K_POLES: case K_SLOT: case K_MODSRC: case K_MODCRV:
+    case K_EQMODE: {
+        const char *nm = fm1_enum_name(kind,
+                                       (uint8_t)ui_nav.sel[SUBJ_BAND], v);
+        ui_str(out, &i, nm ? nm : "?");
         out[i] = 0;
-        break;
+        return;
+    }
     case K_PCT:
         ui_u8((uint8_t)(((uint32_t)v * 100u) / 127u), out);
         out[3] = '%';
         out[4] = 0;
         break;
-    case K_FTYPE:
-        ui_str(out, &i, FM1_FMODE_NAME[v % F_NMODES]);
-        out[i] = 0;
-        break;
-    case K_FXTYPE:
-        ui_str(out, &i, FM1_FXNAME[v % FX_NTYPES]);
-        out[i] = 0;
-        break;
-    case K_DEST:
-        ui_str(out, &i, FM1_DESTNAME[v % DEST_NDEST]);
-        out[i] = 0;
-        break;
-    case K_LFOMODE:
-        ui_str(out, &i, FM1_LFO_MODE_NAME[v % LFO_NMODES]);
-        out[i] = 0;
-        break;
-    case K_ENTRIG:
-        ui_str(out, &i, v < ENT_NTRIG ? FM1_ENTRIG_NAME[v] : "?");
-        out[i] = 0;
-        return;
-    case K_LFOPOL:
-        ui_str(out, &i, v < LFP_NPOL ? FM1_LFOPOL_NAME[v] : "?");
-        out[i] = 0;
-        return;
-    case K_ENVMODE:
-        ui_str(out, &i, v < ENV_M_NMODES ? FM1_ENVMODE_NAME[v] : "?");
-        out[i] = 0;
-        return;
-    case K_POLES:
-        ui_str(out, &i, FM1_FPOLE_NAME[v % FP_NPOLES]);
-        out[i] = 0;
-        break;
-    case K_SLOT:
-        ui_str(out, &i, FM1_SLOT_NAME[v % SL_NTYPES]);
-        out[i] = 0;
-        break;
-    /* MD_SRC_COUNT, not 5. The literal 5 was right when the sources ended at
-     * DRIFT and has been wrong since VCA and the four modulation envelopes
-     * were added: those five printed as "---" wherever they appeared, which
-     * made a correctly routed slot read as an empty one. The same 5 was in
-     * the parameter maxima, so they could not be selected either. */
-    case K_MODSRC:
-        /* The two _Static_asserts at the top of this file guard the list
-         * this clamp indexes. */
-        ui_str(out, &i, FM1_MODSRC_NAME[v < MD_SRC_COUNT ? v : 0]);
-        out[i] = 0;
-        break;
     case K_MODTGT:
         ui_modtgt(v, out);
-        break;
-    case K_MODCRV:
-        ui_str(out, &i, FM1_MODCRV_NAME[v < MC_NCURVE ? v : 0]);
-        out[i] = 0;
         break;
     /* The rack's filter slope. Through fm1_fx_poles, not v % FP_NPOLES:
      * this parameter is 0..127 like every other effect parameter, and the
@@ -797,7 +1053,7 @@ static void ui_fmt(int id, char *out)
         out[i] = 0;
         break;
     case K_RVMS:
-        ui_ms_val(FM1_RV_PRE_MS(v), out);
+        ui_ms_val(FM1_RV_PRE_MS(v) * 1000u, out);
         break;
     /* DECAY, AS A TIME. The one slot on the panel whose value depends on
      * ANOTHER slot: a room is a loop length, and the same krt in a 127 ms
@@ -810,24 +1066,29 @@ static void ui_fmt(int id, char *out)
      * Both moved when the loop stopped losing an LSB a write and the
      * tails got longer -- see FM1_RV_RT60CS. */
     case K_RVSEC:
-        ui_ms_val(fm1_rv_rt60_cs(fm1_fx_room(ui_fx_room_of(id)), v) * 10u,
+        ui_ms_val(fm1_rv_rt60_cs(fm1_fx_room(ui_fx_room_of(id)), v) * 10000u,
                   out);
         break;
     case K_DMODE:
         ui_spread(v, out);
-        break;
-    case K_EQMODE:
-        ui_str(out, &i,
-               FM1_EQ_MODE_NAME[ui_nav.sel[SUBJ_BAND] % EQ_BANDS][v & 1u]);
-        out[i] = 0;
         break;
     case K_SHAPE:
         /* The number here, the NAME in the body: 15 characters do not fit a
          * 60 px column, and the body has room for a list. */
         ui_u8(v, out);
         break;
+    /* The unitless default, and the other half of the rule: a fraction of
+     * a step is shown here because a step is all TIMBRE and COLOR have.
+     * "064.4" is honest; "1.0k.37" was not. */
     default:
         ui_u8(v, out);
+        if (ui_has_fine(id)) {
+            i = 0;
+            while (out[i]) i++;
+            out[i++] = '.';
+            out[i++] = (char)('0' + (uint32_t)(((q8 & 255) * 10) >> 8));
+            out[i] = 0;
+        }
         break;
     }
 }
@@ -1066,33 +1327,25 @@ static void ui_draw_knobs(void)
         if (id == PG_NONE) id = fm1_page_knob(&ui_nav, k);
         ui_fmt(id, val);
 
-        /* Fine editing, made visible.
+        /* FINE EDITING IS VISIBLE IN THE VALUE ITSELF NOW, and the suffix
+         * that used to live here is gone.
          *
-         * Without this the gesture is undetectable: the fraction is 1/256 of
-         * a step, so the coarse number does not move, the heat bar does not
-         * move, and the sound barely does. A control with no feedback reads
-         * as a broken one, which is exactly how it was reported.
+         * It appended ".37" -- hundredths of a coarse STEP -- to whatever
+         * ui_fmt had already produced, unit and all. So a cutoff read
+         * "12.5k.37": eight characters in a seven-character column, two
+         * decimal points, and a fraction-of-a-step stapled to a frequency.
+         * It was clipped on every unit-bearing control, and on the ones
+         * where it was not clipped it was answering a question nobody asks
+         * -- "how far between two table entries did that land" rather than
+         * "what frequency is it now".
          *
-         * The fraction is shown as hundredths of a step -- "064.35" is
-         * sixty-four and a bit over a third. Only where a fraction can exist
-         * at all, and only once it is non-zero or SHIFT is held, so the
-         * ordinary pages are unchanged. */
-        {
-            int finecap = ui_has_fine(id);
-            uint8_t frac = !finecap ? 0u
-                         : (fm1_page_scope(&ui_nav) == SCOPE_GLOBAL
-                            ? fm1_drone_get_fine_global((uint16_t)id)
-                            : fm1_drone_get_fine(ui_voice(), (uint8_t)id));
-
-            if (finecap && (frac || ui_shift)) {
-                uint32_t i = 0, pct = ((uint32_t)frac * 100u) / 256u;
-                while (val[i]) i++;
-                val[i++] = '.';
-                val[i++] = (char)('0' + (pct / 10u) % 10u);
-                val[i++] = (char)('0' + pct % 10u);
-                val[i] = 0;
-            }
-        }
+         * The reason it existed is still real: without SOME feedback the
+         * gesture is undetectable, because a 1/256 step moves neither the
+         * coarse number nor the heat bar. The answer is to show the value
+         * at the resolution the engine actually has -- four significant
+         * figures, which is what makes half a hertz at 1 kHz move a digit
+         * -- and to keep a fraction-of-a-step only where a step is the
+         * control's own unit. See ui_sig4 and ui_fmt. */
 
         /* The label turns accent while SHIFT is held over a knob that HAS a
          * fine layer -- so the gesture announces itself on the one page it
@@ -1224,8 +1477,18 @@ static void draw_text_cached(uint8_t slot, int32_t x, int32_t y, int32_t w,
 static void ui_body_clear(void)
 {
     lcd_fill(0, Y_BODY, 240, Y_KEYS - Y_BODY, C_BLACK);
-    /* Anything remembered has just been painted over. */
+    /* EVERYTHING REMEMBERED HAS JUST BEEN PAINTED OVER -- all three caches,
+     * not just the text one. A bar that remembers its fill width and a
+     * canvas that remembers its signature are both claims about pixels on
+     * the glass, and this call has just made those pixels black.
+     *
+     * Missing either of these would be the subtlest possible bug: the page
+     * would be correct on arrival if the value happened to differ and blank
+     * if it happened to match, so it would look like an intermittent
+     * drawing fault rather than a stale cache. */
     ui_tc_reset();
+    ui_bar_reset();
+    ui_pic_reset();
 }
 
 /* A bipolar bar that repaints WITHOUT being blanked first.
@@ -1358,22 +1621,32 @@ static void ui_body_bench(void)
     line[i] = 0;
     draw_text_box(8, Y_BODY, 232, &FONT_S, line, C_ACC, 0);
 
+    /* NOW AND PEAK ON ONE ROW. They were a row each, which spent a third of
+     * this page's seven lines on two numbers that are only meaningful
+     * against each other -- a peak far above a steady reading is a
+     * transient, and the two sitting level is a flat audio path. Pairing
+     * them also freed the row the USB endpoint state moved into when it
+     * came off HOME.
+     *
+     * Coloured by the PEAK, because that is the one that decides whether
+     * this patch fits: an engine that fits on average and overruns one
+     * block in fifty is an engine that clicks once a second. */
     i = 0; line[0] = 0;
     ui_str(line, &i, "NOW  ");
     ui_u8((uint8_t)(now > 255u ? 255u : now), line + i);
     i += 3;
-    ui_str(line, &i, " %");
-    line[i] = 0;
-    draw_text_box(8, Y_BODY + BM_ROW, 232, &FONT_S, line, C_MID, 0);
-
-    i = 0; line[0] = 0;
-    ui_str(line, &i, "PEAK ");
+    ui_str(line, &i, " %   PEAK ");
     ui_u8((uint8_t)(pk > 255u ? 255u : pk), line + i);
     i += 3;
     ui_str(line, &i, " %");
     line[i] = 0;
-    draw_text_box(8, Y_BODY + 2 * BM_ROW, 232, &FONT_S, line,
+    draw_text_box(8, Y_BODY + BM_ROW, 232, &FONT_S, line,
                   pk >= 90u ? C_RED : (pk >= 60u ? C_ACC : C_GREEN), 0);
+
+    /* The USB capture endpoint, moved here from HOME -- it answers a
+     * question about the host rather than about the instrument, and this
+     * is where the rest of the diagnostics are. */
+    ui_draw_uac(Y_BODY + 2 * BM_ROW);
 
     /* What the chip actually runs at, measured against the 24 MHz crystal
      * instead of assumed. Every cycle figure in this repository is quoted
@@ -1448,9 +1721,15 @@ static void ui_body_bench(void)
      * means. PAINT is the worst single repaint beside it, so a gap can be
      * attributed to the screen rather than guessed at.
      *
-     * TO READ IT: open GLO/BENCH, press SHIFT+HOME to zero both, go to the
-     * page under suspicion, play for a few seconds, come back. Nothing else
-     * clears them, so they survive the walk between pages.
+     * TO READ IT: press SHIFT+GLO to zero them, go to the page under
+     * suspicion, play for a few seconds, then come back here. Nothing else
+     * clears them, so they survive the walk between pages -- which is the
+     * whole point, and why clearing is on the PRESS rather than on arriving
+     * at this page.
+     *
+     * (It was SHIFT+HOME until the panel was reorganised. HOME is not a key
+     * any more -- bot 1 is SHIFT itself -- so the same gesture moved to the
+     * menu that owns this page.)
      *
      * Both are 24 MHz ticks; ui_mips prints tenths, so tenths of a
      * millisecond is ticks / 2400. */
@@ -1465,7 +1744,7 @@ static void ui_body_bench(void)
                   : (midi_gap_peak > 24000u * 2u ? C_ACC : C_GREEN), 0);
 
     draw_text_box(8, Y_BODY + 6 * BM_ROW, 232, &FONT_S,
-                  "ALGORITHM PICKS  SHIFT+HOME=0", C_GREY, 0);
+                  "ALGORITHM PICKS   SHIFT+GLO=0", C_GREY, 0);
 }
 
 /* Where this node's signal goes. Routing is a property of a thing, so it sits
@@ -1845,28 +2124,53 @@ static void ui_body_env_n(int mod)
     wd = 6 + (tot ? ((int32_t)dc * (span - 24)) / tot : 0);
     wr = 6 + (tot ? ((int32_t)r  * (span - 24)) / tot : 0);
 
-    cv_begin(240, ENV_CV_H, C_BLACK);
-    cv_line(0, bot, 239, bot, C_TRACK);                 /* the floor */
+    /* THE SHAPE, AND ONLY THE SHAPE. The stage is deliberately NOT in this
+     * signature: it changes several times a note on a modulation envelope
+     * and it does not move a pixel of the curve -- it moves the highlight
+     * under it, which ui_env_labels draws separately and for exactly that
+     * reason. `mod` is in it because switching between the VCA envelope and
+     * one of the four modulation envelopes can leave every other value the
+     * same and still be a different envelope.
+     *
+     * 240 x 64 is 30,720 bytes, 20.5 ms of blocking SPI. lcd.c cuts that
+     * into thirty transfers of 1024 so ui_pump runs across it -- which
+     * stopped a repaint from starving MIDI, and did nothing about how OFTEN
+     * it happened. This does that half. */
+    {
+        uint32_t sig = (uint32_t)(mod + 1);
+        sig = sig * 31u + a;    sig = sig * 31u + h;
+        sig = sig * 31u + dc;   sig = sig * 31u + s;
+        sig = sig * 31u + r;
+        sig = sig * 31u + (uint32_t)(cva + 128);
+        sig = sig * 31u + (uint32_t)(cvr + 128);
 
-    /* The three SLOPED segments bend; hold and sustain are level and have
-     * nothing to bend. DECAY takes cvr, not cva: fm1_env.h chooses the curve
-     * on the STAGE -- attack against everything else -- so decay and release
-     * are shaped by the same knob, and showing decay under the attack curve
-     * would be a picture of an envelope this synth does not have. */
-    cv_env_seg(x, bot, x + wa, top, cva, line);  x += wa;    /* attack  */
-    cv_line(x, top, x + wh, top, line);          x += wh;    /* hold    */
-    cv_env_seg(x, top, x + wd, sy,  cvr, line);  x += wd;    /* decay   */
-    cv_line(x, sy,  x + ENV_SUS_W, sy, line);    x += ENV_SUS_W;
-    cv_env_seg(x, sy,  x + wr, bot, cvr, line);              /* release */
-    /* 240 x 64 is 30720 bytes, 20.5 ms of SPI. lcd.c cuts that into thirty
-     * transfers of 1024 so ui_pump runs thirty times across it. */
-    cv_blit(0, Y_BODY);
+        if (ui_pic_changed(sig)) {
+            cv_begin(240, ENV_CV_H, C_BLACK);
+            cv_line(0, bot, 239, bot, C_TRACK);              /* the floor */
 
-    /* Which segment the voice is in now. On a drone an envelope is often
-     * minutes long, so this is a real question rather than a decoration.
-     * All five, because the curve above has just been repainted and the
-     * cells went with it. */
-    ui_env_labels(stage, UI_ENV_STAGE_ALL);
+            /* The three SLOPED segments bend; hold and sustain are level and
+             * have nothing to bend. DECAY takes cvr, not cva: fm1_env.h
+             * chooses the curve on the STAGE -- attack against everything
+             * else -- so decay and release are shaped by the same knob, and
+             * showing decay under the attack curve would be a picture of an
+             * envelope this synth does not have. */
+            cv_env_seg(x, bot, x + wa, top, cva, line);  x += wa;  /* attack  */
+            cv_line(x, top, x + wh, top, line);          x += wh;  /* hold    */
+            cv_env_seg(x, top, x + wd, sy,  cvr, line);  x += wd;  /* decay   */
+            cv_line(x, sy,  x + ENV_SUS_W, sy, line);    x += ENV_SUS_W;
+            cv_env_seg(x, sy,  x + wr, bot, cvr, line);            /* release */
+            cv_blit(0, Y_BODY);
+
+            /* All five labels, because the blit above has just painted over
+             * the cells they live in. When the curve was SKIPPED those cells
+             * are still on the glass, so only the two that change need
+             * drawing -- which is what ui_env_tick does on every other
+             * frame, and what this now does on a knob turn too. */
+            ui_env_labels(stage, UI_ENV_STAGE_ALL);
+        } else {
+            ui_env_labels(stage, ui_env_stage_drawn);
+        }
+    }
 }
 
 /* The one part of this page that moves on its own, on the 20 Hz tick.
@@ -1904,27 +2208,953 @@ static void ui_body_menv(void)
  * and out of phase, and that is either the effect you wanted or the reason
  * the patch sounds like it is pulsing.
  */
-#define LFO_BAR_X   24
-#define LFO_BAR_W   184
-#define LFO_BAR_MID (LFO_BAR_X + LFO_BAR_W / 2)
+/* ui_body_lfo was here and has been removed. It was UNREACHABLE: both LFO
+ * pages carry PB_MODS and both envelope pages carry PB_ENV, so the
+ * `menu == M_LFO` test that used to call it in ui_draw_body could never be
+ * reached. It drew four horizontal bars where ui_body_mods draws four
+ * vertical columns -- two pictures of the same thing, one of them dead. */
 
-static void ui_body_lfo(void)
+/* --- a horizontal bar that erases its own tail AND remembers it ----------
+ *
+ * Same self-erasing rule as ui_bipolar_bar, for the same reason: there is
+ * no framebuffer, so a bar cleared before it is redrawn is visibly blank
+ * for the milliseconds the redraw takes, and at 20 Hz that reads as
+ * flicker. Both segments are written every time, never a clear first.
+ *
+ * WHAT IS NEW HERE IS THE MEMORY, and it is what makes a live overview
+ * affordable. A meter is drawn from a value that changes constantly, but
+ * the BAR only has `w` distinguishable states -- so quantise to the pixel,
+ * remember what was drawn, and a level that is steady to within a pixel
+ * costs nothing at all. On a drone that is the usual case, which is exactly
+ * the case the old HOME page got wrong: it repainted two 234 x 16 text
+ * cells, 7488 bytes each, twenty times a second to show a CPU figure that
+ * moves once a second. Measured at 9.710 ms worst paint, idle, with nobody
+ * touching the instrument.
+ *
+ * The cache is only valid while nothing else paints over the same pixels,
+ * so ui_body_clear drops it exactly as it drops the text cache.
+ */
+#define UI_BAR_SLOTS 12
+
+typedef struct {
+    int16_t  x, y, w, h;
+    int16_t  fill;                  /* -1: never drawn */
+    uint16_t col;
+} ui_bar_t;
+
+static ui_bar_t ui_bars[UI_BAR_SLOTS];
+
+static void ui_bar_reset(void)
 {
-    uint8_t n;
+    uint8_t i;
+    for (i = 0; i < UI_BAR_SLOTS; i++) ui_bars[i].fill = -1;
+}
 
-    for (n = 0; n < FD_LFOS; n++) {
-        int32_t y = Y_BODY + 6 + (int32_t)n * 26;
-        int32_t v = fm1_drone_lfo_value(n);     /* -32768..32767 */
-        char lab[8];
-        uint16_t col = (n == ui_nav.sel[SUBJ_LFO]) ? C_ACC : C_ON;
+/* `q` of `qmax`, left to right. Returns nothing: a caller draws as before
+ * and the skip happens underneath, which is what keeps the pages readable. */
+static void ui_bar(uint8_t slot, int32_t x, int32_t y, int32_t w, int32_t h,
+                   uint32_t q, uint32_t qmax, uint16_t col)
+{
+    /* 32-bit, deliberately. The first draft widened this to uint64_t out of
+     * habit and that is a 64-bit DIVIDE -- a __udivdi3 call, in a function
+     * that runs several times per frame, for an operand that cannot
+     * overflow: q is clamped to qmax (127 for a meter, 100 for a load) and
+     * w is at most the screen, so the product is under 30,000. dsp/ bans
+     * these outright and firmware/ has no reason to want one either. */
+    uint32_t cl = q > qmax ? qmax : q;
+    int32_t  f  = qmax ? (int32_t)((cl * (uint32_t)w) / qmax) : 0;
+    ui_bar_t *c;
 
-        lab[0] = 'L';
-        lab[1] = (char)('1' + n);
-        lab[2] = 0;
-        draw_text_box(0, y, 22, &FONT_S, lab,
-                      n == ui_nav.sel[SUBJ_LFO] ? C_ACC : C_GREY, 1);
+    if (slot >= UI_BAR_SLOTS) {               /* uncached: draw both halves */
+        if (f > 0)
+            lcd_fill((uint32_t)x, (uint32_t)y, (uint32_t)f, (uint32_t)h, col);
+        if (f < w)
+            lcd_fill((uint32_t)(x + f), (uint32_t)y, (uint32_t)(w - f),
+                     (uint32_t)h, C_TRACK);
+        return;
+    }
 
-        ui_bipolar_bar(LFO_BAR_X, y + 4, LFO_BAR_W, 9, v, col);
+    c = &ui_bars[slot];
+
+    /* ONLY THE PIXELS THAT CHANGED, which is the whole reason a live
+     * overview fits in the paint budget.
+     *
+     * The first version of this redrew both halves of the bar whenever the
+     * fill moved by a pixel, and measured 8.568 ms worst paint on an idle
+     * HOME -- barely better than the 9.710 ms of the text-only page it
+     * replaced, because three 232 x 5 meters are 2,320 bytes each and a
+     * sounding drone moves all three on most frames.
+     *
+     * A bar only ever changes between its old fill and its new one. Growing
+     * paints the new span in the bar's colour; shrinking paints the
+     * abandoned span back to track. On a drone holding a steady level that
+     * is a few pixels -- tens of bytes -- and on a level that has not moved
+     * at all it is nothing, which is what the equality test below catches.
+     *
+     * Geometry or colour changing invalidates the whole thing: the span
+     * arithmetic only holds while the bar is in the same place, the same
+     * size and the same colour, and a meter going red on a clip is exactly
+     * the case where it is not. */
+    if (c->fill >= 0 && c->col == col && c->x == (int16_t)x &&
+        c->y == (int16_t)y && c->w == (int16_t)w && c->h == (int16_t)h) {
+        int32_t f0 = c->fill;
+        if (f == f0) return;
+        if (f > f0)
+            lcd_fill((uint32_t)(x + f0), (uint32_t)y, (uint32_t)(f - f0),
+                     (uint32_t)h, col);
+        else
+            lcd_fill((uint32_t)(x + f), (uint32_t)y, (uint32_t)(f0 - f),
+                     (uint32_t)h, C_TRACK);
+        c->fill = (int16_t)f;
+        return;
+    }
+
+    c->x = (int16_t)x; c->y = (int16_t)y;
+    c->w = (int16_t)w; c->h = (int16_t)h;
+    c->fill = (int16_t)f; c->col = col;
+
+    if (f > 0)
+        lcd_fill((uint32_t)x, (uint32_t)y, (uint32_t)f, (uint32_t)h, col);
+    if (f < w)
+        lcd_fill((uint32_t)(x + f), (uint32_t)y, (uint32_t)(w - f),
+                 (uint32_t)h, C_TRACK);
+}
+
+/* --- a picture that is only repainted when its subject moved -------------
+ *
+ * THE EXPENSIVE THING ON THIS INSTRUMENT IS A CANVAS. The EQ curve is
+ * 240 x 70 -- 33,600 bytes, 22.4 ms of blocking SPI -- and it was blitted
+ * on EVERY DETENT of four knobs, including the three that do not change
+ * its shape at all and including a detent that moved a value by one step
+ * in a direction the cartoon cannot show.
+ *
+ * ui_env_tick already solved this once, for one page, by hand: the ADSR
+ * stage labels are drawn separately from the curve so that moving the
+ * highlight costs two text cells rather than a 30,720-byte blit. This is
+ * that idea as a rule instead of a special case. A body computes a
+ * signature over the values ITS PICTURE DEPENDS ON, and the canvas is
+ * rebuilt only when that signature moves. Labels and readouts are cheap
+ * and are drawn every time.
+ *
+ * It is a single slot rather than one per body because only one body is on
+ * screen at a time, and page changes reset it through ui_body_clear -- a
+ * body arriving after a clear MUST repaint, or it inherits whatever the
+ * outgoing page left on the glass.
+ */
+static uint32_t ui_pic_drawn = ~0u;
+
+static void ui_pic_reset(void) { ui_pic_drawn = ~0u; }
+
+static int ui_pic_changed(uint32_t sig)
+{
+    if (sig == ui_pic_drawn) return 0;
+    ui_pic_drawn = sig;
+    return 1;
+}
+
+/* --- what a voice is actually playing ------------------------------------
+ *
+ * In CENTI-HERTZ, because the question these pages exist to answer is about
+ * the difference between two of them and that difference is fractions of a
+ * hertz. Two voices seven cents apart at C3 beat once every four seconds --
+ * which is the entire sound of a detuned drone, and nothing on this
+ * instrument showed it.
+ *
+ * Same equal-tempered table ui_hz uses, so a pitch read here and a cutoff
+ * read there cannot disagree about what a semitone is.
+ */
+static uint32_t ui_voice_chz(uint8_t v)
+{
+    static const uint16_t kSemi[12] = {        /* 2^(n/12) in Q12 */
+        4096, 4339, 4596, 4868, 5157, 5462,
+        5786, 6129, 6492, 6877, 7286, 7719
+    };
+    int32_t  note = (int32_t)ui_note_of(v);
+    int32_t  oct  = (int32_t)fm1_drone_get_param(v, P_OCTAVE)
+                  - (int32_t)FM1_PDEF[P_OCTAVE].def;
+    int32_t  cents = (int32_t)fm1_drone_get_param(v, P_DETUNE)
+                   - (int32_t)FM1_PDEF[P_DETUNE].def;
+    int32_t  semis, o, rem;
+    uint32_t chz;
+
+    semis = note + oct * 12 - 69;
+    o = semis / 12; rem = semis % 12;
+    if (rem < 0) { rem += 12; o -= 1; }
+
+    chz = (44000u * (uint32_t)kSemi[rem]) >> 12;      /* centi-Hz at 2^0 */
+    if (o >= 0) { if (o > 10) o = 10; chz <<= (uint32_t)o; }
+    else        { if (o < -10) o = -10; chz >>= (uint32_t)(-o); }
+
+    /* The detune, as a ratio. 2^(c/1200) is within 0.02% of 1 + c/1731 over
+     * the +-100 cents this knob reaches, and a cartoon of a beat rate does
+     * not need the exponential -- but the LINEAR form is what keeps this
+     * integer, and it is applied as a Q16 multiply so the centi-hertz
+     * survive. 65536 / 1731 = 37.86. */
+    if (cents) {
+        int32_t f = 65536 + (cents * 38);
+        if (f < 1) f = 1;
+        chz = (uint32_t)(((uint64_t)chz * (uint32_t)f) >> 16);
+    }
+    return chz;
+}
+
+/* --- HOME: what the instrument is doing ----------------------------------
+ *
+ * THE PAGE THE DEVICE BOOTS INTO, and the one it is looked at on while it
+ * is playing rather than being edited. It had four rows of text and a CPU
+ * figure, and was described by its owner as bland -- which it was, but the
+ * more interesting fault was that it was also the most EXPENSIVE thing
+ * running when nobody was touching the instrument.
+ *
+ * What a drone player needs from across a room, in order:
+ *
+ *   1. which voices are sounding, and on what. Not "is the voice enabled"
+ *      -- a voice can be unmuted, routed, and silent because its envelope
+ *      is at rest, and that is a normal state on this instrument rather
+ *      than a fault. So the mute flag and the METER are drawn side by side
+ *      and they answer different halves of the question.
+ *   2. whether the work is saved. The patch is never written on a timer,
+ *      so this marker is the only warning there is.
+ *   3. how much of the chip is left.
+ *
+ * The USB REC/FLOW/GO/PKT row that used to sit here has gone to GLO/BENCH,
+ * where the rest of the diagnostics live. It was half the idle paint cost
+ * of this page, it changes on its own at a kilohertz, and it answers a
+ * question about a host rather than about the instrument.
+ */
+static void ui_body_home(void)
+{
+    uint8_t v, solo = ui_solo_voice();
+    uint32_t n = load_frames ? load_frames : 1u;
+    uint32_t pk = (load_peak * 441u) / (2400u * n);
+    char line[40];
+    uint32_t i;
+
+    for (v = 0; v < UI_VOICES; v++) {
+        int32_t  y    = Y_BODY + 2 + (int32_t)v * 30;
+        uint8_t  sh   = fm1_drone_get_param(v, P_SHAPE) % FM1_NSHAPES;
+        uint8_t  dest = fm1_drone_get_param(v, P_DEST) % DEST_NDEST;
+        uint8_t  on   = ui_voice_on(v);
+        uint8_t  met  = fm1_drone_meter(v);
+        int      heard = on && dest != DEST_OFF &&
+                         (solo == SOLO_NONE || solo == v);
+        /* The SELECTED voice is what every other page is editing and what
+         * the keys and MUTE act on, so it is picked out here whatever its
+         * state -- you have to be able to see which one you are about to
+         * change. An unheard voice is dim; a heard one is lit. */
+        uint16_t col = (v == ui_voice()) ? C_ACC : (heard ? C_ON : C_TRACK);
+        char nb[8];
+
+        /* Line 1: who, and what note. */
+        i = 0;
+        line[i++] = (char)('1' + v);
+        line[i++] = ' ';
+        ui_note_text(ui_note_of(v), nb);
+        ui_str(line, &i, nb);
+        line[i] = 0;
+        draw_text_cached((uint8_t)(10 + v * 4), 4, y, 52, &FONT_S, line,
+                         col, 0);
+
+        /* The shape, which is what the voice IS. Given the width because
+         * it is the longest thing on the row and the one most worth
+         * reading -- "WAVE PARAPHONIC" does not fit anywhere narrower. */
+        draw_text_cached((uint8_t)(11 + v * 4), 58, y, 124, &FONT_S,
+                         FM1_SHAPE_NAME[sh], col, 0);
+
+        /* Why a voice is not being heard, named rather than left to be
+         * inferred from a dark meter. These are different problems with
+         * different fixes and a silent voice looks identical in all three.
+         * SOLO is shown on the voice that HAS it, so the one row that is
+         * causing the others to be quiet says so. */
+        i = 0;
+        if (solo == v)             ui_str(line, &i, "SOLO");
+        else if (!on)              ui_str(line, &i, "MUTE");
+        else if (dest == DEST_OFF) ui_str(line, &i, "----");
+        else if (solo != SOLO_NONE) ui_str(line, &i, "    ");
+        else                       ui_str(line, &i, FM1_DESTNAME[dest]);
+        line[i] = 0;
+        draw_text_cached((uint8_t)(12 + v * 4), 186, y, 50, &FONT_S, line,
+                         solo == v ? C_GREEN
+                                   : (heard ? C_GREY : C_RED), 0);
+
+        /* The meter: is this voice making a sound RIGHT NOW. Cached by
+         * pixel length, so a steady drone costs nothing. Clipping takes
+         * the whole bar red, the same rule the mixer ladder uses -- an
+         * overload should be readable from across a room. */
+        ui_bar((uint8_t)v, 4, y + 18, 232, 5, met, 127u,
+               fm1_drone_clipping(v) ? C_RED : (heard ? col : C_TRACK));
+    }
+
+    /* --- the footer: headroom, and whether it is saved -------------------
+     *
+     * PEAK rather than the instantaneous load, because an average is the
+     * statistic that hides the problem: an engine that fits on average and
+     * overruns one block in fifty is an engine that clicks once a second.
+     * Same thresholds and the same colours as the BENCH page, so the two
+     * screens cannot disagree about what counts as tight. */
+    /* TWO CELLS, NOT ONE, and the split is a paint decision rather than a
+     * layout one. These two facts change at completely different rates --
+     * the load figure moves whenever the peak climbs, the saved marker
+     * moves when you press something -- and a single 232 x 16 cell holding
+     * both is 7,424 bytes, 4.95 ms, repainted every time the FASTER one
+     * moves. Cut at the point where the rates differ and the expensive
+     * half is a third of the width. */
+    i = 0;
+    ui_str(line, &i, "LOAD ");
+    ui_u8((uint8_t)(pk > 255u ? 255u : pk), line + i);
+    i += 3;
+    ui_str(line, &i, "%");
+    line[i] = 0;
+    draw_text_cached(22, 4, Y_BODY + 94, 86, &FONT_S, line,
+                     pk >= 90u ? C_RED : (pk >= 60u ? C_ACC : C_GREY), 0);
+
+    /* THE UNSAVED MARKER, in words. The header's '*' is the canonical one
+     * and stays; this is the same fact at a size that can be read without
+     * looking for it, on the page that is on screen while you play. */
+    draw_text_cached(23, 96, Y_BODY + 94, 140, &FONT_S,
+                     ui_patch_dirty() ? "UNSAVED" : "SAVED",
+                     ui_patch_dirty() ? C_ACC : C_TRACK, 0);
+
+    ui_bar(8, 4, Y_BODY + 112, 232, 4, pk, 100u,
+           pk >= 90u ? C_RED : (pk >= 60u ? C_ACC : C_GREEN));
+}
+
+/* --- STORE: the patch, and what writing it costs -------------------------
+ *
+ * THIS PAGE USED TO DRAW NOTHING. It was reached by a dedicated button and
+ * gave a header, four dashes and 118 px of black.
+ *
+ * What belongs on it is not a file browser -- there is one slot, because a
+ * patch is ~687 bytes and the settings sector is 256 (UX_DESIGN section 10,
+ * open decision 4). What belongs on it is the DECISION: whether the sound
+ * on the instrument right now survives the power being pulled, how to make
+ * it survive, and why that is not automatic.
+ *
+ * The last part is the one worth having on a screen. Saving is by hand
+ * because a flash erase masks interrupts for 17.4 ms and a drone never
+ * stops to let it happen -- so the write is audible, every time. A player
+ * who knows that presses SHIFT+PATCH between phrases instead of in the
+ * middle of one, and a player who does not think the instrument glitched.
+ */
+static void ui_body_store(void)
+{
+    int dirty = ui_patch_dirty();
+
+    draw_text_box(0, Y_BODY + 6, 240, &FONT_L, dirty ? "UNSAVED" : "SAVED",
+                  dirty ? C_ACC : C_GREEN, 1);
+
+    draw_text_box(0, Y_BODY + 46, 240, &FONT_S,
+                  dirty ? "SHIFT + PATCH TO WRITE"
+                        : "FLASH MATCHES THE PANEL", C_GREY, 1);
+
+    /* Both lines always, not only while dirty: the cost of a write is a
+     * property of the instrument, and somebody reading this page to find
+     * out how saving works should not have to make it dirty first. */
+    draw_text_box(0, Y_BODY + 74, 240, &FONT_S,
+                  "A WRITE ERASES A SECTOR", C_TRACK, 1);
+    draw_text_box(0, Y_BODY + 92, 240, &FONT_S,
+                  "AND DROPS AUDIO FOR 17 MS", C_TRACK, 1);
+}
+
+/* --- PITCH: three voices against each other ------------------------------
+ *
+ * ANOTHER PAGE THAT DREW NOTHING, and the one where that cost the most.
+ *
+ * This is a three-voice drone machine. The single thing a player is doing
+ * on this page is setting how the voices sit against one another, and the
+ * audible result of a few cents of detune is not a pitch at all -- it is a
+ * BEAT, a slow swell in and out as the two waves walk past each other. Two
+ * voices seven cents apart at C3 beat once every four seconds. That rate is
+ * the sound, it is what the DETUNE knob is really setting, and the screen
+ * said `064` and left the player to count it by ear.
+ *
+ * So the page shows the three pitches, the interval between them in cents,
+ * and the beat period of each pair. All of it from the same equal-tempered
+ * table the filter cutoffs are read through.
+ *
+ * Text and nothing else -- no canvas, so this is cheap enough to sit in the
+ * 20 Hz tick, which it needs to because the notes change under it.
+ */
+static void ui_body_pitch(void)
+{
+    uint32_t chz[UI_VOICES];
+    uint8_t  v, a, b, row = 0;
+    char     line[40], nb[8];
+    uint32_t i;
+
+    for (v = 0; v < UI_VOICES; v++) {
+        int32_t cents = (int32_t)fm1_drone_get_param(v, P_DETUNE)
+                      - (int32_t)FM1_PDEF[P_DETUNE].def;
+        int32_t oct   = (int32_t)fm1_drone_get_param(v, P_OCTAVE)
+                      - (int32_t)FM1_PDEF[P_OCTAVE].def;
+        chz[v] = ui_voice_chz(v);
+
+        i = 0;
+        line[i++] = (char)('1' + v);
+        line[i++] = ' ';
+        ui_note_text((uint8_t)((int32_t)ui_note_of(v) + oct * 12), nb);
+        ui_str(line, &i, nb);
+        while (i < 8u) line[i++] = ' ';
+
+        /* The detune in cents, signed, with its unit -- the same K_CENTS
+         * spelling the knob above it uses, so the two cannot be read as
+         * different quantities. */
+        ui_i16(cents, line + i);
+        while (line[i]) i++;
+        line[i++] = 'C';
+
+        /* And what that is in hertz, which is what beats. */
+        while (i < 18u) line[i++] = ' ';
+        ui_sig4(chz[v] * 10u, "Hz", line + i);
+        while (line[i]) i++;
+        line[i] = 0;
+
+        draw_text_cached((uint8_t)(10 + v), 4, Y_BODY + 2 + (int32_t)v * 18,
+                         232, &FONT_S, line,
+                         v == ui_voice() ? C_ACC : C_ON, 0);
+    }
+
+    lcd_fill(4, Y_BODY + 58, 232, 1, C_TRACK);
+
+    /* --- the beat rates, pair by pair ------------------------------------
+     *
+     * As a PERIOD, not a frequency: "4.2s" is a thing you can hear and
+     * count, "0.24 Hz" is a thing you then have to divide. The same choice
+     * ui_rate already makes for a slow LFO, and for the same reason.
+     *
+     * Two voices more than about 20 Hz apart are not beating, they are an
+     * interval -- there is no swell to hear, only two notes -- so those
+     * read `--` rather than a period of 50 ms that describes nothing. A
+     * pair at exactly the same pitch reads LOCK: no beat at all, which is
+     * a real and useful setting rather than a missing answer.
+     */
+    for (a = 0; a < UI_VOICES; a++) {
+        for (b = (uint8_t)(a + 1); b < UI_VOICES; b++) {
+            uint32_t hi = chz[a] > chz[b] ? chz[a] : chz[b];
+            uint32_t lo = chz[a] > chz[b] ? chz[b] : chz[a];
+            uint32_t d  = hi - lo;
+
+            i = 0;
+            line[i++] = (char)('1' + a);
+            line[i++] = '-';
+            line[i++] = (char)('1' + b);
+            line[i++] = ' ';
+            if (!d)                ui_str(line, &i, "LOCK");
+            else if (d > 2000u)    ui_str(line, &i, "--");
+            else if (d < 10u)      ui_str(line, &i, ">99s");
+            else {
+                /* centi-hertz to tenths of a second: 1000 / d. */
+                uint32_t s10 = 1000u / d;
+                ui_sig4(s10 * 100u, "s", line + i);
+                while (line[i]) i++;
+            }
+            line[i] = 0;
+            draw_text_cached((uint8_t)(16 + row), 4 + (int32_t)row * 78,
+                             Y_BODY + 66, 76, &FONT_S, line,
+                             (!d || d > 2000u) ? C_TRACK : C_ON, 0);
+            row++;
+        }
+    }
+
+    draw_text_cached(22, 4, Y_BODY + 90, 232, &FONT_S,
+                     "BEAT PERIOD PER PAIR", C_TRACK, 0);
+}
+
+/* --- FILT: what the filter is doing to the sound -------------------------
+ *
+ * The third page that drew nothing, and the one with the most obvious gap:
+ * a filter page with a CUTOFF, a RESONANCE and a SLOPE on it, and no
+ * picture of the curve those three describe.
+ *
+ * A CARTOON, not a transfer function -- exactly the argument ui_body_eq
+ * already makes and for the same reason. A real magnitude response needs a
+ * square root and a logarithm per pixel and there is no FPU; what a player
+ * reads off a curve is which way it bends and how hard, which is the shape
+ * rather than the decibels. Piecewise-linear in dB, straight from the knob
+ * values.
+ *
+ * THE OTHER FILTER IS DRAWN BEHIND IT, dim. F1 and F2 are in series on one
+ * voice, so what reaches the ear is the sum of the two curves, and a page
+ * that showed only the one being edited would be showing half the answer --
+ * a lowpass at 2 kHz under a highpass at 4 kHz is silence, and on the old
+ * page there was no screen on which to notice.
+ */
+#define FLT_CV_H  62
+
+/* dB at `dx` pixels from the corner, for one filter. Same 15 px per octave
+ * as the EQ, so the two pages' slopes are directly comparable.
+ *
+ * THE FIRST VERSION OF THIS DREW A LOWPASS THAT CUT THE BASS, and a
+ * resonance peak shaped like a slab. Both faults are worth recording,
+ * because the second one is a judgement and the first was a plain inversion
+ * anybody could repeat:
+ *
+ *   - the two sub-corner branches were the wrong way round. `dx <= -CRV_OCT`
+ *     -- an octave or more BELOW the corner, where a lowpass must be flat --
+ *     took the ramp `pk * (CRV_OCT + dx) / CRV_OCT`, which is NEGATIVE and
+ *     UNBOUNDED as dx falls: at two octaves below it reads -pk, at six
+ *     octaves -5*pk. Scaled by resonance, so turning RES up visibly cut the
+ *     bottom out of a lowpass. The branch between -CRV_OCT and 0 returned a
+ *     flat `pk` instead of the ramp, which is the other half of the same
+ *     mistake and is what made the peak a one-octave PLATEAU.
+ *   - even transposed, the bump's width was fixed. Resonance raises a peak
+ *     AND narrows it; a lift that is always an octave wide reads as a step
+ *     in the response rather than as a resonance.
+ *
+ * So the shape is built the other way round now: a BASE curve that is what
+ * the mode does with no resonance at all, plus a BUMP at the corner that is
+ * the resonance and nothing else. The two are independent, which is both
+ * easier to be right about and closer to what the filter does.
+ */
+static int32_t ui_filt_db(uint8_t mode, uint8_t poles, int32_t dx,
+                          int32_t res)
+{
+    static const int32_t SLOPE[FP_NPOLES] = { 6, 12, 24 };  /* dB/octave */
+    int32_t m  = mode % F_NMODES;
+    int32_t s  = SLOPE[poles % FP_NPOLES];
+    int32_t ad = dx < 0 ? -dx : dx;
+    int32_t pk, w, bump;
+
+    if (m == F_OFF) return 0;
+
+    /* THE RESONANT PEAK: height rises with RES, half-width falls with it.
+     * Same idiom as ui_band_db's `w = 4 + (127 - res) / 8`, so the EQ page
+     * and this one draw resonance the same way and a player reading one has
+     * learned the other.
+     *
+     *   res   0  ->  pk  0 dB, w 13 px   nothing, however wide
+     *   res  64  ->  pk  9 dB, w  8 px
+     *   res 127  ->  pk 18 dB, w  3 px   tall and narrow, which is the sound
+     *
+     * Triangular rather than curved: this is a cartoon, the canvas is 62 px
+     * tall, and a straight ramp to a point reads unambiguously as a peak. */
+    pk = res * CRV_DB_MAX / 127;
+    w  = 3 + (127 - res) / 12;
+    bump = ad >= w ? 0 : pk * (w - ad) / w;
+
+    switch (m) {
+    case F_LP:
+    case F_HP:
+        /* HIGHPASS is the lowpass mirrored, so one arm of arithmetic serves
+         * both -- which is also true of the filters themselves.
+         *
+         * FLAT IN THE PASSBAND, whatever the resonance does at the corner.
+         * That is the property the old version broke. */
+        if (m == F_HP) dx = -dx;
+        return (dx <= 0 ? 0 : -dx * s / CRV_OCT) + bump;
+
+    case F_BP:
+        /* Falls away at the slope on BOTH sides, so a steep bandpass is
+         * narrow and a 6 dB one is barely a filter at all -- which is the
+         * fact the SLOPE knob is there to let you choose. */
+        return -ad * s / CRV_OCT + bump;
+
+    default:                                /* F_NOTCH */
+        /* A notch is the bump upside down and nothing else: flat at 0 dB
+         * everywhere, with a wedge taken out at the corner. Resonance
+         * NARROWS it rather than deepening it -- a notch is already as deep
+         * as it goes, and what Q buys is how much either side of it
+         * survives. The old version scaled the DEPTH by resonance, which
+         * had a zero-RES notch doing nothing at all. */
+        return ad >= w ? 0 : -(CRV_DB_MAX + 12) * (w - ad) / w;
+    }
+}
+
+static void ui_body_filt(void)
+{
+    uint8_t v  = ui_voice();
+    /* WHICH filter this page is, asked of the page's own first knob rather
+     * than of the page number -- F1 is page 3 and F2 is page 5 today, and
+     * a body that knew that would be wrong the next time a page moved. */
+    int      f2  = fm1_page_knob(&ui_nav, 0) == P_F2_CUT;
+    uint8_t  ids[2][4] = {
+        { P_F1_CUT, P_F1_RES, P_F1_TYPE, P_F1_POLE },
+        { P_F2_CUT, P_F2_RES, P_F2_TYPE, P_F2_POLE }
+    };
+    uint8_t  cut[2], res[2], mode[2], pole[2];
+    int32_t  cx[2];
+    uint8_t  k;
+    int32_t  x, mid = FLT_CV_H / 2, py[2], psum = FLT_CV_H / 2;
+    uint32_t sig = 0;
+
+    for (k = 0; k < 2u; k++) {
+        cut[k]  = fm1_drone_get_param(v, ids[k][0]);
+        res[k]  = fm1_drone_get_param(v, ids[k][1]);
+        mode[k] = fm1_drone_get_param(v, ids[k][2]);
+        pole[k] = fm1_drone_get_param(v, ids[k][3]);
+        cx[k]   = (int32_t)cut[k] * 239 / 127;
+        py[k]   = mid;
+        sig = sig * 31u + cut[k];
+        sig = sig * 31u + res[k];
+        sig = sig * 31u + mode[k];
+        sig = sig * 31u + pole[k];
+    }
+    sig = sig * 31u + (uint32_t)f2;
+
+    /* The canvas is 240 x 62 -- 29,760 bytes, 19.8 ms of blocking SPI at
+     * 12 MHz -- so it is rebuilt ONLY when one of the eight values above
+     * moved. Turning a knob that this picture does not depend on, or
+     * arriving here from a page that left these alone, costs the labels
+     * and nothing more. */
+    if (ui_pic_changed(sig)) {
+        cv_begin(240, FLT_CV_H, C_BLACK);
+        cv_line(0, mid, 239, mid, C_TRACK);                  /* 0 dB */
+
+        /* TWO PASSES, so the sum lands ON TOP of the two filters rather
+         * than being overwritten by whichever column was drawn after it.
+         * One pass drew all three per column, which left the brightest and
+         * most important curve buried under the next column's dim one. */
+        for (x = 0; x < 240; x++) {
+            for (k = 0; k < 2u; k++) {
+                int32_t db = ui_clampi(ui_filt_db(mode[k], pole[k],
+                                                  x - cx[k], (int32_t)res[k]),
+                                       CRV_DB_MIN, CRV_DB_MAX);
+                int32_t y = mid - db * mid / CRV_DB_MAX;
+                /* Each filter in its own right, dim for the one that is not
+                 * being edited. */
+                if (x) cv_line(x - 1, py[k], x, y,
+                               ((int)k == f2) ? C_ACC : C_TRACK);
+                py[k] = y;
+            }
+        }
+
+        /* AND THE SUM, which is what is actually HEARD -- the two filters
+         * are in series on one voice, so a lowpass at 2 kHz under a highpass
+         * at 4 kHz is silence, and this is the only line on the page that
+         * says so.
+         *
+         * A LINE, not a run of points. cv_pset per column draws a dotted
+         * vertical wherever the curve is steep, which on a 24 dB slope is
+         * most of it -- the one place the curve matters most is the one
+         * place points fail to join up. The two curves above were already
+         * drawn with cv_line for exactly this reason; the sum was not. */
+        for (x = 0; x < 240; x++) {
+            int32_t sum = 0, y;
+            for (k = 0; k < 2u; k++)
+                sum += ui_clampi(ui_filt_db(mode[k], pole[k], x - cx[k],
+                                            (int32_t)res[k]),
+                                 CRV_DB_MIN, CRV_DB_MAX);
+            y = mid - ui_clampi(sum, CRV_DB_MIN, CRV_DB_MAX) * mid
+                      / CRV_DB_MAX;
+            if (x) cv_line(x - 1, psum, x, y, C_ON);
+            psum = y;
+        }
+        cv_blit(0, Y_BODY);
+    }
+
+    /* The readout, always: cheap, and the part that moves on every detent. */
+    {
+        char line[40];
+        uint32_t i = 0;
+        ui_str(line, &i, f2 ? "F2 " : "F1 ");
+        ui_str(line, &i, FM1_FMODE_NAME[mode[f2] % F_NMODES]);
+        line[i] = 0;
+        draw_text_cached(10, 4, Y_BODY + FLT_CV_H + 4, 120, &FONT_S, line,
+                         (mode[f2] % F_NMODES) == F_OFF ? C_TRACK : C_ACC, 0);
+
+        i = 0;
+        ui_str(line, &i, f2 ? "F1 " : "F2 ");
+        ui_str(line, &i, FM1_FMODE_NAME[mode[!f2] % F_NMODES]);
+        line[i] = 0;
+        draw_text_cached(11, 128, Y_BODY + FLT_CV_H + 4, 108, &FONT_S, line,
+                         C_TRACK, 0);
+
+        /* THE TWO FILTERS IN SERIES, named when they cancel. A lowpass
+         * under a highpass is a bandpass; a lowpass BELOW a highpass is
+         * silence, and that is the configuration worth a word on screen
+         * because it is the one that sounds broken. */
+        i = 0;
+        if ((mode[0] % F_NMODES) == F_LP && (mode[1] % F_NMODES) == F_HP &&
+            cut[0] < cut[1])
+            ui_str(line, &i, "SERIES GAP - LITTLE PASSES");
+        else if ((mode[1] % F_NMODES) == F_LP &&
+                 (mode[0] % F_NMODES) == F_HP && cut[1] < cut[0])
+            ui_str(line, &i, "SERIES GAP - LITTLE PASSES");
+        line[i] = 0;
+        draw_text_cached(12, 4, Y_BODY + FLT_CV_H + 24, 232, &FONT_S, line,
+                         C_RED, 0);
+    }
+}
+
+/* --- CHAIN: the voice, end to end ----------------------------------------
+ *
+ * THE PICTURE fm1_pages.h HAS BEEN PROMISING IN A COMMENT FOR SOME TIME:
+ * "the body draws the chain with the selected stage marked". It was never
+ * written, so the SLOT page was four knobs over an empty screen and the one
+ * thing that would have made a SELECT between two slots discoverable -- a
+ * marker that moves when you turn it -- was the thing missing.
+ *
+ * The chain in signal order, each stage saying what is loaded in it, with
+ * a box round the slot the knobs are driving. The stages that are not slots
+ * are here because a slot's effect depends entirely on what it sits
+ * between: a comb after a 24 dB lowpass is a different instrument from the
+ * same comb in front of it, and until now there was no screen that showed
+ * the order at all.
+ */
+static void ui_body_chain(void)
+{
+    /* Seven stages, in the order the sample travels. The two SLOTs sit
+     * between the filters, which is what fm1_pages.h says they are for. */
+    static const char *const STAGE[7] = {
+        "OSC", "F1", "S1", "S2", "F2", "EQ", "AMP"
+    };
+    uint8_t v   = ui_voice();
+    uint8_t sel = ui_nav.sel[SUBJ_SLOT] % FM1_SLOTS;
+    uint8_t s;
+    char    line[24];
+    uint32_t i;
+
+    for (s = 0; s < 7u; s++) {
+        int32_t  x = 2 + (int32_t)s * 34;
+        int      is_slot = (s == 2u || s == 3u);
+        uint8_t  sn = (uint8_t)(s - 2u);
+        int      active = 1;
+        uint16_t col;
+
+        /* What is LOADED in this stage, in its own vocabulary. An empty
+         * stage reads as dashes and goes dim, which is information: the
+         * chain is mostly empty on a new patch and that should look like
+         * an empty chain rather than like a page that failed to draw. */
+        i = 0;
+        line[0] = 0;
+        switch (s) {
+        case 0:
+            ui_u8(fm1_drone_get_param(v, P_SHAPE), line);
+            break;
+        case 1: case 4: {
+            uint8_t m = fm1_drone_get_param(v, s == 1u ? P_F1_TYPE
+                                                       : P_F2_TYPE)
+                      % F_NMODES;
+            /* Three characters: the column is 34 px and "BANDPASS" is not
+             * going to fit. The full name is on the F1/F2 pages. */
+            static const char *const SHORT[F_NMODES] = {
+                "---", "LP", "BP", "HP", "NTC"
+            };
+            ui_str(line, &i, SHORT[m]);
+            line[i] = 0;
+            active = m != F_OFF;
+            break;
+        }
+        case 2: case 3: {
+            uint8_t t = fm1_drone_get_param(v, (uint8_t)P_SL(sn, P_SL_TYPE))
+                      % SL_NTYPES;
+            ui_str(line, &i, FM1_SLOT_NAME[t]);
+            line[i] = 0;
+            active = t != SL_OFF;
+            break;
+        }
+        case 5: {
+            /* The EQ is on when any band contributes. Three bands at mix
+             * zero is a bypass, and the page says so rather than claiming
+             * an EQ that is doing nothing. */
+            uint8_t b, any = 0;
+            for (b = 0; b < EQ_BANDS; b++)
+                if (fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_MIX))) any = 1;
+            ui_str(line, &i, any ? "ON" : "---");
+            line[i] = 0;
+            active = any;
+            break;
+        }
+        default:
+            ui_u8(fm1_drone_get_param(v, P_LEVEL), line);
+            break;
+        }
+
+        col = is_slot && sn == sel ? C_ACC : (active ? C_ON : C_TRACK);
+
+        draw_text_cached((uint8_t)(10 + s), x, Y_BODY + 10, 32, &FONT_S,
+                         STAGE[s], active ? C_GREY : C_TRACK, 1);
+        draw_text_cached((uint8_t)(17 + s), x, Y_BODY + 28, 32, &FONT_S,
+                         line, col, 1);
+
+        /* The arrow between stages, so this reads as a path rather than as
+         * seven unrelated columns. */
+        if (s < 6u)
+            lcd_fill((uint32_t)(x + 32), (uint32_t)(Y_BODY + 34), 2u, 1u,
+                     C_TRACK);
+    }
+
+    /* The box: four thin fills, because gfx.c has no rectangle outline and
+     * a filled one would erase the text under it -- the same construction
+     * ui_body_fxrows uses for the same reason. It IS the mapping: these
+     * knobs belong to this stage. */
+    {
+        int32_t x = 2 + (int32_t)(2u + sel) * 34 - 1;
+        int32_t y = Y_BODY + 6;
+        lcd_fill((uint32_t)x, (uint32_t)y, 34u, 1u, C_ACC);
+        lcd_fill((uint32_t)x, (uint32_t)(y + 42), 34u, 1u, C_ACC);
+        lcd_fill((uint32_t)x, (uint32_t)y, 1u, 42u, C_ACC);
+        lcd_fill((uint32_t)(x + 33), (uint32_t)y, 1u, 42u, C_ACC);
+    }
+
+    draw_text_cached(24, 4, Y_BODY + 62, 232, &FONT_S,
+                     "SELECT PICKS THE SLOT", C_TRACK, 0);
+
+    /* What the selected slot's two knobs mean, spelled from its type --
+     * the same lookup the knob labels use, so the row under the picture
+     * and the row under the knobs cannot disagree. */
+    {
+        uint8_t t = fm1_drone_get_param(v, (uint8_t)P_SL(sel, P_SL_TYPE))
+                  % SL_NTYPES;
+        i = 0;
+        line[i++] = 'S';
+        line[i++] = (char)('1' + sel);
+        line[i++] = ' ';
+        ui_str(line, &i, FM1_SLOT_NAME[t]);
+        line[i] = 0;
+        draw_text_cached(25, 4, Y_BODY + 84, 232, &FONT_S, line,
+                         t == SL_OFF ? C_TRACK : C_ACC, 0);
+    }
+}
+
+/* --- AMP: the voice's own output stage -----------------------------------
+ *
+ * Level, pan, mono and drive, with a meter -- the four knobs on this page
+ * made visible. It is the per-voice half of what the MIX page does for the
+ * four mixer channels, and it drew nothing at all.
+ *
+ * PAN IS DRAWN AS A POSITION, and goes dim when MONO is on. That mirrors
+ * the rule the knob row already applies: a live-looking control that
+ * changes nothing is the thing this instrument keeps being caught doing,
+ * and the gain stage really does ignore PAN entirely while MONO is set.
+ */
+static void ui_body_amp(void)
+{
+    uint8_t v     = ui_voice();
+    uint8_t lvl   = fm1_drone_get_param(v, P_LEVEL);
+    uint8_t pan   = fm1_drone_get_param(v, P_PAN);
+    uint8_t mono  = fm1_drone_get_param(v, P_MONO);
+    uint8_t drive = fm1_drone_get_param(v, P_DRIVE);
+    uint8_t dest  = fm1_drone_get_param(v, P_DEST) % DEST_NDEST;
+    uint8_t met   = fm1_drone_meter(v);
+    char    line[40];
+    uint32_t i;
+
+    draw_text_cached(10, 4, Y_BODY + 2, 60, &FONT_S, "LEVEL", C_GREY, 0);
+    ui_bar(0, 68, Y_BODY + 4, 168, 10, lvl, 127u, C_ACC);
+
+    draw_text_cached(11, 4, Y_BODY + 22, 60, &FONT_S, "OUT", C_GREY, 0);
+    ui_bar(1, 68, Y_BODY + 24, 168, 10, met, 127u,
+           fm1_drone_clipping(v) ? C_RED : C_GREEN);
+
+    draw_text_cached(12, 4, Y_BODY + 44, 60, &FONT_S, "PAN",
+                     mono ? C_TRACK : C_GREY, 0);
+    if (mono) {
+        /* Centred and dim: MONO forces centre, so the bar shows where the
+         * signal actually is rather than where the knob is pointing. */
+        ui_bipolar_bar(68, Y_BODY + 46, 168, 10, 0, C_TRACK);
+    } else {
+        ui_bipolar_bar(68, Y_BODY + 46, 168, 10,
+                       ((int32_t)pan - 64) * 512, C_BLUE);
+    }
+
+    draw_text_cached(13, 4, Y_BODY + 66, 60, &FONT_S, "DRIVE", C_GREY, 0);
+    ui_bar(2, 68, Y_BODY + 68, 168, 10, drive, 127u,
+           drive ? C_ACC : C_TRACK);
+
+    /* THE LAST ROW ENDS AT Y_BODY + 100 + 16 = 206, TWO PIXELS CLEAR OF
+     * Y_KEYS. It was written at +108 first, which ends at 214 -- four rows
+     * of pixels ON TOP OF THE KEYBOARD STRIP, in a region ui_body_clear
+     * stops short of and so could never erase again.
+     *
+     * That is the exact mistake ui_body_mixer's comment records against
+     * itself ("the first version put the destination row at y=210, on top
+     * of the keyboard strip"), made a second time in a new body, which is
+     * why the arithmetic is written out here as well:
+     *
+     *   body    Y_KEYS - Y_BODY        = 118 px
+     *   rows    4 x (16 label + 6 gap) =  88
+     *   footer  16 + a 2 px margin     =  18
+     *                                    ---
+     *                                    106, with 12 to spare
+     */
+    i = 0;
+    ui_str(line, &i, "TO ");
+    ui_str(line, &i, FM1_DESTNAME[dest]);
+    if (mono) ui_str(line, &i, "      MONO");
+    if (dest == DEST_OFF) ui_str(line, &i, "  NOT HEARD");
+    line[i] = 0;
+    draw_text_cached(14, 4, Y_BODY + 100, 232, &FONT_S, line,
+                     dest == DEST_OFF ? C_RED : C_GREY, 0);
+}
+
+/* --- OUT: the last stage -------------------------------------------------
+ *
+ * GLO's first page drew nothing, which left MASTER, SPREAD and HAAS as
+ * three numbers with no indication of what any of them does to the output.
+ * Two of the three are STEREO controls, and a stereo control with no
+ * picture is the hardest kind of knob to aim.
+ *
+ * OUT GAIN is deliberately not here -- it lives on MIX/SUM, which is the
+ * only screen that shows what the output is actually doing. Turning up a
+ * boost you cannot see the effect of is how an instrument ends up clipping
+ * without anyone noticing, and that argument is written out in
+ * fm1_pages.h.
+ */
+static void ui_body_out(void)
+{
+    uint8_t master = fm1_drone_get_global(G_MASTER);
+    uint8_t spread = fm1_drone_get_global(G_SPREAD);
+    int32_t haas   = (int32_t)fm1_drone_get_global(G_HAAS) - 64;
+    uint8_t pk     = fm1_drone_sum_meter();
+
+    draw_text_cached(10, 4, Y_BODY + 2, 60, &FONT_S, "MASTER", C_GREY, 0);
+    ui_bar(0, 68, Y_BODY + 4, 168, 10, master, 127u, C_ACC);
+
+    draw_text_cached(11, 4, Y_BODY + 22, 60, &FONT_S, "SUM", C_GREY, 0);
+    ui_bar(1, 68, Y_BODY + 24, 168, 10, pk, 127u,
+           pk >= 120u ? C_RED : (pk >= 96u ? C_BLUE : C_GREEN));
+
+    /* --- the stereo field ------------------------------------------------
+     *
+     * SPREAD widens, HAAS leans. Drawn as one picture because they act on
+     * the same thing and fight each other: a wide image pushed hard to one
+     * side by a Haas delay is not wider, it is lopsided, and two numbers in
+     * a column will never say that.
+     *
+     * The bar grows from the centre in BOTH directions by the spread, and
+     * the whole of it slides by the Haas. L and R mark the ends so the
+     * lean has something to be read against.
+     */
+    {
+        int32_t cx = 4 + 232 / 2;
+        int32_t half = 8 + (int32_t)spread * (232 / 2 - 12) / 127;
+        int32_t lean = haas * (232 / 2 - 12) / 64;
+        int32_t x0 = cx + lean - half, x1 = cx + lean + half;
+        int32_t y = Y_BODY + 52;
+
+        if (x0 < 4)   x0 = 4;
+        if (x1 > 236) x1 = 236;
+
+        draw_text_cached(12, 4, Y_BODY + 44, 60, &FONT_S, "FIELD", C_GREY, 0);
+
+        /* Written edge to edge every time, so the image never has to be
+         * cleared and never leaves a tail -- the self-erasing rule every
+         * live element on this instrument follows. */
+        lcd_fill(4, (uint32_t)y, (uint32_t)(x0 - 4), 12u, C_BLACK);
+        lcd_fill((uint32_t)x0, (uint32_t)y, (uint32_t)(x1 - x0), 12u,
+                 spread ? C_BLUE : C_TRACK);
+        lcd_fill((uint32_t)x1, (uint32_t)y, (uint32_t)(236 - x1), 12u,
+                 C_BLACK);
+        /* The centre, so a mono image reads as a thing sitting in the
+         * middle rather than as a bar that failed to grow. */
+        lcd_fill((uint32_t)cx, (uint32_t)(y - 3), 1u, 18u, C_GREY);
+
+        draw_text_cached(13, 4, Y_BODY + 70, 232, &FONT_S,
+                         "L                                       R",
+                         C_TRACK, 0);
+    }
+
+    {
+        char line[40];
+        uint32_t i = 0;
+        ui_str(line, &i, spread ? "WIDE" : "MONO IMAGE");
+        while (i < 12u) line[i++] = ' ';
+        if (haas) {
+            ui_str(line, &i, haas < 0 ? "LEANS L" : "LEANS R");
+        }
+        line[i] = 0;
+        draw_text_cached(14, 4, Y_BODY + 94, 232, &FONT_S, line, C_TRACK, 0);
     }
 }
 
@@ -2089,26 +3319,26 @@ static void ui_body_fxrows(void)
  * that hides the problem: an engine that fits on average and overruns one
  * block in fifty is an engine that clicks once a second.
  */
-static void ui_draw_load(int32_t y)
+/* THE USB CAPTURE ENDPOINT, and nothing else -- this used to be the lower
+ * half of a `ui_draw_load` that also printed CPU and PEAK, and it lived on
+ * HOME.
+ *
+ * It has moved to BENCH for two reasons and only one of them is the paint
+ * cost. The honest one first: this answers a question about a HOST, not
+ * about the instrument. "Has the DAW opened the streaming interface" is not
+ * something a player wants on the screen they look at while playing, and it
+ * is sitting beside the rest of the diagnostics now.
+ *
+ * The other: it is 234 x 16, one lcd_data of 7,488 bytes, 4.99 ms at
+ * 12 MHz -- and PKT changes at roughly a kilohertz, so printing it in
+ * thousands was already needed to stop it missing its cache on every
+ * single tick. Together with the CPU row above it, HOME measured 9.710 ms
+ * worst paint sitting idle with nobody touching the instrument. That was
+ * the most expensive thing running on a quiet device, to show two rows of
+ * text.
+ */
+static void ui_draw_uac(int32_t y)
 {
-    uint32_t n = load_frames ? load_frames : 1u;
-    uint32_t now = (load_ticks * 441u) / (2400u * n);
-    uint32_t pk  = (load_peak  * 441u) / (2400u * n);
-    char line[40];
-    uint32_t i = 0;
-
-    ui_str(line, &i, "CPU ");
-    ui_u8((uint8_t)(now > 255u ? 255u : now), line + i);
-    i += 3;
-    ui_str(line, &i, "%  PEAK ");
-    ui_u8((uint8_t)(pk > 255u ? 255u : pk), line + i);
-    i += 3;
-    ui_str(line, &i, "%");
-    line[i] = 0;
-
-    draw_text_cached(10, 6, y, 234, &FONT_S, line,
-                     pk >= 90u ? C_RED : (pk >= 60u ? C_ACC : C_GREY), 0);
-
     /* The USB capture endpoint, on screen.
      *
      * The whole instrument rests on a DAW recording this device digitally,
@@ -2148,7 +3378,7 @@ static void ui_draw_load(int32_t y)
             u[j++] = 'k';
         }
         u[j] = 0;
-        draw_text_cached(11, 6, y + 16, 234, &FONT_S, u,
+        draw_text_cached(11, 8, y, 232, &FONT_S, u,
                       uac.go ? C_ON : (uac.alt ? C_ACC : C_TRACK), 0);
     }
 }
@@ -2171,41 +3401,64 @@ static void ui_body_eq(void)
     int32_t x, py = mid;
     uint8_t b;
     int32_t cx[EQ_BANDS];
-
-    cv_begin(240, EQ_CV_H, C_BLACK);
-    cv_line(0, mid, 239, mid, C_TRACK);                 /* 0 dB */
+    uint32_t sig = sel;
 
     for (b = 0; b < EQ_BANDS; b++)
         cx[b] = (int32_t)fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_FRQ))
               * 239 / 127;
 
-    for (x = 0; x < 240; x++) {
-        int32_t db = 0, y;
-        for (b = 0; b < EQ_BANDS; b++) {
-            uint8_t mode = fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_MODE));
-            int32_t gain = (int32_t)fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_GAIN)) - 64;
-            int32_t res  = fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_RES));
-            int32_t mix  = fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_MIX));
-            /* MIX scales what the band contributes, so a band blended to
-             * half really is half a band on the curve. */
-            db += ui_band_db(b, mode, x - cx[b], gain, res) * mix / 127;
-        }
-        db = ui_clampi(db, CRV_DB_MIN, CRV_DB_MAX);
-        y = mid - db * mid / CRV_DB_MAX;
-        if (x) cv_line(x - 1, py, x, y, C_ACC);
-        py = y;
+    /* EVERY VALUE THE PICTURE BELOW IS BUILT FROM, and the selected band,
+     * which moves a marker inside it. Thirteen bytes; anything not in here
+     * cannot change a pixel of the canvas.
+     *
+     * THIS IS THE TALLEST CANVAS IN THE INSTRUMENT -- 240 x 70, 33,600
+     * bytes, 22.4 ms of blocking SPI -- and until now it was rebuilt on
+     * EVERY DETENT of four knobs. Most of those detents moved a value by
+     * one step, which a cartoon fifteen pixels to the octave cannot
+     * show: 22 ms of going deaf to redraw an identical picture.
+     *
+     * lcd.c still chunks it into thirty-three transfers of 1024 so the
+     * pump runs across it when it IS redrawn. That stopped the repaint
+     * from starving MIDI; this stops most of the repaints from happening. */
+    for (b = 0; b < EQ_BANDS; b++) {
+        sig = sig * 31u + fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_FRQ));
+        sig = sig * 31u + fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_GAIN));
+        sig = sig * 31u + fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_RES));
+        sig = sig * 31u + fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_MIX));
+        sig = sig * 31u + fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_MODE));
     }
 
-    /* Each band's centre, the selected one picked out. This is the part that
-     * makes SELECT discoverable: turn it and a marker moves. */
-    for (b = 0; b < EQ_BANDS; b++) {
-        uint16_t col = (b == sel) ? C_ACC : C_TRACK;
-        cv_rect(cx[b], b == sel ? 0 : mid - 4, 1, b == sel ? EQ_CV_H : 8, col);
+    if (ui_pic_changed(sig)) {
+        cv_begin(240, EQ_CV_H, C_BLACK);
+        cv_line(0, mid, 239, mid, C_TRACK);                 /* 0 dB */
+
+        for (x = 0; x < 240; x++) {
+            int32_t db = 0, y;
+            for (b = 0; b < EQ_BANDS; b++) {
+                uint8_t mode = fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_MODE));
+                int32_t gain = (int32_t)fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_GAIN)) - 64;
+                int32_t res  = fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_RES));
+                int32_t mix  = fm1_drone_get_param(v, (uint8_t)P_EQ(b, P_EQ_MIX));
+                /* MIX scales what the band contributes, so a band blended to
+                 * half really is half a band on the curve. */
+                db += ui_band_db(b, mode, x - cx[b], gain, res) * mix / 127;
+            }
+            db = ui_clampi(db, CRV_DB_MIN, CRV_DB_MAX);
+            y = mid - db * mid / CRV_DB_MAX;
+            if (x) cv_line(x - 1, py, x, y, C_ACC);
+            py = y;
+        }
+
+        /* Each band's centre, the selected one picked out. This is the part
+         * that makes SELECT discoverable: turn it and a marker moves -- so
+         * `sel` is in the signature above, or turning it would move
+         * nothing. */
+        for (b = 0; b < EQ_BANDS; b++) {
+            uint16_t col = (b == sel) ? C_ACC : C_TRACK;
+            cv_rect(cx[b], b == sel ? 0 : mid - 4, 1, b == sel ? EQ_CV_H : 8, col);
+        }
+        cv_blit(0, Y_BODY);
     }
-    /* The tallest canvas in the instrument -- 240 x 70, 33600 bytes, 22.4 ms
-     * -- and it repaints on every detent of four knobs. lcd.c sends it as
-     * thirty-three transfers of 1024, each one a place the pump can run. */
-    cv_blit(0, Y_BODY);
 
     {
         static const char *const BAND[EQ_BANDS] = { "LOW", "MID", "HIGH" };
@@ -2219,41 +3472,6 @@ static void ui_body_eq(void)
         line[i] = 0;
         draw_text_box(190, Y_BODY + EQ_CV_H + 6, 48, &FONT_S, line, C_ON, 1);
     }
-}
-
-/* All four voices at once: the page you return to to see the whole
- * instrument. Not editable -- that is what the other menus are for. */
-static void ui_body_home(void)
-{
-    uint8_t v;
-
-    for (v = 0; v < UI_VOICES; v++) {
-        char line[56], nb[8];
-        uint32_t i = 0;
-        uint8_t sh = fm1_drone_get_param(v, P_SHAPE);
-        uint8_t dest = fm1_drone_get_param(v, P_DEST);
-
-        ui_note_text(ui_note_of(v), nb);
-
-        line[i++] = (char)('1' + v);
-        line[i++] = ' ';
-        ui_str(line, &i, nb);
-        while (i < 8u) line[i++] = ' ';
-        ui_str(line, &i, FM1_SHAPE_NAME[sh % FM1_NSHAPES]);
-        while (i < 26u) line[i++] = ' ';
-        ui_str(line, &i, FM1_DESTNAME[dest % DEST_NDEST]);
-        line[i] = 0;
-
-        draw_text_cached((uint8_t)(12 + v), 6, Y_BODY + (int32_t)v * 22, 234, &FONT_S, line,
-                      v == ui_voice() ? C_ACC
-                                      : (dest == DEST_OFF ? C_GREY : C_ON), 0);
-    }
-
-    /* HOME is "what is the instrument doing", and on a device with a fixed
-     * audio budget that includes how much of it is left. */
-    /* Two rows of 16 from here: 176..191 and 192..207, the last pixel
-     * before Y_KEYS. The voice rows above end at 172. */
-    ui_draw_load(Y_BODY + (int32_t)UI_VOICES * 22 - 2);
 }
 
 /* `clear` blanks the body first. That is right when the PAGE CHANGES -- the
@@ -2484,19 +3702,32 @@ static void ui_draw_body(int clear)
     /* Named, not inferred. This used to test `menu == M_MIX`, which was
      * true of BOTH mix pages -- so the bus page drew the voice mixer and
      * showed four voice strips where the channels should have been. */
-    if (p->body == PB_BENCH)   { ui_body_bench(); return; }
-    if (p->body == PB_CHAN)    { ui_body_chan(); return; }
-    if (p->body == PB_SUM)     { ui_body_sum();  return; }
-    if (p->body == PB_MODS)    { ui_body_mods(); return; }
-    if (p->body == PB_MTX)     { ui_body_matrix(); return; }
-    if (p->body == PB_FXROWS)  { ui_body_fxrows(); return; }
-    if (p->body == PB_ENV)     { ui_body_menv(); return; }
+    switch (p->body) {
+    case PB_BENCH:  ui_body_bench();  return;
+    case PB_CHAN:   ui_body_chan();   return;
+    case PB_SUM:    ui_body_sum();    return;
+    case PB_MODS:   ui_body_mods();   return;
+    case PB_MTX:    ui_body_matrix(); return;
+    case PB_FXROWS: ui_body_fxrows(); return;
+    case PB_ENV:    ui_body_menv();   return;
+    case PB_VCAENV: ui_body_env();    return;
+    case PB_HOME:   ui_body_home();   return;
+    case PB_STORE:  ui_body_store();  return;
+    case PB_PITCH:  ui_body_pitch();  return;
+    case PB_FILT:   ui_body_filt();   return;
+    case PB_CHAIN:  ui_body_chain();  return;
+    case PB_AMP:    ui_body_amp();    return;
+    case PB_OUT:    ui_body_out();    return;
+    default: break;
+    }
     if (p->banks)               { ui_body_rows();  return; }
-    if (ui_nav.menu == M_HOME) { ui_body_home();  return; }
-    if (ui_nav.menu == M_ENV)  { ui_body_env();   return; }
-    if (ui_nav.menu == M_LFO)  { ui_body_lfo();   return; }
-    /* M_MOD has no menu-level body any more: its one page is the matrix,
-     * dispatched by PB_MTX above. */
+    /* NO MENU-NAME INFERENCE IS LEFT. The three tests that used to sit here
+     * -- menu == M_HOME, M_ENV, M_LFO -- are all page BODIES now, which is
+     * what the `body` field exists for and what its comment in fm1_pages.h
+     * warns about: inference is how the bus page came to draw the voice
+     * mixer. The M_LFO one was already dead, because both LFO pages carry
+     * PB_MODS and both envelope pages carry PB_ENV, so ui_body_lfo had not
+     * been reachable for some time. */
 
     /* The EQ page, asked of the table rather than hardcoded by page number:
      * its first knob is a band frequency. */
@@ -2610,24 +3841,41 @@ static void ui_draw(void)
 static void ui_tick(void)
 {
     if (rescue_count) { ui_draw(); return; }
-    switch (ui_nav.menu) {
-    case M_HOME:
-        ui_draw_load(Y_BODY + (int32_t)UI_VOICES * 22 - 2);
+
+    /* ASKED OF THE PAGE'S BODY, NOT OF ITS MENU. This was a switch over
+     * ui_nav.menu with a fall-through and a special case inside it, and the
+     * special case existed because one menu held two kinds of page: the LFO
+     * menu's envelope pages are a picture of PARAMETERS with one highlight
+     * moving on it, and ticking them whole redrew a 30720-byte curve twenty
+     * times a second to move a word. Splitting MENV out has not made that
+     * distinction go away -- it is a property of what the page DRAWS, not of
+     * which button opened it -- so it is settled here by body, once.
+     *
+     * The rule: a body ticks if something on it moves WITHOUT anyone
+     * touching a control. Everything else is repainted by ui_draw when its
+     * signature changes, and repainting it here would be pixels spent to
+     * show a value that cannot have moved. */
+    switch (fm1_nav_page(&ui_nav)->body) {
+    /* Five labels, one of which may have taken the highlight. Two cells at
+     * most, and nothing at all while the stage holds -- which on a drone is
+     * most of the time. */
+    case PB_ENV:
+        ui_env_tick();
         break;
-    case M_LFO:
-        /* The four MODULATION ENVELOPES live in this menu too, and their
-         * body is not live the way an LFO column is. It is a picture of
-         * parameters with one highlight moving on it, so repainting the
-         * whole thing here redrew a 30720-byte curve twenty times a second
-         * to move a word -- which is what made the ENV page starve MIDI.
-         * Asked of the page's body, not of the menu, so the LFO pages keep
-         * the full-body tick they actually need. */
-        if (fm1_nav_page(&ui_nav)->body == PB_ENV) { ui_env_tick(); break; }
-        /* fall through */
-    case M_MIX:
-    case M_MOD:     /* the modulator columns move without anyone touching a knob */
+
+    /* Live: meters, scope traces, modulator columns, matrix activity bars.
+     * These move on their own and are the reason a tick exists. */
+    case PB_HOME:
+    case PB_CHAN:
+    case PB_SUM:
+    case PB_MODS:
+    case PB_MTX:
+    case PB_AMP:
+    case PB_OUT:
+    case PB_PITCH:
         ui_draw_body(0);
         break;
+
     default:
         break;
     }
@@ -2637,11 +3885,30 @@ static void ui_tick(void)
  * A menu button is lit while its menu is open and BLINKS when there are pages
  * behind the one showing. That blink is the only hint a menu has more than
  * one page -- without it, pages beyond the first are invisible. */
+/* THE MENU ENUM'S ORDER IS THE PANEL'S ORDER, so this table is the top row
+ * followed by the bottom row's three menu keys -- and a wrong entry is
+ * visible as a row that does not read like the overlay, rather than as a
+ * light that comes on in the wrong place three sessions later.
+ *
+ * DESIGNATED INITIALISERS because this is bug family 12 in miniature: an
+ * array sized by a count, filled by hand, beside a table that grows. The
+ * old form was POSITIONAL -- nine bare values whose meaning came from their
+ * order -- so reordering the menu enum silently repointed every LED, and
+ * this reorganisation did exactly that. Naming the index makes a reorder a
+ * no-op and a typo a duplicate the compiler rejects.
+ *
+ * WHAT IS STILL NOT CAUGHT, said out loud rather than assumed away: adding a
+ * menu and forgetting its key here leaves a zero, and zero is BTN_OCT_DOWN,
+ * so the new menu would light the octave key and leave its own dark. C has
+ * no way to assert "no element was defaulted" over a static array, and the
+ * sentinel tricks that look like one only check the LENGTH, which is already
+ * M_NMENU. If a menu is ever added, add its key in the same edit. */
 static void ui_leds(void)
 {
     static const uint8_t BTN[M_NMENU] = {
-        UI_B_EDIT, UI_B_ENV, UI_B_LFO, UI_B_MOD, UI_B_FX, UI_B_MIX,
-        UI_B_GLO, UI_B_HOME, UI_B_SAVE
+        [M_EDIT]  = UI_B_EDIT,  [M_LFO] = UI_B_LFO,   [M_ENV] = UI_B_ENV,
+        [M_MENV]  = UI_B_MENV,  [M_FX]  = UI_B_FX,    [M_GLO] = UI_B_GLO,
+        [M_PATCH] = UI_B_PATCH, [M_MIX] = UI_B_MIX,   [M_MTX] = UI_B_MTX,
     };
     uint8_t m;
     uint32_t blink = (fm1_ms / 400u) & 1u;

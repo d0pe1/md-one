@@ -12,7 +12,7 @@ command numbers are documented there and mirrored below.
     fm1_bridge.py bench             # the instrument's own counters, once
     fm1_bridge.py bench --clear     # ... and zero the peaks, starting a window
     fm1_bridge.py bench --watch     # ... repeating, so a peak can be seen settle
-    fm1_bridge.py save              # write the patch to flash NOW (SHIFT+SAVE)
+    fm1_bridge.py save              # write the patch to flash NOW (SHIFT+PATCH)
     fm1_bridge.py describe          # the instrument's own parameter descriptors
     fm1_bridge.py describe FX 0     # ... one block, or one instance of one
     fm1_bridge.py describe --full   # ... every one of the 494, listed
@@ -49,6 +49,7 @@ R_DESC, R_PARAM = 0x47, 0x48
 T_CLEAR = 0x01                   # zero the peaks AFTER sampling them
 
 FEAT_PARAM = 0x01                # DESCRIBE / PARAM_GET / PARAM_SET are there
+FEAT_ENUM = 0x02                 # 04 ESET label sets, and a descriptor revision
 
 ACK = {
     0: "ok",
@@ -63,11 +64,12 @@ ACK = {
 CHUNK = 112
 
 # Descriptor record tags -- br_desc_block / br_desc_ctrl / br_desc_field.
-D_BLOCK, D_CTRL, D_FIELD = 0x01, 0x02, 0x03
+D_BLOCK, D_CTRL, D_FIELD, D_ESET = 0x01, 0x02, 0x03, 0x04
 
 BF_VOICE = 0x01                  # instances are voice-major: voice = inst/per
 CF_DYNAMIC = 0x01                # the name follows the channel's loaded TYPE
 CF_INERT = 0x02                  # ... and this type does not use the slot
+EF_DYNAMIC = 0x01                # a label set whose members follow the TYPEs
 
 def load_kinds():
     """How a value is SHOWN -- the K_* enum in dsp/engine/fm1_params.h.
@@ -140,18 +142,27 @@ def crc16(data):
 
 
 def parse_desc(stream):
-    """A descriptor record stream -> (blocks by id, controls, patch fields).
+    """A record stream -> (blocks by id, controls, patch fields, label sets).
 
     TAG, LENGTH, payload, and every name is length-prefixed. Between the two
     an old tool skips a record type a newer instrument invented AND a field
     appended after the name of one it does know -- the same append-only rule
     the telemetry frame follows, and the reason this can be parsed by a host
-    written before either existed.
+    written before either existed. Both halves of that rule are exercised
+    here: `04` ESET is a record type that did not exist, and a control's
+    label-set reference is a byte appended after its name. A tool built
+    against the older firmware skips each by its length and is unaffected.
+
+    `sets` is {id: {"flags", "total", "names": [...]}}. A set arrives in as
+    many records as its members need -- a record's LEN is one byte and
+    Braids' 48 shapes and the matrix's 203 targets both overflow it -- so
+    each carries `first`, the member index it starts at, and `total`, the
+    whole size. Reassembled here, checked for holes by the caller.
     """
     def name_at(p, i):
         return p[i + 1:i + 1 + p[i]].decode("ascii", "replace")
 
-    blocks, controls, fields, i = {}, [], {}, 0
+    blocks, controls, fields, sets, i = {}, [], {}, {}, 0
     while i + 2 <= len(stream):
         tag, n = stream[i], stream[i + 1]
         p = stream[i + 2:i + 2 + n]
@@ -168,7 +179,27 @@ def parse_desc(stream):
                 "block": p[0], "inst": p[1], "ctl": p[2],
                 "max": p[3], "def": p[4], "kind": p[5], "flags": p[6],
                 "off": p[7] | (p[8] << 8), "name": name_at(p, 9),
+                # APPENDED AFTER THE NAME: which label set this control's
+                # values are drawn from, 0 for a control that is not an
+                # enumeration. Read only if the record is long enough to
+                # carry it, which is the append-only rule from the reading
+                # end -- an instrument that predates label sets simply
+                # reports none.
+                "set": (p[10 + p[9]] if len(p) > 10 + p[9] else 0),
             })
+        elif tag == D_ESET:
+            # A MEMBER NAME LIST -- what a host shows instead of "SOURCE = 4".
+            # Sent ONCE per reply however many controls reference it: the
+            # thirty-two matrix slots share one 13-name source list and one
+            # 203-name target list, and inlining those into each control
+            # record would have put ~52 KB on a wire whose whole walk is 9.
+            e = sets.setdefault(p[0], {"flags": p[1], "total": p[2],
+                                       "names": {}})
+            e["flags"], e["total"] = p[1], p[2]
+            j, k = 5, p[4]
+            for m in range(k):
+                e["names"][p[3] + m] = name_at(p, j)
+                j += 1 + p[j]
         elif tag == D_FIELD:
             # WHERE THE PATCH IMAGE KEEPS THINGS, taken off the real struct
             # by the device. This is what joins a 45 CHANGE offset to a
@@ -178,7 +209,20 @@ def parse_desc(stream):
                                      "len": p[2] | (p[3] << 8)}
         # Any other tag is from a newer instrument and is skipped by its
         # length, which is the whole reason the records carry one.
-    return blocks, controls, fields
+    return blocks, controls, fields, sets
+
+
+def member_name(sets, ctrl, value):
+    """What value `value` of control `ctrl` is CALLED, or None.
+
+    THE JOIN THE WHOLE RECORD TYPE EXISTS FOR, and the reference decoder a
+    plugin can be checked against. None means the control is not an
+    enumeration, or the instrument predates label sets, or the value is past
+    the end of the set -- all three are "show the number", which is what a
+    host did for every one of these before.
+    """
+    e = sets.get(ctrl.get("set", 0)) if ctrl else None
+    return e["names"].get(value) if e else None
 
 
 class Bridge:
@@ -264,14 +308,21 @@ class Bridge:
             "bytes": b[6] | (b[7] << 8),
             "feat": b[8] if len(b) > 8 else 0,
             "blocks": b[9] if len(b) > 9 else 0,
+            # THE DESCRIPTOR SET'S REVISION. Appended, like every byte above
+            # it, so an instrument that predates it reports 0 -- which a host
+            # reads as "cannot validate a cache, walk it".
+            "rev": (b[10] | (b[11] << 8)) if len(b) > 11 else 0,
         }
 
     def describe(self, block=None, inst=None):
-        """The device's own parameter descriptors, as (blocks, controls).
+        """The device's own descriptors, as (blocks, controls, fields, sets).
 
         `blocks`   dicts keyed by id: name, flags, per, ninst, nctl
         `controls` dicts in walk order: block, inst, ctl, max, def, kind,
-                   flags, name
+                   flags, off, name, set
+        `fields`   the patch image's own layout, keyed by field name
+        `sets`     label sets keyed by id: the member names a host shows
+                   instead of a bare integer
 
         The stream is a sequence of TAG, LEN, payload records so a host can
         skip a record type it does not know; the CRC at the end covers the
@@ -313,7 +364,7 @@ class Bridge:
         """
         out = {}
         for i in range(nblocks):
-            blocks, _, _ = self.describe(i, 0)
+            blocks = self.describe(i, 0)[0]
             out.update(blocks)
         return out
 
@@ -369,7 +420,7 @@ class Bridge:
         return parse_tele(b)
 
     def save(self):
-        """Write the patch to flash now -- what SHIFT + SAVE does.
+        """Write the patch to flash now -- what SHIFT + PATCH does.
 
         Here so the one expensive thing the instrument does can be provoked
         from a host while the telemetry window is open. It erases a 4 KiB
@@ -1055,7 +1106,7 @@ def desc_selftest():
     back = b"".join(unpack7(f) for f in frames)[:len(stream)]
     assert back == stream, "a descriptor stream did not survive the packing"
 
-    blocks, controls, fields = parse_desc(back)
+    blocks, controls, fields, sets = parse_desc(back)
     assert set(blocks) == {5, 9}, blocks
     assert blocks[5]["name"] == "FX" and blocks[5]["nctl"] == 25
     assert blocks[9]["name"] == "MD" and blocks[9]["ninst"] == 32
@@ -1080,12 +1131,59 @@ def desc_selftest():
     assert len(split) > 1 and len(big) % CHUNK, "the split case did not split"
     assert len(parse_desc(rebuilt)[1]) == 40, "a split record was lost"
 
+    # --- the label sets ----------------------------------------------------
+    # The two halves of the append-only rule, exercised rather than asserted
+    # in prose: a record type this tool's predecessor never saw (04 ESET),
+    # and a byte appended after a name in a record it did. The control
+    # records above carry NO set byte -- they are built exactly as the older
+    # firmware built them -- and parse back with set 0, which is the claim
+    # that an old instrument still reads.
+    assert all(c["set"] == 0 for c in controls), (
+        "a record with no set byte should report no set")
+
+    def eset(i, flags, total, first, names):
+        p = bytes([i, flags, total, first, len(names)])
+        for n in names:
+            p += nm(n)
+        return bytes([D_ESET, len(p)]) + p
+
+    def ctrl_s(i, inst, c, mx, df, kind, flags, off, name, st):
+        p = (bytes([i, inst, c, mx, df, kind, flags, off & 0xFF, off >> 8])
+             + nm(name) + bytes([st]))
+        return bytes([D_CTRL, len(p)]) + p
+
+    # A set delivered in TWO records, which is what a long one does: the LEN
+    # byte caps a record at 255 and FM1_SHAPE_NAME is 48 names of up to 15
+    # characters. `first` is what joins the pieces.
+    lab = (eset(5, 0, 4, 0, ["OFF", "CHORUS"])
+           + eset(5, 0, 4, 2, ["FOLD", "DRIVE"])
+           + eset(14, EF_DYNAMIC, 3, 0, ["---", "V1 PITCH", "FX1 DECAY"])
+           + ctrl_s(5, 0, 0, 3, 0, 12, 0, 193, "FX1 TYPE", 5)
+           + ctrl_s(9, 0, 1, 2, 0, 24, 0, 372, "TARGET", 14))
+    _, lc, _, ls = parse_desc(lab)
+    assert set(ls) == {5, 14}, ls
+    assert ls[5]["total"] == 4 and len(ls[5]["names"]) == 4, ls[5]
+    assert ls[5]["names"][3] == "DRIVE", ls[5]
+    assert ls[14]["flags"] & EF_DYNAMIC
+    assert lc[0]["set"] == 5 and lc[1]["set"] == 14
+    # And the join the plugin makes: a value, through its control's set, to
+    # a word. This is the whole point of the record type.
+    assert member_name(ls, lc[0], 1) == "CHORUS"
+    assert member_name(ls, lc[1], 2) == "FX1 DECAY"
+    assert member_name(ls, lc[0], 9) is None, "a value past the set has no name"
+    assert member_name(ls, controls[0], 0) is None, "set 0 names nothing"
+    print("    label sets: %d sets reassembled from %d records, a value "
+          "resolved to a word" % (len(ls), 3))
+
     print("  DESCRIPTORS -- %d bytes of synthetic records, %d frames, parsed "
           "back:\n    %d patch fields, %d blocks, %d controls, one unknown "
           "record type skipped"
           % (len(stream), nframes, len(fields), len(blocks), len(controls)))
-    print("    and %d records over %d frames with every boundary mid-record\n"
+    print("    and %d records over %d frames with every boundary mid-record"
           % (40, len(split)))
+    print("    %d label sets from 3 records -- one split in two and rejoined "
+          "by `first` --\n    and FX1 TYPE = 1 resolved to CHORUS; records "
+          "with no set byte report none\n" % len(ls))
 
 
 def selftest():
@@ -1215,7 +1313,7 @@ def describe(br, nfo, block=None, inst=None, full=False):
     duplicates. dsp/tests/test_blocks.cc makes the stronger claim on the
     device side -- that each triple lands on its own flat index.
     """
-    blocks, controls, fields = br.describe(block, inst)
+    blocks, controls, fields, sets = br.describe(block, inst)
     whole = block is None
 
     # THE PATCH IMAGE'S OWN SHAPE, reported rather than assumed. A host whose
@@ -1298,21 +1396,84 @@ def describe(br, nfo, block=None, inst=None, full=False):
         print("  (%d read '----' -- a slot the loaded effect does not use)"
               % sum(1 for c in dyn if c["flags"] & CF_INERT))
 
+    # --- THE LABEL SETS ----------------------------------------------------
+    #
+    # What a host shows instead of "SOURCE = 4". Checked rather than merely
+    # listed, because the two ways a set can be wrong are both silent: a set
+    # with holes in it leaves a step unnamed, and a set whose size is not the
+    # control's `max + 1` means either the host offers a step the device will
+    # clamp away or -- the one this project has already paid for -- members
+    # that exist and are named become unreachable. Recurring bug family 12,
+    # docs/HANDOFF.md: the matrix SOURCE declared max 5 against eleven named
+    # sources and five of them were unselectable for as long as they existed.
+    if sets:
+        for i, e in sorted(sets.items()):
+            miss = [m for m in range(e["total"]) if m not in e["names"]]
+            if miss:
+                raise SystemExit("  label set %d is missing members %s -- a "
+                                 "record was dropped" % (i, miss[:8]))
+        bad = [(c, sets[c["set"]]) for c in controls
+               if c["set"] and c["set"] in sets
+               and sets[c["set"]]["total"] != c["max"] + 1]
+        if bad:
+            c, e = bad[0]
+            raise SystemExit(
+                "  (%d,%d,%d) %s has max %d -- %d steps -- but its label set "
+                "holds %d names. A max that lags its name table makes the "
+                "extra members unreachable."
+                % (c["block"], c["inst"], c["ctl"], c["name"], c["max"],
+                   c["max"] + 1, e["total"]))
+        unknown = sorted({c["set"] for c in controls
+                          if c["set"] and c["set"] not in sets})
+        if unknown:
+            raise SystemExit("  controls reference label sets %s that the "
+                             "reply never sent" % unknown)
+
+        used = sum(1 for c in controls if c["set"])
+        print()
+        print("  %d label sets, %d member names, referenced by %d of the %d "
+              "controls"
+              % (len(sets), sum(len(e["names"]) for e in sets.values()),
+                 used, len(controls)))
+        print("  every set's size is its control's max + 1, and no set has a "
+              "hole in it")
+        print()
+        print("  %-4s %-8s %-5s %s" % ("set", "members", "", "names"))
+        for i, e in sorted(sets.items()):
+            names = [e["names"][m] for m in range(e["total"])]
+            shown = ", ".join(names[:8]) + (" ..." if len(names) > 8 else "")
+            print("  %-4d %-8d %-5s %s"
+                  % (i, e["total"],
+                     "SNAP" if e["flags"] & EF_DYNAMIC else "", shown))
+        if any(e["flags"] & EF_DYNAMIC for e in sets.values()):
+            print("  SNAP: those members follow the loaded TYPEs and are a "
+                  "snapshot, exactly like the DYNAMIC controls above --")
+            print("        re-read the block when a TYPE moves rather than "
+                  "trusting a cached copy.")
+
     # Instance 0 of each block is the readable summary of a WHOLE walk. A
     # narrow describe was asked for by instance, so list what it returned --
     # `describe MD 31` showing nothing was the first version of this.
     rows = controls if (full or not whole) else \
         [c for c in controls if c["inst"] == 0]
     print("\n  %-14s %-8s %-12s %-4s %-4s %-8s %s"
-          % ("triple", "block", "name", "max", "def", "kind", "patch byte"))
+          % ("triple", "block", "name", "max", "def", "kind",
+             "patch byte / default, by name"))
     for c in rows:
         b = blocks[c["block"]]
         tag = ""
         if c["flags"] & CF_INERT:
-            tag = "   inert on this type"
+            tag = "inert on this type"
         elif c["flags"] & CF_DYNAMIC:
-            tag = "   dynamic"
-        print("  (%2d,%3d,%3d) %-8s %-12s %-4d %-4d %-8s %-4d%s"
+            tag = "dynamic"
+        # THE DEFAULT, SPELLED. The column that makes the label sets
+        # visible at a glance, and the reference a plugin checks itself
+        # against: "FX1 TYPE def 0" beside "FX1 TYPE def 0  OFF".
+        lbl = member_name(sets, c, c["def"])
+        if lbl and tag:   tag = "%s   %s" % (lbl, tag)
+        elif lbl:         tag = lbl
+        elif tag:         tag = "   " + tag
+        print("  (%2d,%3d,%3d) %-8s %-12s %-4d %-4d %-8s %-4d %s"
               % (c["block"], c["inst"], c["ctl"], b["name"], c["name"],
                  c["max"], c["def"], kind_name(c["kind"]), c["off"], tag))
     if not full and whole:
@@ -1334,7 +1495,7 @@ def offset_map(br, nfo):
     """
     if not nfo["feat"] & FEAT_PARAM:
         return None
-    blocks, controls, fields = br.describe()
+    blocks, controls, fields, _ = br.describe()
     out = {}
     for c in controls:
         b = blocks[c["block"]]
@@ -1438,6 +1599,15 @@ def main():
         if nfo["feat"] & FEAT_PARAM:
             print("  %d parameter blocks, addressed as (block, instance, control)"
                   % nfo["blocks"])
+        if nfo["feat"] & FEAT_ENUM:
+            # THE NUMBER A CACHED PROFILE IS KEYED ON. It is a digest of the
+            # descriptor walk itself -- every name, max, default, kind,
+            # offset and label set -- so there is no constant anybody has to
+            # remember to bump and no way for it to agree with a profile it
+            # no longer describes. Store it beside the cache; walk again when
+            # it moves.
+            print("  enumeration labels, descriptor revision %04X"
+                  % nfo["rev"])
         if a.action == "info":
             return
 
@@ -1474,10 +1644,16 @@ def main():
                 v = br.param_set(blk, inst, ctl, int(rest[3], 0))
             # Named from the device's own descriptor for that one control,
             # which for an FX slot means the label its loaded TYPE gives it.
-            _, one, _ = br.describe(blk, inst)
-            nm = next((c["name"] for c in one if c["ctl"] == ctl), "?")
-            print("  (%s, %d, %d) %-12s = %d"
-                  % (blocks[blk]["name"], inst, ctl, nm, v))
+            _, one, _, sets = br.describe(blk, inst)
+            c = next((c for c in one if c["ctl"] == ctl), None)
+            nm = c["name"] if c else "?"
+            # AND THE VALUE BY NAME WHERE IT HAS ONE. "FX1 TYPE = 9" is a
+            # number the player has to look up; the device already knows the
+            # word, so print the word and keep the number beside it.
+            lbl = member_name(sets, c, v) if c else None
+            print("  (%s, %d, %d) %-12s = %d%s"
+                  % (blocks[blk]["name"], inst, ctl, nm, v,
+                     "  %s" % lbl if lbl else ""))
             return
 
         if a.action == "watch":

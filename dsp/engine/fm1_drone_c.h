@@ -239,16 +239,29 @@ extern "C" {
  * every stored TARGET byte above 9, where the first only reached above 36.
  * See the migration note on PATCH_MAGIC in firmware/src/drone.c.
  *
- * 139 is the largest target and the byte holds 255, so the map has room for
- * another seven voice destinations or so before the TYPE is the limit. The
- * SHIFT ladder is the nearer ceiling: see FM1_MTJUMP in fm1_params.h. */
+ * THEN THE MODULATORS THEMSELVES -- four LFOs of five controls, four
+ * modulation envelopes of seven, three VCA envelopes of five. APPENDED, and
+ * that is the whole of why the move above it did not happen again: every
+ * base below is the number it has always been, so every TARGET byte in
+ * every saved patch still names what it named and there is no migration
+ * and no PATCH_MAGIC bump. Specifically, the VCA envelope is its OWN
+ * category and not five more voice destinations -- widening the voice run
+ * would have shifted every V2 and V3 target, which is exactly the move the
+ * paragraph above is still apologising for.
+ *
+ * 202 is the largest target and the byte holds 255, so there is room for
+ * another fifty-odd before the TYPE is the limit. The SHIFT ladder is the
+ * nearer ceiling: see FM1_MTJUMP in fm1_params.h. */
 #define FD_MT_NONE         0
 #define FD_MT_VBASE        1
 #define FD_MT_ABASE       49
 #define FD_MT_FBASE       65
 #define FD_MT_MBASE      129
 #define FD_MT_GBASE      137
-#define FD_MT_NTARGET    140
+#define FD_MT_LBASE      140
+#define FD_MT_EBASE      160
+#define FD_MT_CBASE      188
+#define FD_MT_NTARGET    203
 
 /* Curves, mirroring MC_* in fm1_params.h. */
 #define FD_MC_LIN          0

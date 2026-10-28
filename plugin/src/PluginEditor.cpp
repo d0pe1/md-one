@@ -245,7 +245,7 @@ public:
                 "This changes what the instrument sounds like immediately. "
                 "It does NOT write flash.");
         button (saveBtn, "SAVE to flash",
-                "What SHIFT+SAVE does on the panel. Erases a 4 KiB sector with the "
+                "What SHIFT+PATCH does on the panel. Erases a 4 KiB sector with the "
                 "interrupts off -- the audio WILL break for the duration. Never automatic.");
 
         followBtn.setButtonText ("Follow the device");
@@ -366,7 +366,7 @@ private:
                 .withTitle ("Write the patch to flash?")
                 .withMessage ("settings_save erases a 4 KiB flash sector with the interrupts "
                               "masked. The audio stops for about 17.4 ms and you will hear it.\n\n"
-                              "This is the same thing SHIFT+SAVE does on the panel, and it is "
+                              "This is the same thing SHIFT+PATCH does on the panel, and it is "
                               "the only thing in this plugin that touches flash.")
                 .withButton ("Save now")
                 .withButton ("Cancel"),
@@ -602,7 +602,7 @@ public:
 
         clearBtn.setButtonText ("Clear peaks");
         clearBtn.setTooltip ("Zero the max-holds AFTER reading them, starting a new window. "
-                             "The same thing SHIFT+HOME does on the panel.");
+                             "The same thing SHIFT+GLO does on the panel.");
         clearBtn.onClick = [this] { proc.bridge().requestTelemetryClear(); };
         addAndMakeVisible (clearBtn);
 

@@ -737,21 +737,95 @@ static void test_matrix(void)
                 (d.inst >= FM1_FX_CHANS || d.sub >= MT_FX_N))   wild++;
             if (d.cat == MTC_MIX &&
                 (d.inst >= FM1_MIX_CHANS || d.sub >= MT_MIX_N)) wild++;
+            if (d.cat == MTC_LFO &&
+                (d.inst >= FM1_LFOS || d.sub >= MT_LFO_N))      wild++;
+            if (d.cat == MTC_ENV &&
+                (d.inst >= FM1_MOD_ENVS || d.sub >= MT_EN_N))   wild++;
+            if (d.cat == MTC_VCA &&
+                (d.inst >= FM1_MD_VOICES || d.sub >= MT_VCA_N)) wild++;
         }
         check(holes == 0, "every target in range decodes to a category",
               "the target map has a hole in it");
         check(wild == 0, "no target names a voice, channel or bus that is not there",
               "a decoded instance would index past its array");
     }
-    printf("    targets: %d voice, %d all, %d fx, %d mix, %d global\n",
+    printf("    targets: %d voice, %d all, %d fx, %d mix, %d global,"
+           " %d lfo, %d env, %d vca\n",
            cat_seen[MTC_VOICE], cat_seen[MTC_ALL], cat_seen[MTC_FX],
-           cat_seen[MTC_MIX], cat_seen[MTC_GLOBAL]);
+           cat_seen[MTC_MIX], cat_seen[MTC_GLOBAL],
+           cat_seen[MTC_LFO], cat_seen[MTC_ENV], cat_seen[MTC_VCA]);
     check(cat_seen[MTC_VOICE] == FM1_MD_VOICES * MD_NDEST &&
           cat_seen[MTC_ALL]   == MD_NDEST &&
           cat_seen[MTC_FX]    == FM1_FX_CHANS * MT_FX_N &&
           cat_seen[MTC_MIX]   == FM1_MIX_CHANS * MT_MIX_N &&
-          cat_seen[MTC_GLOBAL] == MT_GLO_N,
+          cat_seen[MTC_GLOBAL] == MT_GLO_N &&
+          cat_seen[MTC_LFO]   == FM1_LFOS * MT_LFO_N &&
+          cat_seen[MTC_ENV]   == FM1_MOD_ENVS * MT_EN_N &&
+          cat_seen[MTC_VCA]   == FM1_MD_VOICES * MT_VCA_N,
           "each category holds exactly what the map allots it", 0);
+
+    /* 2b. NO STORED TARGET BYTE CHANGED MEANING.
+     *
+     *     A TARGET is one byte in every saved patch, so the map may only
+     *     ever be APPENDED to. These are the bases as they were the day the
+     *     modulator targets were added, written as LITERALS on purpose:
+     *     an arithmetic restatement of the same expression cannot catch a
+     *     change to the arithmetic. If a destination is ever inserted
+     *     rather than appended -- another MD_NDEST entry is the dangerous
+     *     one, because every V2 and V3 target is MT_VBASE + v * MD_NDEST --
+     *     this fires, and the answer is a PATCH_MAGIC bump and a migration,
+     *     not a new literal here. */
+    check(MT_NONE == 0 && MT_VBASE == 1 && MT_ABASE == 49 &&
+          MT_FBASE == 65 && MT_MBASE == 129 && MT_GBASE == 137,
+          "every target byte written before the modulators still means "
+          "what it meant",
+          "a category moved: every saved patch's matrix now routes elsewhere");
+    check(MT_LBASE == 140,
+          "the modulator targets begin where the old map ended",
+          "the new categories were not appended");
+
+    /* 2c. THE BYTE STILL FITS. The wire, the patch and FM1_GDEF's `max` are
+     *     all uint8_t, and the descriptor's eset header puts `total` and
+     *     `first` in one byte each. 256 is the wall and there is no warning
+     *     before it -- MT_NTARGET would simply wrap. */
+    printf("    MT_NTARGET %d, headroom %d of 256\n",
+           (int)MT_NTARGET, 256 - (int)MT_NTARGET);
+    check(MT_NTARGET <= 255, "the whole target map fits in a byte",
+          "a target would wrap and route to something else entirely");
+
+    /* 2d. NOTHING WITH NAMED POSITIONS IS A TARGET.
+     *
+     *     The matrix SLEWS nothing -- it adds its value to the control's
+     *     accumulator and pushes the sum -- so a target whose values are
+     *     named POSITIONS gets walked through every position between the
+     *     two it is swinging across. An LFO MODE modulated from SINE to
+     *     S&H would spend the sweep as a triangle, a saw, a ramp and a
+     *     square in turn. fm1_kind_is_smoothed is the engine's own answer
+     *     to "has this control anything between its values", and it is the
+     *     one asked here so the two cannot drift apart.
+     *
+     *     The FX category is excluded and only it: a slot's kind depends on
+     *     the channel's LIVE type, which this test has no engine to ask.
+     *     test_blocks.cc holds that half. */
+    {
+        int enumerated = 0;
+        for (t = 1; t < MT_NTARGET; t++) {
+            fm1_modtgt_t d = fm1_modtgt_decode((uint8_t)t);
+            int g = -1, p = -1;
+            switch (d.cat) {
+            case MTC_LFO: g = G_LFO(d.inst, FM1_MTLFO_OFF[d.sub]); break;
+            case MTC_ENV: g = G_EN(d.inst, d.sub);                 break;
+            case MTC_MIX: g = G_MIX(d.inst, d.sub);                break;
+            case MTC_VCA: p = P_ATTACK + d.sub;                    break;
+            default: break;
+            }
+            if (g >= 0 && !fm1_kind_is_smoothed(FM1_GDEF[g].kind)) enumerated++;
+            if (p >= 0 && !fm1_kind_is_smoothed(FM1_PDEF[p].kind)) enumerated++;
+        }
+        check(enumerated == 0,
+              "no target names a control with named positions",
+              "modulation would walk an enumeration through every member");
+    }
 
     /* 3. THE CATEGORY JUMP LANDS ON A REAL TARGET. SHIFT + the target knob
      *    sets FM1_MTCAT_BASE[c] directly, so a base that is off by one puts
@@ -821,10 +895,10 @@ static void test_matrix(void)
      *    edits half of slot 1 and half of slot 2. */
     {
         const fm1_page_t *p = 0;
-        for (i = 0; i < (int)FM1_MENU[M_MOD].npages; i++)
-            if (FM1_MENU[M_MOD].pages[i].body == PB_MTX)
-                p = &FM1_MENU[M_MOD].pages[i];
-        check(p != 0, "the MOD menu has a matrix page", 0);
+        for (i = 0; i < (int)FM1_MENU[M_MTX].npages; i++)
+            if (FM1_MENU[M_MTX].pages[i].body == PB_MTX)
+                p = &FM1_MENU[M_MTX].pages[i];
+        check(p != 0, "the MTX menu has a matrix page", 0);
         if (p) {
             check(p->subject == SUBJ_MDSLOT && p->stride == G_MD_STRIDE,
                   "SELECT walks the matrix one slot at a time",

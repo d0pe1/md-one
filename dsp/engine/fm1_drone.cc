@@ -1472,6 +1472,44 @@ void Drone::ModBlock()
     ModPushGlobals();
 }
 
+/* BASE PLUS MODULATION, CLAMPED INTO THE CONTROL'S OWN RANGE. Q8 in, Q8
+ * out; `m` is the accumulator's Q15 and +-64 knob steps is +-(64 << 8).
+ *
+ * THE CLAMP IS THE FEEDBACK BOUND, and it is not decoration now that a
+ * modulator can be a destination. Before this, every global target was an
+ * effect parameter or a level -- a dead end, read by something that did not
+ * feed the matrix back. A modulator is not a dead end: LFO1 -> LFO1 AMT is
+ * a cycle, and `fm1_lfo_block` finishes with
+ *
+ *     (q15_t)((v * (int32_t)l->amount) >> 7)
+ *
+ * so an amount above 127 is a round-trip gain above one AND an int16 cast
+ * that wraps to the opposite rail. Clamped at the control's maximum, the
+ * loop gain is at most one and every state the cycle can reach is a state
+ * the knob could have been put in by hand.
+ *
+ * The other half of the bound is structural and costs nothing: ModBlock
+ * runs AFTER every modulator has produced this block's value, so a push
+ * can only be seen by the next block. There is no within-block iteration
+ * anywhere in the matrix, so a cycle is a 172 Hz recurrence over a finite
+ * set of knob positions, not an algebraic loop to be solved.
+ *
+ * The maximum is read from the control's own descriptor rather than written
+ * as 127. Recurring bug family 12 is a literal maximum beside a table that
+ * grew; a clamp is the same hazard pointed the other way.
+ *
+ * Taken by value, not by parameter index, so the one expression serves both
+ * the global table and the voice table -- a VCA target's base lives in
+ * DroneVoice::acc[]. */
+static inline int32_t fm1_mod_push_q8(int32_t base_q8, uint8_t max, int32_t m)
+{
+    int32_t x  = base_q8 + ((m * (64 << 8)) >> 15);
+    int32_t hi = (int32_t)max << 8;
+    if (x < 0)  x = 0;
+    if (x > hi) x = hi;
+    return x;
+}
+
 /* A global destination does not sit in a variable the renderer reads. An
  * effect parameter reaches the DSP through a setter that recomputes a
  * coefficient, a delay length or a reverb's decay -- so the matrix has to
@@ -1529,6 +1567,90 @@ void Drone::ModPushGlobals()
              * something changed -- every block, for as long as the row is
              * live, and once more when it stops. */
             for (uint8_t v = 0; v < FM1_VOICES; v++) ApplyPitch(v);
+        } else if (d.cat == MTC_LFO) {
+            /* AN LFO'S OWN CONTROLS. Same Q8-from-gacc_ shape as an FX
+             * slot, and the clamp is doing more work here than it is
+             * there: fm1_lfo_block ends in
+             *
+             *     (q15_t)((v * (int32_t)l->amount) >> 7)
+             *
+             * so an AMOUNT above 127 is a gain above one AND a cast that
+             * WRAPS -- the LFO snaps to the opposite rail at the top of its
+             * swing. Route LFO1 at its own AMT and that is a loop with gain
+             * greater than one feeding a wrap, which is this change's one
+             * genuine way to explode. ENERGY is the same story one level in:
+             * `nx * energy / 127` is stored in an int16_t.
+             *
+             * ModGlobalQ8 clamps to the control's OWN declared maximum, not
+             * to a literal 127, because PHASE and the rest are free to
+             * differ and a second copy of a maximum is how FM1_GDEF's got
+             * out of step with MD_SRC_COUNT. */
+            uint8_t  off = FM1_MTLFO_OFF[d.sub];
+            fm1_gidx_t p = (fm1_gidx_t)G_LFO(d.inst, off);
+            int32_t  x   = fm1_mod_push_q8(gacc_[p], FM1_GDEF[p].max, m);
+            fm1_lfo_t *l = &lfo_[d.inst];
+            switch (off) {
+            case G_LFO_RATE:  fm1_lfo_set_rate_q8(l, x); break;
+            case G_LFO_AMT:   fm1_lfo_set_amount(l, (uint8_t)(x >> 8)); break;
+            case G_LFO_PHASE: fm1_lfo_set_phase(l,  (uint8_t)(x >> 8)); break;
+            case G_LFO_JIT:   fm1_lfo_set_jitter(l, (uint8_t)(x >> 8)); break;
+            case G_LFO_ENG:   fm1_lfo_set_energy(l, (uint8_t)(x >> 8)); break;
+            default: break;
+            }
+        } else if (d.cat == MTC_ENV) {
+            /* A MODULATION ENVELOPE'S SEVEN. The sub IS the G_EN offset --
+             * fm1_mten_subs_are_g_en_offsets holds that -- so there is no
+             * table between the target and the parameter.
+             *
+             * The four TIMES take Q8, exactly as ApplyGlobal feeds them,
+             * because fm1_env_rate_q8 interpolates the rate table and a
+             * modulated DECAY rounded to the knob step is a staircase on
+             * the one control whose whole job is to be smooth. SUSTAIN and
+             * the two curves take the byte: their setters do. */
+            fm1_gidx_t p = (fm1_gidx_t)G_EN(d.inst, d.sub);
+            int32_t    x = fm1_mod_push_q8(gacc_[p], FM1_GDEF[p].max, m);
+            fm1_env_t *e = &menv_[d.inst];
+            switch (d.sub) {
+            case G_EN_ATK:  fm1_env_set_attack_q8(e,  x); break;
+            case G_EN_HOLD: fm1_env_set_hold_q8(e,    x); break;
+            case G_EN_DEC:  fm1_env_set_decay_q8(e,   x); break;
+            case G_EN_REL:  fm1_env_set_release_q8(e, x); break;
+            case G_EN_SUS:  fm1_env_set_sustain(e, (uint8_t)(x >> 8)); break;
+            case G_EN_ACRV: fm1_env_set_curve_a(e, (uint8_t)(x >> 8)); break;
+            case G_EN_RCRV: fm1_env_set_curve_r(e, (uint8_t)(x >> 8)); break;
+            default: break;
+            }
+        } else if (d.cat == MTC_VCA) {
+            /* THE VOICE'S OWN AMPLITUDE ENVELOPE, reached from the GLOBAL
+             * accumulator even though it is a per-voice parameter.
+             *
+             * That is the whole reason it is its own category rather than
+             * five more MD_* destinations: a voice destination is
+             * MT_VBASE + voice * MD_NDEST, so widening MD_NDEST would have
+             * renumbered every V2 and V3 target in every saved patch. The
+             * price is that the modulation arrives through gmod_ and has to
+             * be pushed here instead of summing into v_[v].mod[] -- which
+             * costs nothing, because an envelope time is a setter anyway
+             * and v_[v].mod[] is for the destinations read at render time.
+             *
+             * Reads d.acc[], like ApplyParam's own P_ATTACK case, so a fine
+             * edit of the knob survives being modulated. */
+            uint8_t vv = d.inst;
+            uint8_t pp = (uint8_t)(P_ATTACK + d.sub);
+            if (vv < FM1_VOICES) {
+                DroneVoice &dv = v_[vv];
+                int32_t x = fm1_mod_push_q8(dv.acc[pp],
+                                            FM1_PDEF[pp].max, m);
+                switch (d.sub) {
+                case MT_VCA_ATK:  fm1_env_set_attack_q8(&dv.env,  x); break;
+                case MT_VCA_HOLD: fm1_env_set_hold_q8(&dv.env,    x); break;
+                case MT_VCA_DEC:  fm1_env_set_decay_q8(&dv.env,   x); break;
+                case MT_VCA_REL:  fm1_env_set_release_q8(&dv.env, x); break;
+                case MT_VCA_SUS:
+                    fm1_env_set_sustain(&dv.env, (uint8_t)(x >> 8)); break;
+                default: break;
+                }
+            }
         } else {
             /* MIX level / pan, MASTER and OUT GAIN are read out of g_ at
              * the point they are used, once a block, so there is nothing to

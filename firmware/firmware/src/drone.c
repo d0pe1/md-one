@@ -20,7 +20,7 @@
  *   OCT- OCT+   the Subject voice's octave, in every menu
  *   MUTE        mute/unmute the Subject voice; SHIFT solos it
  *   HIT         strike every voice; SHIFT strikes the Subject only
- *   SHIFT+SAVE  write the patch now
+ *   SHIFT+PATCH write the patch now
  *   MASTER      the volume (platform.c)
  *
  *   USB-MIDI    channels 1-4 are the voices, channel 16 is global
@@ -90,7 +90,7 @@ static volatile uint32_t load_blocks;
  *
  * PAINT is the worst single repaint, so the gap can be attributed. Both in
  * 24 MHz ticks; ui.c prints them in milliseconds on the BENCH page, and
- * SHIFT+HOME clears them with the CPU peak.
+ * SHIFT+GLO clears them with the CPU peak.
  *
  * Written from the main loop and from ui_pump, which is the main loop
  * re-entered -- never from an ISR, so no lock and no volatile is owed. */
@@ -122,7 +122,7 @@ static uint32_t midi_burst_peak;        /* most events one drain absorbed */
 
 /* ZERO EVERY PEAK AND RESTART THE WINDOW.
  *
- * SHIFT+HOME presses this, the bench loader calls it after it has rebuilt the
+ * SHIFT+GLO presses this, the bench loader calls it after it has rebuilt the
  * patch, and FM-Bridge's TELEMETRY exposes it to a host. One function because
  * the list had already been copied to two places and a fourth counter added
  * to one of them is a counter that never gets cleared on the other path.
@@ -202,10 +202,22 @@ static struct {
     uint8_t solo;                      /* voice index, or SOLO_NONE */
 } st;
 
-/* ui.c draws the latched note on the HOME page. It is the only thing the UI
- * needs from the instrument that is not a parameter, which is why it is a
- * function rather than a shared struct. */
+/* What the HOME page needs from the instrument that is not a parameter.
+ *
+ * Functions rather than a shared struct, so ui.c cannot reach in and WRITE:
+ * everything here is a readout, and the gates are only ever changed on the
+ * one path that then calls apply_gates().
+ *
+ * `ui_voice_on` is the user's MUTE state, not whether the voice is making a
+ * sound. A voice unmuted with its envelope at rest is silent and still
+ * armed, and an overview has to tell those apart -- the meter beside it
+ * answers the other half, which is why HOME draws both. */
 static uint8_t ui_note_of(uint8_t v) { return v < NV ? st.note[v] : 0u; }
+static uint8_t ui_voice_on(uint8_t v) { return v < NV ? st.on[v] : 0u; }
+/* SOLO_NONE when nothing is soloed. Solo silences the other voices without
+ * touching their mute flags, so a voice can read unmuted and be inaudible;
+ * showing only the mute flag would make that look like a fault. */
+static uint8_t ui_solo_voice(void) { return st.solo; }
 
 /* Is there an edit the flash does not have yet? The header shows a dot for
  * it. Declared here and defined below, because the flag lives with the
@@ -795,10 +807,10 @@ static void midi_service(void)
              * note-on is a note-off and leaves through the branch below. */
             fm1_drone_note_on(ch, d1, d2);
             apply_gates();
-            /* HOME is the only page that shows a note. The keyboard strip
-             * updates itself from `lit != lit_drawn` whatever page is open,
-             * so everywhere else a note costs no repaint. */
-            if (ui_nav.menu == M_HOME) midi_dirty = 1;
+            /* Only the pages that DRAW a note pay for one. See
+             * ui_page_shows_note: it is HOME and PITCH now, and it is asked
+             * of the body rather than of the menu. */
+            if (ui_page_shows_note()) midi_dirty = 1;
         } else if ((msg == 0x80u || (msg == 0x90u && !d2)) && ch < NV) {
             /* A note-off silences the voice only in a releasing mode. In
              * DRONE it is still ignored -- holding a key is not how that
@@ -806,7 +818,7 @@ static void midi_service(void)
             if (voice_releases(ch) && st.note[ch] == d1) {
                 st.on[ch] = 0;
                 apply_gates();
-                if (ui_nav.menu == M_HOME) midi_dirty = 1;
+                if (ui_page_shows_note()) midi_dirty = 1;
             }
         }
     }
@@ -990,37 +1002,62 @@ static void app_main(void)
          * menu, so there is no separate page control to find. */
         b = fm1_input_edges(&rel);
 
+        /* Nine menu keys, in the panel's order: the top row, then the three
+         * on the bottom. SHIFT is bot 1 and is never dispatched here -- it
+         * is sampled as a held state above and has no press of its own. */
         if (b & (1u << UI_B_EDIT)) { fm1_nav_press(&ui_nav, M_EDIT, (int)ui_shift); redraw_req = 1; }
-        if (b & (1u << UI_B_ENV))  { fm1_nav_press(&ui_nav, M_ENV,  (int)ui_shift); redraw_req = 1; }
         if (b & (1u << UI_B_LFO))  { fm1_nav_press(&ui_nav, M_LFO,  (int)ui_shift); redraw_req = 1; }
-        if (b & (1u << UI_B_MOD))  { fm1_nav_press(&ui_nav, M_MOD,  (int)ui_shift); redraw_req = 1; }
+        if (b & (1u << UI_B_ENV))  { fm1_nav_press(&ui_nav, M_ENV,  (int)ui_shift); redraw_req = 1; }
+        if (b & (1u << UI_B_MENV)) { fm1_nav_press(&ui_nav, M_MENV, (int)ui_shift); redraw_req = 1; }
         if (b & (1u << UI_B_FX))   { fm1_nav_press(&ui_nav, M_FX,   (int)ui_shift); redraw_req = 1; }
-        if (b & (1u << UI_B_MIX))  { fm1_nav_press(&ui_nav, M_MIX,  (int)ui_shift); redraw_req = 1; }
-        if (b & (1u << UI_B_GLO))  { fm1_nav_press(&ui_nav, M_GLO,  (int)ui_shift); redraw_req = 1; }
-        if (b & (1u << UI_B_HOME)) {
-            /* SHIFT clears the peaks as well as returning to page 1. A peak
-             * that can only ever be the worst since power-on stops meaning
-             * anything the moment you touch a knob -- you need to be able to
-             * set a patch up and then ask what IT costs.
-             *
-             * All three of them, for the same reason: the MIDI gap and the
-             * repaint peak are "what does THIS page cost", and a figure from
-             * whichever page you happened to pass through on the way answers
-             * a question nobody asked. */
+        /* SHIFT + GLO RETURNS TO PAGE 1 **AND ZEROES THE PEAKS**.
+         *
+         * This was SHIFT + HOME, and it had to move because HOME is no
+         * longer a key -- bot 1 is the modifier now. It is the same
+         * behaviour on a different button, not a new gesture: SHIFT + a
+         * menu key returning that menu to page 1 is invariant 5, and
+         * clearing on the way is what SHIFT + HOME already did.
+         *
+         * GLO is where it belongs rather than PATCH, because GLO owns the
+         * BENCH page that DISPLAYS these numbers. The reason to zero them
+         * is always to ask what some particular thing costs, and the page
+         * you ask on is two presses from here.
+         *
+         * All three peaks, for the reason the old comment gave: the MIDI
+         * gap and the repaint peak answer "what does THIS page cost", and
+         * a figure inherited from whichever page you walked through on the
+         * way answers a question nobody asked. The walk-away-and-return
+         * workflow in ui_body_bench's comment still works exactly as
+         * written -- clearing happens on the press, not on arrival. */
+        if (b & (1u << UI_B_GLO)) {
             if (ui_shift) telemetry_clear();
-            fm1_nav_press(&ui_nav, M_HOME, (int)ui_shift);
+            fm1_nav_press(&ui_nav, M_GLO, (int)ui_shift);
             redraw_req = 1;
         }
+        if (b & (1u << UI_B_MIX))  { fm1_nav_press(&ui_nav, M_MIX,  (int)ui_shift); redraw_req = 1; }
+        if (b & (1u << UI_B_MTX))  { fm1_nav_press(&ui_nav, M_MTX,  (int)ui_shift); redraw_req = 1; }
 
-        /* SAVE enters the patch menu; SHIFT + SAVE writes immediately rather
-         * than waiting out the idle timer below. */
-        if (b & (1u << UI_B_SAVE)) {
+        /* PATCH is the overview and the store, on one key.
+         *
+         * SHIFT + PATCH WRITES THE PATCH. That is the gesture that was
+         * SHIFT + SAVE and it is unchanged in everything but which key it
+         * lands on -- same chord, same immediate write, still the only way
+         * a patch is ever written. It is now two ADJACENT keys, because
+         * SHIFT moved to bot 1 and this is bot 2.
+         *
+         * Pressing it without SHIFT enters at HOME and cycles to STORE,
+         * which is the ordinary menu-button rule (invariant 5) and is why
+         * there is no `0` forced here any more: the old code passed 0 for
+         * the shift argument because SHIFT+SAVE was spoken for by the
+         * write, so SAVE could never return to its own page 1. It can now,
+         * because the write branch returns before the navigation. */
+        if (b & (1u << UI_B_PATCH)) {
             if (ui_shift) {
                 patch_store(&saved);
                 settings_save(&saved, sizeof saved);
                 patch_dirty = 0;
             } else {
-                fm1_nav_press(&ui_nav, M_SAVE, 0);
+                fm1_nav_press(&ui_nav, M_PATCH, 0);
             }
             redraw_req = 1;
         }
@@ -1202,7 +1239,7 @@ static void app_main(void)
          *     -- an automatic save that silently never fires is worse than
          *     none, because it is still believed in.
          *
-         * So: SHIFT+SAVE, and the bridge's LOAD. Both are moments the player
+         * So: SHIFT+PATCH, and the bridge's LOAD. Both are moments the player
          * chose, where a click is the cost of a thing they asked for rather
          * than an ambush in the middle of a take. The erase CANNOT be made
          * interruptible -- it needs XIP off for its full duration and the

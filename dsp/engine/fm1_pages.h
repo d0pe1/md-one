@@ -29,7 +29,38 @@
  * All nine of docs/UX_DESIGN.md section 4's menus, now that Phase 2 has
  * created the LFO and modulation parameters they navigate.
  */
-enum { M_EDIT, M_ENV, M_LFO, M_MOD, M_FX, M_MIX, M_GLO, M_HOME, M_SAVE, M_NMENU };
+/* THE ENUM ORDER IS THE BUTTON ORDER -- the top row left to right, then the
+ * three menu keys on the bottom row. ui.c's BTN[] is indexed by this, and a
+ * table whose order can be read straight off the panel is one you check by
+ * looking at the instrument rather than by counting entries.
+ *
+ *   top   EDIT   LFO    ENV    MENV   FX     GLO
+ *   bot   SHIFT  PATCH  MIX    MTX    MUTE   HIT
+ *
+ * Three of these are new names for old menus and one is new:
+ *
+ *   M_MTX   was M_MOD. The matrix, and only the matrix.
+ *   M_LFO   now holds ONLY the four LFOs. It used to carry the modulation
+ *           envelopes as well, so the button marked LFO opened two pages of
+ *           envelopes -- which is why the plugin's layout had to rename it
+ *           (plugin/src/Fm1Layout.cpp): "the device calls this menu LFO and
+ *           then puts the four modulation envelopes in it".
+ *   M_MENV  the four modulation envelopes, on their own button.
+ *   M_PATCH HOME and SAVE merged. HOME spent a whole button on one page of
+ *           text and SAVE's page drew NOTHING AT ALL -- a dedicated button
+ *           leading to an empty body. They are one subject: what is loaded,
+ *           and whether it is written down.
+ *
+ * M_EDIT is deliberately NOT split. Its eight pages are the signal path in
+ * order -- BRAIDS, PITCH, F1, SLOT, F2, EQ, AMP, ROUTE -- and PRESETS turns
+ * the page, so one press and one sweep of that encoder walks a voice from
+ * oscillator to output. A seam anywhere in that run puts a hand-change in
+ * the middle of the sweep, and regrouping it (tone on one button, output on
+ * another) destroys the order outright. The depth is the price of the sweep
+ * and it is worth paying.
+ */
+enum { M_EDIT, M_LFO, M_ENV, M_MENV, M_FX, M_GLO,
+       M_PATCH, M_MIX, M_MTX, M_NMENU };
 
 /* Which table a page's parameter ids index. */
 enum { SCOPE_VOICE, SCOPE_GLOBAL };
@@ -127,9 +158,29 @@ typedef struct {
     uint8_t     body;
 } fm1_page_t;
 
-/* Page bodies that are not inferable from the parameters on the page. */
+/* Page bodies that are not inferable from the parameters on the page.
+ *
+ * APPEND ONLY. ui.c dispatches on these and nothing stores one, but the
+ * habit is cheap and the alternative is bug family 4 with a different name.
+ *
+ * Everything from PB_HOME down was added when SEVEN OF THE TWENTY-THREE
+ * PAGES TURNED OUT TO DRAW NOTHING AT ALL. PITCH, F1, SLOT, F2, AMP,
+ * GLOBAL and the old SAVE page each matched no branch in ui_draw_body --
+ * not a PB_ body, no banks, not SUBJ_BAND, no P_SHAPE on ALGORITHM, no
+ * K_DEST first knob -- so every one of them fell through to the end of the
+ * function and left 118 px of black under the knob row. More than a third
+ * of the instrument was a header, four values and an empty screen, and the
+ * SLOT page had a comment in THIS FILE promising a picture ("the body draws
+ * the chain with the selected stage marked") that was never written.
+ *
+ * PB_VCAENV is not new work: it names the body the ENV menu was already
+ * getting by `menu == M_ENV`. Named rather than inferred, for the reason
+ * written against `body` in fm1_page_t -- inference is what drew the voice
+ * mixer on the bus page.
+ */
 enum { PB_AUTO = 0, PB_CHAN, PB_SUM, PB_MODS, PB_ENV, PB_BENCH, PB_MTX,
-       PB_FXROWS };
+       PB_FXROWS, PB_HOME, PB_STORE, PB_PITCH, PB_FILT, PB_CHAIN, PB_AMP,
+       PB_OUT, PB_VCAENV };
 
 /* The built-in load tests, selected on ALGORITHM on the BENCH page.
  *
@@ -167,7 +218,7 @@ static const fm1_page_t FM1_PG_EDIT[] = {
      * and leaves the parameter homeless, which cannot both be right. */
     { "PITCH",  { P_OCTAVE, P_DETUNE, P_GLIDE, P_DRIFT_RATE },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
-      PG_NONE, SUBJ_VOICE, 0 },
+      PG_NONE, SUBJ_VOICE, 0, 0, 0, 0, 0, PB_PITCH },
 
     /* Both filters run the same mode list, so these two pages are identical
      * in shape. CUTOFF means what the mode needs it to mean -- an absolute
@@ -176,7 +227,7 @@ static const fm1_page_t FM1_PG_EDIT[] = {
      * sets a delay ratio is a knob nobody trusts. */
     { "F1",     { P_F1_CUT, P_F1_RES, P_F1_MIX, P_F1_POLE },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
-      P_F1_TYPE, SUBJ_VOICE, 0 },
+      P_F1_TYPE, SUBJ_VOICE, 0, 0, 0, 0, 0, PB_FILT },
 
     /* The insert slots, between the filters. SELECT picks which one, so two
      * stages share one page the way the three EQ bands do -- and the body
@@ -185,11 +236,11 @@ static const fm1_page_t FM1_PG_EDIT[] = {
     { "SLOT",   { P_SL(0, P_SL_P1), P_SL(0, P_SL_P2),
                   P_SL(0, P_SL_MIX), PG_NONE },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
-      P_SL(0, P_SL_TYPE), SUBJ_SLOT, P_SL_STRIDE },
+      P_SL(0, P_SL_TYPE), SUBJ_SLOT, P_SL_STRIDE, 0, 0, 0, 0, PB_CHAIN },
 
     { "F2",     { P_F2_CUT, P_F2_RES, P_F2_MIX, P_F2_POLE },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
-      P_F2_TYPE, SUBJ_VOICE, 0 },
+      P_F2_TYPE, SUBJ_VOICE, 0, 0, 0, 0, 0, PB_FILT },
 
     /* One page, three bands, SELECT choosing between them -- the Serum idiom.
      * The stride is what makes that one page instead of three. */
@@ -209,7 +260,7 @@ static const fm1_page_t FM1_PG_EDIT[] = {
      * and one patch byte however many knobs reach it. */
     { "AMP",    { P_LEVEL, P_PAN, P_MONO, P_DRIVE },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
-      PG_NONE, SUBJ_VOICE, 0 },
+      PG_NONE, SUBJ_VOICE, 0, 0, 0, 0, 0, PB_AMP },
 
     /* Routing lives on the last page of the menu that owns the thing being
      * routed. FOUR cables now, one per row, with ALGORITHM choosing which --
@@ -234,13 +285,13 @@ static const fm1_page_t FM1_PG_EDIT[] = {
 static const fm1_page_t FM1_PG_ENV[] = {
     { "ADSR",   { P_ATTACK, P_DECAY, P_SUSTAIN, P_RELEASE },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
-      PG_NONE, SUBJ_VOICE, 0 },
+      PG_NONE, SUBJ_VOICE, 0, 0, 0, 0, 0, PB_VCAENV },
     /* The two curve knobs sit here rather than on ADSR because ADSR's four
      * are the four every synth has and reordering them to make room would
      * cost more than it buys. This page had two empty slots. */
     { "HOLD",   { P_HOLD, P_ENV_MODE, P_ENV_ACRV, P_ENV_RCRV },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
-      PG_NONE, SUBJ_VOICE, 0 },
+      PG_NONE, SUBJ_VOICE, 0, 0, 0, 0, 0, PB_VCAENV },
 };
 
 /* --- FX: the patchbay's four effect channels -----------------------------
@@ -312,13 +363,29 @@ static const fm1_page_t FM1_PG_LFO[] = {
                   G_LFO(0, G_LFO_TRIG), G_LFO(0, G_LFO_MODE) },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       PG_NONE, SUBJ_LFO, G_LFO_STRIDE, 0, 0, 0, 0, PB_MODS },
+};
 
-    /* The four MODULATION envelopes. Here rather than in ENV because this
-     * is the MODULATORS menu -- these and the LFOs are what move other
-     * things, where the ENV menu is the VCA contour that belongs to a voice.
-     * What decides the menu is not whether it is an envelope; it is whether
-     * it is wired to the amplitude.
-     *
+/* --- MENV: the four modulation envelopes ---------------------------------
+ *
+ * THESE USED TO BE PAGES 3 AND 4 OF THE LFO MENU, and that is the whole
+ * reason this menu exists. The button said LFO and two of its four pages
+ * were envelopes, so the one control group whose name is on the panel was
+ * the one the panel was wrong about.
+ *
+ * The old grouping had a real argument behind it -- these and the LFOs are
+ * both MODULATORS, where the ENV menu is the VCA contour wired to a voice's
+ * amplitude, and what decides the menu is not whether a thing is an
+ * envelope but whether it is wired to the loudness. That argument is still
+ * true. What it does not survive is a BUTTON: a key marked LFO that opens
+ * an envelope breaks invariant 2 as surely as a knob labelled CUTOFF that
+ * sets a delay ratio, and for the same reason.
+ *
+ * So the grouping stays and the label gets honest. LFO is the four LFOs,
+ * MENV is the four modulation envelopes, and they sit in adjacent columns
+ * with the matrix that routes them directly below.
+ */
+static const fm1_page_t FM1_PG_MENV[] = {
+    /*
      * Laid out like the ADSR and HOLD pages, because they are the same
      * controls and should not need learning twice -- and drawn with the same
      * ADSR picture. A column saying where a modulator is right now answers
@@ -339,7 +406,7 @@ static const fm1_page_t FM1_PG_LFO[] = {
 };
 
 
-/* --- MOD: the modulation matrix ------------------------------------------
+/* --- MTX: the modulation matrix ------------------------------------------
  *
  * ONE page, thirty-two rows, four knobs: SOURCE, TARGET, CURVE, AMOUNT.
  * ALGORITHM walks the rows and the whole table is on screen while you do it.
@@ -437,7 +504,7 @@ static const fm1_page_t FM1_PG_MIX[] = {
 static const fm1_page_t FM1_PG_GLO[] = {
     { "GLOBAL", { G_MASTER, G_SPREAD, G_HAAS, PG_NONE },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
-      PG_NONE, SUBJ_NONE, 0 },
+      PG_NONE, SUBJ_NONE, 0, 0, 0, 0, 0, PB_OUT },
     /* No knobs: ALGORITHM picks the load test and applying it is the only
      * thing this page does. It overwrites the LIVE patch and deliberately
      * does not mark it dirty, so it can never be saved over the stored one
@@ -447,30 +514,59 @@ static const fm1_page_t FM1_PG_GLO[] = {
       PG_NONE, SUBJ_NONE, 0, 0, 0, 0, 0, PB_BENCH },
 };
 
-/* --- HOME and SAVE: no knobs --------------------------------------------- */
-static const fm1_page_t FM1_PG_HOME[] = {
+/* --- PATCH: what is loaded, and whether it is written down ----------------
+ *
+ * ONE MENU WHERE THERE WERE TWO BUTTONS, and both were being wasted.
+ *
+ * HOME had a button to itself for a single page of four text rows and a CPU
+ * figure. SAVE had a button to itself for a page that DREW NOTHING: no
+ * body matched in ui_draw_body, so pressing it gave you a header, four
+ * dashes and 118 px of black. Two keys on a twelve-key panel, for one page
+ * of text and one empty screen.
+ *
+ * They are the same subject seen twice. HOME is the patch as it SOUNDS
+ * right now -- which voices, what they are playing, what it costs. STORE is
+ * the patch as it is FILED -- whether the thing on screen survives the power
+ * being pulled. Putting them on one button means the question "what have I
+ * got, and have I saved it" is one press and one page turn, instead of two
+ * keys at opposite ends of the bottom row.
+ *
+ * SHIFT + this button still writes, exactly as SHIFT + SAVE always did, and
+ * from anywhere. Moving SHIFT to bot 1 puts the two keys of that chord side
+ * by side for the first time.
+ */
+static const fm1_page_t FM1_PG_PATCH[] = {
+    /* The instrument at a glance, and the page the device boots into. No
+     * knobs: everything here is a readout, and a knob that edited something
+     * on an overview page would make it an edit page with a picture. */
     { "HOME",   { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
-      PG_NONE, SUBJ_NONE, 0 },
-};
-static const fm1_page_t FM1_PG_SAVE[] = {
-    { "PATCH",  { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
+      PG_NONE, SUBJ_NONE, 0, 0, 0, 0, 0, PB_HOME },
+
+    /* What SHIFT + PATCH will write, and whether it needs writing. Knobless
+     * for the same reason, and because the one action on this page is a
+     * chord rather than a value. */
+    { "STORE",  { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
-      PG_NONE, SUBJ_NONE, 0 },
+      PG_NONE, SUBJ_NONE, 0, 0, 0, 0, 0, PB_STORE },
 };
 
 #define FM1_NPG(a) ((uint8_t)(sizeof(a) / sizeof((a)[0])))
 
+/* IN BUTTON ORDER, which is the enum's order: the top row, then the bottom
+ * row's three menu keys. Designated initialisers, so the order here is
+ * documentation rather than load-bearing -- but keeping it the panel's order
+ * means a missing entry is visible as a gap in a row you can see. */
 static const fm1_menu_t FM1_MENU[M_NMENU] = {
-    [M_EDIT] = { "EDIT", SCOPE_VOICE,  FM1_NPG(FM1_PG_EDIT), FM1_PG_EDIT },
-    [M_ENV]  = { "ENV",  SCOPE_VOICE,  FM1_NPG(FM1_PG_ENV),  FM1_PG_ENV  },
-    [M_LFO]  = { "LFO",  SCOPE_GLOBAL, FM1_NPG(FM1_PG_LFO),  FM1_PG_LFO  },
-    [M_MOD]  = { "MOD",  SCOPE_VOICE,  FM1_NPG(FM1_PG_MOD),  FM1_PG_MOD  },
-    [M_FX]   = { "FX",   SCOPE_GLOBAL, FM1_NPG(FM1_PG_FX),   FM1_PG_FX   },
-    [M_MIX]  = { "MIX",  SCOPE_VOICE,  FM1_NPG(FM1_PG_MIX),  FM1_PG_MIX  },
-    [M_GLO]  = { "GLO",  SCOPE_GLOBAL, FM1_NPG(FM1_PG_GLO),  FM1_PG_GLO  },
-    [M_HOME] = { "HOME", SCOPE_VOICE,  FM1_NPG(FM1_PG_HOME), FM1_PG_HOME },
-    [M_SAVE] = { "SAVE", SCOPE_GLOBAL, FM1_NPG(FM1_PG_SAVE), FM1_PG_SAVE },
+    [M_EDIT]  = { "EDIT",  SCOPE_VOICE,  FM1_NPG(FM1_PG_EDIT),  FM1_PG_EDIT  },
+    [M_LFO]   = { "LFO",   SCOPE_GLOBAL, FM1_NPG(FM1_PG_LFO),   FM1_PG_LFO   },
+    [M_ENV]   = { "ENV",   SCOPE_VOICE,  FM1_NPG(FM1_PG_ENV),   FM1_PG_ENV   },
+    [M_MENV]  = { "MENV",  SCOPE_GLOBAL, FM1_NPG(FM1_PG_MENV),  FM1_PG_MENV  },
+    [M_FX]    = { "FX",    SCOPE_GLOBAL, FM1_NPG(FM1_PG_FX),    FM1_PG_FX    },
+    [M_GLO]   = { "GLO",   SCOPE_GLOBAL, FM1_NPG(FM1_PG_GLO),   FM1_PG_GLO   },
+    [M_PATCH] = { "PATCH", SCOPE_VOICE,  FM1_NPG(FM1_PG_PATCH), FM1_PG_PATCH },
+    [M_MIX]   = { "MIX",   SCOPE_VOICE,  FM1_NPG(FM1_PG_MIX),   FM1_PG_MIX   },
+    [M_MTX]   = { "MTX",   SCOPE_VOICE,  FM1_NPG(FM1_PG_MOD),   FM1_PG_MOD   },
 };
 
 /* --- where you are -------------------------------------------------------
@@ -504,7 +600,10 @@ typedef struct {
 static inline void fm1_nav_init(fm1_nav_t *n)
 {
     uint8_t i;
-    n->menu = M_HOME;
+    /* PATCH page 1 is HOME, so the instrument boots into the same overview
+     * it always did -- the menu it lives in is what changed, not the screen
+     * that comes up. */
+    n->menu = M_PATCH;
     n->page = 0;
     n->bank  = 0;
     for (i = 0; i < SUBJ_NKIND; i++) n->sel[i] = 0;

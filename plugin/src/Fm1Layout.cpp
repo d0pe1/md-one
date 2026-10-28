@@ -21,20 +21,32 @@ namespace
 //                                    device spreads it over eight pages of
 //                                    four knobs; a plugin has room to show
 //                                    the same eight groups at once.
+//   LFO                LFO           the four LFOs.
 //   ENV                ENV           the AMPLITUDE envelope. Kept separate
 //                                    from the modulation envelopes for the
 //                                    same reason the device keeps it:
 //                                    what decides the menu is not whether it
 //                                    is an envelope, it is whether it is
 //                                    wired to the amplitude.
-//   LFO                MOD           the device calls this menu LFO and then
-//                                    puts the four modulation envelopes in
-//                                    it; "MOD" is what it actually is. See
-//                                    the note in the report.
-//   MOD                MATRIX        32 slots x 4. Its own table.
+//   MENV               MENV          the four modulation envelopes.
 //   FX                 FX            four channels, routing and 16 slots.
-//   MIX                MIX           the four mixer channels and the sum.
 //   GLO                GLOBAL        what is left.
+//   MIX                MIX           the four mixer channels and the sum.
+//   MTX                MATRIX        32 slots x 4. Its own table.
+//
+// THE DEVICE CAUGHT UP WITH THIS FILE. This table used to carry a note
+// against the LFO row reading "the device calls this menu LFO and then puts
+// the four modulation envelopes in it; MOD is what it actually is" -- the
+// plugin renaming a device menu because the device's own name for it was
+// wrong. That has been fixed at the source: the instrument's panel has an
+// LFO key and a separate MENV key now, so both ends use the same two names
+// and neither has to translate. The device's MOD menu became MTX for the
+// matching reason -- it holds the matrix and nothing else.
+//
+// The order below is the instrument's BUTTON order: its top row left to
+// right, then the three menu keys on its bottom row. Somebody with the
+// hardware in front of them reads the tabs in the order their thumbs
+// already know.
 //
 // Groups inside a tab are the device's PAGES, in the device's order, so
 // somebody who knows the instrument finds things where they expect them.
@@ -58,9 +70,13 @@ constexpr LayoutRule kRules[] =
     { "ENV",   "ADSR",       "VOICE", 18, 22 },
     { "ENV",   "SHAPE",      "VOICE", 28, 30 },
 
-    // --- MOD: the modulators ---------------------------------------------
-    { "MOD",   "LFO",        "LFO",   -1, -1 },
-    { "MOD",   "ENVELOPE",   "EN",    -1, -1 },
+    // --- LFO and MENV: two menus on the device, two tabs here -------------
+    // These were one tab called MOD, because they were one menu on the
+    // device and that menu's name was wrong. The instrument has separate
+    // LFO and MENV keys now, so the translation this file used to perform
+    // is gone and both ends say the same thing.
+    { "LFO",   "LFO",        "LFO",   -1, -1 },
+    { "MENV",  "ENVELOPE",   "EN",    -1, -1 },
 
     // --- MATRIX -----------------------------------------------------------
     // SOURCE, TARGET and CURVE are enumerations and are forced to drop-downs:
@@ -90,8 +106,18 @@ constexpr LayoutRule kRules[] =
 
 // The order tabs appear in, which is the order the instrument's buttons are
 // in rather than the order the rules happen to be written.
-const char* const kTabOrder[] = { "VOICE", "ENV", "MOD", "MATRIX", "FX",
-                                  "MIX", "GLOBAL", "OTHER" };
+//
+// THE PANEL, READ THE WAY A PLAYER READS IT -- its top row left to right,
+// then the three menu keys on its bottom row:
+//
+//     EDIT   LFO    ENV    MENV   FX     GLO
+//     SHIFT  PATCH  MIX    MTX    MUTE   HIT
+//
+// PATCH is not a tab: HOME and STORE are the device's overview and its save
+// screen, and a plugin has the host's own title bar and the Librarian tab
+// for both of those jobs. SHIFT, MUTE and HIT are not menus at all.
+const char* const kTabOrder[] = { "VOICE", "LFO", "ENV", "MENV", "FX",
+                                  "GLOBAL", "MIX", "MATRIX", "OTHER" };
 
 bool matches (const LayoutRule& r, const ParameterEntry& e)
 {

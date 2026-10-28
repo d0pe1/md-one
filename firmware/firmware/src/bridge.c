@@ -68,7 +68,7 @@
  * instrument turning a knob between the readings -- which is exactly the
  * kind of hand gesture that lands in a max-hold peak. */
 #define BR_C_PIPE       0x08u
-/* WRITE THE PATCH NOW, the same thing SHIFT + SAVE does.
+/* WRITE THE PATCH NOW, the same thing SHIFT + PATCH does.
  *
  * Here for a measurement reason and not for convenience. The save is the one
  * expensive thing the instrument does that a host could not previously
@@ -129,7 +129,11 @@
  * the ninth byte of INFO. A host that reads eight bytes and stops is a host
  * that sees proto 1 and the original surface, which is correct for it. */
 #define BR_FEAT_PARAM   0x01u       /* DESCRIBE, PARAM_GET, PARAM_SET */
-#define BR_FEAT         BR_FEAT_PARAM
+/* 04 ESET records in the descriptor stream, a label-set reference appended to
+ * every 02 CTRL, and a descriptor revision in INFO bytes 10-11. A host that
+ * reads nine bytes of INFO and stops sees exactly what it saw before. */
+#define BR_FEAT_ENUM    0x02u
+#define BR_FEAT         (BR_FEAT_PARAM | BR_FEAT_ENUM)
 
 /* ACK codes. Everything that can go wrong says WHICH thing went wrong --
  * a bridge that only answers "no" is a bridge nobody can debug from the
@@ -192,6 +196,11 @@ static patch_t  br_shadow, br_now;
 static uint8_t  br_sub;             /* the host asked to be told */
 static uint32_t br_t_scan;
 
+/* The descriptor set's revision, defined with the descriptor dump below and
+ * reported by INFO above it. Forward-declared rather than reordered: HELLO
+ * belongs at the top of this file with the rest of the original surface. */
+static uint16_t br_desc_rev(void);
+
 static int br_send(uint8_t cmd, const uint8_t *body, uint32_t n)
 {
     uint32_t w = 0;
@@ -235,7 +244,30 @@ static void br_hello(void)
      * a host that checks `proto == 1` refuse a device it can still talk to. */
     br_body[8] = BR_FEAT;
     br_body[9] = (uint8_t)FM1_NBLOCK;
-    br_send(BR_R_INFO, br_body, 10u);
+    /* THE DESCRIPTOR SET'S REVISION, so a cached profile can be validated
+     * without walking the instrument.
+     *
+     * A plugin caches the 494-record walk to disk and had no way to ask
+     * whether the cache still describes the firmware it is talking to. The
+     * counts above cannot answer it: a renamed control, a changed default, a
+     * kind that became an enumeration, a parameter swapped for another in the
+     * same slot -- none of those moves NPARAM, NGPARAM or sizeof(patch_t),
+     * and all of them make a cached profile wrong.
+     *
+     * IT IS A DIGEST OF THE WALK ITSELF, not a number somebody has to
+     * remember to bump. br_desc_rev runs the real br_desc_* emitters with the
+     * frame buffer swapped for a CRC, so every byte a host could cache is in
+     * it -- the field records, the block records, every control's triple,
+     * max, default, kind, flags, offset and name, every label set and every
+     * member name. There is no second declaration to forget, which is the
+     * whole of the argument: a revision that CAN go stale silently is worse
+     * than none, because a host would trust it. */
+    {
+        uint16_t rev = br_desc_rev();
+        br_body[10] = (uint8_t)(rev & 0xFFu);
+        br_body[11] = (uint8_t)(rev >> 8);
+    }
+    br_send(BR_R_INFO, br_body, 12u);
 }
 
 static void br_dump(void)
@@ -444,23 +476,131 @@ static void br_save(void)
  * No string is copied into a new array anywhere: the records point at
  * FM1_PDEF, FM1_GDEF and FM1_FX_PN, which already hold every name. Flash is
  * 1 MB and this adds no table to it.
+ *
+ * --- THE ENUMERATION MEMBER LABELS, record type 04 -------------------------
+ *
+ * A VST3 publishes all 494 as discrete automation targets with `max + 1`
+ * steps and has no way to name a step, so MODSRC, MODTGT, MODCRV, LFOMODE,
+ * LFOPOL, ENTRIG, ONOFF, the filter modes, the FX types and the destinations
+ * all showed as bare integers. A modulation matrix page full of integers is
+ * unusable, and a `K_*` table mirrored into the plugin goes stale the moment
+ * a kind gains a member -- a label that disagrees with the panel is worse
+ * than no label. So the device says.
+ *
+ *   04 ESET   set, flags, total, first, n, (namelen, name...) x n
+ *
+ * and every 02 CTRL gains ONE APPENDED BYTE, after its name, naming the set
+ * its values are drawn from (0 = none). Appended after the name is exactly
+ * the case the length prefix was put there for: a host written before this
+ * reads the name, reaches the record's LEN and skips the byte, unchanged.
+ *
+ * A SET IS EMITTED ONCE PER REPLY, NOT ONCE PER CONTROL, which is the whole
+ * reason the reference byte exists. Thirty-two matrix slots share one MODSRC
+ * list; twelve cables and four FX channels share one DEST list. Inlining the
+ * members into each CTRL would have put the 13-name source list on the wire
+ * thirty-two times and the 203-name target list thirty-two times -- about
+ * 52 KB where the whole walk is 9 KB. Only the sets the reply's own controls
+ * actually reference are sent, so `DESCRIBE FX 1` carries the FX type list
+ * and the destination list and nothing else.
+ *
+ * CHUNKED, because a record's LEN is one byte. `first` is the member index
+ * this record starts at and `total` is the set's whole size, so a host
+ * reassembles without caring where the breaks fell. Braids' 48 shapes and
+ * the matrix's 203 targets both need several.
+ *
+ * WHICH KINDS ARE ENUMERATIONS is dsp/engine/fm1_enum.h, MIT, shared with
+ * dsp/tests/test_blocks.cc and -- this is the point -- with ui_fmt. The
+ * panel's thirteen name-array lookups were moved into it, so the label on
+ * this wire and the label on that screen are one lookup rather than two that
+ * agree today. The rule is `max + 1` NAMED members, one per value: that
+ * takes in ONOFF through MODTGT and deliberately leaves out K_ROOM,
+ * K_FXPOLE, K_DMODE, K_BITS, K_SRATE and K_CURVE, which are 128-step
+ * controls that happen to print a word. Handing a host 128 labels for a
+ * reverb's DECAY would be a lie about what the control is.
+ *
+ * THE 203 COMPUTED TARGETS. MT_NTARGET is the biggest enumeration here and
+ * the only one with no array behind it: fm1_modtgt_decode() owns the layout
+ * and a name is COMPOSED -- "V2 F1CUT", "ALL PITCH", "FX3 DECAY". It is
+ * enumerated anyway, all 203, through ui_modtgt -- the panel's own composer,
+ * the same call the MATRIX page draws with. Publishing the recipe instead
+ * (the category bases, the run widths, the suffix lists) was the alternative
+ * and is the worse one: it makes the HOST reimplement a composer with five
+ * special cases in it -- ALL's prefix, a voice slot's name taken from that
+ * voice's loaded SLOT TYPE, the "-P16-" form for a slot the type does not
+ * use, one-based slot numbering -- and every one of those is a fresh chance
+ * for the plugin to spell a target differently from the panel. The rule in
+ * this file is point at the instrument's names, and ui_modtgt is where they
+ * are. It costs about 1.5 KB, once per reply, and only when the MD block is
+ * in scope.
+ *
+ * AND IT IS A SNAPSHOT, FLAGGED AS ONE. 64 of those 203 name an FX slot and
+ * follow the channel's loaded TYPE; 12 more name a voice's insert slot and
+ * follow its SLOT TYPE. So the MODTGT set carries BR_EF_DYNAMIC, the same
+ * contract BR_CF_DYNAMIC already states for the 64 FX slot records: re-read
+ * the block when a TYPE moves -- which a subscribed host sees as a CHANGE
+ * byte -- rather than trusting the cache. `DESCRIBE MD` is 128 records and
+ * one set, not the whole walk.
+ *
+ * NO STATIC SET CAN BE A SNAPSHOT BY ACCIDENT, and test_blocks.cc asserts
+ * it: not one of the kinds an FX slot resolves to through FM1_FX_PKIND is an
+ * enumeration, so a label set and the dynamic contract cannot collide. The
+ * day a slot's kind becomes one, that assertion fires.
  */
 #define BR_D_BLOCK   0x01u
 #define BR_D_CTRL    0x02u
 #define BR_D_FIELD   0x03u
+#define BR_D_ESET    0x04u
 
 #define BR_CF_DYNAMIC 0x01u     /* the name and kind follow the loaded TYPE */
 #define BR_CF_INERT   0x02u     /* ... and this type does not use the slot */
 
+#define BR_EF_DYNAMIC 0x01u     /* the member names follow the loaded TYPEs */
+
 #define BR_NAME_MAX  16u
+
+/* THE LABEL SET IDS.
+ *
+ * Deliberately NOT a wire constant, and that is a decision rather than an
+ * omission. A declared, append-only enum is what the BLOCK ids are, because
+ * a host stores a block id in a project file for years. A set id is stored
+ * by nobody: it is meaningful only inside a reply, beside the descriptor
+ * REVISION the same INFO carries, and a host that finds the revision moved
+ * has thrown its cached profile away before it could misread one. So these
+ * are opaque to a host and free to be renumbered here, which deletes the
+ * "never renumber" rule from a list that would otherwise have to grow a
+ * member every time a kind did.
+ *
+ * The EQ is three ids rather than one: the three bands run different mode
+ * lists -- SHELF/HIGHPASS, PEAK/NOTCH, SHELF/LOWPASS -- which is what keeps
+ * the whole EQ to one bit per band instead of a type menu, and a set per
+ * band is how that reaches a host at all. */
+enum {
+    BR_ES_NONE = 0,
+    BR_ES_ONOFF, BR_ES_SHAPE, BR_ES_FTYPE, BR_ES_FXTYPE, BR_ES_DEST,
+    BR_ES_LFOMODE, BR_ES_MODSRC, BR_ES_SLOT, BR_ES_POLES, BR_ES_ENVMODE,
+    BR_ES_ENTRIG, BR_ES_LFOPOL, BR_ES_MODCRV, BR_ES_MODTGT,
+    BR_ES_EQMODE,                       /* + the band: one list each */
+    BR_ES_N = BR_ES_EQMODE + EQ_BANDS
+};
+
+/* Which sets a reply references is collected in one word before anything is
+ * emitted, so a set is sent once however many controls point at it. 32 is
+ * plenty and is checked rather than assumed. */
+typedef char br_eset_ids_fit_a_word[BR_ES_N <= 32 ? 1 : -1];
 
 static uint32_t br_dn;          /* descriptor bytes pending in br_body + 2 */
 static uint8_t  br_dseq;
 static uint32_t br_dcrc;
 static uint8_t  br_dgone;       /* the host stopped draining: give up */
+/* DIGEST MODE. The same emitters, with the frame buffer swapped for a CRC:
+ * br_desc_put feeds br_dcrc and nothing reaches the wire. This is what makes
+ * the revision INFO reports a property of the walk rather than a constant
+ * somebody has to remember to bump -- see br_desc_rev. */
+static uint8_t  br_digging;
 
 static void br_desc_flush(void)
 {
+    if (br_digging) { br_dn = 0; return; }
     if (!br_dn || br_dgone) { br_dn = 0; return; }
     br_dcrc = ota_crc16(br_body + 2, br_dn, br_dcrc);
     br_body[0] = br_dseq++;
@@ -497,6 +637,9 @@ static void br_desc_flush(void)
 static void br_desc_put(const uint8_t *p, uint32_t n)
 {
     uint32_t i;
+    /* Digesting: the records never touch br_body, so a revision can be taken
+     * while a reply is not in flight and costs no buffer. */
+    if (br_digging) { br_dcrc = ota_crc16(p, n, br_dcrc); return; }
     for (i = 0; i < n && !br_dgone; i++) {
         br_body[2u + br_dn++] = p[i];
         if (br_dn == BR_CHUNK) br_desc_flush();
@@ -513,6 +656,138 @@ static uint32_t br_desc_name(uint8_t *r, uint32_t w, const char *s)
     while (k--) { r[w] = (uint8_t)*s++; w++; }
     return w;
 }
+
+/* --- the label sets -------------------------------------------------------
+ *
+ * WHICH SET A KIND DRAWS FROM. The mapping from a display kind to a set id,
+ * and nothing else: what the members are CALLED is fm1_enum.h's answer and
+ * the panel's, asked below.
+ *
+ * `band` is read only by K_EQMODE. Every other kind ignores it, which is why
+ * one function covers both the voice blocks and the global ones. */
+static uint8_t br_eset_of(uint8_t kind, uint8_t band)
+{
+    switch (kind) {
+    case K_ONOFF:   return BR_ES_ONOFF;
+    case K_SHAPE:   return BR_ES_SHAPE;
+    case K_FTYPE:   return BR_ES_FTYPE;
+    case K_FXTYPE:  return BR_ES_FXTYPE;
+    case K_DEST:    return BR_ES_DEST;
+    case K_LFOMODE: return BR_ES_LFOMODE;
+    case K_MODSRC:  return BR_ES_MODSRC;
+    case K_SLOT:    return BR_ES_SLOT;
+    case K_POLES:   return BR_ES_POLES;
+    case K_ENVMODE: return BR_ES_ENVMODE;
+    case K_ENTRIG:  return BR_ES_ENTRIG;
+    case K_LFOPOL:  return BR_ES_LFOPOL;
+    case K_MODCRV:  return BR_ES_MODCRV;
+    case K_MODTGT:  return BR_ES_MODTGT;
+    case K_EQMODE:  return (uint8_t)(BR_ES_EQMODE + band % (uint8_t)EQ_BANDS);
+    default:        return BR_ES_NONE;
+    }
+}
+
+/* MEMBER `v` OF SET `s`, SPELLED THE WAY THE PANEL SPELLS IT.
+ *
+ * Two sources and no third: fm1_enum.h for a kind backed by one of the
+ * engine's name arrays, and ui_modtgt for the one that is composed. Both are
+ * what the screen draws from, so a label here cannot disagree with a label
+ * there. `out` must hold BR_NAME_MAX + 1.
+ *
+ * THE KIND IS PASSED IN rather than looked back up from the set id. There is
+ * no inverse table in this file on purpose: an inverse is a second statement
+ * of br_eset_of's mapping and would be free to disagree with it. The walk
+ * records which kind produced each set as it collects them, so the reverse
+ * direction is OBSERVED rather than restated. The band is the one thing the
+ * id does carry, because BR_ES_EQMODE is a run of them. */
+static const char *br_eset_member(uint8_t s, uint8_t kind, uint8_t v, char *out)
+{
+    uint8_t band = (uint8_t)(s >= BR_ES_EQMODE && s < BR_ES_N
+                             ? s - BR_ES_EQMODE : 0);
+    const char *nm;
+
+    if (kind == K_MODTGT) {
+        /* The composer the MATRIX page uses. It reaches into the live patch
+         * -- the channel's TYPE, the voice's SLOT TYPE -- which is exactly
+         * why this set is flagged BR_EF_DYNAMIC. */
+        ui_modtgt(v, out);
+        return out;
+    }
+    nm = fm1_enum_name(kind, band, v);
+    return nm ? nm : "?";
+}
+
+static void br_desc_eset(uint8_t s, uint8_t kind)
+{
+    uint16_t total = fm1_enum_count(kind);
+    uint16_t first = 0;
+    uint8_t  flags = 0;
+
+    if (!total) return;
+    /* THE COMPOSED SET IS A SNAPSHOT. 64 of its 203 members name an FX slot
+     * and follow that channel's loaded TYPE; 12 more name a voice's insert
+     * slot. Same contract as BR_CF_DYNAMIC on the 64 FX control records:
+     * re-read the block when a TYPE moves. */
+    if (kind == K_MODTGT) flags = BR_EF_DYNAMIC;
+
+    /* THE DIGEST TAKES THE HEADER AND NOT THE MEMBERS of a dynamic set, for
+     * the same reason br_ctrl_kind skips the live FX lookups when digesting:
+     * the revision has to be a property of the firmware and not of the
+     * patch, or it would move every time somebody changed an effect and a
+     * host would throw away a cache that was perfectly good. Growing the
+     * target map still moves it -- `total` is in the digest. */
+    if (br_digging && flags) {
+        uint8_t h[5];
+        h[0] = BR_D_ESET; h[1] = 3u; h[2] = s; h[3] = flags;
+        h[4] = (uint8_t)total;
+        br_desc_put(h, 5u);
+        return;
+    }
+
+    while (first < total) {
+        /* One record, as many members as fit. The LEN byte caps a record at
+         * 255 and this stops well short of it, so the header's arithmetic
+         * cannot be the thing that overflows. */
+        uint8_t r[8u + 112u + BR_NAME_MAX];
+        /* ui_modtgt composes into this and has no bound of its own; the
+         * longest it can make is "V1 S1FEEDBK", eleven. Room to spare. */
+        char nb[BR_NAME_MAX + 9u];
+        uint32_t w = 2;
+        uint16_t n = 0;
+
+        r[w++] = s;
+        r[w++] = flags;
+        r[w++] = (uint8_t)total;
+        r[w++] = (uint8_t)first;
+        w++;                            /* n, filled in below */
+
+        while (first + n < total) {
+            const char *nm = br_eset_member(s, kind, (uint8_t)(first + n), nb);
+            uint32_t k = 0;
+            while (nm[k] && k < BR_NAME_MAX) k++;
+            if (w + 1u + k > 2u + 112u) break;
+            w = br_desc_name(r, w, nm);
+            n++;
+        }
+        r[6] = (uint8_t)n;
+        r[0] = BR_D_ESET;
+        r[1] = (uint8_t)(w - 2u);
+        br_desc_put(r, w);
+        first = (uint16_t)(first + n);
+        if (!n) break;                  /* a name longer than the record: stop
+                                         * rather than spin, which cannot
+                                         * happen while BR_NAME_MAX is 16 */
+    }
+}
+
+/* A MEMBER INDEX IS A BYTE, here and in a patch and on a CC, and `total`
+ * and `first` above are bytes with it. The biggest enumeration is the matrix
+ * target map, at 203; the day it passes 255 those two fields have to widen
+ * before it ships, because a `total` of 256 writes as 0 and a host would
+ * read an empty set rather than a broken one. Checked rather than hoped,
+ * since the map has already gone 60 -> 112 -> 140 -> 203. The last of
+ * those added the modulators as destinations and left 53 of headroom. */
+typedef char br_eset_members_fit_a_byte[MT_NTARGET <= 255 ? 1 : -1];
 
 /* WHERE A FIELD OF THE PATCH IMAGE SITS, measured off the real struct rather
  * than recomputed from the counts. A reordering of patch_t moves these and
@@ -563,12 +838,61 @@ static void br_desc_block(uint8_t id)
     br_desc_put(r, w);
 }
 
+/* THE KIND A CONTROL IS ACTUALLY SHOWN AS, and the flags that go with it.
+ *
+ * Split out of br_desc_ctrl because the set-collecting pass needs the same
+ * answer the emitting pass does, and resolving it twice in two places is how
+ * a control ends up referencing a set it was never sent. */
+static uint8_t br_ctrl_kind(uint8_t id, uint8_t inst, uint8_t ctl,
+                            const fm1_pdef_t *d, uint8_t *cf, const char **nm)
+{
+    uint8_t kind = d->kind;
+
+    *cf = 0;
+    *nm = d->name;
+
+    /* The one place a name is not simply the table's. ui_fx_type and
+     * ui_fx_room are the SAME two reads the FX page and the matrix target
+     * use, so a descriptor and the screen cannot disagree about what is
+     * loaded in a channel. */
+    if (id == FM1_B_FX && ctl >= G_FX_P1) {
+        /* DYNAMIC IS A PROPERTY OF THE POSITION, not of what is loaded --
+         * which matters because the digest below takes this branch with the
+         * live lookups skipped. A slot that stopped being dynamic has to
+         * move the revision; a knob turn must not. */
+        *cf = BR_CF_DYNAMIC;
+        if (!br_digging) {
+            uint8_t t = ui_fx_type(inst), slot = (uint8_t)(ctl - G_FX_P1);
+            *nm = fm1_fx_pname(t, slot, ui_fx_room(inst));
+            kind = FM1_FX_PKIND[t][slot];
+            if ((*nm)[0] == '-') *cf |= BR_CF_INERT;
+        }
+    }
+    return kind;
+}
+
+/* AND THE LABEL SET IT DRAWS FROM, 0 for a control that is not an
+ * enumeration. The band is the EQ's, and only K_EQMODE reads it. */
+static uint8_t br_ctrl_eset(uint8_t id, uint8_t inst, uint8_t ctl)
+{
+    const fm1_block_t *b = &FM1_BLOCK[id];
+    const fm1_pdef_t *d;
+    const char *nm;
+    uint8_t voice, cf, sub;
+    uint16_t idx;
+
+    if (!fm1_block_addr(id, inst, ctl, &voice, &idx)) return BR_ES_NONE;
+    d = FM1_BLOCK_IS_VOICE(id) ? &FM1_PDEF[idx] : &FM1_GDEF[idx];
+    sub = (uint8_t)(FM1_BLOCK_IS_VOICE(id) && b->per ? inst % b->per : inst);
+    return br_eset_of(br_ctrl_kind(id, inst, ctl, d, &cf, &nm), sub);
+}
+
 static void br_desc_ctrl(uint8_t id, uint8_t inst, uint8_t ctl)
 {
     const fm1_pdef_t *d;
     const char *nm;
     uint8_t r[16u + BR_NAME_MAX];
-    uint8_t voice, kind, cf = 0;
+    uint8_t voice, kind, cf;
     uint16_t idx;
     uint32_t w = 2, off;
 
@@ -578,20 +902,7 @@ static void br_desc_ctrl(uint8_t id, uint8_t inst, uint8_t ctl)
     else
         off = BR_OFF_OF(br_stage.g[0]) + idx;
     d = FM1_BLOCK_IS_VOICE(id) ? &FM1_PDEF[idx] : &FM1_GDEF[idx];
-    nm = d->name;
-    kind = d->kind;
-
-    /* The one place a name is not simply the table's. ui_fx_type and
-     * ui_fx_room are the SAME two reads the FX page and the matrix target
-     * use, so a descriptor and the screen cannot disagree about what is
-     * loaded in a channel. */
-    if (id == FM1_B_FX && ctl >= G_FX_P1) {
-        uint8_t t = ui_fx_type(inst), slot = (uint8_t)(ctl - G_FX_P1);
-        nm = fm1_fx_pname(t, slot, ui_fx_room(inst));
-        kind = FM1_FX_PKIND[t][slot];
-        cf = BR_CF_DYNAMIC;
-        if (nm[0] == '-') cf |= BR_CF_INERT;
-    }
+    kind = br_ctrl_kind(id, inst, ctl, d, &cf, &nm);
 
     r[w++] = id;
     r[w++] = inst;
@@ -603,9 +914,146 @@ static void br_desc_ctrl(uint8_t id, uint8_t inst, uint8_t ctl)
     r[w++] = (uint8_t)(off & 0xFFu);
     r[w++] = (uint8_t)(off >> 8);
     w = br_desc_name(r, w, nm);
+    /* APPENDED AFTER THE NAME, which is the case the length prefix exists
+     * for: a host written before label sets reads the name, hits the
+     * record's LEN and skips this byte without knowing it was there. */
+    r[w++] = br_ctrl_eset(id, inst, ctl);
     r[0] = BR_D_CTRL;
     r[1] = (uint8_t)(w - 2u);
     br_desc_put(r, w);
+}
+
+/* THE WALK, over a scope: the patch layout, then the label sets the scope
+ * references, then the blocks and their controls.
+ *
+ * TWO PASSES OVER THE CONTROLS, and the first one costs almost nothing: it
+ * resolves each control's set and marks a bit, so a set is sent once rather
+ * than once per control that uses it. Thirty-two matrix slots share one
+ * 13-name SOURCE list and one 203-name TARGET list; inlining them would have
+ * put ~52 KB on a wire whose whole walk is 9. The pass has to come first
+ * because a host should have a set before the control that names it, and
+ * because the alternative -- emitting a set the first time a control wants
+ * it -- interleaves two record streams for no gain.
+ *
+ * Only the sets this scope references, so `DESCRIBE FX 1` carries the FX
+ * type list and the destination list and nothing else. */
+static void br_desc_walk(uint32_t blk0, uint32_t blk1,
+                         uint32_t i0, uint32_t i1)
+{
+    uint32_t blk, sets = 0, s;
+    uint8_t  skind[BR_ES_N];        /* which kind produced each marked set */
+    for (s = 0; s < (uint32_t)BR_ES_N; s++) skind[s] = 0;
+
+    for (blk = blk0; blk < blk1; blk++) {
+        const fm1_block_t *bd = &FM1_BLOCK[blk];
+        uint32_t hi = i1 < bd->ninst ? i1 : bd->ninst;
+        uint32_t inst, ctl;
+        for (inst = i0; inst < hi; inst++)
+            for (ctl = 0; ctl < bd->nctl; ctl++) {
+                uint8_t voice, cf, e, k, sub;
+                uint16_t idx;
+                const fm1_pdef_t *d;
+                const char *nm;
+                if (!fm1_block_addr((uint8_t)blk, (uint8_t)inst,
+                                    (uint8_t)ctl, &voice, &idx)) continue;
+                d = FM1_BLOCK_IS_VOICE(blk) ? &FM1_PDEF[idx] : &FM1_GDEF[idx];
+                k = br_ctrl_kind((uint8_t)blk, (uint8_t)inst, (uint8_t)ctl,
+                                 d, &cf, &nm);
+                sub = (uint8_t)(FM1_BLOCK_IS_VOICE(blk) && bd->per
+                                ? inst % bd->per : inst);
+                e = br_eset_of(k, sub);
+                if (e) { sets |= 1u << e; skind[e] = k; }
+            }
+    }
+
+    /* The image's own shape first, every time. 72 bytes, and it is what lets
+     * a host turn a CHANGE offset back into a control -- or find the parts
+     * no triple names at all. */
+    br_desc_layout();
+
+    for (s = 1; s < (uint32_t)BR_ES_N && !br_dgone; s++)
+        if (sets & (1u << s)) br_desc_eset((uint8_t)s, skind[s]);
+
+    for (blk = blk0; blk < blk1 && !br_dgone; blk++) {
+        const fm1_block_t *bd = &FM1_BLOCK[blk];
+        uint32_t hi = i1 < bd->ninst ? i1 : bd->ninst;
+        uint32_t inst, ctl;
+        br_desc_block((uint8_t)blk);
+        for (inst = i0; inst < hi && !br_dgone; inst++)
+            for (ctl = 0; ctl < bd->nctl; ctl++)
+                br_desc_ctrl((uint8_t)blk, (uint8_t)inst, (uint8_t)ctl);
+    }
+}
+
+/* --- THE DESCRIPTOR SET'S REVISION ----------------------------------------
+ *
+ * A plugin caches the whole walk to disk and could not tell whether the cache
+ * still describes the firmware in front of it. INFO's counts cannot answer:
+ * a renamed control, a moved default, a kind that became an enumeration or a
+ * parameter swapped for another in the same slot change none of NPARAM,
+ * NGPARAM or sizeof(patch_t), and every one of them makes a cached profile
+ * wrong in a way that shows up as the wrong knob moving.
+ *
+ * SO IT IS A DIGEST OF THE WALK, NOT A NUMBER TO BUMP. br_digging swaps
+ * br_desc_put's frame buffer for the CRC and runs the real emitters over the
+ * whole instrument, so the revision is a function of every byte a host could
+ * cache: the six field records, each block's id/flags/per/counts/name, each
+ * control's triple, max, default, kind, flags, offset, name and set
+ * reference, and every label set with every member name in it. There is no
+ * second declaration anywhere, which is the entire argument -- a revision
+ * that can go stale silently is worse than none, because a host trusts it.
+ *
+ * SEEDED with the four things INFO states that the stream does not: the
+ * protocol number, PATCH_MAGIC, the image size and the block count. A magic
+ * bump means the stored bytes changed meaning, which invalidates a profile
+ * just as surely as a renamed control does.
+ *
+ * WHAT IT DELIBERATELY DOES NOT COVER is the snapshot half, and the digest
+ * excludes it by CONSTRUCTION rather than by a rule somebody applies: with
+ * br_digging set, br_ctrl_kind skips the live FX lookups and a dynamic slot
+ * contributes its DECLARED name and kind plus the BR_CF_DYNAMIC bit, and
+ * br_desc_eset emits a dynamic set's header without its members. So turning
+ * a knob cannot move the revision -- which is what makes it safe to compute
+ * once and cache -- and the records it leaves out are exactly the ones the
+ * protocol already tells a host not to cache.
+ *
+ * COMPUTED ONCE, on the first HELLO. It is a full walk of 494 records with
+ * no sends in it, so it costs a CRC over ~12 KB and no USB at all; doing it
+ * at boot would only move the same work somewhere a player is waiting. The
+ * cache is safe precisely because the result cannot depend on the patch. */
+static uint16_t br_rev;
+static uint8_t  br_rev_done;
+
+static uint16_t br_desc_rev(void)
+{
+    uint8_t seed[5];
+    uint32_t keep_crc, keep_dn, keep_gone;
+
+    if (br_rev_done) return br_rev;
+
+    /* A revision taken mid-reply would eat the reply's CRC. It cannot happen
+     * -- HELLO and DESCRIBE are two frames and bridge_service runs one at a
+     * time -- but the state is saved rather than assumed, because the cost
+     * is three words and the failure would be a descriptor stream that fails
+     * its own checksum. */
+    keep_crc = br_dcrc; keep_dn = br_dn; keep_gone = br_dgone;
+
+    seed[0] = BR_PROTO;
+    seed[1] = PATCH_MAGIC;
+    seed[2] = (uint8_t)(sizeof(patch_t) & 0xFFu);
+    seed[3] = (uint8_t)(sizeof(patch_t) >> 8);
+    seed[4] = (uint8_t)FM1_NBLOCK;
+
+    br_digging = 1;
+    br_dgone = 0;
+    br_dcrc = ota_crc16(seed, sizeof seed, 0);
+    br_desc_walk(0, (uint32_t)FM1_NBLOCK, 0, 0xFFFFu);
+    br_rev = (uint16_t)br_dcrc;
+    br_digging = 0;
+
+    br_dcrc = keep_crc; br_dn = keep_dn; br_dgone = (uint8_t)keep_gone;
+    br_rev_done = 1;
+    return br_rev;
 }
 
 /* The whole instrument, one block, or one instance of one block.
@@ -614,7 +1062,7 @@ static void br_desc_ctrl(uint8_t id, uint8_t inst, uint8_t ctl)
  * TYPE change costs one block, not the whole walk. */
 static void br_describe(const uint8_t *b, uint32_t n)
 {
-    uint32_t blk, blk0 = 0, blk1 = (uint32_t)FM1_NBLOCK;
+    uint32_t blk0 = 0, blk1 = (uint32_t)FM1_NBLOCK;
     uint32_t i0 = 0, i1 = 0xFFFFu;
 
     if (n >= 1u) {
@@ -629,21 +1077,7 @@ static void br_describe(const uint8_t *b, uint32_t n)
     }
 
     br_dn = 0; br_dseq = 0; br_dcrc = 0; br_dgone = 0;
-
-    /* The image's own shape first, every time. 72 bytes, and it is what lets
-     * a host turn a CHANGE offset back into a control -- or find the parts
-     * no triple names at all. */
-    br_desc_layout();
-
-    for (blk = blk0; blk < blk1 && !br_dgone; blk++) {
-        const fm1_block_t *bd = &FM1_BLOCK[blk];
-        uint32_t hi = i1 < bd->ninst ? i1 : bd->ninst;
-        uint32_t inst, ctl;
-        br_desc_block((uint8_t)blk);
-        for (inst = i0; inst < hi && !br_dgone; inst++)
-            for (ctl = 0; ctl < bd->nctl; ctl++)
-                br_desc_ctrl((uint8_t)blk, (uint8_t)inst, (uint8_t)ctl);
-    }
+    br_desc_walk(blk0, blk1, i0, i1);
     br_desc_flush();
     if (br_dgone) return;           /* the host went away mid-walk */
 

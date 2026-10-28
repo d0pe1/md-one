@@ -116,7 +116,7 @@ the result in the patch image. Nothing here writes flash.
 **It never writes flash on its own.** `settings_save` erases a 4 KiB sector
 with the interrupts masked and the audio stops for about 17.4 ms. The only
 thing in this plugin that reaches it is the **SAVE to flash** button, behind a
-confirmation, and it is the same thing SHIFT+SAVE does on the panel. Nothing
+confirmation, and it is the same thing SHIFT+PATCH does on the panel. Nothing
 saves on edit, on close, on a timer, or on a project save.
 
 **A patch LOAD is also a button, never automatic.** A LOAD does *not* write
