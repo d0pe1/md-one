@@ -30,6 +30,9 @@
  *   05 LOAD_END    crc16          -> 44 ACK     applied, or a reason not to
  *   06 SUBSCRIBE   on             -> 44 ACK,    then 45 CHANGE as things move
  *   07 TELEMETRY   flags          -> 46 TELE    the instrument's own counters
+ *   0A DESCRIBE    [blk [inst]]   -> 47 DESC x N, then 43 END with a CRC
+ *   0B PARAM_GET   blk, inst, ctl -> 48 PARAM   one value
+ *   0C PARAM_SET   blk, inst, ctl, v -> 48 PARAM  the value AFTER clamping
  *
  * NOTHING IS APPLIED UNTIL THE CRC MATCHES. A patch arrives over several
  * frames and MIDI has no delivery guarantee worth the name -- a USB hub
@@ -41,6 +44,10 @@
  * It runs in the main loop, never the audio ISR: ota_wire_send blocks while
  * the USB queue drains, and the one thing this must not do is miss a block.
  */
+
+/* The parameter address. MIT, shared with dsp/tests/test_blocks.cc, which is
+ * where the triple is proved to be a bijection onto all 494 parameters. */
+#include "fm1_blocks.h"
 
 #define BR_ID0      0x7Du           /* non-commercial manufacturer ID */
 #define BR_ID1      0x4Du           /* 'M' */
@@ -77,12 +84,52 @@
  * have. */
 #define BR_C_SAVE       0x09u
 
+/* --- THE PARAMETER ADDRESS (block, instance, control) ---------------------
+ *
+ * Added because a VST3 is about to be built against this instrument, and a
+ * VST3 parameter ID MUST be stable across plugin versions: if it moves,
+ * every saved project's automation silently re-points at a different knob.
+ *
+ * The flat index cannot be that ID. It is a derived value -- `base +
+ * instance * stride + control` -- and docs/dsp/HOST_CONTROL.md section 4
+ * records `G_FX_STRIDE` going 12 -> 14 -> 17 -> 25 in this project's own
+ * history, each time renumbering the LFOs, the envelopes, the mix buses and
+ * the whole modulation matrix. Every one of those breaks is INVISIBLE to a
+ * (block, instance, control) host: (FX, 0, P1) meant the same control before
+ * and after all three.
+ *
+ * The CC paging on channels 5-7 made all 494 parameters REACHABLE. It did
+ * not make them STABLE -- a page address is `idx / 118` and `idx % 118` off
+ * the same flat index. This is the half that was still open.
+ *
+ * The block ids and the triple -> index resolution are dsp/engine/
+ * fm1_blocks.h, which is MIT and shared with the host-side test. Its
+ * compile-time assertions are the part that matters: the blocks must TILE
+ * their tables, so a parameter appended without an address, or a stride
+ * moved without the block table moving with it, stops the build.
+ *
+ * NOTHING STORED CHANGES. PATCH_MAGIC is untouched: this is an addressing
+ * scheme over the same bytes, not a new format. Appended command numbers,
+ * appended reply numbers, appended INFO bytes -- an older host sees exactly
+ * what it saw before. */
+#define BR_C_DESCRIBE   0x0Au
+#define BR_C_PARAM_GET  0x0Bu
+#define BR_C_PARAM_SET  0x0Cu
+
 #define BR_R_INFO       0x41u
 #define BR_R_DATA       0x42u
 #define BR_R_END        0x43u
 #define BR_R_ACK        0x44u
 #define BR_R_CHANGE     0x45u
 #define BR_R_TELE       0x46u
+#define BR_R_DESC       0x47u
+#define BR_R_PARAM      0x48u
+
+/* What this instrument can do beyond the original six commands, reported as
+ * the ninth byte of INFO. A host that reads eight bytes and stops is a host
+ * that sees proto 1 and the original surface, which is correct for it. */
+#define BR_FEAT_PARAM   0x01u       /* DESCRIBE, PARAM_GET, PARAM_SET */
+#define BR_FEAT         BR_FEAT_PARAM
 
 /* ACK codes. Everything that can go wrong says WHICH thing went wrong --
  * a bridge that only answers "no" is a bridge nobody can debug from the
@@ -93,6 +140,7 @@
 #define BR_E_CRC     3u             /* the whole image did not check */
 #define BR_E_SIZE    4u             /* the host's idea of patch_t is not ours */
 #define BR_E_STATE   5u             /* data or end without a begin */
+#define BR_E_ADDR    6u             /* the triple names no parameter */
 
 /* 112 raw bytes a chunk: 128 on the wire after packing, which keeps a frame
  * comfortably inside the 640-byte collector and well under the point where a
@@ -113,7 +161,12 @@
  * longer a dump chunk: TELEMETRY is 138 bytes at rev 5 and grows by a few
  * every time a counter is appended. Sized from the larger of the two, with
  * room to append again, so the next rev is one number and not a silent
- * overrun of a buffer named after the OTHER user of it. */
+ * overrun of a buffer named after the OTHER user of it.
+ *
+ * A DESC frame is 2 + BR_CHUNK = 114 bytes, so the dump-chunk assert below
+ * covers it as well. TELEMETRY at 158 is still the longest thing in here and
+ * is what the 192 is sized from; nothing added for the parameter address
+ * moved that. */
 #define BR_BODY_MAX 192u
 typedef char br_body_holds_a_dump_chunk[BR_BODY_MAX >= BR_CHUNK + 8u ? 1 : -1];
 
@@ -166,7 +219,16 @@ static void br_hello(void)
     br_body[5] = (uint8_t)(FD_NGPARAM >> 8);
     br_body[6] = (uint8_t)(n & 0xFFu);
     br_body[7] = (uint8_t)(n >> 8);
-    br_send(BR_R_INFO, br_body, 8u);
+    /* APPENDED, never inserted, the way every telemetry rev is: a host that
+     * reads the first eight bytes gets the reply it has always got. The two
+     * new ones say that the parameter address exists and how many blocks it
+     * has, which is enough for a host to decide whether to walk DESCRIBE or
+     * fall back to the flat image. BR_PROTO deliberately does NOT move --
+     * nothing about the original surface changed, and bumping it would make
+     * a host that checks `proto == 1` refuse a device it can still talk to. */
+    br_body[8] = BR_FEAT;
+    br_body[9] = (uint8_t)FM1_NBLOCK;
+    br_send(BR_R_INFO, br_body, 10u);
 }
 
 static void br_dump(void)
@@ -300,6 +362,312 @@ static void br_save(void)
     }
     patch_dirty = 0;
     br_ack(BR_OK);
+}
+
+/* --- THE DESCRIPTOR DUMP -------------------------------------------------
+ *
+ * What a host needs before it can build a parameter list without compiling
+ * one in. INFO reports three counts and a size; this reports the shape.
+ *
+ * THREE RECORD TYPES, each TAG + LENGTH + payload so a host can skip a kind
+ * it does not know. Every name is LENGTH-PREFIXED and every record ends with
+ * whatever the reader does not recognise, so a field appended later costs an
+ * old host nothing -- the same append-only rule the telemetry frame follows.
+ *
+ *   01 BLOCK  id, flags, per, ninst, nctl, namelen, name...
+ *   02 CTRL   id, inst, ctl, max, def, kind, cflags, off16, namelen, name...
+ *   03 FIELD  off16, len16, namelen, name...
+ *
+ * THE BYTE OFFSET, AND WHY IT IS IN HERE. A host's model of this instrument
+ * is the 687-byte patch image: DUMP returns it, LOAD takes it, and 45 CHANGE
+ * reports movement as OFFSETS INTO IT. A descriptor that named a control and
+ * could not say which byte of that image it is would leave the host deriving
+ * the mapping from fm1_blocks.h -- a mirrored constant, which is the exact
+ * thing this whole address exists to delete. So each CTRL record carries the
+ * offset, computed by the device from the real patch_t, and a stride change
+ * moves it here rather than in anybody's copy of the rule.
+ *
+ * THE FIELD RECORDS ARE THE REST OF THAT ANSWER. docs/dsp/HOST_CONTROL.md
+ * section 3 has stood for a while on "the patch field order is not reported
+ * either ... hardcoded in every host, undeclared on the wire, and not covered
+ * by the size check -- a reordering that kept the size would pass BR_E_SIZE
+ * and land every byte in the wrong parameter". Six records close it: magic,
+ * note, on, p, g and fine, each with its real offset and length taken from
+ * the struct. A host can now locate every byte of the image, including the
+ * parts no triple names -- the magic, the notes, the gates -- and the Q8
+ * fractions, which mirror `p` exactly:
+ *
+ *     fine offset of a voice control = fine.off + (ctrl.off - p.off)
+ *
+ * They lead every DESCRIBE reply, narrow or whole, because a rule with an
+ * exception is a rule somebody gets wrong.
+ *
+ * ONE CTRL RECORD PER PARAMETER, not one per (block, control). That is more
+ * bytes and it is not negotiable, for three reasons the tables themselves
+ * impose:
+ *
+ *   THE NAMES DIFFER PER INSTANCE. "EQ1 FREQ" and "EQ2 FREQ" are different
+ *   strings in FM1_PDEF, as are LFO1/LFO2, EN1/EN2, MD1/MD2 and the rest. A
+ *   per-block control list would have to invent a naming rule and apply it
+ *   to a number -- a second naming table by another name, and a name that
+ *   disagrees with the panel is worse than no name at all.
+ *
+ *   THE DEFAULTS DIFFER PER INSTANCE. The three EQ bands default to 36, 72
+ *   and 96 (low, mid, air). OUT1 defaults to DEST OUT and the other three
+ *   cables default to unplugged. A host that reset a patch from instance 0's
+ *   defaults would plug in three cables nobody asked for.
+ *
+ *   THE FX SLOT LABELS ARE DYNAMIC. fm1_fx_pname(type, slot, room) is the
+ *   panel's own answer, and it changes with the channel's loaded TYPE: slot
+ *   2 is DECAY on a reverb, FEEDBK on a delay and BITS on a crusher. On a
+ *   reverb the ROOM decides two more -- DAMP is pinned in SHIMMER and SHIMMR
+ *   means nothing anywhere else -- so each is reported as "----" when the
+ *   loaded type does not use it, exactly as the panel draws it. Those
+ *   records carry BR_CF_DYNAMIC, and the KIND comes from FM1_FX_PKIND rather
+ *   than from FM1_GDEF's placeholder K_NUM, so a host prints a reverb's
+ *   decay in seconds and a crusher's rate in hertz like the instrument does.
+ *
+ * SO A DYNAMIC NAME IS A SNAPSHOT, and the host is told which ones. When an
+ * FX channel's TYPE moves -- which a subscribed host sees as a CHANGE
+ * byte -- it re-reads that one block with `DESCRIBE <FX> <channel>`, which
+ * is twenty-five records rather than four hundred and ninety-four.
+ *
+ * No string is copied into a new array anywhere: the records point at
+ * FM1_PDEF, FM1_GDEF and FM1_FX_PN, which already hold every name. Flash is
+ * 1 MB and this adds no table to it.
+ */
+#define BR_D_BLOCK   0x01u
+#define BR_D_CTRL    0x02u
+#define BR_D_FIELD   0x03u
+
+#define BR_CF_DYNAMIC 0x01u     /* the name and kind follow the loaded TYPE */
+#define BR_CF_INERT   0x02u     /* ... and this type does not use the slot */
+
+#define BR_NAME_MAX  16u
+
+static uint32_t br_dn;          /* descriptor bytes pending in br_body + 2 */
+static uint8_t  br_dseq;
+static uint32_t br_dcrc;
+static uint8_t  br_dgone;       /* the host stopped draining: give up */
+
+static void br_desc_flush(void)
+{
+    if (!br_dn || br_dgone) { br_dn = 0; return; }
+    br_dcrc = ota_crc16(br_body + 2, br_dn, br_dcrc);
+    br_body[0] = br_dseq++;
+    br_body[1] = (uint8_t)br_dn;
+    if (br_send(BR_R_DESC, br_body, 2u + br_dn) < 0)
+        br_dgone = 1;
+    br_dn = 0;
+}
+
+/* Records are packed end to end and MAY straddle a frame: the host
+ * concatenates the payloads and parses the stream, which is one rule rather
+ * than two and makes the CRC at the end cover exactly what was parsed. */
+static void br_desc_put(const uint8_t *p, uint32_t n)
+{
+    uint32_t i;
+    for (i = 0; i < n && !br_dgone; i++) {
+        br_body[2u + br_dn++] = p[i];
+        if (br_dn == BR_CHUNK) br_desc_flush();
+    }
+}
+
+/* LENGTH-PREFIXED, so a fixed field can be appended after the name later and
+ * a host that does not know about it still finds the name. */
+static uint32_t br_desc_name(uint8_t *r, uint32_t w, const char *s)
+{
+    uint32_t k = 0;
+    while (s[k] && k < BR_NAME_MAX) k++;
+    r[w++] = (uint8_t)k;
+    while (k--) { r[w] = (uint8_t)*s++; w++; }
+    return w;
+}
+
+/* WHERE A FIELD OF THE PATCH IMAGE SITS, measured off the real struct rather
+ * than recomputed from the counts. A reordering of patch_t moves these and
+ * cannot move a host's assumption, which is the failure the size check
+ * cannot catch. */
+#define BR_OFF_OF(m) \
+    ((uint32_t)((const uint8_t *)&(m) - (const uint8_t *)&br_stage))
+
+static void br_desc_field(uint32_t off, uint32_t len, const char *name)
+{
+    uint8_t r[16u + BR_NAME_MAX];
+    uint32_t w = 2;
+
+    r[w++] = (uint8_t)(off & 0xFFu);
+    r[w++] = (uint8_t)(off >> 8);
+    r[w++] = (uint8_t)(len & 0xFFu);
+    r[w++] = (uint8_t)(len >> 8);
+    w = br_desc_name(r, w, name);
+    r[0] = BR_D_FIELD;
+    r[1] = (uint8_t)(w - 2u);
+    br_desc_put(r, w);
+}
+
+static void br_desc_layout(void)
+{
+    br_desc_field(BR_OFF_OF(br_stage.magic),      sizeof br_stage.magic, "magic");
+    br_desc_field(BR_OFF_OF(br_stage.note[0]),    sizeof br_stage.note,  "note");
+    br_desc_field(BR_OFF_OF(br_stage.on[0]),      sizeof br_stage.on,    "on");
+    br_desc_field(BR_OFF_OF(br_stage.p[0][0]),    sizeof br_stage.p,     "p");
+    br_desc_field(BR_OFF_OF(br_stage.g[0]),       sizeof br_stage.g,     "g");
+    br_desc_field(BR_OFF_OF(br_stage.fine[0][0]), sizeof br_stage.fine,  "fine");
+}
+
+static void br_desc_block(uint8_t id)
+{
+    const fm1_block_t *b = &FM1_BLOCK[id];
+    uint8_t r[16u + BR_NAME_MAX];
+    uint32_t w = 2;
+
+    r[w++] = id;
+    r[w++] = b->flags;
+    r[w++] = b->per;
+    r[w++] = b->ninst;
+    r[w++] = b->nctl;
+    w = br_desc_name(r, w, b->name);
+    r[0] = BR_D_BLOCK;
+    r[1] = (uint8_t)(w - 2u);
+    br_desc_put(r, w);
+}
+
+static void br_desc_ctrl(uint8_t id, uint8_t inst, uint8_t ctl)
+{
+    const fm1_pdef_t *d;
+    const char *nm;
+    uint8_t r[16u + BR_NAME_MAX];
+    uint8_t voice, kind, cf = 0;
+    uint16_t idx;
+    uint32_t w = 2, off;
+
+    if (!fm1_block_addr(id, inst, ctl, &voice, &idx)) return;
+    if (FM1_BLOCK_IS_VOICE(id))
+        off = BR_OFF_OF(br_stage.p[0][0]) + (uint32_t)voice * FD_NPARAM + idx;
+    else
+        off = BR_OFF_OF(br_stage.g[0]) + idx;
+    d = FM1_BLOCK_IS_VOICE(id) ? &FM1_PDEF[idx] : &FM1_GDEF[idx];
+    nm = d->name;
+    kind = d->kind;
+
+    /* The one place a name is not simply the table's. ui_fx_type and
+     * ui_fx_room are the SAME two reads the FX page and the matrix target
+     * use, so a descriptor and the screen cannot disagree about what is
+     * loaded in a channel. */
+    if (id == FM1_B_FX && ctl >= G_FX_P1) {
+        uint8_t t = ui_fx_type(inst), slot = (uint8_t)(ctl - G_FX_P1);
+        nm = fm1_fx_pname(t, slot, ui_fx_room(inst));
+        kind = FM1_FX_PKIND[t][slot];
+        cf = BR_CF_DYNAMIC;
+        if (nm[0] == '-') cf |= BR_CF_INERT;
+    }
+
+    r[w++] = id;
+    r[w++] = inst;
+    r[w++] = ctl;
+    r[w++] = d->max;
+    r[w++] = d->def;
+    r[w++] = kind;
+    r[w++] = cf;
+    r[w++] = (uint8_t)(off & 0xFFu);
+    r[w++] = (uint8_t)(off >> 8);
+    w = br_desc_name(r, w, nm);
+    r[0] = BR_D_CTRL;
+    r[1] = (uint8_t)(w - 2u);
+    br_desc_put(r, w);
+}
+
+/* The whole instrument, one block, or one instance of one block.
+ *
+ * The narrow forms are what keeps the dynamic names cheap to refresh: a
+ * TYPE change costs one block, not the whole walk. */
+static void br_describe(const uint8_t *b, uint32_t n)
+{
+    uint32_t blk, blk0 = 0, blk1 = (uint32_t)FM1_NBLOCK;
+    uint32_t i0 = 0, i1 = 0xFFFFu;
+
+    if (n >= 1u) {
+        if (b[0] >= (uint8_t)FM1_NBLOCK) { br_ack(BR_E_ADDR); return; }
+        blk0 = b[0];
+        blk1 = blk0 + 1u;
+        if (n >= 2u) {
+            if (b[1] >= FM1_BLOCK[blk0].ninst) { br_ack(BR_E_ADDR); return; }
+            i0 = b[1];
+            i1 = i0 + 1u;
+        }
+    }
+
+    br_dn = 0; br_dseq = 0; br_dcrc = 0; br_dgone = 0;
+
+    /* The image's own shape first, every time. 72 bytes, and it is what lets
+     * a host turn a CHANGE offset back into a control -- or find the parts
+     * no triple names at all. */
+    br_desc_layout();
+
+    for (blk = blk0; blk < blk1 && !br_dgone; blk++) {
+        const fm1_block_t *bd = &FM1_BLOCK[blk];
+        uint32_t hi = i1 < bd->ninst ? i1 : bd->ninst;
+        uint32_t inst, ctl;
+        br_desc_block((uint8_t)blk);
+        for (inst = i0; inst < hi && !br_dgone; inst++)
+            for (ctl = 0; ctl < bd->nctl; ctl++)
+                br_desc_ctrl((uint8_t)blk, (uint8_t)inst, (uint8_t)ctl);
+    }
+    br_desc_flush();
+    if (br_dgone) return;           /* the host went away mid-walk */
+
+    br_body[0] = (uint8_t)(br_dcrc & 0xFFu);
+    br_body[1] = (uint8_t)(br_dcrc >> 8);
+    br_send(BR_R_END, br_body, 2u);
+}
+
+/* --- ONE PARAMETER, BY TRIPLE ---------------------------------------------
+ *
+ * The reply to a SET is the value AFTER the setter has had it, not an ack.
+ * Drone::SetParam and Drone::SetGlobal clamp to FM1_PDEF/FM1_GDEF's max
+ * exactly as a knob does, and a host that wrote 200 into a 0..9 destination
+ * needs to know it holds 9 -- in the same round trip, not after a second
+ * question. GET and SET therefore answer with the same frame.
+ *
+ * It takes the SAME path a CC takes: the target is set, a bit is marked, and
+ * Render lands the value at the top of the next block. No patch_apply, no
+ * snap, no re-trigger of the gates -- which is what made LOAD unusable for
+ * automation.
+ *
+ * midi_dirty, not patch_dirty, for the same reason fm1_drone_midi_cc sets
+ * only midi_dirty: a host writing a parameter is a controller moving, and
+ * the instrument does not start owing flash a write because a DAW moved a
+ * fader. Nothing here can provoke a save.
+ */
+static void br_param(const uint8_t *b, uint32_t n, int write)
+{
+    uint8_t blk, inst, ctl, value = 0, voice;
+    uint16_t idx;
+
+    if (n < (write ? 4u : 3u)) { br_ack(BR_E_SIZE); return; }
+    blk = b[0]; inst = b[1]; ctl = b[2];
+    if (write) value = b[3];
+
+    if (!fm1_block_addr(blk, inst, ctl, &voice, &idx)) {
+        br_ack(BR_E_ADDR);
+        return;
+    }
+
+    if (FM1_BLOCK_IS_VOICE(blk)) {
+        if (write) fm1_drone_set_param(voice, (uint8_t)idx, value);
+        value = fm1_drone_get_param(voice, (uint8_t)idx);
+    } else {
+        if (write) fm1_drone_set_global(idx, value);
+        value = fm1_drone_get_global(idx);
+    }
+    if (write) midi_dirty = 1;
+
+    br_body[0] = blk;
+    br_body[1] = inst;
+    br_body[2] = ctl;
+    br_body[3] = value;
+    br_send(BR_R_PARAM, br_body, 4u);
 }
 
 static void br_subscribe(const uint8_t *b, uint32_t n)
@@ -708,6 +1076,9 @@ static void bridge_service(void)
     case BR_C_TELEMETRY:  br_telemetry(br_body, bn);  break;
     case BR_C_PIPE:       br_pipe(br_body, bn);       break;
     case BR_C_SAVE:       br_save();                  break;
+    case BR_C_DESCRIBE:   br_describe(br_body, bn);   break;
+    case BR_C_PARAM_GET:  br_param(br_body, bn, 0);   break;
+    case BR_C_PARAM_SET:  br_param(br_body, bn, 1);   break;
     default: break;                 /* a command from a newer host: ignored */
     }
 }

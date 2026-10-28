@@ -98,6 +98,14 @@ $(BUILD)/test_pages: tests/test_pages.c $(ENG_HDR) | $(BUILD)
 $(BUILD)/test_ccmap: tests/test_ccmap.cc $(ENG_DIR)/fm1_drone_c.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
 	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ tests/test_ccmap.cc $(ENG_DIR)/fm1_drone_c.cc $(ENG_SRC) $(MI_SRC)
 
+# The (block, instance, control) address space. Links the engine for the same
+# reason test_ccmap does: the claim is that a triple SET lands on exactly one
+# of the 494 parameters and reads back through the real getter, which the
+# address table alone cannot say. fm1_blocks.h's static asserts cover the
+# counts; this covers the bijection they cannot express.
+$(BUILD)/test_blocks: tests/test_blocks.cc $(ENG_DIR)/fm1_drone_c.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ tests/test_blocks.cc $(ENG_DIR)/fm1_drone_c.cc $(ENG_SRC) $(MI_SRC)
+
 # The second-worker seam and its host double: the harness the render split is
 # verified with, tested before anything depends on it. Links the engine only
 # for the seam's storage (fm1_par / fm1_par_bind live in fm1_drone.cc so that
@@ -126,7 +134,7 @@ test-race: $(BUILD)/test_par_tsan $(BUILD)/test_split_tsan
 	@echo
 	./$(BUILD)/test_split_tsan
 
-test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_env $(BUILD)/test_mix $(BUILD)/test_level $(BUILD)/test_pages $(BUILD)/test_ccmap $(BUILD)/test_par $(BUILD)/test_split
+test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_env $(BUILD)/test_mix $(BUILD)/test_level $(BUILD)/test_pages $(BUILD)/test_ccmap $(BUILD)/test_blocks $(BUILD)/test_par $(BUILD)/test_split
 	./$(BUILD)/test_osc
 	@echo
 	./$(BUILD)/test_comb
@@ -140,6 +148,8 @@ test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_env $(BUILD)/test_mix $
 	./$(BUILD)/test_pages
 	@echo
 	./$(BUILD)/test_ccmap
+	@echo
+	./$(BUILD)/test_blocks
 	@echo
 	./$(BUILD)/test_par
 	@echo

@@ -9,6 +9,15 @@ parameters are reachable over plain MIDI CC.** The 186 voice parameters sit
 on channels 1–3 as they always have, and all 308 globals are addressed across
 three pages on channels 5, 6 and 7. No SysEx in the live path at all.
 
+And now that §4's second half is implemented too: **all 494 are also
+*addressable* — by `(block, instance, control)`, a three-byte address that
+does not move when a base or a stride does.** A CC number is positional and
+always was; `G_FX_STRIDE` has gone 12 → 14 → 17 → 25 and renumbered every
+page address above it each time. The triple is what a VST3 parameter ID can
+safely be, and §3.1 is the wire format. The instrument now reports its own
+blocks, names, ranges, defaults and display kinds, so a plugin compiles in
+no index at all.
+
 It was 295 of 494. The 199 that were unreachable included the entire
 modulation matrix, every modulation envelope, three of the four LFOs, all four
 mix buses and OUT GAIN. The two defects that went with that — a DAW's
@@ -277,43 +286,175 @@ proto 1.
 
 | Command | Reply | What it does |
 |---|---|---|
-| `01` HELLO | `41` INFO | proto, `PATCH_MAGIC`, `NV`, `NPARAM`, `NGPARAM` (16-bit), `sizeof(patch_t)` (16-bit) |
+| `01` HELLO | `41` INFO | proto, `PATCH_MAGIC`, `NV`, `NPARAM`, `NGPARAM` (16-bit), `sizeof(patch_t)` (16-bit), features, block count |
 | `02` DUMP | `42` DATA × 7, `43` END | the whole 687-byte patch, taken fresh via `patch_store`, CRC16 at the end |
 | `03`/`04`/`05` LOAD | `44` ACK | staged whole, CRC-checked, magic-checked, then `patch_apply` — nothing is applied until the image checks |
 | `06` SUBSCRIBE | `44` ACK, then `45` CHANGE | 25 ms poll, byte-run deltas over the patch image, ≤ 96 delta bytes per frame |
+| `07` TELEMETRY | `46` TELE | the instrument's own counters, rev 6 |
+| `08` PIPE / `09` SAVE | `44` ACK | throw the FX pipeline; write the patch to flash now |
+| `0A` DESCRIBE | `47` DESC × N, `43` END | the parameter descriptors — §3.1 |
+| `0B` PARAM_GET | `48` PARAM | one value, by `(block, instance, control)` |
+| `0C` PARAM_SET | `48` PARAM | one value written, answered with what it holds **after clamping** |
 
-That is the entire surface. The confirmation the owner asked for: **HELLO,
-DUMP, LOAD and SUBSCRIBE are exactly what exists.** Unknown commands are
-ignored (`default: break`), so a plugin probing for more gets silence.
+Unknown commands are ignored (`default: break`), so a plugin probing for more
+gets silence — which is why INFO's new feature byte exists: it is how a host
+tells a device that has `0A`–`0C` from one that will not answer them.
 
-### What it cannot do, and a plugin needs
+### 3.1 The parameter address, and the descriptor dump
 
-**No single-parameter write.** There is no "set parameter" command. Moving one
-knob means LOAD_BEGIN + 7 × LOAD_DATA + LOAD_END — 687 bytes, four round
-trips, and `patch_apply` rewrites *all* 494 parameters, calls
-`fm1_drone_snap_params()` and re-triggers `apply_gates()`. For the 199
-globals with no CC, that is the only write path, and it is unusable for
-automation: a host moving one FX slot would re-apply the whole instrument
-forty times a second.
+**All three of these were open and all three are now closed.** The addressing
+argument is §4 and is not repeated here; this is the wire.
 
-**No single-parameter read.** DUMP is whole-patch only. A plugin that wants
-one value polls 687 bytes.
+`(block, instance, control)`, three bytes. The block ids are a declared enum
+in `dsp/engine/fm1_blocks.h` (MIT, shared with the test), appended to and
+never renumbered:
 
-**No descriptor dump.** INFO reports three counts and a size. It does not
-report names, ranges, defaults, display kinds, block bases or strides —
-although `FM1_PDEF` and `FM1_GDEF` hold every one of those for all 370 table
-entries. This is the gap that matters most, because without it a plugin must
-compile in the indices, and §5 shows how reliably those move. (Budget 12 bytes
-per name, not 8: the longest are `DRIFT RATE` at 10 and `FX1 O1 SEND` at 11,
-so the "8 characters at most" comment on `fm1_pdef_t` is already stale.)
+| id | block | instances | controls | parameters | addressing |
+|---|---|---|---|---|---|
+| 0 | `VOICE` | 3 | 31 | 93 | `instance` = voice |
+| 1 | `EQ` | 9 | 5 | 45 | `instance` = voice × 3 + band |
+| 2 | `OUT` | 12 | 2 | 24 | `instance` = voice × 4 + cable |
+| 3 | `SL` | 6 | 4 | 24 | `instance` = voice × 2 + slot |
+| 4 | `GLOBAL` | 1 | 4 | 4 | MASTER, SPREAD, HAAS, OUT GAIN |
+| 5 | `FX` | 4 | 25 | 100 | |
+| 6 | `LFO` | 4 | 8 | 32 | |
+| 7 | `EN` | 4 | 9 | 36 | |
+| 8 | `MIX` | 4 | 2 | 8 | |
+| 9 | `MD` | 32 | 4 | 128 | |
 
-**The patch field order is not reported either.** INFO gives enough to compute
-the offsets of `p[]`, `g[]` and `fine[]` *provided the host already knows the
-order* `magic, note[], on[], p[], g[], fine[]`. That order is hardcoded in
-every host, undeclared on the wire, and not covered by the size check — a
-reordering that kept the size would pass `BR_E_SIZE` and land every byte in
-the wrong parameter. Either report the layout or bump `BR_PROTO` when it
-moves.
+**494 exactly, with no gaps and no duplicates.** The four voice blocks are
+voice-major (`instance = voice × per + sub`, and `per` is reported per block);
+the six global ones are indexed directly. `VOICE` and `GLOBAL` are the two
+blocks whose members are scattered through their table rather than strided, so
+they carry an explicit map written in `P_*` / `G_*` **symbols** — which is what
+makes a renumbering of the flat table move no control index.
+
+Frames:
+
+```
+0A DESCRIBE  []            every block
+             [blk]         one block, every instance
+             [blk, inst]   one instance of one block
+  -> 47 DESC seq, n, bytes ...        the record stream, BR_CHUNK a frame
+     43 END  crc16                    over the concatenated stream
+
+0B PARAM_GET  blk, inst, ctl          -> 48 PARAM blk, inst, ctl, value
+0C PARAM_SET  blk, inst, ctl, value   -> 48 PARAM blk, inst, ctl, value
+44 ACK  BR_E_ADDR (6)                 the triple names no parameter
+```
+
+The record stream is `TAG, LEN, payload` with every name length-prefixed, so a
+host skips both a record type it has never heard of and a field appended after
+a name it does know — the same append-only rule the telemetry frame follows:
+
+```
+01 BLOCK  id, flags, per, ninst, nctl, namelen, name...
+02 CTRL   id, inst, ctl, max, def, kind, cflags, off16, namelen, name...
+03 FIELD  off16, len16, namelen, name...
+```
+
+**One CTRL record per parameter, not per (block, control)**, because the tables
+leave no choice: the names differ per instance (`EQ1 FREQ` / `EQ2 FREQ`), the
+defaults differ per instance (the three EQ bands default to 36, 72 and 96;
+`OUT1` defaults to DEST OUT and the other three cables to unplugged), and the
+FX slot labels are not constants at all. Every name is the instrument's own —
+`FM1_PDEF`, `FM1_GDEF`, `FM1_FX_PN`, pointed at, never copied into a new array.
+
+### The byte each triple names, and the image's own shape
+
+A host's model of this instrument is the 687-byte patch image: DUMP returns
+it, LOAD takes it, and `45` CHANGE reports movement as **offsets into it**. A
+descriptor that named a control and could not say which byte it is would send
+the host back to deriving the mapping from `fm1_blocks.h` — a mirrored
+constant, which is precisely what the triple exists to delete. So:
+
+- every CTRL record carries `off16`, the control's byte offset in the image,
+  computed by the device from the real `patch_t`;
+- six `03` FIELD records lead **every** DESCRIBE reply, narrow or whole, and
+  declare the image's layout, again measured off the struct:
+
+| field | offset | bytes |
+|---|---|---|
+| `magic` | 0 | 1 |
+| `note` | 1 | 3 |
+| `on` | 4 | 3 |
+| `p` | 7 | 186 |
+| `g` | 193 | 308 |
+| `fine` | 501 | 186 |
+
+That closes the other complaint in this section — *"the patch field order is
+not reported either … hardcoded in every host, undeclared on the wire, and not
+covered by the size check"*. It is on the wire now.
+
+The Q8 fractions get a **stated rule rather than a second offset**, because
+`fine[v][k]` mirrors `p[v][k]` exactly:
+
+```
+fine offset of a voice control = fine.off + (ctrl.off - p.off)
+```
+
+`dsp/tests/test_blocks.cc` checks all of it: that every triple's offset lands
+inside the array its block belongs to, that no patch byte is claimed by two
+triples, that `p[]` and `g[]` are covered end to end with none left over, and
+that the mirror rule holds for all 186 voice entries.
+
+Demonstrated on the device — SUBSCRIBE, four sets by triple, and the CHANGE
+offsets resolved back through the descriptors alone:
+
+```
+  set (6,2,1)=17 -> holds 17
+  set (1,4,1)=23 -> holds 23
+  set (5,1,0)=4  -> holds 4
+  set (0,2,23)=77 -> holds 77
+  CHANGE byte  92 -> (EQ,4,1) EQ2 FREQ      = 23
+  CHANGE byte 169 -> (VOICE,2,23) LEVEL     = 77
+  CHANGE byte 221 -> (FX,1,0) FX2 TYPE      = 4
+  CHANGE byte 313 -> (LFO,2,1) LFO3 AMOUNT  = 17
+```
+
+`fm1_bridge.py`'s `watch` is built on exactly that map now, so the live path
+no longer parses `fm1_params.h` to name anything.
+
+**Dynamic names.** `fm1_fx_pname(type, slot, room)` is the panel's own answer
+and it moves with the channel: slot 2 is `DECAY` on a reverb, `FEEDBK` on a
+delay and `BITS` on a crusher, and on a reverb the ROOM decides two more —
+`DAMP` is pinned in SHIMMER, `SHIMMR` means nothing anywhere else. Those
+records carry `BR_CF_DYNAMIC`, and `----` ones also carry `BR_CF_INERT`. The
+**kind** is dynamic with them, from `FM1_FX_PKIND` rather than `FM1_GDEF`'s
+placeholder `K_NUM`, so a host prints a reverb's decay in seconds and a
+crusher's rate in hertz exactly as the instrument does. A descriptor is
+therefore a *snapshot*, and the host is told which 64 of the 494 records are:
+when an FX channel's TYPE moves — which a subscribed host already sees as a
+CHANGE byte — it re-reads that one block with `DESCRIBE FX <channel>`, 25
+records rather than 494.
+
+A set takes the same path a CC takes: the target is set, a bit is marked, and
+Render lands the value at the top of the next block. No `patch_apply`, no
+`fm1_drone_snap_params()`, no `apply_gates()`. It sets `midi_dirty`, not
+`patch_dirty`, for the same reason `fm1_drone_midi_cc` does — a DAW moving a
+fader does not make the instrument owe flash a write, and **nothing added here
+can provoke a save**.
+
+`PATCH_MAGIC` did not move and could not: this addresses the same bytes, it
+does not restate them. `BR_PROTO` did not move either — nothing about the
+original surface changed, and bumping it would make a host that checks
+`proto == 1` refuse a device it can still talk to. The capability is announced
+by INFO byte 8 instead.
+
+Measured on the device: a whole-instrument DESCRIBE is **9,371 record bytes
+over 84 DESC frames, 0.15 s**. One FX channel — the refresh a TYPE change
+costs — is **521 bytes over 5 frames**. The whole `FX` block is 1,885 bytes
+over 17; `MD`, the largest, is 2,341 over 21. Nothing of this is in the live
+path: it is read once when a plugin opens, and per channel when a TYPE moves.
+
+~~**The patch field order is not reported either.**~~ **Closed.** It used to
+read: *INFO gives enough to compute the offsets of `p[]`, `g[]` and `fine[]`
+provided the host already knows the order `magic, note[], on[], p[], g[],
+fine[]`. That order is hardcoded in every host, undeclared on the wire, and
+not covered by the size check — a reordering that kept the size would pass
+`BR_E_SIZE` and land every byte in the wrong parameter.* The `03` FIELD
+records now declare it, measured off the struct, and `fm1_bridge.py describe`
+refuses a layout whose fields do not add up to INFO's size.
 
 ### Does `fine[]` reach the host?
 
@@ -376,6 +517,14 @@ wrong.
 
 **(block, instance, control), and the layout of `FM1_GDEF` is the argument.**
 
+**Implemented.** `dsp/engine/fm1_blocks.h` declares the block enum and
+resolves a triple; `bridge.c` carries `0A` DESCRIBE, `0B` PARAM_GET and `0C`
+PARAM_SET (§3.1); `dsp/tests/test_blocks.cc` asserts the mapping is a
+bijection onto all 494. No stored byte changed, so `PATCH_MAGIC` did not move.
+The reasoning is kept below because it is the argument for the triple rather
+than the flat index, and a future reader will need it the next time a stride
+is about to change.
+
 The global table is already written that way. Every macro in the header is
 base-plus-stride:
 
@@ -408,17 +557,84 @@ D7→D8 (detune rescaled), D9→DA, DA→DB (LFO wave list), E0→E1, E1→E2, E
 E3→E4, E4→E5 — and those need a version check whatever the wire format is,
 which is what `PATCH_MAGIC` is for.
 
-Concretely, the recommendation:
+Concretely, the recommendation — and what was built:
 
 - Wire address: `(block_id, instance, control)` as three bytes, where
   `block_id` is a *stable enum declared in the protocol*, not an index into
   anything. `VOICE, FX, LFO, EN, MIX, MD, GLOBAL` plus the voice sub-blocks
-  `EQ, OUT, SL`.
+  `EQ, OUT, SL`. **Done**, ten blocks, §3.1.
 - The descriptor dump reports, per block: id, name, instance count, control
   count, and then per control its name, max, default and `kind`. The host
-  builds its own flat index from that and never hardcodes one.
+  builds its own flat index from that and never hardcodes one. **Done** — one
+  control record per *parameter* rather than per (block, control), because
+  names, defaults and FX labels all vary by instance; §3.1 gives the three
+  reasons.
 - Keep the flat index on the wire only inside the patch image, where it is a
-  byte offset and the CRC and magic already guard it.
+  byte offset and the CRC and magic already guard it. **Unchanged.**
+
+### What makes the triple stay true
+
+A declared enum is a promise, and a promise with nothing enforcing it is how
+the flat index got here. Three mechanisms, in increasing order of how much
+they can prove:
+
+1. **The control indices are written as symbols, not numbers.** The strided
+   blocks take their control count from `G_FX_STRIDE`, `G_LFO_STRIDE` and the
+   rest, and resolve with the same `G_FX(n, j)` macros the engine uses. The
+   two scattered blocks — `VOICE` and `GLOBAL` — carry an explicit map of
+   `P_*` / `G_*` symbols. Renumber the tables and nothing in here moves.
+
+2. **The blocks must TILE their tables, asserted at compile time.**
+   `fm1_blocks.h` ends with
+
+   ```c
+   typedef char fm1_voice_blocks_tile_the_voice_table[
+       FM1_VOICE_NCTL + FM1_EQ_NBAND * P_EQ_STRIDE
+       + FM1_NODE_OUTS * P_OUT_STRIDE + FM1_SLOTS * P_SL_STRIDE
+       == NPARAM ? 1 : -1];
+   ```
+
+   and the same for the globals, plus `G_FX_P1 + FM1_FX_NPARM == G_FX_STRIDE`.
+   A stride that grows is *meant* to pass — the FX block simply gains a
+   control and every index already issued still means what it meant — and
+   what the assert proves is that nothing else silently absorbed the change.
+   A parameter appended with no address does **not** pass. Verified by doing
+   it: appending one global to `FM1_GDEF` gives
+
+   ```
+   fm1_blocks.h:224: error: size '-1' of array
+       'fm1_global_blocks_tile_the_global_table' is negative
+   ```
+
+   and bumping `FM1_FX_NPARM` from 16 to 17 without the stride gives the same
+   from `fm1_fx_stride_holds_its_slots`.
+
+3. **The bijection, which no constant expression can reach.** A map with the
+   right *number* of entries and the wrong entries in it passes every assert
+   above, so `dsp/tests/test_blocks.cc` walks all 494 triples, marks the flat
+   index each one resolves to, and fails if any parameter has no triple or
+   two. It then drives every triple through the real `fm1_drone_set_param` /
+   `set_global`, reads it back through the real getters, checks the clamp at
+   255 and checks that **exactly one** of the 494 moved. Proved red first: a
+   `FM1_VOICE_MAP` with `P_MONO` replaced by a second `P_LEVEL` keeps the
+   count at 31, passes every static assert, and the test says
+
+   ```
+   no parameter is left without a triple                    FAIL
+      voice 0 parameter 40 (MONO) has no triple
+   no parameter answers to two triples                      FAIL
+      voice 0 parameter 38 (LEVEL) answers to 2 triples
+   ```
+
+The same test replays the four historical FX strides and shows the flat index
+of FX4 MIX at **48, 54, 63, 87** while the triple `(FX, 3, 9)` is the same
+three bytes at every one of them. That is the claim, measured rather than
+asserted in prose.
+
+On the host side, `fm1_bridge.py describe` checks the enumeration from the
+other end: that the block table's own `sum(ninst × nctl)` matches INFO's
+`voices × params + globals`, that exactly that many control records arrive,
+and that every triple in them is distinct.
 
 ## 5. What breaks a plugin written today
 
@@ -436,13 +652,20 @@ Concretely, the recommendation:
 - **`PATCH_MAGIC` as a gate.** It will change; *checking* it is what makes a
   stale plugin fail loudly instead of writing a patch into the wrong bytes.
 
+- **The block ids, and a control's index within its block.** `(FX, 0, P1)` is
+  the one address in this protocol that is *designed* to outlive a table
+  change, and §4's assertions are what keep that true. This is what a VST3
+  parameter ID should be built from.
+
 ### Shifting — never compile in
 
 - **Every flat index in `FM1_PDEF` / `FM1_GDEF`.** A stride change renumbers
-  everything above it. This has happened four times.
+  everything above it. This has happened four times. Use the triple.
 - **`sizeof(patch_t)` = 687** and every offset into it. The bridge's size
   check rejects a mismatch, which is the good failure — but the plugin must
-  derive its offsets from INFO's `NV`/`NPARAM`/`NGPARAM`, not from a constant.
+  take its offsets from the device: `03` FIELD for the image's layout and
+  CTRL's `off16` for each control, never from `NV`/`NPARAM`/`NGPARAM`
+  arithmetic and never from a constant.
 - **Every auto-assigned CC number, and every page address.** Inserting one
   parameter anywhere before the end of a table shifts every auto CC above it
   by one. All 58 non-pinned voice CCs and all 108 non-pinned channel-16 CCs
@@ -486,9 +709,12 @@ belongs.
 
 ### Summary of the gaps a plugin must have closed
 
-1. A **descriptor dump** over SysEx, built from `FM1_PDEF`/`FM1_GDEF`. *Open.*
-2. A **single-parameter set and get** over SysEx, addressed as
-   (block, instance, control). *Open.*
+1. ~~A **descriptor dump** over SysEx, built from `FM1_PDEF`/`FM1_GDEF`.~~
+   **Done.** `0A` DESCRIBE, §3.1. One record per parameter, keyed by triple,
+   with the FX slot labels resolved from each channel's loaded TYPE.
+2. ~~A **single-parameter set and get** over SysEx, addressed as
+   (block, instance, control).~~ **Done.** `0B` / `0C`, §3.1. The set takes a
+   CC's path, not `patch_apply`'s, and answers with the clamped value.
 3. ~~**CC paging across channels 5–7** so live control reaches all 494
    parameters.~~ **Done.** §2 and §4; `dsp/tests/test_ccmap.cc` asserts it.
 4. ~~Move the global auto-assignment off CC 32 and 120–127, or accept that a

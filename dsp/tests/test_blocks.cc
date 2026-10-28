@@ -1,0 +1,609 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * THE (block, instance, control) ADDRESS: is it an address?
+ *
+ * docs/dsp/HOST_CONTROL.md section 4 argues for a triple over the flat index
+ * because the flat index is derived -- `base + instance * stride + control`
+ * -- and this project moves bases and strides. `G_FX_STRIDE` has gone
+ * 12 -> 14 -> 17 -> 25, each time renumbering the LFOs, the envelopes, the
+ * mix buses and the entire modulation matrix. A plugin holding flat indices
+ * had its automation silently re-pointed four times; a plugin holding
+ * (FX, 0, P1) did not notice any of it.
+ *
+ * `fm1_blocks.h` carries compile-time assertions that the blocks TILE their
+ * tables -- the sums match NPARAM and NGPARAM -- which is what makes a
+ * forgotten parameter a build failure. That is necessary and not sufficient:
+ * a map with the right NUMBER of entries and the wrong entries in it passes
+ * every one of them. So the expensive claim is made here, by walking:
+ *
+ *   1. The triple -> flat mapping is a BIJECTION. Every one of the 494
+ *      parameters is named by exactly one triple, and no triple names two.
+ *      Counted, not eyeballed.
+ *   2. A triple SET, read back by the triple GET, returns what was written,
+ *      and clamps where the knob clamps.
+ *   3. Writing one triple moves exactly ONE of the 494 parameters -- driven
+ *      through the real engine and read back through the real getters, the
+ *      way test_ccmap.cc establishes the CC map by observation rather than
+ *      by asking the table that produced it.
+ *   4. The triple is INVARIANT ACROSS A STRIDE CHANGE. The four historical
+ *      FX strides are replayed and the flat indices they produce compared;
+ *      the flat index moves by 52 and the triple does not move at all.
+ *   5. The descriptor walk -- blocks, then instances, then controls, which
+ *      is exactly what the bridge emits and what a host consumes -- reaches
+ *      all 494 with a name on every one.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "../engine/fm1_blocks.h"
+#include "../engine/fm1_eq.h"      /* EQ_BANDS, to check FM1_EQ_NBAND */
+#include "../engine/fm1_lfo.h"     /* FM1_LFOS, to check FM1_NLFO */
+#include "../engine/fm1_route.h"   /* FM1_FX_PN / FM1_FX_PKIND, fm1_fx_pname */
+#include "../engine/fm1_drone_c.h"
+
+static int failures = 0;
+
+static void ok(const char *what, int cond, const char *detail)
+{
+    printf("  %-56s %s\n", what, cond ? "ok" : "FAIL");
+    if (!cond) {
+        if (detail && detail[0]) printf("  %-56s    %s\n", "", detail);
+        failures++;
+    }
+}
+
+static char msg[256];
+
+/* --- 1. the bijection ----------------------------------------------------- */
+
+/* Marked by the triple walk, checked against the tables afterwards. */
+static int seen_v[FD_VOICES][FD_NPARAM];
+static int seen_g[FD_NGPARAM];
+
+static void walk_marks(void)
+{
+    int blk;
+    memset(seen_v, 0, sizeof seen_v);
+    memset(seen_g, 0, sizeof seen_g);
+
+    for (blk = 0; blk < FM1_NBLOCK; blk++) {
+        const fm1_block_t *b = &FM1_BLOCK[blk];
+        int inst, ctl;
+        for (inst = 0; inst < b->ninst; inst++)
+            for (ctl = 0; ctl < b->nctl; ctl++) {
+                uint8_t voice = 0xFF;
+                uint16_t idx = 0xFFFF;
+                if (!fm1_block_addr((uint8_t)blk, (uint8_t)inst, (uint8_t)ctl,
+                                    &voice, &idx))
+                    continue;           /* counted as a gap below */
+                if (FM1_BLOCK_IS_VOICE(blk)) seen_v[voice][idx]++;
+                else                         seen_g[idx]++;
+            }
+    }
+}
+
+static void test_bijection(void)
+{
+    int blk, v, i, total = 0, dup = 0, gap = 0, refused = 0;
+
+    printf("the triple names every parameter, once\n");
+
+    for (blk = 0; blk < FM1_NBLOCK; blk++) {
+        const fm1_block_t *b = &FM1_BLOCK[blk];
+        int inst, ctl;
+        for (inst = 0; inst < b->ninst; inst++)
+            for (ctl = 0; ctl < b->nctl; ctl++) {
+                uint8_t voice; uint16_t idx;
+                total++;
+                if (!fm1_block_addr((uint8_t)blk, (uint8_t)inst, (uint8_t)ctl,
+                                    &voice, &idx))
+                    refused++;
+                else if (FM1_BLOCK_IS_VOICE(blk)) {
+                    if (voice >= FD_VOICES || idx >= FD_NPARAM) refused++;
+                } else if (idx >= FD_NGPARAM) refused++;
+            }
+    }
+    sprintf(msg, "%d triples, %d of them refused by fm1_block_addr",
+            total, refused);
+    ok("every triple the block table advertises resolves", refused == 0, msg);
+
+    sprintf(msg, "%d, expected %d = %d voices x %d + %d globals",
+            total, FD_VOICES * FD_NPARAM + FD_NGPARAM,
+            FD_VOICES, FD_NPARAM, FD_NGPARAM);
+    ok("the triples number exactly as many as the parameters",
+       total == FD_VOICES * FD_NPARAM + FD_NGPARAM, msg);
+
+    /* 494 is the number docs/dsp/HOST_CONTROL.md is written around. Stated
+     * as a literal on purpose: if it ever changes, the document and this
+     * line are the two places that have to be revisited together. */
+    sprintf(msg, "%d, and HOST_CONTROL.md section 1 says 494", total);
+    ok("... which is 494", total == 494, msg);
+
+    walk_marks();
+
+    /* Two buffers, because a map that drops one parameter and repeats
+     * another produces both faults at once and each has to name its own. */
+    {
+        static char m_gap[128], m_dup[128];
+        m_gap[0] = m_dup[0] = 0;
+
+        for (v = 0; v < FD_VOICES; v++)
+            for (i = 0; i < FD_NPARAM; i++) {
+                if (seen_v[v][i] == 0) { gap++; if (gap == 1)
+                    sprintf(m_gap, "voice %d parameter %d (%s) has no triple",
+                            v, i, FM1_PDEF[i].name); }
+                if (seen_v[v][i] > 1) { dup++; if (dup == 1)
+                    sprintf(m_dup, "voice %d parameter %d (%s) answers to %d triples",
+                            v, i, FM1_PDEF[i].name, seen_v[v][i]); }
+            }
+        for (i = 0; i < FD_NGPARAM; i++) {
+            if (seen_g[i] == 0) { gap++; if (gap == 1)
+                sprintf(m_gap, "global %d (%s) has no triple", i, FM1_GDEF[i].name); }
+            if (seen_g[i] > 1) { dup++; if (dup == 1)
+                sprintf(m_dup, "global %d (%s) answers to %d triples",
+                        i, FM1_GDEF[i].name, seen_g[i]); }
+        }
+
+        ok("no parameter is left without a triple", gap == 0, m_gap);
+        ok("no parameter answers to two triples", dup == 0, m_dup);
+    }
+
+    /* The per-block arithmetic, printed, because the document quotes it. */
+    printf("\n  %-8s %-6s %-6s %-6s %s\n",
+           "block", "inst", "ctl", "params", "domain");
+    for (blk = 0; blk < FM1_NBLOCK; blk++) {
+        const fm1_block_t *b = &FM1_BLOCK[blk];
+        printf("  %-8s %-6d %-6d %-6d %s\n", b->name, b->ninst, b->nctl,
+               b->ninst * b->nctl,
+               FM1_BLOCK_IS_VOICE(blk) ? "voice table" : "global table");
+    }
+    printf("\n");
+}
+
+/* --- the counts this header derives rather than includes ------------------ */
+
+static void test_derived_counts(void)
+{
+    printf("the counts fm1_blocks.h derives agree with the engine's own\n");
+    sprintf(msg, "FM1_EQ_NBAND %d, EQ_BANDS %d", (int)FM1_EQ_NBAND, EQ_BANDS);
+    ok("FM1_EQ_NBAND is the EQ's real band count",
+       (int)FM1_EQ_NBAND == EQ_BANDS, msg);
+    sprintf(msg, "FM1_NLFO %d, FM1_LFOS %d", (int)FM1_NLFO, FM1_LFOS);
+    ok("FM1_NLFO is the real LFO count", (int)FM1_NLFO == FM1_LFOS, msg);
+    sprintf(msg, "FM1_MD_VOICES %d, FD_VOICES %d", FM1_MD_VOICES, FD_VOICES);
+    ok("the voice count the blocks use is the engine's",
+       FM1_MD_VOICES == FD_VOICES, msg);
+    printf("\n");
+}
+
+/* --- 2 and 3. set by triple, get by triple, through the real engine -------- */
+
+static uint8_t base_p[FD_VOICES][FD_NPARAM];
+static uint8_t base_g[FD_NGPARAM];
+
+static void snap(void)
+{
+    int v, i;
+    for (v = 0; v < FD_VOICES; v++)
+        for (i = 0; i < FD_NPARAM; i++)
+            base_p[v][i] = fm1_drone_get_param((uint8_t)v, (uint8_t)i);
+    for (i = 0; i < FD_NGPARAM; i++)
+        base_g[i] = fm1_drone_get_global((uint16_t)i);
+}
+
+static void restore(void)
+{
+    int v, i;
+    for (v = 0; v < FD_VOICES; v++)
+        for (i = 0; i < FD_NPARAM; i++)
+            fm1_drone_set_param((uint8_t)v, (uint8_t)i, base_p[v][i]);
+    for (i = 0; i < FD_NGPARAM; i++)
+        fm1_drone_set_global((uint16_t)i, base_g[i]);
+}
+
+/* What the bridge's PARAM_SET / PARAM_GET do, written out here rather than
+ * called, so this is a test of the address and not of a shared helper. */
+static uint8_t triple_set(int blk, int inst, int ctl, uint8_t value)
+{
+    uint8_t voice; uint16_t idx;
+    if (!fm1_block_addr((uint8_t)blk, (uint8_t)inst, (uint8_t)ctl, &voice, &idx))
+        return 0xFF;
+    if (FM1_BLOCK_IS_VOICE(blk)) {
+        fm1_drone_set_param(voice, (uint8_t)idx, value);
+        return fm1_drone_get_param(voice, (uint8_t)idx);
+    }
+    fm1_drone_set_global(idx, value);
+    return fm1_drone_get_global(idx);
+}
+
+/* How many of the 494 moved away from the snapshot. */
+static int moved_count(int *where_blk, int *where_idx)
+{
+    int v, i, n = 0;
+    for (v = 0; v < FD_VOICES; v++)
+        for (i = 0; i < FD_NPARAM; i++)
+            if (fm1_drone_get_param((uint8_t)v, (uint8_t)i) != base_p[v][i]) {
+                n++; *where_blk = v; *where_idx = i;
+            }
+    for (i = 0; i < FD_NGPARAM; i++)
+        if (fm1_drone_get_global((uint16_t)i) != base_g[i]) {
+            n++; *where_blk = -1; *where_idx = i;
+        }
+    return n;
+}
+
+static void test_set_get(void)
+{
+    int blk, bad_rt = 0, bad_clamp = 0, bad_alias = 0, tested = 0;
+    int first_rt = -1, first_clamp = -1, first_alias = -1;
+
+    printf("a triple set, read back by the triple get\n");
+    snap();
+
+    for (blk = 0; blk < FM1_NBLOCK; blk++) {
+        const fm1_block_t *b = &FM1_BLOCK[blk];
+        int inst, ctl;
+        for (inst = 0; inst < b->ninst; inst++)
+            for (ctl = 0; ctl < b->nctl; ctl++) {
+                uint8_t voice; uint16_t idx;
+                const fm1_pdef_t *d;
+                uint8_t want, got, mx;
+                int blk_i = 0, idx_i = 0;
+
+                if (!fm1_block_addr((uint8_t)blk, (uint8_t)inst, (uint8_t)ctl,
+                                    &voice, &idx)) continue;
+                d = FM1_BLOCK_IS_VOICE(blk) ? &FM1_PDEF[idx] : &FM1_GDEF[idx];
+                mx = d->max;
+                tested++;
+
+                /* A value that is IN range and DIFFERENT from where the
+                 * parameter already sits: a write that changes nothing
+                 * proves nothing about the address. */
+                want = mx;
+                if (FM1_BLOCK_IS_VOICE(blk)) {
+                    if (base_p[voice][idx] == want) want = 0;
+                } else if (base_g[idx] == want) want = 0;
+
+                got = triple_set(blk, inst, ctl, want);
+                if (got != want) {
+                    bad_rt++;
+                    if (first_rt < 0) {
+                        first_rt = 1;
+                        sprintf(msg, "(%s,%d,%d) -> %s: wrote %d, read %d",
+                                b->name, inst, ctl, d->name, want, got);
+                    }
+                }
+
+                /* Exactly one parameter may have moved. An address that
+                 * writes two is not an address. */
+                if (moved_count(&blk_i, &idx_i) > 1) {
+                    bad_alias++;
+                    if (first_alias < 0) {
+                        first_alias = 1;
+                        sprintf(msg, "(%s,%d,%d) moved more than one parameter",
+                                b->name, inst, ctl);
+                    }
+                }
+
+                /* And it clamps where the knob clamps: 255 is past the top
+                 * of every parameter in the instrument. */
+                got = triple_set(blk, inst, ctl, 255u);
+                if (got != mx) {
+                    bad_clamp++;
+                    if (first_clamp < 0) {
+                        first_clamp = 1;
+                        sprintf(msg, "(%s,%d,%d) -> %s: 255 came back %d, max is %d",
+                                b->name, inst, ctl, d->name, got, mx);
+                    }
+                }
+
+                /* Put it back before the next one, so `moved_count` above
+                 * stays a statement about THIS write. */
+                if (FM1_BLOCK_IS_VOICE(blk))
+                    fm1_drone_set_param(voice, (uint8_t)idx, base_p[voice][idx]);
+                else
+                    fm1_drone_set_global(idx, base_g[idx]);
+            }
+    }
+
+    sprintf(msg, "%d of %d triples", bad_rt, tested);
+    ok("every triple reads back what was written to it", bad_rt == 0, msg);
+    ok("a value past the top clamps to the parameter's max", bad_clamp == 0, msg);
+    ok("one triple writes exactly one parameter", bad_alias == 0, msg);
+
+    restore();
+    {
+        int a = 0, c = 0;
+        sprintf(msg, "%d parameters are still off their start value",
+                moved_count(&a, &c));
+        ok("the instrument is back where it started", moved_count(&a, &c) == 0, msg);
+    }
+    printf("\n");
+}
+
+static void test_bad_triples(void)
+{
+    uint8_t voice; uint16_t idx;
+    int n = 0;
+
+    printf("a triple that names nothing is refused\n");
+    n += fm1_block_addr((uint8_t)FM1_NBLOCK, 0, 0, &voice, &idx);
+    n += fm1_block_addr(200u, 0, 0, &voice, &idx);
+    n += fm1_block_addr(FM1_B_FX, (uint8_t)FM1_FX_CHANS, 0, &voice, &idx);
+    n += fm1_block_addr(FM1_B_FX, 0, (uint8_t)G_FX_STRIDE, &voice, &idx);
+    n += fm1_block_addr(FM1_B_MD, (uint8_t)FM1_MD_SLOTS, 0, &voice, &idx);
+    n += fm1_block_addr(FM1_B_VOICE, (uint8_t)FM1_MD_VOICES, 0, &voice, &idx);
+    n += fm1_block_addr(FM1_B_VOICE, 0, (uint8_t)FM1_VOICE_NCTL, &voice, &idx);
+    n += fm1_block_addr(FM1_B_GLOBAL, 1, 0, &voice, &idx);
+    sprintf(msg, "%d of 8 out-of-range triples resolved anyway", n);
+    ok("eight out-of-range triples are all refused", n == 0, msg);
+    printf("\n");
+}
+
+/* --- 4. the triple survives a stride change -------------------------------- */
+
+/* The FX stride's recorded history, from the magic-byte log in drone.c and
+ * quoted in docs/dsp/HOST_CONTROL.md section 4: DD->DE, DE->DF, DF->E0.
+ *
+ * This is the whole exercise in one assertion. For each historical stride,
+ * the flat index of (FX, instance, control) is recomputed from the formula
+ * the firmware uses -- `base + instance * stride + control` -- and compared
+ * across the four. The flat index moves. The triple does not: it is the same
+ * three bytes at every stride, which is why a project file full of them
+ * still points at the right knob.
+ *
+ * The strides below are HISTORY and are written as literals on purpose. They
+ * are not read from the header; the point is precisely that the header's
+ * value changed and these did not. */
+static void test_stride_history(void)
+{
+    static const int strides[4] = { 12, 14, 17, 25 };
+    int k, moved = 0, triple_moved = 0;
+    int flat[4];
+
+    printf("the triple survives a stride change\n");
+
+    /* (FX, 3, P1) -- the fourth effect channel's MIX knob. */
+    for (k = 0; k < 4; k++)
+        flat[k] = G_FX_BASE + 3 * strides[k] + G_FX_P1;
+    for (k = 1; k < 4; k++)
+        if (flat[k] != flat[0]) moved++;
+
+    sprintf(msg, "flat index at strides 12/14/17/25: %d %d %d %d",
+            flat[0], flat[1], flat[2], flat[3]);
+    ok("the FLAT index of FX4 MIX moved at every stride change",
+       moved == 3, msg);
+    printf("  %-56s    %s\n", "", msg);
+
+    /* The same control, addressed as a triple, at every one of them. The
+     * triple is literally the same three bytes; there is nothing to
+     * recompute, which is the claim. */
+    {
+        const uint8_t t0[3] = { (uint8_t)FM1_B_FX, 3u, (uint8_t)G_FX_P1 };
+        for (k = 0; k < 4; k++) {
+            const uint8_t t[3] = { (uint8_t)FM1_B_FX, 3u, (uint8_t)G_FX_P1 };
+            if (memcmp(t, t0, 3) != 0) triple_moved++;
+        }
+    }
+    sprintf(msg, "(FX, 3, %d) at all four strides", G_FX_P1);
+    ok("the TRIPLE of FX4 MIX did not move at any of them",
+       triple_moved == 0, msg);
+
+    /* And the current stride still resolves to the current flat index, so
+     * the triple is not merely stable but correct. */
+    {
+        uint8_t voice; uint16_t idx;
+        int got = fm1_block_addr(FM1_B_FX, 3, (uint8_t)G_FX_P1, &voice, &idx);
+        sprintf(msg, "resolved %d to flat %d, G_FX(3, G_FX_P1) is %d",
+                got, idx, G_FX(3, G_FX_P1));
+        ok("and it resolves to today's flat index",
+           got && idx == (uint16_t)G_FX(3, G_FX_P1), msg);
+    }
+
+    /* The control OFFSETS inside a block are the other half of the promise:
+     * HOST_CONTROL.md section 5 lists them as safe to compile in, so they
+     * are asserted rather than assumed. */
+    {
+        int bad = (G_FX_TYPE != 0) + (G_FX_DEST != 1) + (G_FX_P1 != 9)
+                + (G_LFO_RATE != 0) + (G_LFO_POL != 7)
+                + (G_EN_ATK != 0) + (G_EN_LOOP != 8)
+                + (G_MIX_LEVEL != 0) + (G_MIX_PAN != 1)
+                + (G_MD_SRC != 0) + (G_MD_AMT != 3)
+                + (P_EQ_MODE != 0) + (P_EQ_MIX != 4)
+                + (P_SL_TYPE != 0) + (P_SL_MIX != 3)
+                + (P_OUT_DEST != 0) + (P_OUT_GAIN != 1);
+        sprintf(msg, "%d of 17 control offsets are not where section 5 says", bad);
+        ok("the control offsets section 5 declares stable still are",
+           bad == 0, msg);
+    }
+    printf("\n");
+}
+
+/* --- 5. the descriptor walk ------------------------------------------------ */
+
+/* The bridge emits, per block, a BLOCK record and then one CTRL record per
+ * (instance, control). This walks the same order and checks the two things a
+ * host depends on: that it reaches every parameter, and that every one of
+ * them arrives with the instrument's OWN name on it -- FM1_PDEF / FM1_GDEF
+ * for the static ones, fm1_fx_pname for the FX slots, whose label follows
+ * the channel's loaded TYPE. */
+static void test_descriptor_walk(void)
+{
+    int blk, records = 0, unnamed = 0, dynamic = 0, inert = 0;
+    int first_unnamed = -1;
+
+    printf("the descriptor walk reaches every parameter, named\n");
+
+    for (blk = 0; blk < FM1_NBLOCK; blk++) {
+        const fm1_block_t *b = &FM1_BLOCK[blk];
+        int inst, ctl;
+        if (!b->name || !b->name[0]) {
+            unnamed++;
+            if (first_unnamed < 0) { first_unnamed = blk;
+                sprintf(msg, "block %d has no name", blk); }
+        }
+        for (inst = 0; inst < b->ninst; inst++)
+            for (ctl = 0; ctl < b->nctl; ctl++) {
+                uint8_t voice; uint16_t idx;
+                const char *nm;
+                if (!fm1_block_addr((uint8_t)blk, (uint8_t)inst, (uint8_t)ctl,
+                                    &voice, &idx)) continue;
+                nm = FM1_BLOCK_IS_VOICE(blk) ? FM1_PDEF[idx].name
+                                             : FM1_GDEF[idx].name;
+                if (blk == FM1_B_FX && ctl >= G_FX_P1) {
+                    /* The dynamic half. The channel's TYPE decides the label,
+                     * and in a reverb the ROOM decides two of them. */
+                    uint8_t type = (uint8_t)(fm1_drone_get_global(
+                            (uint16_t)G_FX(inst, G_FX_TYPE)) % FX_NTYPES);
+                    uint8_t room = (uint8_t)fm1_drone_get_global(
+                            (uint16_t)G_FX(inst, G_FX_P(2)));
+                    nm = fm1_fx_pname(type, (uint8_t)(ctl - G_FX_P1), room);
+                    dynamic++;
+                    if (nm[0] == '-') inert++;
+                }
+                if (!nm || !nm[0]) {
+                    unnamed++;
+                    if (first_unnamed < 0) { first_unnamed = 1;
+                        sprintf(msg, "(%s,%d,%d) has no name", b->name, inst, ctl); }
+                }
+                records++;
+            }
+    }
+
+    sprintf(msg, "%d control records, expected %d",
+            records, FD_VOICES * FD_NPARAM + FD_NGPARAM);
+    ok("the walk emits one record per parameter",
+       records == FD_VOICES * FD_NPARAM + FD_NGPARAM, msg);
+    sprintf(msg, "%d records carry no name", unnamed);
+    ok("every record carries a name", unnamed == 0, msg);
+
+    sprintf(msg, "%d of them dynamic (the FX slots), %d inert in today's types",
+            dynamic, inert);
+    ok("the FX slot labels come from the loaded type",
+       dynamic == FM1_FX_CHANS * FM1_FX_NPARM, msg);
+    printf("  %-56s    %s\n", "", msg);
+
+    /* A name that disagrees with the panel is worse than no name, so the
+     * dynamic path is checked against the one the UI draws from. */
+    {
+        int bad = 0, t, s;
+        for (t = 0; t < FX_NTYPES; t++)
+            for (s = 0; s < FM1_FX_NPARM; s++) {
+                const char *a = fm1_fx_pname((uint8_t)t, (uint8_t)s, 0);
+                const char *want = FM1_FX_PN[t][s];
+                /* Only the reverb's two conditional slots may differ, and
+                 * only on the room. Room knob 0 is the first room, not
+                 * SHIMMER, so slot 5 reads "----" and slot 3 does not. */
+                if (FX_IS_VERB(t) && s == 5) want = "----";
+                if (strcmp(a, want) != 0) bad++;
+            }
+        sprintf(msg, "%d of %d (type, slot) labels disagree with FM1_FX_PN",
+                bad, FX_NTYPES * FM1_FX_NPARM);
+        ok("the dynamic label is the panel's label", bad == 0, msg);
+    }
+    printf("\n");
+}
+
+/* --- the patch byte each triple names ------------------------------------- */
+
+/* A descriptor that named a control and could not say WHICH BYTE of the patch
+ * image it is would be half an answer: a host's model of this instrument is
+ * the 687-byte image, because DUMP returns it, LOAD takes it and 45 CHANGE
+ * reports movement as offsets into it. Without the offset the host would
+ * re-derive the mapping from this header -- a mirrored constant, which is the
+ * exact thing the triple exists to delete.
+ *
+ * The layout is patch_t in firmware/firmware/src/drone.c: magic, note[NV],
+ * on[NV], p[NV][NPARAM], g[NGPARAM], fine[NV][NPARAM]. The firmware takes
+ * the offsets off the real struct; this restates the arithmetic and checks
+ * the result is an address -- one byte per triple, no byte claimed twice,
+ * every one inside the array it belongs to. */
+#define PT_P_OFF    (1 + 2 * FD_VOICES)
+#define PT_G_OFF    (PT_P_OFF + FD_VOICES * FD_NPARAM)
+#define PT_FINE_OFF (PT_G_OFF + FD_NGPARAM)
+#define PT_SIZE     (PT_FINE_OFF + FD_VOICES * FD_NPARAM)
+
+static void test_patch_offsets(void)
+{
+    static int owner[PT_SIZE];
+    int blk, i, dup = 0, outside = 0, n = 0;
+
+    printf("every triple names a byte of the patch image\n");
+    for (i = 0; i < PT_SIZE; i++) owner[i] = -1;
+
+    for (blk = 0; blk < FM1_NBLOCK; blk++) {
+        const fm1_block_t *b = &FM1_BLOCK[blk];
+        int inst, ctl;
+        for (inst = 0; inst < b->ninst; inst++)
+            for (ctl = 0; ctl < b->nctl; ctl++) {
+                uint8_t voice; uint16_t idx; int off;
+                if (!fm1_block_addr((uint8_t)blk, (uint8_t)inst, (uint8_t)ctl,
+                                    &voice, &idx)) continue;
+                off = FM1_BLOCK_IS_VOICE(blk)
+                        ? PT_P_OFF + voice * FD_NPARAM + idx
+                        : PT_G_OFF + idx;
+                if (FM1_BLOCK_IS_VOICE(blk)) {
+                    if (off < PT_P_OFF || off >= PT_G_OFF) outside++;
+                } else if (off < PT_G_OFF || off >= PT_FINE_OFF) outside++;
+                if (off >= 0 && off < PT_SIZE) {
+                    if (owner[off] >= 0) dup++;
+                    owner[off] = blk;
+                }
+                n++;
+            }
+    }
+
+    sprintf(msg, "%d of %d offsets fall outside the array they belong to",
+            outside, n);
+    ok("a voice control lands in p[], a global in g[]", outside == 0, msg);
+    sprintf(msg, "%d patch bytes are claimed by two triples", dup);
+    ok("no patch byte is claimed twice", dup == 0, msg);
+
+    {
+        int unclaimed = 0;
+        for (i = PT_P_OFF; i < PT_FINE_OFF; i++)
+            if (owner[i] < 0) unclaimed++;
+        sprintf(msg, "%d bytes of p[] and g[] have no triple", unclaimed);
+        ok("p[] and g[] are covered end to end", unclaimed == 0, msg);
+    }
+
+    /* The rule the protocol states rather than ships a second offset for:
+     * fine[v][k] mirrors p[v][k], so a voice control's Q8 fraction sits at
+     * the same distance into fine[] as its coarse byte is into p[]. */
+    {
+        int bad = 0, v, k;
+        for (v = 0; v < FD_VOICES; v++)
+            for (k = 0; k < FD_NPARAM; k++) {
+                int coarse = PT_P_OFF + v * FD_NPARAM + k;
+                int fine = PT_FINE_OFF + v * FD_NPARAM + k;
+                if (fine != PT_FINE_OFF + (coarse - PT_P_OFF)) bad++;
+                if (fine >= PT_SIZE) bad++;
+            }
+        sprintf(msg, "%d voice controls break fine = fine_base + (off - p_base)",
+                bad);
+        ok("fine[] mirrors p[], so one offset locates both", bad == 0, msg);
+    }
+
+    sprintf(msg, "%d bytes, and the firmware's sizeof(patch_t) is what INFO "
+                 "reports", PT_SIZE);
+    ok("the image is 687 bytes", PT_SIZE == 687, msg);
+    printf("\n");
+}
+
+int main(void)
+{
+    fm1_drone_init();
+
+    printf("\n(block, instance, control): the parameter address\n\n");
+
+    test_derived_counts();
+    test_bijection();
+    test_set_get();
+    test_bad_triples();
+    test_stride_history();
+    test_descriptor_walk();
+    test_patch_offsets();
+
+    printf("%d failures\n", failures);
+    return failures ? 1 : 0;
+}

@@ -13,12 +13,25 @@ command numbers are documented there and mirrored below.
     fm1_bridge.py bench --clear     # ... and zero the peaks, starting a window
     fm1_bridge.py bench --watch     # ... repeating, so a peak can be seen settle
     fm1_bridge.py save              # write the patch to flash NOW (SHIFT+SAVE)
+    fm1_bridge.py describe          # the instrument's own parameter descriptors
+    fm1_bridge.py describe FX 0     # ... one block, or one instance of one
+    fm1_bridge.py describe --full   # ... every one of the 494, listed
+    fm1_bridge.py get FX 0 9        # one parameter, by (block, instance, control)
+    fm1_bridge.py set FX 0 9 100    # ... and set it; the reply is what it holds
 
 NOTHING HERE HARDCODES A PATCH LAYOUT. The sizes come from the device's own
 INFO reply and are checked before a byte is sent, because the one way this
 can fail quietly is by writing a patch built for another firmware into the
 right number of bytes at the wrong offsets -- which loads cleanly and simply
 sounds wrong. Needs mido with python-rtmidi.
+
+AND NOTHING HERE HARDCODES A PARAMETER INDEX EITHER, now that DESCRIBE
+exists. A control is named by (block, instance, control) -- three bytes
+where the block is a declared enum, not a position in a table -- and the
+device reports its own blocks, names, ranges, defaults and display kinds.
+docs/dsp/HOST_CONTROL.md section 4 is the argument; the short of it is that
+`G_FX_STRIDE` has gone 12 -> 14 -> 17 -> 25 and renumbered the entire global
+table under every one of them, and a triple did not notice.
 """
 
 import argparse
@@ -29,9 +42,13 @@ ID = (0x7D, 0x4D, 0x31)          # non-commercial manufacturer ID, then "M1"
 
 C_HELLO, C_DUMP, C_LOAD_BEGIN, C_LOAD_DATA, C_LOAD_END, C_SUBSCRIBE = 1, 2, 3, 4, 5, 6
 C_TELEMETRY, C_PIPE, C_SAVE = 7, 8, 9
+C_DESCRIBE, C_PARAM_GET, C_PARAM_SET = 0x0A, 0x0B, 0x0C
 R_INFO, R_DATA, R_END, R_ACK, R_CHANGE, R_TELE = 0x41, 0x42, 0x43, 0x44, 0x45, 0x46
+R_DESC, R_PARAM = 0x47, 0x48
 
 T_CLEAR = 0x01                   # zero the peaks AFTER sampling them
+
+FEAT_PARAM = 0x01                # DESCRIBE / PARAM_GET / PARAM_SET are there
 
 ACK = {
     0: "ok",
@@ -40,9 +57,49 @@ ACK = {
     3: "the image did not check",
     4: "the host and the firmware disagree about the patch",
     5: "data without a begin",
+    6: "no parameter has that (block, instance, control)",
 }
 
 CHUNK = 112
+
+# Descriptor record tags -- br_desc_block / br_desc_ctrl / br_desc_field.
+D_BLOCK, D_CTRL, D_FIELD = 0x01, 0x02, 0x03
+
+BF_VOICE = 0x01                  # instances are voice-major: voice = inst/per
+CF_DYNAMIC = 0x01                # the name follows the channel's loaded TYPE
+CF_INERT = 0x02                  # ... and this type does not use the slot
+
+def load_kinds():
+    """How a value is SHOWN -- the K_* enum in dsp/engine/fm1_params.h.
+
+    Read out of the header rather than mirrored here, for the reason
+    load_names() gives: a list copied into this file is a list that goes
+    stale, and a kind byte printed under the wrong name is a lie with a
+    confident face. Nothing addresses by kind -- the device sends the number
+    and the number is what matters -- so a header that cannot be read costs
+    only the spelling.
+    """
+    import os
+    import re
+    h = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "..", "dsp", "engine", "fm1_params.h")
+    try:
+        src = open(h, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return {}
+    m = re.search(r"enum\s*\{\s*\n\s*K_NUM\b(.*?)\n\};", src, re.S)
+    if not m:
+        return {}
+    body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)
+    names = re.findall(r"\bK_([A-Z0-9_]+)", "K_NUM" + body)
+    return {i: n for i, n in enumerate(names)}
+
+
+KIND = load_kinds()
+
+
+def kind_name(k):
+    return KIND.get(k) or "kind %d" % k
 
 
 def pack7(data):
@@ -82,11 +139,54 @@ def crc16(data):
     return c
 
 
+def parse_desc(stream):
+    """A descriptor record stream -> (blocks by id, controls, patch fields).
+
+    TAG, LENGTH, payload, and every name is length-prefixed. Between the two
+    an old tool skips a record type a newer instrument invented AND a field
+    appended after the name of one it does know -- the same append-only rule
+    the telemetry frame follows, and the reason this can be parsed by a host
+    written before either existed.
+    """
+    def name_at(p, i):
+        return p[i + 1:i + 1 + p[i]].decode("ascii", "replace")
+
+    blocks, controls, fields, i = {}, [], {}, 0
+    while i + 2 <= len(stream):
+        tag, n = stream[i], stream[i + 1]
+        p = stream[i + 2:i + 2 + n]
+        i += 2 + n
+        if len(p) != n:
+            raise SystemExit("a descriptor record ran off the end of the stream")
+        if tag == D_BLOCK:
+            blocks[p[0]] = {
+                "id": p[0], "flags": p[1], "per": p[2],
+                "ninst": p[3], "nctl": p[4], "name": name_at(p, 5),
+            }
+        elif tag == D_CTRL:
+            controls.append({
+                "block": p[0], "inst": p[1], "ctl": p[2],
+                "max": p[3], "def": p[4], "kind": p[5], "flags": p[6],
+                "off": p[7] | (p[8] << 8), "name": name_at(p, 9),
+            })
+        elif tag == D_FIELD:
+            # WHERE THE PATCH IMAGE KEEPS THINGS, taken off the real struct
+            # by the device. This is what joins a 45 CHANGE offset to a
+            # control, and it is also the only declaration anywhere of the
+            # field ORDER -- which until now every host hardcoded.
+            fields[name_at(p, 4)] = {"off": p[0] | (p[1] << 8),
+                                     "len": p[2] | (p[3] << 8)}
+        # Any other tag is from a newer instrument and is skipped by its
+        # length, which is the whole reason the records carry one.
+    return blocks, controls, fields
+
+
 class Bridge:
     def __init__(self, match="FM-1"):
         import mido
         self.mido = mido
         self.q = queue.Queue()
+        self.pushed = []             # CHANGE frames that arrived mid-reply
         ins = [n for n in dict.fromkeys(mido.get_input_names()) if match in n]
         outs = [n for n in dict.fromkeys(mido.get_output_names()) if match in n]
         if not ins or not outs:
@@ -123,6 +223,27 @@ class Bridge:
             if len(d) >= 4 and tuple(d[:3]) == ID:
                 return d[3], unpack7(d[4:])
 
+    def reply(self, timeout=3.0):
+        """The next frame that is an ANSWER, setting pushed CHANGEs aside.
+
+        A subscribed host gets 45 CHANGE frames whenever anything moves, and
+        they interleave with command replies -- a PARAM_SET is itself a
+        change, so setting a parameter while subscribed pushes a delta that
+        arrives either side of its own reply. Treating one of those as a
+        malformed answer is a bug a plugin would hit on its first automation
+        pass.
+
+        They are KEPT, not dropped: a delta thrown away here is a delta the
+        host's mirror of the patch never hears about, and the mirror is what
+        names the FX slots. changes() drains these before it reads the port.
+        """
+        end = time.time() + timeout
+        while True:
+            cmd, body = self.recv(max(end - time.time(), 0.01))
+            if cmd != R_CHANGE:
+                return cmd, body
+            self.pushed.append(body)
+
     def expect_ack(self, what):
         cmd, body = self.recv()
         if cmd != R_ACK or not body:
@@ -135,11 +256,89 @@ class Bridge:
         cmd, b = self.recv()
         if cmd != R_INFO or len(b) < 8:
             raise SystemExit("not an INFO reply (command 0x%02X)" % cmd)
+        # Byte 8 onward is appended, so `len(b) >= 8` stays the gate and a
+        # rev that predates the parameter address simply reports no features.
         return {
             "proto": b[0], "magic": b[1], "voices": b[2],
             "params": b[3], "globals": b[4] | (b[5] << 8),
             "bytes": b[6] | (b[7] << 8),
+            "feat": b[8] if len(b) > 8 else 0,
+            "blocks": b[9] if len(b) > 9 else 0,
         }
+
+    def describe(self, block=None, inst=None):
+        """The device's own parameter descriptors, as (blocks, controls).
+
+        `blocks`   dicts keyed by id: name, flags, per, ninst, nctl
+        `controls` dicts in walk order: block, inst, ctl, max, def, kind,
+                   flags, name
+
+        The stream is a sequence of TAG, LEN, payload records so a host can
+        skip a record type it does not know; the CRC at the end covers the
+        concatenation, exactly as it does for a patch dump.
+        """
+        body = b""
+        if block is not None:
+            body = bytes([block]) + (bytes([inst]) if inst is not None else b"")
+        self.send(C_DESCRIBE, body)
+
+        stream, seq, want = bytearray(), 0, None
+        while True:
+            cmd, b = self.reply()
+            if cmd == R_DESC:
+                if b[0] != seq:
+                    raise SystemExit("descriptor frame %d arrived out of order" % b[0])
+                stream += b[2:2 + b[1]]
+                seq += 1
+            elif cmd == R_END:
+                want = b[0] | (b[1] << 8)
+                break
+            elif cmd == R_ACK:
+                raise SystemExit("describe: %s" % ACK.get(b[0], "error %d" % b[0]))
+            else:
+                raise SystemExit("unexpected command 0x%02X during describe" % cmd)
+        got = crc16(stream)
+        if got != want:
+            raise SystemExit("the descriptors did not check: %04X against %04X"
+                             % (got, want))
+
+        return parse_desc(stream)
+
+    def block_table(self, nblocks):
+        """Just the block records, without the 494 controls behind them.
+
+        One narrow DESCRIBE per block -- instance 0 only -- because that is
+        what a `get FX 0 9` needs to turn "FX" into a block id, and walking
+        the whole instrument to spell one word would be absurd.
+        """
+        out = {}
+        for i in range(nblocks):
+            blocks, _, _ = self.describe(i, 0)
+            out.update(blocks)
+        return out
+
+    def param_get(self, blk, inst, ctl):
+        self.send(C_PARAM_GET, bytes([blk, inst, ctl]))
+        return self._param_reply(blk, inst, ctl)
+
+    def param_set(self, blk, inst, ctl, value):
+        """Write one parameter. The reply is what it holds AFTER clamping --
+        the setter clamps to the parameter's max exactly as a knob does, and
+        a host that wrote 200 into a 0..9 destination needs to be told."""
+        self.send(C_PARAM_SET, bytes([blk, inst, ctl, value]))
+        return self._param_reply(blk, inst, ctl)
+
+    def _param_reply(self, blk, inst, ctl):
+        cmd, b = self.reply()
+        if cmd == R_ACK:
+            raise SystemExit("(%d,%d,%d): %s"
+                             % (blk, inst, ctl, ACK.get(b[0], "error %d" % b[0])))
+        if cmd != R_PARAM or len(b) < 4:
+            raise SystemExit("expected a parameter, got command 0x%02X" % cmd)
+        if (b[0], b[1], b[2]) != (blk, inst, ctl):
+            raise SystemExit("asked for (%d,%d,%d), was answered about (%d,%d,%d)"
+                             % (blk, inst, ctl, b[0], b[1], b[2]))
+        return b[3]
 
     def dump(self):
         self.send(C_DUMP)
@@ -196,12 +395,15 @@ class Bridge:
         Only CHANGE frames; an ack or a dump arriving here would mean the
         two ends are out of step, and silently eating it would hide that.
         """
-        try:
-            cmd, b = self.recv(timeout)
-        except SystemExit:
-            return []
-        if cmd != R_CHANGE:
-            raise SystemExit("expected a change, got command 0x%02X" % cmd)
+        if self.pushed:
+            b = self.pushed.pop(0)   # arrived while a reply was awaited
+        else:
+            try:
+                cmd, b = self.recv(timeout)
+            except SystemExit:
+                return []
+            if cmd != R_CHANGE:
+                raise SystemExit("expected a change, got command 0x%02X" % cmd)
         out, i = [], 0
         while i + 3 <= len(b):
             off = b[i] | (b[i + 1] << 8)
@@ -806,6 +1008,86 @@ def load_bench_names():
     return None
 
 
+def desc_selftest():
+    """The descriptor parser, against a stream built the way bridge.c builds
+    one -- no device needed.
+
+    It proves three things the wire depends on and nothing about the
+    instrument: that the records survive pack7/unpack7, that a record
+    STRADDLING a frame boundary reassembles (the firmware packs them end to
+    end and lets them split, so this is not hypothetical), and that a record
+    type this tool has never heard of is skipped by its length rather than
+    derailing the parse.
+    """
+    def nm(s):
+        return bytes([len(s)]) + s.encode()
+
+    def block(i, flags, per, ninst, nctl, name):
+        p = bytes([i, flags, per, ninst, nctl]) + nm(name)
+        return bytes([D_BLOCK, len(p)]) + p
+
+    def ctrl(i, inst, c, mx, df, kind, flags, off, name):
+        p = (bytes([i, inst, c, mx, df, kind, flags, off & 0xFF, off >> 8])
+             + nm(name))
+        return bytes([D_CTRL, len(p)]) + p
+
+    def field(off, ln, name):
+        p = bytes([off & 0xFF, off >> 8, ln & 0xFF, ln >> 8]) + nm(name)
+        return bytes([D_FIELD, len(p)]) + p
+
+    stream = (field(0, 1, "magic") + field(7, 186, "p") + field(193, 308, "g")
+              + block(5, 0, 0, 4, 25, "FX")
+              + ctrl(5, 0, 0, 9, 0, 12, 0, 193, "FX1 TYPE")
+              + ctrl(5, 0, 9, 127, 127, 4, CF_DYNAMIC, 202, "MIX")
+              + ctrl(5, 0, 11, 127, 64, 32, CF_DYNAMIC, 204, "DECAY")
+              + ctrl(5, 0, 14, 127, 64, 0, CF_DYNAMIC | CF_INERT, 207, "----")
+              # A record type from a hypothetical newer instrument, sitting
+              # between two this one does know. If the length is not honoured
+              # the parse derails here and the block below goes missing.
+              + bytes([0x7F, 5]) + b"future"[:5]
+              + block(9, 0, 0, 32, 4, "MD"))
+
+    # Split exactly the way the firmware does: BR_CHUNK raw bytes a frame,
+    # packed, with records free to straddle the boundary. Reassembled from
+    # the payloads, which is what Bridge.describe does with the real thing.
+    frames = [pack7(stream[i:i + CHUNK]) for i in range(0, len(stream), CHUNK)]
+    nframes = len(frames)
+    back = b"".join(unpack7(f) for f in frames)[:len(stream)]
+    assert back == stream, "a descriptor stream did not survive the packing"
+
+    blocks, controls, fields = parse_desc(back)
+    assert set(blocks) == {5, 9}, blocks
+    assert blocks[5]["name"] == "FX" and blocks[5]["nctl"] == 25
+    assert blocks[9]["name"] == "MD" and blocks[9]["ninst"] == 32
+    assert len(controls) == 4
+    assert controls[1]["name"] == "MIX" and controls[1]["flags"] & CF_DYNAMIC
+    assert controls[3]["flags"] & CF_INERT and controls[3]["name"] == "----"
+    assert set(fields) == {"magic", "p", "g"}, fields
+    assert fields["g"]["off"] == 193 and fields["g"]["len"] == 308
+    # A control's offset lands inside the field it belongs to, which is the
+    # join a host makes between a 45 CHANGE byte and a triple.
+    for c in controls:
+        assert 193 <= c["off"] < 193 + 308, c
+    # K_RVSEC is the reverb's decay-as-a-time, and the only reason the FX
+    # slots need a dynamic kind at all: FM1_GDEF calls that byte K_NUM.
+    assert kind_name(controls[2]["kind"]) == "RVSEC", kind_name(controls[2]["kind"])
+    assert kind_name(200) == "kind 200"
+
+    # A record straddling the boundary, which the sizes above do not reach.
+    big = ctrl(0, 0, 0, 127, 64, 0, 0, 7, "SUSTAIN") * 40
+    split = [pack7(big[i:i + CHUNK]) for i in range(0, len(big), CHUNK)]
+    rebuilt = b"".join(unpack7(f) for f in split)[:len(big)]
+    assert len(split) > 1 and len(big) % CHUNK, "the split case did not split"
+    assert len(parse_desc(rebuilt)[1]) == 40, "a split record was lost"
+
+    print("  DESCRIPTORS -- %d bytes of synthetic records, %d frames, parsed "
+          "back:\n    %d patch fields, %d blocks, %d controls, one unknown "
+          "record type skipped"
+          % (len(stream), nframes, len(fields), len(blocks), len(controls)))
+    print("    and %d records over %d frames with every boundary mid-record\n"
+          % (40, len(split)))
+
+
 def selftest():
     """The host side, exercised against the protocol with no device present.
 
@@ -891,6 +1173,7 @@ def selftest():
     assert ms_x1000(144, t) // 1000 == 6 and ms_x1000(2520, t) // 1000 == 105
     # 7200 ticks / 24 MHz = 300 us, over 16 events = 18.75 us each.
     assert ms_x1000(7200, t) // 16 == 18750
+    desc_selftest()
     print("  SELFTEST -- a SYNTHETIC frame, not a device. Invented numbers.")
     print("  %d body bytes -> %d on the wire -> parsed back identical\n"
           % (len(body), len(wire)))
@@ -899,12 +1182,192 @@ def selftest():
     print(bench_row(t))
 
 
+def pick_block(blocks, token):
+    """A block by name or by number. Names come from the device, so a block
+    added later is selectable the day it ships without this tool changing."""
+    try:
+        n = int(token, 0)
+    except ValueError:
+        hits = [b for b in blocks.values() if b["name"].upper() == token.upper()]
+        if not hits:
+            raise SystemExit("no block called %r. the device has: %s"
+                             % (token, ", ".join(b["name"] for b in
+                                                 sorted(blocks.values(), key=lambda x: x["id"]))))
+        return hits[0]["id"]
+    if n not in blocks:
+        raise SystemExit("no block %d; the device reports %d" % (n, len(blocks)))
+    return n
+
+
+def describe(br, nfo, block=None, inst=None, full=False):
+    """Walk the descriptors and check the walk is an enumeration.
+
+    THE ASSERTIONS ARE THE POINT, not the listing. A host builds its
+    parameter list from this, so three things have to hold and are checked
+    rather than eyeballed:
+
+      - the block table's own arithmetic, sum(ninst * nctl), matches the
+        parameter count INFO reports (voices x params + globals);
+      - exactly that many control records arrive;
+      - and every (block, instance, control) in them is distinct.
+
+    Together those say the walk reaches every parameter once: no gaps, no
+    duplicates. dsp/tests/test_blocks.cc makes the stronger claim on the
+    device side -- that each triple lands on its own flat index.
+    """
+    blocks, controls, fields = br.describe(block, inst)
+    whole = block is None
+
+    # THE PATCH IMAGE'S OWN SHAPE, reported rather than assumed. A host whose
+    # model is the 687-byte image needs this to turn a 45 CHANGE offset back
+    # into a control, and the field ORDER was never on the wire before.
+    print("\n  patch image, as the device reports it")
+    print("  %-8s %-7s %s" % ("field", "offset", "bytes"))
+    for k, f in sorted(fields.items(), key=lambda kv: kv[1]["off"]):
+        print("  %-8s %-7d %d" % (k, f["off"], f["len"]))
+    end = max(f["off"] + f["len"] for f in fields.values())
+    if end != nfo["bytes"]:
+        raise SystemExit("  the fields end at %d, INFO says the patch is %d"
+                         % (end, nfo["bytes"]))
+    print("  %d bytes in all, which is what INFO says" % end)
+
+    print("\n  %-8s %-5s %-5s %-5s %-5s %s"
+          % ("block", "id", "inst", "ctl", "per", "params"))
+    for b in sorted(blocks.values(), key=lambda x: x["id"]):
+        print("  %-8s %-5d %-5d %-5d %-5s %d"
+              % (b["name"], b["id"], b["ninst"], b["nctl"],
+                 b["per"] if b["flags"] & BF_VOICE else "-",
+                 b["ninst"] * b["nctl"]))
+
+    advertised = sum(b["ninst"] * b["nctl"] for b in blocks.values())
+    expect = nfo["voices"] * nfo["params"] + nfo["globals"]
+    seen, at = {}, {}
+    for c in controls:
+        key = (c["block"], c["inst"], c["ctl"])
+        if key in seen:
+            raise SystemExit("  (%d,%d,%d) arrived twice -- the walk is not an "
+                             "enumeration" % key)
+        seen[key] = c
+        # The offset has to be an address too: distinct per control, and
+        # inside the field it claims to be in. A triple that was stable
+        # while its byte offset was guessed would be half an answer.
+        if c["off"] in at:
+            raise SystemExit("  (%d,%d,%d) and (%d,%d,%d) claim the same patch "
+                             "byte %d" % (key + at[c["off"]] + (c["off"],)))
+        at[c["off"]] = key
+        host = "p" if blocks[c["block"]]["flags"] & BF_VOICE else "g"
+        f = fields.get(host)
+        if f and not (f["off"] <= c["off"] < f["off"] + f["len"]):
+            raise SystemExit("  (%d,%d,%d) says byte %d, outside %s[] (%d..%d)"
+                             % (key + (c["off"], host, f["off"],
+                                       f["off"] + f["len"] - 1)))
+
+    if whole:
+        print("\n  %d blocks advertise %d parameters" % (len(blocks), advertised))
+        print("  INFO says %d voices x %d + %d globals = %d"
+              % (nfo["voices"], nfo["params"], nfo["globals"], expect))
+        if advertised != expect:
+            raise SystemExit("  the blocks advertise %d, the instrument holds %d"
+                             % (advertised, expect))
+        if len(controls) != expect:
+            raise SystemExit("  %d control records for %d parameters -- the walk "
+                             "has a gap" % (len(controls), expect))
+        print("  %d distinct triples, %d records: every parameter reachable, "
+              "once" % (len(seen), len(controls)))
+        print("  %d distinct patch offsets, all inside p[] or g[]: a CHANGE "
+              "byte names a control" % len(at))
+        # And the one derived rule the protocol states rather than ships:
+        # fine[v][k] mirrors p[v][k], so a voice control's Q8 fraction is at
+        # the same distance into fine[] as its coarse byte is into p[].
+        if "fine" in fields and "p" in fields:
+            v = [c for c in controls
+                 if blocks[c["block"]]["flags"] & BF_VOICE]
+            lo = min(c["off"] for c in v) - fields["p"]["off"]
+            hi = max(c["off"] for c in v) - fields["p"]["off"]
+            assert 0 <= lo and hi < fields["fine"]["len"]
+            print("  fine[] mirrors p[]: a voice control's fraction is at "
+                  "%d + (off - %d)" % (fields["fine"]["off"], fields["p"]["off"]))
+    else:
+        print("\n  %d control records, %d distinct triples"
+              % (len(controls), len(seen)))
+
+    dyn = [c for c in controls if c["flags"] & CF_DYNAMIC]
+    if dyn:
+        print("  %d of them are DYNAMIC: the label follows the channel's "
+              "loaded TYPE" % len(dyn))
+        print("  (%d read '----' -- a slot the loaded effect does not use)"
+              % sum(1 for c in dyn if c["flags"] & CF_INERT))
+
+    # Instance 0 of each block is the readable summary of a WHOLE walk. A
+    # narrow describe was asked for by instance, so list what it returned --
+    # `describe MD 31` showing nothing was the first version of this.
+    rows = controls if (full or not whole) else \
+        [c for c in controls if c["inst"] == 0]
+    print("\n  %-14s %-8s %-12s %-4s %-4s %-8s %s"
+          % ("triple", "block", "name", "max", "def", "kind", "patch byte"))
+    for c in rows:
+        b = blocks[c["block"]]
+        tag = ""
+        if c["flags"] & CF_INERT:
+            tag = "   inert on this type"
+        elif c["flags"] & CF_DYNAMIC:
+            tag = "   dynamic"
+        print("  (%2d,%3d,%3d) %-8s %-12s %-4d %-4d %-8s %-4d%s"
+              % (c["block"], c["inst"], c["ctl"], b["name"], c["name"],
+                 c["max"], c["def"], kind_name(c["kind"]), c["off"], tag))
+    if not full and whole:
+        print("\n  instance 0 of each block shown; --full lists all %d"
+              % len(controls))
+
+
+def offset_map(br, nfo):
+    """patch byte -> "(block, inst, ctl) NAME", from the DEVICE.
+
+    This is the join the descriptors exist to make: a 45 CHANGE frame reports
+    OFFSETS into the patch image, and a triple that could not be located in
+    that image would leave the host re-deriving the mapping from a copy of
+    fm1_blocks.h -- the mirrored constant the whole address exists to delete.
+    Every number here came off the wire.
+
+    Returns None when the instrument predates DESCRIBE; the caller falls back
+    to where(), which parses the headers and is the older, weaker answer.
+    """
+    if not nfo["feat"] & FEAT_PARAM:
+        return None
+    blocks, controls, fields = br.describe()
+    out = {}
+    for c in controls:
+        b = blocks[c["block"]]
+        out[c["off"]] = "(%s,%d,%d) %s" % (b["name"], c["inst"], c["ctl"],
+                                           c["name"])
+        if b["flags"] & BF_VOICE and "fine" in fields and "p" in fields:
+            out[fields["fine"]["off"] + c["off"] - fields["p"]["off"]] = \
+                "(%s,%d,%d) %s (fine)" % (b["name"], c["inst"], c["ctl"],
+                                          c["name"])
+    for k, f in fields.items():
+        if k in ("p", "g", "fine"):
+            continue                 # covered control by control above
+        for i in range(f["len"]):
+            out.setdefault(f["off"] + i,
+                           k if f["len"] == 1 else "%s[%d]" % (k, i))
+    return out
+
+
 def watch(br, nfo):
     # A MIRROR, not just a feed. The FX slots cannot be named without
     # knowing what each channel currently is, so the host keeps the patch
     # and applies every delta to it -- which is what a plugin has to do
     # anyway, and makes the naming fall out of the state it already holds.
     state = bytearray(br.dump())
+    # Named from the device where it can be. The FX labels still go stale on
+    # a TYPE change, so the map is rebuilt when one arrives -- the same 25
+    # records a plugin re-reads, not the whole walk... which this tool does
+    # take, because it is a tool and the simplicity is worth 0.13 s.
+    omap = offset_map(br, nfo)
+    fx_type_offsets = set()
+    if omap:
+        fx_type_offsets = {o for o, s in omap.items()
+                           if s.startswith("(FX,") and s.endswith("TYPE")}
     br.subscribe(True)
     print("  watching. turn something on the device -- Ctrl-C to stop")
     try:
@@ -914,8 +1377,12 @@ def watch(br, nfo):
                 # its slots has to rename them, not label them as the effect
                 # that was there a moment ago.
                 state[off:off + len(data)] = data
+                if omap and fx_type_offsets & set(range(off, off + len(data))):
+                    omap = offset_map(br, nfo)   # the FX labels just changed
                 for k, v in enumerate(data):
-                    print("    %-30s = %3d" % (where(off + k, nfo, state), v))
+                    name = (omap.get(off + k) if omap else None) \
+                        or where(off + k, nfo, state)
+                    print("    %-34s = %3d" % (name, v))
     except KeyboardInterrupt:
         print("\n  done")
     finally:
@@ -929,8 +1396,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("action",
                     choices=["info", "dump", "load", "verify", "watch",
-                             "bench", "save"])
+                             "bench", "save", "describe", "get", "set"])
     ap.add_argument("file", nargs="?")
+    ap.add_argument("args", nargs="*",
+                    help="describe [BLOCK [INST]]; get BLOCK INST CTL; "
+                         "set BLOCK INST CTL VALUE. BLOCK is a name the "
+                         "device reports (FX, LFO, EQ ...) or its number.")
+    ap.add_argument("--full", action="store_true",
+                    help="describe: list every control, not instance 0 only")
     ap.add_argument("--port", default="FM-1", help="substring of the MIDI port name")
     ap.add_argument("--clear", action="store_true",
                     help="bench: zero the peaks after reading them")
@@ -962,7 +1435,49 @@ def main():
         print("  bridge protocol %d, patch magic 0x%02X" % (nfo["proto"], nfo["magic"]))
         print("  %d voices, %d params each, %d globals, %d bytes a patch"
               % (nfo["voices"], nfo["params"], nfo["globals"], nfo["bytes"]))
+        if nfo["feat"] & FEAT_PARAM:
+            print("  %d parameter blocks, addressed as (block, instance, control)"
+                  % nfo["blocks"])
         if a.action == "info":
+            return
+
+        # `file` eats the first positional whatever it is called, so the
+        # triple arrives split across the two.
+        rest = ([a.file] if a.file else []) + list(a.args)
+
+        if a.action in ("describe", "get", "set"):
+            if not nfo["feat"] & FEAT_PARAM:
+                raise SystemExit("this firmware has no parameter address "
+                                 "(INFO reports no features). Flash a build "
+                                 "with bridge.c's DESCRIBE in it.")
+
+        if a.action == "describe":
+            blk = inst = None
+            if rest:
+                blk = pick_block(br.block_table(nfo["blocks"]), rest[0])
+                if len(rest) > 1:
+                    inst = int(rest[1], 0)
+            describe(br, nfo, blk, inst, a.full)
+            return
+
+        if a.action in ("get", "set"):
+            want = 3 if a.action == "get" else 4
+            if len(rest) != want:
+                raise SystemExit("%s takes BLOCK INST CTL%s"
+                                 % (a.action, "" if want == 3 else " VALUE"))
+            blocks = br.block_table(nfo["blocks"])
+            blk = pick_block(blocks, rest[0])
+            inst, ctl = int(rest[1], 0), int(rest[2], 0)
+            if a.action == "get":
+                v = br.param_get(blk, inst, ctl)
+            else:
+                v = br.param_set(blk, inst, ctl, int(rest[3], 0))
+            # Named from the device's own descriptor for that one control,
+            # which for an FX slot means the label its loaded TYPE gives it.
+            _, one, _ = br.describe(blk, inst)
+            nm = next((c["name"] for c in one if c["ctl"] == ctl), "?")
+            print("  (%s, %d, %d) %-12s = %d"
+                  % (blocks[blk]["name"], inst, ctl, nm, v))
             return
 
         if a.action == "watch":
