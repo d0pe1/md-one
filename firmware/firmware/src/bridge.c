@@ -155,6 +155,12 @@
  * can turn and far below what a DAW notices. Polling faster would send the
  * same gesture in more frames and tell the host nothing it did not have. */
 #define BR_SCAN_MS   25u
+/* How long an unfinished LOAD may hold the subscription down. A host sends
+ * the whole patch in a few milliseconds; two seconds of silence is a host
+ * that is not coming back. Long enough that no healthy transfer can trip it,
+ * short enough that a player does not sit wondering why the editor stopped
+ * following the panel. */
+#define BR_LOAD_MS 2000u
 #define BR_DELTA_MAX 96u
 
 /* The staging buffer is shared by every reply, and the longest one is no
@@ -176,6 +182,7 @@ static patch_t  br_stage;
 static uint32_t br_got;             /* bytes staged so far */
 static uint8_t  br_seq;             /* the chunk we expect next */
 static uint8_t  br_loading;
+static uint32_t br_t_load;      /* fm1_ms at the last LOAD frame, for BR_LOAD_MS */
 
 /* WHAT THE HOST LAST SAW, and what the instrument holds now. The difference
  * between the two IS the change notification -- there is no list of "things
@@ -274,6 +281,7 @@ static void br_load_begin(const uint8_t *b, uint32_t n)
     br_got = 0;
     br_seq = 0;
     br_loading = 1;
+    br_t_load = fm1_ms;         /* br_scan expires an abandoned transfer */
     br_ack(BR_OK);
 }
 
@@ -293,6 +301,7 @@ static void br_load_data(const uint8_t *b, uint32_t n)
         dst[br_got + i] = b[2 + i];
     br_got += k;
     br_seq++;
+    br_t_load = fm1_ms;         /* a transfer that is still arriving is alive */
     br_ack(BR_OK);
 }
 
@@ -994,7 +1003,25 @@ static void br_scan(void)
     uint32_t n = sizeof(patch_t), i = 0, w = 0;
 
     /* Not while a load is in flight: the staging buffer is only half a
-     * patch, and the instrument is about to change wholesale anyway. */
+     * patch, and the instrument is about to change wholesale anyway.
+     *
+     * BUT A LOAD IN FLIGHT MUST EXPIRE. br_loading was set by LOAD_BEGIN and
+     * cleared only by LOAD_END, so a transfer that never finished -- a host
+     * that hit BR_E_SEQ and gave up, one closed mid-send, two hosts
+     * interleaving LOADs -- left this flag set for ever and took the whole
+     * subscription down with it. Silently: no timeout, no error, CHANGE
+     * simply never arrived again until the instrument was power cycled. A
+     * plugin that reconnects and waits for CHANGE would hang on a device
+     * that looks perfectly healthy from every other angle.
+     *
+     * A host sends 687 bytes in a few milliseconds, so seconds of silence
+     * means it is gone. Abandoning costs only the staging buffer, which the
+     * next LOAD_BEGIN resets anyway along with br_got and br_seq, and the
+     * live patch was never at risk: nothing reaches patch_apply until
+     * LOAD_END has checked the CRC over a complete image. */
+    if (br_loading && fm1_ms - br_t_load > BR_LOAD_MS)
+        br_loading = 0;
+
     if (!br_sub || br_loading)
         return;
     if (fm1_ms - br_t_scan < BR_SCAN_MS)
