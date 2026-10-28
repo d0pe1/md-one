@@ -28,6 +28,7 @@ private:
     class DevicePage;
     class LibraryPage;
     class TelemetryPage;
+    class ParameterPage;
 
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void timerCallback() override;
@@ -42,6 +43,7 @@ private:
     DevicePage* devicePage = nullptr;
     LibraryPage* libraryPage = nullptr;
     TelemetryPage* telemetryPage = nullptr;
+    ParameterPage* parameterPage = nullptr;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Fm1BridgeEditor)
 };

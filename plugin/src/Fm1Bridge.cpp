@@ -77,9 +77,11 @@ void Fm1Bridge::post (Job job)
         const juce::ScopedLock sl (jobLock);
         // One job of a kind is enough. A user who clicks Dump five times wants
         // one fresh dump, not five round trips queued against an instrument
-        // whose MIDI gap is the thing being measured.
+        // whose MIDI gap is the thing being measured. A describe is keyed by
+        // what it describes, so a refresh of FX1 does not swallow one of FX2.
         for (const auto& j : jobs)
-            if (j.type == job.type && job.type != Job::Type::load)
+            if (j.type == job.type && job.type != Job::Type::load
+                && (job.type != Job::Type::describe || (j.a == job.a && j.b == job.b)))
                 return;
         jobs.push_back (std::move (job));
     }
@@ -98,6 +100,29 @@ bool Fm1Bridge::takeJob (Job& out)
 }
 
 void Fm1Bridge::requestDump() { post ({ Job::Type::dump, {}, false }); }
+
+void Fm1Bridge::requestDescribe (int block, int instance)
+{
+    Job j;
+    j.type = Job::Type::describe;
+    j.a = block;
+    j.b = instance;
+    post (std::move (j));
+}
+
+void Fm1Bridge::seedDirectory (const ParameterDirectory& d)
+{
+    jassert (! isThreadRunning());
+    const juce::ScopedLock sl (lock);
+    dir = d;
+    state.descriptorsValid = d.isAuthoritative();
+    state.descriptorBytes = static_cast<int> (d.rawStream().size());
+}
+
+void Fm1Bridge::setWriteBudget (int perCycle)
+{
+    writeBudgetPerCycle.store (juce::jlimit (1, 256, perCycle));
+}
 
 void Fm1Bridge::requestLoad (const std::vector<uint8_t>& patch)
 {
@@ -262,10 +287,43 @@ void Fm1Bridge::closePorts()
     rx.clear();
 }
 
+void Fm1Bridge::discardStaleFrames()
+{
+    // Anything already queued when a request is about to go out is, by
+    // definition, not the answer to it -- it is an unsolicited CHANGE, or the
+    // late reply to something that already timed out. The first is applied;
+    // the second must be thrown away HERE, because leaving it would make the
+    // next request read the previous one's answer and every round trip after
+    // it would be off by one. One timeout should cost one round trip, not the
+    // session.
+    for (;;)
+    {
+        std::vector<uint8_t> raw;
+        {
+            const juce::ScopedLock sl (rxLock);
+            if (rx.empty())
+                return;
+            raw = std::move (rx.front());
+            rx.pop_front();
+        }
+        uint8_t cmd = 0;
+        std::vector<uint8_t> body;
+        if (! parseFrame (raw.data(), raw.size(), cmd, body))
+            continue;
+        { const juce::ScopedLock sl (lock); ++state.framesIn; }
+        if (cmd == repChange)
+            applyChangeFrame (body);
+        else
+            logLine ("discarded a late 0x" + juce::String::toHexString (cmd)
+                     + " reply (something timed out earlier)");
+    }
+}
+
 void Fm1Bridge::send (uint8_t cmd, const uint8_t* body, size_t n)
 {
     if (midiOut == nullptr)
         return;
+    discardStaleFrames();
     const auto frame = buildFrame (cmd, body, n);
     midiOut->sendMessageNow (juce::MidiMessage::createSysExMessage (frame.data(),
                                                                     static_cast<int> (frame.size())));
@@ -355,7 +413,13 @@ bool Fm1Bridge::doHello()
     {
         const juce::ScopedLock sl (lock);
         state.info = nfo;
-        dir = d;
+        // THE FALLBACK ONLY FILLS A VOID. A directory seeded from a cached
+        // DESCRIBE walk is strictly better than positional names, and
+        // overwriting it here would throw away the addresses the published
+        // parameters were built from -- which is what made a reconnect look
+        // like a parameter set that had never been walked.
+        if (! dir.isAuthoritative())
+            dir = d;
     }
 
     if (! ok)
@@ -448,7 +512,7 @@ bool Fm1Bridge::doDump()
         state.patchValid = true;
     }
     if (onPatchChanged)
-        onPatchChanged (buf);
+        onPatchChanged (buf, true);
     logLine ("dump: " + juce::String ((int) buf.size()) + " bytes, checked");
     sendChangeMessage();
     return true;
@@ -522,7 +586,7 @@ bool Fm1Bridge::doLoad (const std::vector<uint8_t>& patch)
         state.patchValid = true;
     }
     if (onPatchChanged)
-        onPatchChanged (patch);
+        onPatchChanged (patch, true);
     sendChangeMessage();
     return true;
 }
@@ -582,6 +646,256 @@ bool Fm1Bridge::doTelemetry (bool clear)
     return true;
 }
 
+// --- the parameter address --------------------------------------------------
+
+bool Fm1Bridge::collectDescriptorStream (std::vector<uint8_t>& out)
+{
+    out.clear();
+    int seq = 0;
+    for (;;)
+    {
+        uint8_t cmd = 0;
+        std::vector<uint8_t> body;
+        if (! await (cmd, body, 3000))
+        {
+            logLine ("describe: the MD-One stopped mid-walk");
+            return false;
+        }
+        if (cmd == repDesc)
+        {
+            if (body.size() < 2)
+                return false;
+            if (body[0] != static_cast<uint8_t> (seq & 0xFF))
+            {
+                logLine ("describe: frame " + juce::String ((int) body[0])
+                         + " arrived out of order");
+                return false;
+            }
+            const size_t n = body[1];
+            if (body.size() < 2 + n)
+                return false;
+            out.insert (out.end(), body.begin() + 2, body.begin() + 2 + static_cast<long> (n));
+            ++seq;
+        }
+        else if (cmd == repEnd)
+        {
+            if (body.size() < 2)
+                return false;
+            const uint16_t want = static_cast<uint16_t> (body[0] | (body[1] << 8));
+            const uint16_t got = crc16 (out.data(), out.size());
+            if (want != got)
+            {
+                logLine ("describe: the descriptors did not check ("
+                         + juce::String::toHexString (got) + " against "
+                         + juce::String::toHexString (want) + ")");
+                return false;
+            }
+            return true;
+        }
+        else if (cmd == repAck)
+        {
+            logLine (juce::String ("describe: ")
+                     + ackText (body.empty() ? 0xFF : body[0]));
+            return false;
+        }
+        else
+        {
+            logLine ("describe: unexpected command 0x" + juce::String::toHexString (cmd));
+            return false;
+        }
+    }
+}
+
+bool Fm1Bridge::doDescribe (int block, int instance)
+{
+    DeviceInfo nfo;
+    bool haveDirectory = false;
+    {
+        const juce::ScopedLock sl (lock);
+        nfo = state.info;
+        haveDirectory = dir.isAuthoritative();
+    }
+    if (! nfo.speaksParameterAddress())
+    {
+        logLine ("describe: this firmware has no parameter address");
+        return false;
+    }
+
+    uint8_t body[2];
+    int n = 0;
+    if (block >= 0)
+    {
+        body[n++] = static_cast<uint8_t> (block);
+        if (instance >= 0)
+            body[n++] = static_cast<uint8_t> (instance);
+    }
+    const auto t0 = juce::Time::getHighResolutionTicks();
+    send (cmdDescribe, n ? body : nullptr, static_cast<size_t> (n));
+
+    std::vector<uint8_t> stream;
+    if (! collectDescriptorStream (stream))
+        return false;
+    const double ms = juce::Time::highResolutionTicksToSeconds (
+                          juce::Time::getHighResolutionTicks() - t0) * 1000.0;
+
+    // A NARROW walk is a MERGE, never a rebuild: it carries one block's
+    // records and rebuilding from it would throw away the other 469. The
+    // merge refuses a record that moves an offset or a range, because that
+    // would mean the two ends no longer agree about what is where.
+    const bool narrow = block >= 0 && haveDirectory;
+    int renamed = 0;
+    bool ok = false, rejected = false;
+
+    {
+        const juce::ScopedLock sl (lock);
+        if (narrow)
+        {
+            renamed = dir.mergeDescriptors (stream, rejected);
+            ok = ! rejected;
+        }
+        else
+        {
+            ok = dir.buildFromDescriptors (nfo, stream);
+        }
+        if (ok)
+        {
+            state.descriptorsValid = dir.isAuthoritative();
+            state.descriptorBytes = static_cast<int> (dir.rawStream().size());
+            if (narrow) ++state.describeRefreshes; else ++state.describeWalks;
+        }
+    }
+
+    if (! ok)
+    {
+        if (rejected)
+            logLine ("describe: the device's answer disagrees with the directory "
+                     "about where a parameter lives -- refused, nothing merged");
+        else
+            logLine ("describe: the record stream would not parse");
+        return false;
+    }
+
+    if (! narrow)
+    {
+        ParameterDirectory copy;
+        { const juce::ScopedLock sl (lock); copy = dir; }
+        logLine ("describe: " + juce::String ((int) stream.size()) + " bytes, "
+                 + juce::String (copy.size()) + " controls over "
+                 + juce::String ((int) copy.blocks().size()) + " blocks, checked ("
+                 + juce::String (ms, 1) + " ms)");
+    }
+    else if (renamed > 0)
+    {
+        logLine ("describe: block " + juce::String (block)
+                 + (instance >= 0 ? " instance " + juce::String (instance) : juce::String())
+                 + " -- " + juce::String (renamed) + " label(s) moved");
+    }
+
+    if (onDescriptorsChanged && (! narrow || renamed > 0))
+        onDescriptorsChanged (narrow);
+    sendChangeMessage();
+    return true;
+}
+
+void Fm1Bridge::scheduleDynamicRefresh (int block, int instance)
+{
+    const uint32_t key = (static_cast<uint32_t> (block) << 8)
+                       | static_cast<uint32_t> (instance & 0xFF);
+    dynamicDue[key] = juce::Time::currentTimeMillis() + kDynamicDebounceMs;
+}
+
+void Fm1Bridge::serviceDynamicRefresh()
+{
+    if (dynamicDue.empty())
+        return;
+    const auto now = juce::Time::currentTimeMillis();
+    for (auto it = dynamicDue.begin(); it != dynamicDue.end(); ++it)
+    {
+        if (now < it->second)
+            continue;
+        const int blk = static_cast<int> (it->first >> 8);
+        const int inst = static_cast<int> (it->first & 0xFF);
+        dynamicDue.erase (it);
+        doDescribe (blk, inst);
+        return;                 // one per cycle; the rest keep
+    }
+}
+
+bool Fm1Bridge::writeParamNow (const Address& a, uint8_t value, uint8_t& clamped)
+{
+    // Only from inside onPumpWrites, which runs on this thread between jobs.
+    // Anywhere else would interleave a frame with a dump or a walk.
+    jassert (inPump.load());
+    if (! inPump.load() || midiOut == nullptr)
+        return false;
+
+    const uint8_t b[4] = { a.block, a.instance, a.control, value };
+    send (cmdParamSet, b, 4);
+
+    uint8_t cmd = 0;
+    std::vector<uint8_t> body;
+    // 150 ms, not the seconds a dump or a walk gets. br_param is a table
+    // lookup and a setter; the instrument's worst MIDI gap under this very
+    // load measures 2.7 ms and its worst blocking repaint 17 ms, so a reply
+    // that has not come in 150 ms is a frame the device never saw -- and
+    // every millisecond spent discovering that is a millisecond no other
+    // parameter moves. A duplicate write is harmless (the same value lands
+    // twice); a stalled lane is not. The next cycle retries the bit.
+    if (! await (cmd, body, 150))
+    {
+        logLine ("param (" + juce::String (a.block) + "," + juce::String (a.instance)
+                 + "," + juce::String (a.control) + "): no answer in 150 ms");
+        const juce::ScopedLock sl (lock);
+        ++state.paramErrors;
+        return false;
+    }
+    if (cmd == repAck)
+    {
+        logLine ("param (" + juce::String (a.block) + "," + juce::String (a.instance)
+                 + "," + juce::String (a.control) + "): "
+                 + ackText (body.empty() ? 0xFF : body[0]));
+        const juce::ScopedLock sl (lock);
+        ++state.paramErrors;
+        return false;
+    }
+    if (cmd != repParam || body.size() < 4)
+    {
+        const juce::ScopedLock sl (lock);
+        ++state.paramErrors;
+        return false;
+    }
+    if (body[0] != a.block || body[1] != a.instance || body[2] != a.control)
+    {
+        // Asked about one parameter, answered about another: the two ends are
+        // out of step and applying this would write the wrong control.
+        logLine ("param: asked about (" + juce::String (a.block) + ","
+                 + juce::String (a.instance) + "," + juce::String (a.control)
+                 + "), answered about (" + juce::String ((int) body[0]) + ","
+                 + juce::String ((int) body[1]) + "," + juce::String ((int) body[2]) + ")");
+        const juce::ScopedLock sl (lock);
+        ++state.paramErrors;
+        return false;
+    }
+
+    clamped = body[3];
+    {
+        const juce::ScopedLock sl (lock);
+        ++state.paramWrites;
+        if (clamped != value)
+            ++state.paramClamps;
+        // The mirror moves with it, so a dump is not needed to stay in step
+        // and a CHANGE echoing this value finds the mirror already correct.
+        const int i = dir.indexForAddress (a);
+        if (i >= 0 && state.patchValid)
+        {
+            const int off = dir[i].patchOffset;
+            if (off >= 0 && off < static_cast<int> (state.patch.size()))
+                state.patch[static_cast<size_t> (off)] = clamped;
+        }
+    }
+    return true;
+}
+
 void Fm1Bridge::applyChangeFrame (const std::vector<uint8_t>& body)
 {
     const auto deltas = parseChange (body);
@@ -613,10 +927,35 @@ void Fm1Bridge::applyChangeFrame (const std::vector<uint8_t>& body)
     // as the effect that was there a moment ago -- the argument in
     // fm1_bridge.py's watch().
     for (const auto& dd : deltas)
+    {
         for (size_t k = 0; k < dd.data.size(); ++k)
-            lines.add (juce::String (d.describeOffset (dd.offset + static_cast<int> (k)))
-                       .paddedRight (' ', 16)
+        {
+            const int off = dd.offset + static_cast<int> (k);
+            lines.add (juce::String (d.describeOffset (off)).paddedRight (' ', 22)
                        + " = " + juce::String ((int) dd.data[k]));
+
+            // THE PANEL REACHING THE HOST. A byte the device pushed is turned
+            // back into an address by the offset the DESCRIBE walk gave it --
+            // no host-side arithmetic over patch_t, and no mirrored stride.
+            bool isFine = false;
+            const int i = d.indexForOffset (off, &isFine);
+            if (i < 0 || ! d.isAuthoritative())
+                continue;
+            const auto& e = d[i];
+            if (onDeviceValue)
+                onDeviceValue (e.addr, dd.data[k], isFine);
+
+            // A dynamic label is a snapshot of the channel's loaded TYPE, and
+            // the TYPE and the ROOM that decide it are both inside the same
+            // instance. Rather than guess which control is the selector, any
+            // move inside a dynamic-bearing instance schedules one narrow
+            // re-walk of THAT instance -- 25 records, not 494 -- debounced so
+            // a knob sweep does not buy one per 25 ms.
+            const auto* b = d.block (e.addr.block);
+            if (b != nullptr && b->hasDynamicControls)
+                scheduleDynamicRefresh (e.addr.block, e.addr.instance);
+        }
+    }
 
     {
         const juce::ScopedLock sl (lock);
@@ -627,7 +966,7 @@ void Fm1Bridge::applyChangeFrame (const std::vector<uint8_t>& body)
     }
 
     if (onPatchChanged)
-        onPatchChanged (copy);
+        onPatchChanged (copy, false);
     sendChangeMessage();
 }
 
@@ -704,6 +1043,44 @@ void Fm1Bridge::run()
             // A dump first, so the mirror the CHANGE deltas are applied to is
             // real before any of them arrive.
             doDump();
+
+            // THEN THE DESCRIPTORS, and only as much of them as is needed.
+            //
+            // A full walk is cheap now (3.6 ms of the device's MIDI gap) but
+            // it is not free, and a cached profile is usually already right:
+            // the addresses, offsets and ranges cannot move without a
+            // firmware change, which INFO would have reported. What a cache
+            // CANNOT be right about is the 64 dynamic FX labels -- those are
+            // a snapshot of whatever TYPE was loaded when it was taken -- so
+            // the blocks that carry them are re-walked every time.
+            {
+                bool haveCache = false, speaks = false;
+                std::vector<int> dynamicBlocks;
+                {
+                    const juce::ScopedLock sl (lock);
+                    speaks = state.info.speaksParameterAddress();
+                    haveCache = dir.isAuthoritative()
+                             && dir.info().bytes == state.info.bytes
+                             && dir.info().magic == state.info.magic
+                             && dir.info().blocks == state.info.blocks;
+                    if (haveCache)
+                        for (const auto& b : dir.blocks())
+                            if (b.hasDynamicControls)
+                                dynamicBlocks.push_back (b.id);
+                }
+                if (! haveCache)
+                {
+                    if (speaks && doDescribe (-1, -1))
+                        logLine ("the parameter set came from the device, not a cache");
+                }
+                else
+                {
+                    logLine ("using the cached parameter set; refreshing the dynamic labels");
+                    for (int b : dynamicBlocks)
+                        doDescribe (b, -1);
+                }
+            }
+
             if (wantSubscribe.load())
                 doSubscribe (true);
             nextTeleAt = juce::Time::currentTimeMillis();
@@ -735,6 +1112,7 @@ void Fm1Bridge::run()
                 case Job::Type::load:      ok = doLoad (job.payload); break;
                 case Job::Type::save:      ok = doSave(); break;
                 case Job::Type::subscribe: ok = doSubscribe (job.flag); break;
+                case Job::Type::describe:  ok = doDescribe (job.a, job.b); break;
                 case Job::Type::telemetry:
                     ok = doTelemetry (teleClearNext.exchange (false));
                     // The scheduled poll waits its full interval from here, so
@@ -756,6 +1134,31 @@ void Fm1Bridge::run()
             continue;
         }
 
+        // --- PARAMETER WRITES, before telemetry -----------------------------
+        //
+        // Ahead of the poll because a fader under a finger is the thing with a
+        // deadline; a counter read can wait a cycle. Bounded by the budget,
+        // and every write is a round trip whose reply the next one waits for,
+        // so this cannot outrun the instrument no matter what the host does.
+        int wrote = 0;
+        if (onPumpWrites)
+        {
+            inPump.store (true);
+            wrote = onPumpWrites (writeBudgetPerCycle.load());
+            inPump.store (false);
+        }
+
+        // --- a dynamic label that fell due ----------------------------------
+        //
+        // NOT WHILE WRITES ARE FLOWING. A narrow walk is five frames back to
+        // back, and sending those into a stream of parameter round trips
+        // filled the instrument's USB TX queue -- br_desc_flush saw the send
+        // fail, set br_dgone, and abandoned the walk without an END. Measured:
+        // "describe: the MD-One stopped mid-walk" in the middle of an
+        // eight-second sweep. A label can wait for a gap; it is only a label.
+        if (wrote == 0)
+            serviceDynamicRefresh();
+
         // --- telemetry, no faster than the floor ---------------------------
         if (teleOn.load() && juce::Time::currentTimeMillis() >= nextTeleAt)
         {
@@ -768,8 +1171,11 @@ void Fm1Bridge::run()
         }
 
         // --- otherwise listen ----------------------------------------------
-        // Bounded so a job or a telemetry tick is never more than this late.
-        drainChanges (40);
+        // Short while automation is moving so the next batch goes out
+        // promptly; long when nothing is, so an idle plugin costs the
+        // instrument nothing. Bounded either way, so a job or a telemetry
+        // tick is never more than this late.
+        drainChanges (wrote > 0 ? 2 : 40);
     }
 
     if (subscribedNow)

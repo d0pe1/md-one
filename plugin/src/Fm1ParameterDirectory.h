@@ -1,82 +1,166 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// THE SEAM FOR PARAMETER AUTOMATION.
+// WHAT A PARAMETER IS, as the instrument itself describes it.
 //
-// Nothing in this plugin knows what a parameter is called, what it does, or
-// how many there are. It asks this directory, and this directory is built at
-// runtime from whatever the device was willing to say about itself.
+// Nothing in this plugin knows a parameter's name, range, kind or whereabouts.
+// It asks this directory, and this directory is built from a DESCRIBE walk --
+// the device's own records, parsed, never a table copied out of a header.
 //
-// There are two ways it can be built, and only the first exists today:
+// Two ways it can be built, and the first is now the normal one:
 //
-//   buildFromInfo()        The GEOMETRIC fallback. The INFO reply gives the
-//                          voice count, the per-voice parameter count, the
-//                          global count and sizeof(patch_t); patch_t's shape
-//                          is fixed by the firmware (magic, note[], on[],
-//                          p[][], g[], fine[][]). That is enough to say WHERE
-//                          every parameter lives and nothing at all about
-//                          WHAT it is. Names come out as "V1 P07" / "G145".
-//                          isAuthoritative() is false and every entry's
-//                          address is the null address.
+//   buildFromDescriptors()  THE DEVICE-TOLD FORM. BR_C_DESCRIBE (0x0A) answers
+//                           in BR_R_DESC (0x47) frames whose payloads
+//                           concatenate into a record stream, closed by
+//                           BR_R_END with a CRC16 over the concatenation.
+//                           Records are TAG, LEN, payload -- 01 BLOCK,
+//                           02 CTRL, 03 FIELD -- so a tag this host does not
+//                           know is skipped by its own length, and a field
+//                           appended after a name is skipped the same way.
+//                           isAuthoritative() is true.
 //
-//   buildFromDescriptors() The DEVICE-TOLD form, which is what automation has
-//                          to be built on. The firmware side LANDED on
-//                          2026-10-28 -- BR_C_DESCRIBE 0x0A answering in
-//                          BR_R_DESC 0x47 -- and this host already detects it
-//                          (DeviceInfo::speaksParameterAddress). The parser is
-//                          still not written, deliberately; see the argument
-//                          in the .cpp. It returns false today and the caller
-//                          falls back. This function is the only place that
-//                          has to change.
+//   buildFromInfo()         THE GEOMETRIC FALLBACK, for a device older than
+//                           the parameter address. The INFO reply's counts
+//                           alone say WHERE every byte lives and nothing about
+//                           WHAT it is, so names come out as "V1 P07" / "G145"
+//                           and isAuthoritative() is false. No automation
+//                           parameter may be published from this form.
 //
-// WHY THE FALLBACK DELIBERATELY DOES NOT NAME ANYTHING: a copied table of 494
-// names is a table that goes stale the first time a control is added, and
-// every parameter after the new one is then silently mislabelled -- the exact
-// failure tools/fm1_bridge.py's load_names() comment argues against. Worse, a
-// flat index CANNOT name an FX slot at all: slot 2 is DECAY on a reverb,
-// FEEDBK on a delay and BITS on a crusher, so naming it means knowing what
-// the channel currently IS. Printing an index is honest; printing a wrong
-// name is not. No automation parameter is exposed to the host from the
-// geometric form, because a host that learns 494 automation lanes keyed to
-// positions in a struct would break the moment the struct grows.
+// THE ADDRESS IS THE IDENTITY. A parameter is (block, instance, control) --
+// three bytes the firmware guarantees stable across stride and table changes
+// -- and never its position in the walk. A host ID built from walk order
+// silently repoints every saved automation lane the first time a table grows,
+// which is the whole reason the firmware side of this exists.
 
 #pragma once
 
 #include "Fm1Protocol.h"
 
+#include <map>
 #include <string>
 #include <vector>
 
 namespace fm1
 {
 
-// The stable address another agent is adding to the firmware right now. Kept
-// here, unused, so that when the descriptor dump arrives the shape it has to
-// fill is already written down and the rest of the plugin already carries it.
+// The stable address. Three bytes, packed into a 24-bit integer in the one
+// order the whole plugin uses.
 struct Address
 {
-    uint16_t block    = 0;
-    uint16_t instance = 0;
-    uint16_t control  = 0;
+    uint8_t block    = 0;
+    uint8_t instance = 0;
+    uint8_t control  = 0;
 
-    bool isNull() const { return block == 0 && instance == 0 && control == 0; }
-    bool operator== (const Address& o) const
+    uint32_t toInt() const
     {
-        return block == o.block && instance == o.instance && control == o.control;
+        return (static_cast<uint32_t> (block) << 16)
+             | (static_cast<uint32_t> (instance) << 8)
+             | static_cast<uint32_t> (control);
     }
+    static Address fromInt (uint32_t v)
+    {
+        return { static_cast<uint8_t> ((v >> 16) & 0xFF),
+                 static_cast<uint8_t> ((v >> 8) & 0xFF),
+                 static_cast<uint8_t> (v & 0xFF) };
+    }
+    bool operator== (const Address& o) const { return toInt() == o.toInt(); }
+    bool operator< (const Address& o) const { return toInt() < o.toInt(); }
+};
+
+// THE HOST-FACING PARAMETER ID, and the argument for its exact shape.
+//
+// "p" followed by six characters from 'A'..'P', one per nibble of the address,
+// most significant first. (5, 0, 9) is 0x050009 is "pAFAAAJ".
+//
+// WHY THIS EXACT SPELLING: the string is not what a VST3 host stores. JUCE
+// turns it into a Steinberg ParamID with
+//     (uint32) juce::String::hashCode() & 0x7fffffff
+// and juce::String::hashCode() is `h = h * 31 + codepoint` in 32-bit
+// wraparound -- a hash with no injectivity guarantee at all. A collision would
+// mean two parameters silently sharing one automation lane, which is precisely
+// the failure the stable address was introduced to prevent, so the spelling is
+// chosen so that a collision is impossible rather than improbable:
+//
+//   * The string is seven ASCII characters, so the hash is exactly
+//         'p' * 31^6  +  sum over k of (65 + nibble_k) * 31^(5-k)
+//     -- there is no length variation to collapse two different addresses.
+//   * The nibble part is therefore a POSITIONAL NUMERAL in base 31 whose
+//     digits are restricted to 0..15. Any positional numeral with digits
+//     below its base is injective, so no two addresses share a nibble sum.
+//   * That sum is at most 15 * (31^5 + ... + 31^0) = 443751840, which is below
+//     2^29. It cannot wrap 2^32, so the modular arithmetic does not fold it...
+//   * ...and because every difference between two sums is under 2^29, no pair
+//     can differ by exactly 2^31 either -- which is the only way the
+//     & 0x7fffffff mask could bring two distinct hashes together.
+//
+// So the argument is arithmetic, not luck. It is ALSO checked the brute way:
+// plugin/tests/protocol_selftest.cpp generates all 16777216 possible triples,
+// hashes each exactly as JUCE will, sorts and looks for a duplicate, on every
+// build -- and plugin/tests/automation_test.cpp asserts that the replica of
+// hashCode() used for that proof still equals the real one.
+std::string paramStringId (const Address& a);
+
+// Reads one back. Returns false if the string is not one of ours.
+bool parseParamStringId (const std::string& s, Address& out);
+
+// JUCE's hash, reproduced so the collision proof can run without JUCE. The
+// equality with juce::String::hashCode() is asserted in the JUCE-linked tests.
+uint32_t juceStringHash (const std::string& s);
+
+// What a VST3 host actually keys an automation lane on.
+inline uint32_t vst3ParamId (const Address& a)
+{
+    return juceStringHash (paramStringId (a)) & 0x7FFFFFFFu;
+}
+
+// br_desc_ctrl's flag byte.
+inline constexpr uint8_t kCtrlDynamic = 0x01;   // name and kind follow the loaded TYPE
+inline constexpr uint8_t kCtrlInert   = 0x02;   // ... and this type does not use the slot
+
+// br_desc_block's flag byte.
+inline constexpr uint8_t kBlockVoice  = 0x01;   // instances are voice-major
+
+struct BlockInfo
+{
+    int         id    = 0;
+    int         flags = 0;
+    int         per   = 0;      // instances per voice, when kBlockVoice
+    int         ninst = 0;
+    int         nctl  = 0;
+    std::string name;
+
+    bool hasDynamicControls = false;   // filled by the directory, not the device
+};
+
+struct PatchField
+{
+    int offset = 0;
+    int length = 0;
 };
 
 struct ParameterEntry
 {
-    enum class Kind { magic, note, gate, voiceParam, global, voiceFine };
+    Address     addr;
+    int         patchOffset = -1;   // off16 -- the control's byte in patch_t
+    int         fineOffset  = -1;   // its Q8 fraction, or -1 when it has none
+    int         maxValue    = 0;
+    int         defValue    = 0;
+    int         kind        = 0;    // the K_* number; opaque to this host
+    int         flags       = 0;    // kCtrlDynamic / kCtrlInert
+    std::string name;               // the device's label, possibly dynamic
+    std::string blockName;
 
-    int         patchOffset = 0;    // byte in the patch image
-    Kind        kind        = Kind::global;
-    int         voice       = -1;   // -1 for a global
-    int         index       = 0;    // parameter within the voice, or global index
-    std::string name;               // generic until the device says otherwise
-    int         minValue    = 0;
-    int         maxValue    = 255;
-    Address     address;            // null until the device says otherwise
+    bool isDynamic() const { return (flags & kCtrlDynamic) != 0; }
+    bool isInert() const { return (flags & kCtrlInert) != 0; }
+
+    // What a host should show. The block, the slot and then the device's
+    // label: "FX1 S02 DECAY". The first two never move, so a host that
+    // ignores a rename still shows WHICH control this is, and the label is
+    // the only part a TYPE change can touch.
+    std::string displayName() const;
+
+    // Every control on this instrument is a uint8 clamped to `max`, so every
+    // one of them is discrete with this many steps. Nothing here is a float.
+    int numSteps() const { return maxValue + 1; }
 };
 
 class ParameterDirectory
@@ -84,48 +168,68 @@ class ParameterDirectory
 public:
     ParameterDirectory() = default;
 
-    // The geometric fallback. Returns false when INFO's own sizeof disagrees
-    // with the layout derived from the same reply -- which means patch_t grew
-    // a field this host does not know about and every offset past it is wrong.
-    bool buildFromInfo (const DeviceInfo& info);
+    // THE DEVICE-TOLD FORM. `stream` is the concatenation of the DESC frame
+    // payloads, already CRC-checked by the caller. Returns false if the stream
+    // is malformed or names no controls.
+    bool buildFromDescriptors (const DeviceInfo& info, const std::vector<uint8_t>& stream);
 
-    // The device-told form. Returns false today: BR_PROTO 1 has no command
-    // that produces a descriptor blob. See the note at the top of this file
-    // and plugin/README.md for the frame this host is ready to accept.
-    bool buildFromDescriptors (const DeviceInfo& info, const std::vector<uint8_t>& blob);
+    // A narrow re-walk -- DESCRIBE <block> [<instance>] -- merged into an
+    // existing directory. Only name, kind and flags can move; the address,
+    // the offset and the range cannot, and a record that disagrees about any
+    // of those is rejected rather than applied. Returns the number of entries
+    // whose NAME actually changed, so a caller knows whether a host needs
+    // telling at all.
+    int mergeDescriptors (const std::vector<uint8_t>& stream, bool& rejected);
+
+    // The fallback, unchanged: positional names from the INFO counts alone.
+    bool buildFromInfo (const DeviceInfo& info);
 
     void clear();
 
     bool isBuilt() const { return built; }
-
-    // False while the names are positional. An automation layer must refuse to
-    // publish parameters unless this is true.
     bool isAuthoritative() const { return authoritative; }
-
     const DeviceInfo& info() const { return nfo; }
 
     int size() const { return static_cast<int> (entries.size()); }
     const ParameterEntry& operator[] (int i) const { return entries[static_cast<size_t> (i)]; }
     const std::vector<ParameterEntry>& all() const { return entries; }
 
-    // Index into entries for a patch byte offset, or -1 if the offset is not
-    // one this directory covers.
-    int indexForOffset (int patchOffset) const;
+    const std::vector<BlockInfo>& blocks() const { return blockList; }
+    const BlockInfo* block (int id) const;
 
-    // "V1 P07 = 64" for a byte of the image, or an honest "offset 612" when
-    // the directory is not built. Used by the change log, which has to say
-    // something for every byte the device pushes.
+    // The patch image's own shape, as the device measured it off patch_t.
+    // Empty on a directory built from INFO alone.
+    const std::map<std::string, PatchField>& fields() const { return fieldMap; }
+    const PatchField* field (const std::string& name) const;
+
+    int indexForAddress (const Address& a) const;
+
+    // A patch byte -> the entry that owns it. Covers both the control's own
+    // byte and its Q8 fraction; `isFine` says which was hit, because a
+    // fraction must not be written into a host parameter that holds the
+    // coarse value.
+    int indexForOffset (int patchOffset, bool* isFine = nullptr) const;
+
     std::string describeOffset (int patchOffset) const;
 
-    // How many entries an automation layer would eventually publish: every
-    // voice parameter and every global, which is the 494 figure. Computed,
-    // never typed.
-    int automatableCount() const;
+    // Computed, never typed: what an automation layer publishes.
+    int automatableCount() const { return static_cast<int> (entries.size()); }
+
+    // Set when a stream was parsed; carried so a profile can be re-saved
+    // byte-for-byte as the device wrote it.
+    const std::vector<uint8_t>& rawStream() const { return raw; }
 
 private:
+    void indexEverything();
+
     DeviceInfo nfo;
     std::vector<ParameterEntry> entries;
-    std::vector<int> offsetToIndex;
+    std::vector<BlockInfo> blockList;
+    std::map<std::string, PatchField> fieldMap;
+    std::map<uint32_t, int> addrToIndex;
+    std::vector<int> offsetToIndex;     // -1, or index; parallel to the image
+    std::vector<char> offsetIsFine;
+    std::vector<uint8_t> raw;
     bool built = false;
     bool authoritative = false;
 };

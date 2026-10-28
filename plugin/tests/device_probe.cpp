@@ -70,6 +70,46 @@ int main (int argc, char** argv)
                            "positional names only");
     }
 
+    {
+        const auto d = bridge.directory();
+        if (d.isAuthoritative())
+        {
+            int dynamic = 0, inert = 0, withFine = 0, maxSteps = 0, minSteps = 999;
+            for (const auto& e : d.all())
+            {
+                if (e.isDynamic()) ++dynamic;
+                if (e.isInert()) ++inert;
+                if (e.fineOffset >= 0) ++withFine;
+                maxSteps = jmax (maxSteps, e.numSteps());
+                minSteps = jmin (minSteps, e.numSteps());
+            }
+            std::printf ("  descriptors %d controls over %d blocks, %d bytes of records\n",
+                         d.size(), (int) d.blocks().size(), (int) d.rawStream().size());
+            std::printf ("              %d dynamic (%d of them inert), %d carry a Q8 "
+                         "fraction, steps %d..%d\n",
+                         dynamic, inert, withFine, minSteps, maxSteps);
+            std::printf ("              patch image: ");
+            for (const char* f : { "magic", "note", "on", "p", "g", "fine" })
+                if (const auto* fd = d.field (f))
+                    std::printf ("%s %d/%d  ", f, fd->offset, fd->length);
+            std::printf ("\n");
+            for (const auto& b : d.blocks())
+                std::printf ("              block %-8s id %2d  %2d inst x %2d ctl%s\n",
+                             b.name.c_str(), b.id, b.ninst, b.nctl,
+                             b.hasDynamicControls ? "   (dynamic labels)" : "");
+            std::printf ("              first few, by address:\n");
+            for (int i = 0; i < jmin (4, d.size()); ++i)
+                std::printf ("                (%2d,%2d,%2d) %-7s %-22s max %3d  %d steps\n",
+                             d[i].addr.block, d[i].addr.instance, d[i].addr.control,
+                             fm1::paramStringId (d[i].addr).c_str(),
+                             d[i].displayName().c_str(), d[i].maxValue, d[i].numSteps());
+        }
+        else
+        {
+            std::printf ("  descriptors none -- positional names only\n");
+        }
+    }
+
     if (s.patchValid)
     {
         std::printf ("  patch       %d bytes, magic 0x%02X, crc %04X\n",

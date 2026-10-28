@@ -98,7 +98,8 @@ target_sources(MDOneBridge PRIVATE
     src/PluginProcessor.cpp
     src/PluginEditor.cpp
     src/Fm1Bridge.cpp
-    src/Fm1Librarian.cpp)
+    src/Fm1Librarian.cpp
+    src/Fm1DeviceProfile.cpp)
 
 target_compile_definitions(MDOneBridge PUBLIC
     JUCE_WEB_BROWSER=0
@@ -130,13 +131,44 @@ target_link_libraries(mdone_vst3_load_test PRIVATE
     juce::juce_recommended_config_flags)
 add_dependencies(mdone_vst3_load_test MDOneBridge_VST3)
 
+# --- automation, against the real instrument ----------------------------------
+#
+# Drives the real Fm1BridgeProcessor -- the same class the VST3 wraps -- and
+# checks that a host move reaches the instrument (confirmed by an independent
+# DUMP), what it costs the instrument's own MIDI gap, and that a
+# device-originated CHANGE reaches the host without provoking a write back.
+# Backs the patch up first and restores it.
+
+juce_add_console_app(mdone_automation_test PRODUCT_NAME "mdone_automation_test")
+target_sources(mdone_automation_test PRIVATE
+    tests/automation_test.cpp
+    src/PluginProcessor.cpp
+    src/PluginEditor.cpp
+    src/Fm1Bridge.cpp
+    src/Fm1Librarian.cpp
+    src/Fm1DeviceProfile.cpp)
+target_compile_definitions(mdone_automation_test PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_MODAL_LOOPS_PERMITTED=1
+    JUCE_STANDALONE_APPLICATION=1)
+target_link_libraries(mdone_automation_test PRIVATE
+    mdone_protocol
+    juce::juce_audio_devices
+    juce::juce_audio_processors
+    juce::juce_audio_utils
+    juce::juce_gui_basics
+    PUBLIC
+    juce::juce_recommended_config_flags)
+
 # --- the transport, against the real instrument -------------------------------
 #
 # The same Fm1Bridge the plugin runs, with no plugin around it, so a transport
 # fault and a plugin fault can be told apart. Reads only.
 
 juce_add_console_app(mdone_device_probe PRODUCT_NAME "mdone_device_probe")
-target_sources(mdone_device_probe PRIVATE tests/device_probe.cpp src/Fm1Bridge.cpp src/Fm1Librarian.cpp)
+target_sources(mdone_device_probe PRIVATE tests/device_probe.cpp src/Fm1Bridge.cpp
+                                      src/Fm1Librarian.cpp src/Fm1DeviceProfile.cpp)
 target_compile_definitions(mdone_device_probe PRIVATE
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0)

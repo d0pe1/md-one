@@ -73,18 +73,44 @@ int main (int argc, char** argv)
 
     check (plugin->getName().isNotEmpty(), "the instance reports a name");
 
-    // Automation is deliberately NOT in this build: a host must see nothing
-    // of ours rather than 494 lanes keyed to positions in a struct. The one
-    // parameter a VST3 build does show is the bypass the JUCE wrapper adds on
-    // every plugin; anything beyond that would be ours and should not be here.
-    int ours = 0;
+    // THE AUTOMATION SURFACE, as a real VST3 host sees it. Every control is
+    // expected to be DISCRETE -- the instrument has no continuous parameter,
+    // every one is a uint8 clamped to the descriptor's max -- and the count
+    // should be the device's 494 plus the bypass JUCE's wrapper adds.
+    int ours = 0, continuous = 0, booleans = 0;
+    juce::String firstName, lastName;
     for (auto* p : plugin->getParameters())
     {
-        std::printf ("  parameter: \"%s\"\n", p->getName (64).toRawUTF8());
-        if (! p->getName (64).containsIgnoreCase ("bypass"))
-            ++ours;
+        const auto nm = p->getName (64);
+        if (nm.containsIgnoreCase ("bypass"))
+            continue;
+        if (ours == 0) firstName = nm;
+        lastName = nm;
+        ++ours;
+        if (! p->isDiscrete() || p->getNumSteps() <= 1)
+            ++continuous;
+        // Counted by STEP COUNT, not isBoolean(): a VST3 carries a step
+        // count and the host's own wrapper reconstructs the parameter
+        // from that, so two steps is what actually crosses the boundary.
+        if (p->getNumSteps() == 2)
+            ++booleans;
     }
-    check (ours == 0, "no automation parameters of ours are published yet");
+    std::printf ("  the host sees %d parameters of ours (%d booleans, %d not discrete)\n",
+                 ours, booleans, continuous);
+    if (ours > 0)
+        std::printf ("    first \"%s\"   last \"%s\"\n",
+                     firstName.toRawUTF8(), lastName.toRawUTF8());
+
+    if (ours == 0)
+        std::printf ("  NOTE: no cached parameter set on this machine yet. Run\n"
+                     "        mdone_device_probe or mdone_automation_test once with the\n"
+                     "        instrument connected, then run this again.\n");
+    else
+    {
+        check (ours == 494, "all 494 controls are published as host parameters");
+        check (continuous == 0, "every published parameter is discrete");
+        check (booleans > 0, "two-value controls cross as two-step switches");
+    }
 
     plugin->prepareToPlay (48000.0, 512);
     plugin->setPlayConfigDetails (2, 2, 48000.0, 512);

@@ -16,6 +16,7 @@
 #include "../src/Fm1Protocol.h"
 #include "../src/Fm1Telemetry.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -115,33 +116,340 @@ static void testInfoLayout()
     CHECK (std::string (fm1::ackText (6)) == "the triple names no parameter");
 }
 
-static void testDirectory()
+static fm1::DeviceInfo realInfo()
 {
-    std::vector<uint8_t> body { 1, 0xE7, 3, 62, 308 & 0xFF, 308 >> 8, 687 & 0xFF, 687 >> 8 };
-    const auto nfo = fm1::parseInfo (body);
+    // The instrument's own reply: proto 1, magic 0xE7, 3 voices, 62 params,
+    // 308 globals, 687 bytes, feature bit set, 10 blocks.
+    std::vector<uint8_t> b { 1, 0xE7, 3, 62, 308 & 0xFF, 308 >> 8,
+                             687 & 0xFF, 687 >> 8, 0x01, 10 };
+    return fm1::parseInfo (b);
+}
 
+static void testFallbackDirectory()
+{
     fm1::ParameterDirectory d;
-    CHECK (d.buildFromInfo (nfo));
+    CHECK (d.buildFromInfo (realInfo()));
     CHECK (d.isBuilt());
-    // THE SEAM: positional names are not authoritative, and an automation
-    // layer must refuse to publish anything while this is false.
+    // The fallback is NOT authoritative, and an automation layer must publish
+    // nothing while that is false: the names are positions, not addresses.
     CHECK (! d.isAuthoritative());
-    CHECK (d.size() == 687);
-    // 3 x 62 + 308 = 494, computed from INFO and never typed.
-    CHECK (d.automatableCount() == 494);
-
-    CHECK (d.describeOffset (0) == "patch format");
-    CHECK (d.describeOffset (1) == "V1 NOTE");
-    CHECK (d.describeOffset (4) == "V1 GATE");
+    // Only the bytes a triple would have named -- never the magic, the notes
+    // or the gates, which no PARAM_SET can reach.
+    CHECK (d.size() == 494);
     CHECK (d.describeOffset (7) == "V1 P00");
     CHECK (d.describeOffset (193) == "G000");
     CHECK (d.describeOffset (500) == "G307");
-    CHECK (d.describeOffset (501) == "V1 P00 fine");
-    CHECK (d.describeOffset (686) == "V3 P61 fine");
     CHECK (d.describeOffset (9999) == "offset 9999");
+}
 
-    // Not implemented, and it says so rather than pretending.
-    CHECK (! d.buildFromDescriptors (nfo, {}));
+// --- the id, and the proof --------------------------------------------------
+
+static void testParamIds()
+{
+    // The spelling, spelled out: six nibbles of the 24-bit address as 'A'..'P'.
+    CHECK (fm1::paramStringId ({ 0, 0, 0 }) == "pAAAAAA");
+    CHECK (fm1::paramStringId ({ 5, 0, 9 }) == "pAFAAAJ");       // 0x050009
+    CHECK (fm1::paramStringId ({ 255, 255, 255 }) == "pPPPPPP");
+
+    fm1::Address back {};
+    CHECK (fm1::parseParamStringId ("pAFAAAJ", back));
+    CHECK (back.block == 5 && back.instance == 0 && back.control == 9);
+    CHECK (! fm1::parseParamStringId ("pAFAAAQ", back));         // 'Q' is not a nibble
+    CHECK (! fm1::parseParamStringId ("nope", back));
+
+    // The replica of juce::String::hashCode(), checked against a value the
+    // JUCE-linked tests assert equality with.
+    // juce::String::hashCode() is h = h * 31 + codepoint, 32-bit wraparound.
+    CHECK (fm1::juceStringHash ("") == 0);
+    CHECK (fm1::juceStringHash ("a") == 97u);
+    CHECK (fm1::juceStringHash ("ab") == 97u * 31u + 98u);
+
+    // THE PROOF, and it is exhaustive rather than statistical.
+    //
+    // The arithmetic argument is in Fm1ParameterDirectory.h: fixed length, a
+    // base-31 positional numeral with digits 0..15, and a total below 2^29 so
+    // neither the 32-bit wrap nor the 31-bit mask can fold two together. This
+    // is the same claim checked the brute way -- every one of the 16777216
+    // addresses a (block, instance, control) triple can take is generated,
+    // hashed the way JUCE will hash it, and the results checked for a
+    // duplicate. Zero means two parameters can never share a lane: not for
+    // this firmware, for ANY firmware that keeps the address three bytes
+    // wide.
+    std::vector<uint32_t> ids;
+    ids.reserve (1u << 24);
+    for (uint32_t v = 0; v < (1u << 24); ++v)
+        ids.push_back (fm1::vst3ParamId (fm1::Address::fromInt (v)));
+    std::sort (ids.begin(), ids.end());
+    size_t dupes = 0;
+    for (size_t i = 1; i < ids.size(); ++i)
+        if (ids[i] == ids[i - 1])
+            ++dupes;
+    std::printf ("  %zu addresses hashed to %zu VST3 ParamIDs, %zu collisions\n",
+                 ids.size(), ids.size() - dupes, dupes);
+    CHECK (dupes == 0);
+}
+
+// --- the descriptor stream --------------------------------------------------
+
+static void put (std::vector<uint8_t>& s, uint8_t tag, std::vector<uint8_t> payload,
+                 const char* name)
+{
+    const size_t n = std::strlen (name);
+    payload.push_back (static_cast<uint8_t> (n));
+    payload.insert (payload.end(), name, name + n);
+    s.push_back (tag);
+    s.push_back (static_cast<uint8_t> (payload.size()));
+    s.insert (s.end(), payload.begin(), payload.end());
+}
+
+static void field (std::vector<uint8_t>& s, int off, int len, const char* name)
+{
+    put (s, 0x03, { (uint8_t) (off & 0xFF), (uint8_t) (off >> 8),
+                    (uint8_t) (len & 0xFF), (uint8_t) (len >> 8) }, name);
+}
+
+static void blockRec (std::vector<uint8_t>& s, int id, int flags, int per,
+                      int ninst, int nctl, const char* name)
+{
+    put (s, 0x01, { (uint8_t) id, (uint8_t) flags, (uint8_t) per,
+                    (uint8_t) ninst, (uint8_t) nctl }, name);
+}
+
+static void ctrl (std::vector<uint8_t>& s, int blk, int inst, int c, int mx, int dv,
+                  int kind, int flags, int off, const char* name)
+{
+    put (s, 0x02, { (uint8_t) blk, (uint8_t) inst, (uint8_t) c, (uint8_t) mx,
+                    (uint8_t) dv, (uint8_t) kind, (uint8_t) flags,
+                    (uint8_t) (off & 0xFF), (uint8_t) (off >> 8) }, name);
+}
+
+// The six FIELD records the device leads every reply with, exactly as
+// `fm1_bridge.py describe` prints them.
+static void layout (std::vector<uint8_t>& s)
+{
+    field (s, 0, 1, "magic");
+    field (s, 1, 3, "note");
+    field (s, 4, 3, "on");
+    field (s, 7, 186, "p");
+    field (s, 193, 308, "g");
+    field (s, 501, 186, "fine");
+}
+
+static void testDescriptorStream()
+{
+    std::vector<uint8_t> s;
+    layout (s);
+    blockRec (s, 0, 0x01, 1, 3, 2, "VOICE");            // voice-major
+    ctrl (s, 0, 0, 0, 47, 0, 3, 0, 7, "SHAPE");
+    ctrl (s, 0, 0, 1, 127, 64, 0, 0, 8, "TIMBRE");
+    ctrl (s, 0, 1, 0, 47, 0, 3, 0, 69, "SHAPE");        // voice 1: 7 + 62
+    ctrl (s, 0, 1, 1, 127, 64, 0, 0, 70, "TIMBRE");
+    blockRec (s, 5, 0, 0, 4, 3, "FX");
+    ctrl (s, 5, 0, 0, 9, 0, 12, 0, 193, "TYPE");        // not dynamic
+    ctrl (s, 5, 0, 9, 127, 127, 4, 0x01, 202, "MIX");   // dynamic
+    ctrl (s, 5, 0, 14, 127, 64, 0, 0x03, 207, "----");  // dynamic + inert
+
+    fm1::ParameterDirectory d;
+    CHECK (d.buildFromDescriptors (realInfo(), s));
+    CHECK (d.isBuilt() && d.isAuthoritative());
+    CHECK (d.size() == 7);          // four voice controls, three FX
+    CHECK (d.automatableCount() == 7);
+
+    // The image's own shape, as the device measured it off patch_t -- the only
+    // declaration of the field ORDER anywhere, and the thing that used to be
+    // hardcoded in every host.
+    CHECK (d.fields().size() == 6);
+    CHECK (d.field ("p") != nullptr && d.field ("p")->offset == 7);
+    CHECK (d.field ("fine") != nullptr && d.field ("fine")->offset == 501);
+
+    CHECK (d.blocks().size() == 2);
+    CHECK (d.block (0) != nullptr && d.block (0)->name == "VOICE");
+    CHECK (d.block (0)->flags == fm1::kBlockVoice);
+    CHECK (d.block (0)->hasDynamicControls == false);
+    CHECK (d.block (5) != nullptr && d.block (5)->hasDynamicControls == true);
+
+    const int i = d.indexForAddress ({ 0, 0, 1 });
+    CHECK (i >= 0);
+    const auto& e = d[i];
+    CHECK (e.name == "TIMBRE" && e.maxValue == 127 && e.defValue == 64);
+    CHECK (e.patchOffset == 8);
+    // THE Q8 RULE, stated by the firmware rather than guessed:
+    // fine_off = fine.off + (ctrl.off - p.off) = 501 + (8 - 7) = 502.
+    CHECK (e.fineOffset == 502);
+    CHECK (e.numSteps() == 128);
+    CHECK (e.displayName() == "VOICE1 S01 TIMBRE");
+
+    // A global has no fraction and must not be given one.
+    const int g = d.indexForAddress ({ 5, 0, 0 });
+    CHECK (g >= 0 && d[g].patchOffset == 193 && d[g].fineOffset == -1);
+    CHECK (d[g].displayName() == "FX1 S00 TYPE");
+
+    // An inert slot is still a stable address. It is named honestly, not
+    // hidden: dropping it would make the published set depend on device state.
+    const int inert = d.indexForAddress ({ 5, 0, 14 });
+    CHECK (inert >= 0 && d[inert].isInert() && d[inert].isDynamic());
+    CHECK (d[inert].displayName() == "FX1 S14 (unused)");
+
+    // A CHANGE byte -> a named control, coarse and fine told apart.
+    bool fine = true;
+    CHECK (d.indexForOffset (8, &fine) == i && ! fine);
+    CHECK (d.indexForOffset (502, &fine) == i && fine);
+    CHECK (d.describeOffset (8) == "VOICE1 S01 TIMBRE");
+    CHECK (d.describeOffset (502) == "VOICE1 S01 TIMBRE (fine)");
+    // Bytes no triple names are named by the FIELD records instead.
+    CHECK (d.describeOffset (0) == "magic");
+    CHECK (d.describeOffset (2) == "note[1]");
+    CHECK (d.describeOffset (5) == "on[1]");
+
+    // A truncated record is a truncated stream, not a short directory.
+    std::vector<uint8_t> cut (s.begin(), s.end() - 3);
+    fm1::ParameterDirectory bad;
+    CHECK (! bad.buildFromDescriptors (realInfo(), cut));
+    CHECK (! bad.isBuilt());
+
+    // A tag from a newer instrument is skipped by its own length and the rest
+    // still parses -- the append-only rule the telemetry frame follows.
+    std::vector<uint8_t> newer = s;
+    newer.push_back (0x7F);
+    newer.push_back (3);
+    newer.insert (newer.end(), { 1, 2, 3 });
+    fm1::ParameterDirectory fwd;
+    CHECK (fwd.buildFromDescriptors (realInfo(), newer));
+    CHECK (fwd.size() == 7);
+}
+
+static void testDynamicMerge()
+{
+    std::vector<uint8_t> s;
+    layout (s);
+    blockRec (s, 5, 0, 0, 4, 3, "FX");
+    ctrl (s, 5, 0, 0, 9, 0, 12, 0, 193, "TYPE");
+    ctrl (s, 5, 0, 9, 127, 127, 4, 0x01, 202, "MIX");
+    ctrl (s, 5, 0, 11, 127, 64, 32, 0x01, 204, "DECAY");
+
+    fm1::ParameterDirectory d;
+    CHECK (d.buildFromDescriptors (realInfo(), s));
+    const int slot = d.indexForAddress ({ 5, 0, 11 });
+    CHECK (slot >= 0 && d[slot].name == "DECAY");
+
+    // The channel's TYPE moved from a reverb to a delay: slot 11 is FEEDBK
+    // now, same address, same byte, same range. A narrow DESCRIBE answers with
+    // just this block.
+    std::vector<uint8_t> re;
+    blockRec (re, 5, 0, 0, 4, 3, "FX");
+    ctrl (re, 5, 0, 0, 9, 0, 12, 0, 193, "TYPE");
+    ctrl (re, 5, 0, 9, 127, 127, 4, 0x01, 202, "MIX");
+    ctrl (re, 5, 0, 11, 127, 64, 0, 0x01, 204, "FEEDBK");
+
+    bool rejected = true;
+    const int renamed = d.mergeDescriptors (re, rejected);
+    CHECK (! rejected);
+    CHECK (renamed == 1);                       // only the one label moved
+    CHECK (d[slot].name == "FEEDBK");
+    CHECK (d[slot].patchOffset == 204);         // the address did NOT move
+    CHECK (d.indexForAddress ({ 5, 0, 11 }) == slot);
+
+    // A re-walk that claims a control has moved to another byte is REFUSED,
+    // not applied. Merging it would leave the directory quietly disagreeing
+    // with the instrument about where a parameter lives, behind a new name.
+    std::vector<uint8_t> moved;
+    ctrl (moved, 5, 0, 11, 127, 64, 0, 0x01, 999, "FEEDBK");
+    bool rej2 = false;
+    d.mergeDescriptors (moved, rej2);
+    CHECK (rej2);
+    CHECK (d[slot].patchOffset == 204);
+
+    // ... and so is one that changes a range, because a host has already
+    // published that many steps.
+    std::vector<uint8_t> widened;
+    ctrl (widened, 5, 0, 11, 255, 64, 0, 0x01, 204, "FEEDBK");
+    bool rej3 = false;
+    d.mergeDescriptors (widened, rej3);
+    CHECK (rej3);
+    CHECK (d[slot].maxValue == 127);
+}
+
+// --- the loop ---------------------------------------------------------------
+
+// The processor's rule, extracted so it can be exercised without a host, a
+// device or a thread. A write happens only when the host's value differs from
+// the last value the device is known to hold; nothing else is consulted.
+struct LoopModel
+{
+    int deviceValue = 0;        // what the instrument holds
+    int hostValue = 0;          // what the host parameter holds
+    int deviceClampTo = 255;    // the control's max
+    int writes = 0, echoes = 0;
+
+    void hostMoved (int v) { hostValue = v; pump(); }
+
+    void deviceMoved (int v)
+    {
+        deviceValue = v;        // the authority moves FIRST
+        hostValue = v;          // then the host is told, which raises a dirty bit
+        pump();                 // ... and the pump finds nothing to say
+    }
+
+    void pump()
+    {
+        if (hostValue == deviceValue) { ++echoes; return; }
+        ++writes;
+        const int clamped = hostValue > deviceClampTo ? deviceClampTo : hostValue;
+        deviceValue = clamped;
+        if (clamped != hostValue)
+        {
+            hostValue = clamped;    // the host is corrected
+            pump();                 // and that correction must not write again
+        }
+    }
+};
+
+static void testNoFeedbackLoop()
+{
+    LoopModel m;
+
+    // A PANEL MOVE. Nothing is written back, however many arrive.
+    for (int v = 0; v < 50; ++v)
+        m.deviceMoved (v);
+    CHECK (m.writes == 0);
+    CHECK (m.echoes == 50);
+    CHECK (m.deviceValue == 49 && m.hostValue == 49);
+
+    // A HOST MOVE. Exactly one write, and the echo it provokes is silent.
+    m.hostMoved (100);
+    CHECK (m.writes == 1 && m.deviceValue == 100);
+    m.deviceMoved (100);            // the device echoes what we just wrote
+    CHECK (m.writes == 1);
+
+    // A HOST MOVE THE DEVICE CLAMPS. One write, one correction, and the
+    // correction terminates instead of writing the clamped value back.
+    LoopModel c;
+    c.deviceClampTo = 9;
+    c.hostMoved (200);
+    CHECK (c.writes == 1);
+    CHECK (c.deviceValue == 9 && c.hostValue == 9);
+    c.hostMoved (9);                // the host is now asking for what is there
+    CHECK (c.writes == 1);
+
+    // AUTOMATION AND A HAND AT THE SAME TIME. The host keeps writing, the
+    // panel keeps answering -- and the count of writes equals the count of
+    // DISTINCT host values, never more. A loop would make it unbounded.
+    LoopModel f;
+    int needed = 0;
+    for (int t = 0; t < 1000; ++t)
+    {
+        const int want = t % 7;
+        // The write condition, evaluated independently of the model: a frame
+        // is owed only when the host is asking for something the instrument
+        // is not already holding.
+        if (want != f.deviceValue)
+            ++needed;
+        f.hostMoved (want);
+        f.deviceMoved (want);       // the device reports what it now holds
+    }
+    CHECK (f.writes == needed);
+    CHECK (f.writes < 1000);        // a loop would be unbounded; this is not
+    CHECK (f.echoes > 1000);        // and every echo cost one compare
 }
 
 static void testChangeFrame()
@@ -246,7 +554,11 @@ int main()
     testCrcMatchesFirmware();
     testFrameRoundTrip();
     testInfoLayout();
-    testDirectory();
+    testFallbackDirectory();
+    testParamIds();
+    testDescriptorStream();
+    testDynamicMerge();
+    testNoFeedbackLoop();
     testChangeFrame();
     testTelemetry();
 

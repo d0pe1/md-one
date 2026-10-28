@@ -3,14 +3,15 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
+#include <set>
+
 namespace
 {
 // The project blob. Versioned, because a patch restored into a plugin that
 // reads it differently is the same quiet failure a patch from the wrong
-// firmware is. The magic and the byte count ride along so a restore can be
-// refused rather than written into the wrong parameters.
-constexpr const char* kStateTag   = "MDONE_BRIDGE";
-constexpr int         kStateVer   = 1;
+// firmware is.
+constexpr const char* kStateTag = "MDONE_BRIDGE";
+constexpr int         kStateVer = 2;
 } // namespace
 
 Fm1BridgeProcessor::Fm1BridgeProcessor()
@@ -18,21 +19,336 @@ Fm1BridgeProcessor::Fm1BridgeProcessor()
                                 .withInput ("In", juce::AudioChannelSet::stereo(), true)
                                 .withOutput ("Out", juce::AudioChannelSet::stereo(), true))
 {
-    // The bridge thread hands the mirror over whenever it moves. This runs on
-    // the bridge thread, so it only ever takes the patch lock.
-    br.onPatchChanged = [this] (const std::vector<uint8_t>& p) { patchCameFromDevice (p); };
+    // THE PARAMETERS COME FIRST, before anything can be asked about them. A
+    // host reads this list once; see the argument in Fm1DeviceProfile.h.
+    buildParametersFromProfile();
+
+    br.seedDirectory (dir);
+    br.onPatchChanged = [this] (const std::vector<uint8_t>& p, bool whole)
+    { wholePatchArrived (p, whole); };
+    br.onDeviceValue = [this] (const fm1::Address& a, uint8_t v, bool fine)
+    { deviceValueArrived (a, v, fine); };
+    br.onDescriptorsChanged = [this] (bool renamed) { descriptorsChanged (renamed); };
+    br.onPumpWrites = [this] (int budget) { return pumpWrites (budget); };
+
+    addListener (this);
     br.startBridge();
 }
 
 Fm1BridgeProcessor::~Fm1BridgeProcessor()
 {
+    removeListener (this);
+    cancelPendingUpdate();
     br.onPatchChanged = nullptr;
+    br.onDeviceValue = nullptr;
+    br.onDescriptorsChanged = nullptr;
+    br.onPumpWrites = nullptr;
     br.stopBridge();
 }
 
+// --- the parameter set ------------------------------------------------------
+
+void Fm1BridgeProcessor::buildParametersFromProfile()
+{
+    juce::String err;
+    profile = fm1::loadProfile (profilePath, err);
+
+    if (! profile.isValid())
+    {
+        profileNote = "No cached parameter set (" + err + "). Connect the MD-One: "
+                      "it will be read from the device and cached, and the plugin "
+                      "then has to be reopened for the host to see it.";
+        return;
+    }
+    if (! dir.buildFromDescriptors (profile.info, profile.stream))
+    {
+        profileNote = "The cached parameter set would not parse; it will be re-read "
+                      "from the device.";
+        profile = {};
+        return;
+    }
+
+    // THE COLLISION GUARD. paramStringId is proven injective over every
+    // possible triple (plugin/tests/protocol_selftest.cpp walks all 16777216
+    // of them), so this can only fire if a future JUCE changes its hash. It is
+    // here anyway, because the failure it prevents -- two controls sharing one
+    // automation lane -- is silent, and a plugin with no parameters is a far
+    // better outcome than a plugin with wrong ones.
+    std::set<uint32_t> ids;
+    for (const auto& e : dir.all())
+        if (! ids.insert (fm1::vst3ParamId (e.addr)).second)
+        {
+            profileNote = "REFUSED to publish parameters: two addresses hash to the "
+                          "same VST3 ParamID (" + juce::String (e.displayName())
+                          + "). Automation would silently share a lane.";
+            dir.clear();
+            profile = {};
+            return;
+        }
+
+    owned.reserve (dir.all().size());
+    for (const auto& e : dir.all())
+    {
+        auto* p = new fm1::Fm1Parameter (e.addr, e.maxValue, e.defValue, e.kind,
+                                         juce::String (e.displayName()));
+        addParameter (p);               // the processor takes ownership
+        addrToParam[e.addr.toInt()] = static_cast<int> (owned.size());
+        owned.push_back (p);
+    }
+
+    deviceValue = std::vector<std::atomic<int>> (owned.size());
+    dirty = std::vector<std::atomic<char>> (owned.size());
+    for (size_t i = 0; i < owned.size(); ++i)
+    {
+        deviceValue[i].store (owned[i]->intValue());
+        dirty[i].store (0);
+    }
+
+    paramForOffset.assign (static_cast<size_t> (juce::jmax (1, profile.info.bytes)), -1);
+    for (size_t i = 0; i < owned.size(); ++i)
+    {
+        const int off = dir[static_cast<int> (i)].patchOffset;
+        if (off >= 0 && off < static_cast<int> (paramForOffset.size()))
+            paramForOffset[static_cast<size_t> (off)] = static_cast<int> (i);
+    }
+
+    profileNote = juce::String (owned.size()) + " parameters, from the cached "
+                  "descriptor walk (" + juce::String ((int) profile.stream.size())
+                  + " bytes).";
+}
+
+juce::String Fm1BridgeProcessor::profileStatus() const { return profileNote; }
+
+void Fm1BridgeProcessor::rescanParameters()
+{
+    br.requestDescribe (-1, -1);
+}
+
+void Fm1BridgeProcessor::descriptorsChanged (bool namesChanged)
+{
+    // Runs on the bridge thread.
+    auto live = br.directory();
+    if (! live.isAuthoritative())
+        return;
+
+    // Cache whatever the device just said, always. Even when the published set
+    // cannot change in this session, the NEXT one should start from the truth.
+    {
+        fm1::DeviceProfile p;
+        p.info = live.info();
+        p.stream = live.rawStream();
+        juce::String err;
+        profileSaveFailed.store (! saveProfile (profilePath, p, err));
+    }
+
+    if (owned.empty())
+    {
+        reopenNeeded.store (true);
+        return;                         // first run: there is nothing to rename
+    }
+
+    // Did the ADDRESS SET move? If it did, this session cannot follow -- the
+    // host already has its list -- so it is reported rather than half-applied.
+    bool sameSet = live.size() == static_cast<int> (owned.size());
+    if (sameSet)
+        for (int i = 0; i < live.size() && sameSet; ++i)
+            sameSet = addrToParam.find (live[i].addr.toInt()) != addrToParam.end();
+    if (! sameSet)
+    {
+        reopenNeeded.store (true);
+        return;
+    }
+
+    if (! namesChanged)
+        return;
+
+    // A LABEL MOVED. Only the label: mergeDescriptors refuses a record that
+    // moves an offset or a range, so the address a host automates is exactly
+    // where it was.
+    bool any = false;
+    for (int i = 0; i < live.size(); ++i)
+    {
+        const auto it = addrToParam.find (live[i].addr.toInt());
+        if (it == addrToParam.end())
+            continue;
+        auto* p = owned[static_cast<size_t> (it->second)];
+        const juce::String nm (live[i].displayName());
+        if (p->getName (256) != nm)
+        {
+            p->setDisplayName (nm);
+            any = true;
+        }
+    }
+    if (! any)
+        return;
+
+    // Told to the host from the message thread, through the same AsyncUpdater
+    // the device values use -- which the destructor cancels, so a rename
+    // landing as the plugin closes cannot reach a dead processor.
+    namesMoved.store (true);
+    triggerAsyncUpdate();
+}
+
+// --- the loop ---------------------------------------------------------------
+
+void Fm1BridgeProcessor::audioProcessorParameterChanged (juce::AudioProcessor*, int index, float)
+{
+    // ANY THREAD, including the audio thread. Atomics only: no lock, no
+    // allocation, no MIDI. The decision about whether this is worth a frame is
+    // made by the pump, which knows what the device holds.
+    if (index < 0 || index >= static_cast<int> (dirty.size()))
+        return;                         // the bypass parameter, or a stale index
+    writesRequested.fetch_add (1);
+    if (dirty[static_cast<size_t> (index)].exchange (1) == 0)
+        if (dirtyCount.fetch_add (1) == 0)
+            br.wake();                  // only on the 0 -> 1 edge
+}
+
+int Fm1BridgeProcessor::pumpWrites (int budget)
+{
+    // Runs on the bridge thread, inside Fm1Bridge::onPumpWrites.
+    const int n = static_cast<int> (owned.size());
+    if (n == 0 || dirtyCount.load() == 0)
+        return 0;
+
+    int sent = 0, scanned = 0;
+    std::vector<std::pair<int, int>> corrections;
+
+    while (scanned < n && sent < budget)
+    {
+        const int i = pumpCursor;
+        pumpCursor = (pumpCursor + 1) % n;
+        ++scanned;
+
+        if (dirty[static_cast<size_t> (i)].exchange (0) == 0)
+            continue;
+        dirtyCount.fetch_sub (1);
+
+        const int wanted = owned[static_cast<size_t> (i)]->intValue();
+
+        // THE LOOP BREAKER, and the only thing standing between a panel move
+        // and an infinite round trip. No flag, no generation count: if the
+        // instrument is already holding this value there is nothing to say.
+        if (wanted == deviceValue[static_cast<size_t> (i)].load())
+        {
+            echoes.fetch_add (1);
+            continue;
+        }
+
+        uint8_t clamped = 0;
+        if (! br.writeParamNow (owned[static_cast<size_t> (i)]->address(),
+                                static_cast<uint8_t> (wanted), clamped))
+        {
+            // The write failed. Put the bit back so it is retried rather than
+            // silently dropped, and stop for this cycle.
+            if (dirty[static_cast<size_t> (i)].exchange (1) == 0)
+                dirtyCount.fetch_add (1);
+            break;
+        }
+        ++sent;
+        deviceValue[static_cast<size_t> (i)].store (clamped);
+        if (clamped != wanted)
+            corrections.emplace_back (i, clamped);
+    }
+
+    if (! corrections.empty())
+    {
+        const juce::ScopedLock sl (inboxLock);
+        for (const auto& c : corrections)
+            inbox.push_back (c);
+        triggerAsyncUpdate();
+    }
+    return sent;
+}
+
+void Fm1BridgeProcessor::deviceValueArrived (const fm1::Address& a, uint8_t v, bool isFine)
+{
+    // Bridge thread. The Q8 fraction belongs to the same control but is not
+    // the value a host parameter holds, so it moves the mirror and nothing
+    // else -- writing it into the coarse parameter would read as a wild jump.
+    if (isFine)
+        return;
+    const auto it = addrToParam.find (a.toInt());
+    if (it == addrToParam.end())
+        return;
+
+    // THE AUTHORITY MOVES FIRST. By the time the host is told, the pump
+    // already knows the instrument holds this, so the dirty bit the host's
+    // own notification raises finds nothing to send.
+    deviceValue[static_cast<size_t> (it->second)].store (v);
+    {
+        const juce::ScopedLock sl (inboxLock);
+        inbox.emplace_back (it->second, static_cast<int> (v));
+    }
+    triggerAsyncUpdate();
+}
+
+void Fm1BridgeProcessor::handleAsyncUpdate()
+{
+    if (namesMoved.exchange (false))
+    {
+        // VST3: this becomes restartComponent (kParamTitlesChanged). Reaper,
+        // Cubase, Bitwig and Studio One re-read the titles. ABLETON LIVE DOES
+        // NOT -- it caches parameter names when the device is created and
+        // shows the old label until the plugin is reloaded. That is why the
+        // published name leads with the block and the slot ("FX1 S02 DECAY"):
+        // the part Live will not refresh is only the trailing label, and the
+        // part that says WHICH control this is never moves.
+        updateHostDisplay (juce::AudioProcessorListener::ChangeDetails{}
+                               .withParameterInfoChanged (true));
+    }
+
+    std::vector<std::pair<int, int>> work;
+    {
+        const juce::ScopedLock sl (inboxLock);
+        work.swap (inbox);
+    }
+    for (const auto& w : work)
+    {
+        if (w.first < 0 || w.first >= static_cast<int> (owned.size()))
+            continue;
+        auto* p = owned[static_cast<size_t> (w.first)];
+        if (p->intValue() == w.second)
+            continue;                   // already there; do not wake the host for nothing
+        // setValueNotifyingHost, on the message thread, which is where a VST3
+        // host expects performEdit to come from. It calls our own listener
+        // back; that is fine and is the point -- the bit it raises finds
+        // host == device and costs one compare.
+        p->setValueNotifyingHost (p->convertTo0to1 (static_cast<float> (w.second)));
+    }
+}
+
+void Fm1BridgeProcessor::syncParametersToPatch (const std::vector<uint8_t>& patch,
+                                                bool alsoAdoptAsDeviceValue)
+{
+    if (owned.empty() || patch.size() != paramForOffset.size())
+        return;
+    std::vector<std::pair<int, int>> work;
+    for (size_t off = 0; off < patch.size(); ++off)
+    {
+        const int i = paramForOffset[off];
+        if (i < 0)
+            continue;
+        const int v = patch[off];
+        if (alsoAdoptAsDeviceValue)
+            deviceValue[static_cast<size_t> (i)].store (v);
+        if (owned[static_cast<size_t> (i)]->intValue() != v)
+            work.emplace_back (i, v);
+    }
+    if (work.empty())
+        return;
+    {
+        const juce::ScopedLock sl (inboxLock);
+        for (const auto& w : work)
+            inbox.push_back (w);
+    }
+    triggerAsyncUpdate();
+}
+
+// --- audio ------------------------------------------------------------------
+
 bool Fm1BridgeProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
-    // Pass-through only, so whatever shape goes in comes out.
     return layouts.getMainInputChannelSet() == layouts.getMainOutputChannelSet()
         && ! layouts.getMainOutputChannelSet().isDisabled();
 }
@@ -40,8 +356,7 @@ bool Fm1BridgeProcessor::isBusesLayoutSupported (const BusesLayout& layouts) con
 void Fm1BridgeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     // Deliberately empty. The buffer passes through untouched; the only thing
-    // to do is clear channels the host gave us as output but not input, which
-    // would otherwise carry whatever was in them.
+    // to do is clear channels the host gave us as output but not input.
     juce::ScopedNoDenormals noDenormals;
     for (int ch = getTotalNumInputChannels(); ch < getTotalNumOutputChannels(); ++ch)
         buffer.clear (ch, 0, buffer.getNumSamples());
@@ -54,8 +369,14 @@ juce::AudioProcessorEditor* Fm1BridgeProcessor::createEditor()
 
 // --- the project's patch ----------------------------------------------------
 
-void Fm1BridgeProcessor::patchCameFromDevice (const std::vector<uint8_t>& p)
+void Fm1BridgeProcessor::wholePatchArrived (const std::vector<uint8_t>& p, bool wholeImage)
 {
+    // A dump or a load is the whole truth about the instrument, so the
+    // parameters and the authority both take it. A CHANGE frame is handled
+    // byte by byte in deviceValueArrived and must not re-walk 494 entries.
+    if (wholeImage)
+        syncParametersToPatch (p, true);
+
     if (! follow.load())
         return;
     const juce::ScopedLock sl (patchLock);
@@ -86,13 +407,14 @@ void Fm1BridgeProcessor::setFollowDevice (bool shouldFollow)
     follow.store (shouldFollow);
     if (shouldFollow)
     {
-        // Adopting the instrument's live state resolves the disagreement the
-        // banner was about, so the banner goes.
         auto snap = br.snapshot();
         if (snap.patchValid)
         {
-            const juce::ScopedLock sl (patchLock);
-            patchForProject = snap.patch;
+            {
+                const juce::ScopedLock sl (patchLock);
+                patchForProject = snap.patch;
+            }
+            syncParametersToPatch (snap.patch, true);
         }
         held.store (false);
     }
@@ -106,9 +428,17 @@ void Fm1BridgeProcessor::adoptPatch (const std::vector<uint8_t>& p, const juce::
         patchName = n;
     }
     // A recalled patch is not what the instrument is playing, so following
-    // would immediately throw it away.
+    // would immediately throw it away. The parameters take its values so the
+    // host shows what would be sent -- but deviceValue is left alone, because
+    // the instrument has NOT been given it and claiming otherwise would make
+    // the next panel move look like no change at all.
+    //
+    // The dirty bits this raises are cleared by the pump without a write only
+    // if the values happen to agree; where they do not, the user pressing
+    // Send is what puts them there. See sendProjectPatchToDevice.
     follow.store (false);
     held.store (true);
+    syncParametersToPatch (p, true);
 }
 
 void Fm1BridgeProcessor::sendProjectPatchToDevice()
@@ -142,14 +472,13 @@ void Fm1BridgeProcessor::getStateInformation (juce::MemoryBlock& dest)
     tree.setProperty ("name", n, nullptr);
     tree.setProperty ("bytes", (int) p.size(), nullptr);
     tree.setProperty ("magic", p.empty() ? -1 : (int) p[0], nullptr);
-    // The shape the patch was taken from, so a restore into a plugin talking
-    // to a different firmware can say WHY it is refusing.
     tree.setProperty ("voices", nfo.voices, nullptr);
     tree.setProperty ("params", nfo.params, nullptr);
     tree.setProperty ("globals", nfo.globals, nullptr);
     tree.setProperty ("follow", (bool) follow.load(), nullptr);
     tree.setProperty ("telemetry", br.telemetryEnabled(), nullptr);
     tree.setProperty ("teleInterval", br.telemetryIntervalMs(), nullptr);
+    tree.setProperty ("writeBudget", br.writeBudget(), nullptr);
     tree.setProperty ("library", lib.folder().getFullPathName(), nullptr);
     if (! p.empty())
         tree.setProperty ("patch", juce::var (juce::MemoryBlock (p.data(), p.size())), nullptr);
@@ -174,6 +503,7 @@ void Fm1BridgeProcessor::setStateInformation (const void* data, int size)
 
     br.setTelemetryEnabled ((bool) tree.getProperty ("telemetry", true));
     br.setTelemetryIntervalMs ((int) tree.getProperty ("teleInterval", 1000));
+    br.setWriteBudget ((int) tree.getProperty ("writeBudget", fm1::Fm1Bridge::kDefaultWriteBudget));
 
     const auto* mb = tree.getProperty ("patch").getBinaryData();
     if (mb == nullptr || mb->getSize() == 0)
@@ -183,14 +513,27 @@ void Fm1BridgeProcessor::setStateInformation (const void* data, int size)
                             static_cast<const uint8_t*> (mb->getData()) + mb->getSize());
     {
         const juce::ScopedLock sl (patchLock);
-        patchForProject = std::move (p);
+        patchForProject = p;
         patchName = tree.getProperty ("name", "untitled").toString();
     }
 
-    // THE DECISION, enforced here. The patch is held; nothing is sent. See the
-    // argument at the top of PluginProcessor.h.
+    // THE DECISION, enforced here: held, not sent. See the argument at the top
+    // of PluginProcessor.h.
     follow.store (false);
     held.store (true);
+
+    // AND THE SAME FOR THE 494. The host has already restored its own
+    // parameter values around this call; adopting them as deviceValue means
+    // the pump finds no disagreement and sends nothing. Without this line,
+    // opening a project would fire 494 PARAM_SETs at an instrument nobody
+    // asked to change -- the automation-shaped version of the auto-restore
+    // this plugin refuses to do with patches.
+    for (size_t i = 0; i < owned.size(); ++i)
+    {
+        deviceValue[i].store (owned[i]->intValue());
+        if (dirty[i].exchange (0) != 0)
+            dirtyCount.fetch_sub (1);
+    }
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

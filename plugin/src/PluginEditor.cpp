@@ -683,6 +683,170 @@ private:
 };
 
 // ===========================================================================
+// Parameters
+// ===========================================================================
+
+class Fm1BridgeEditor::ParameterPage : public Component, private ListBoxModel
+{
+public:
+    explicit ParameterPage (Fm1BridgeProcessor& p) : proc (p)
+    {
+        banner.setJustificationType (Justification::topLeft);
+        banner.setColour (Label::backgroundColourId, Colour (0xff23303d));
+        banner.setColour (Label::textColourId, Colours::white);
+        addAndMakeVisible (banner);
+
+        list.setModel (this);
+        list.setRowHeight (20);
+        list.setColour (ListBox::backgroundColourId, Colour (0xff17191c));
+        addAndMakeVisible (list);
+
+        counters.setFont (monoFont (12.0f));
+        counters.setColour (Label::textColourId, Colours::lightgrey);
+        addAndMakeVisible (counters);
+
+        rescanBtn.setButtonText ("Re-read from device");
+        rescanBtn.setTooltip ("A full DESCRIBE walk -- 494 records, about 3.6 ms of the "
+                              "instrument's MIDI gap. The result is cached; if the set "
+                              "changed, the plugin has to be reopened before the host "
+                              "can see it.");
+        rescanBtn.onClick = [this] { proc.rescanParameters(); };
+        addAndMakeVisible (rescanBtn);
+
+        filter.setTextToShowWhenEmpty ("filter by name or address", Colours::grey);
+        filter.onTextChange = [this] { rebuild(); list.updateContent(); };
+        addAndMakeVisible (filter);
+
+        rebuild();
+    }
+
+    void refresh (const fm1::Fm1Bridge::Snapshot& s)
+    {
+        const int n = proc.publishedParameterCount();
+
+        String msg;
+        if (n == 0)
+        {
+            msg = "  No parameters are published.\n  " + proc.profileStatus();
+        }
+        else
+        {
+            msg = "  " + String (n) + " parameters, each addressed as (block, instance, "
+                  "control) and published with an id derived from that triple -- never "
+                  "from its position in the walk.\n"
+                  "  Every one is DISCRETE: its step count is the device's own `max` + 1, "
+                  "so a ten-way switch has ten steps and cannot be written to 0.37.";
+            if (proc.needsReopenForNewParameters())
+                msg = "  THE DEVICE REPORTS A DIFFERENT PARAMETER SET to the one this "
+                      "instance published.\n  A host reads a plugin's parameter list once, "
+                      "so this cannot change now: reopen the plugin (or reload the "
+                      "project) and the new set will be used.\n" + msg;
+            if (proc.profileCouldNotBeSaved())
+                msg = "  The parameter set could not be cached to "
+                      + proc.profileFile().getFullPathName() + "\n" + msg;
+        }
+        banner.setText (msg, dontSendNotification);
+
+        counters.setText (
+            "  host moves " + String (proc.hostWritesRequested())
+                + "   ->  PARAM_SET sent " + String (s.paramWrites)
+                + "   clamped " + String (s.paramClamps)
+                + "   failed " + String (s.paramErrors)
+                + "      ECHOES SUPPRESSED " + String (proc.echoesSuppressed())
+                + "   |   walks " + String (s.describeWalks)
+                + "   label refreshes " + String (s.describeRefreshes),
+            dontSendNotification);
+
+        if (proc.publishedParameterCount() != lastCount)
+        {
+            lastCount = proc.publishedParameterCount();
+            rebuild();
+            list.updateContent();
+        }
+        else
+        {
+            list.repaint();
+        }
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (8);
+        banner.setBounds (r.removeFromTop (72));
+        r.removeFromTop (6);
+        auto row = r.removeFromTop (26);
+        rescanBtn.setBounds (row.removeFromLeft (170));
+        row.removeFromLeft (8);
+        filter.setBounds (row.removeFromLeft (260));
+        r.removeFromTop (6);
+        counters.setBounds (r.removeFromBottom (22));
+        r.removeFromBottom (4);
+        list.setBounds (r);
+    }
+
+    int getNumRows() override { return rows.size(); }
+
+    void paintListBoxItem (int row, Graphics& g, int w, int h, bool selected) override
+    {
+        if (row < 0 || row >= rows.size())
+            return;
+        const auto& params = proc.fm1Parameters();
+        const int i = rows[row];
+        if (i < 0 || i >= (int) params.size())
+            return;
+        auto* p = params[(size_t) i];
+        if (selected)
+            g.fillAll (Colour (0xff2d4a6b));
+
+        const auto a = p->address();
+        g.setFont (monoFont (12.0f));
+        g.setColour (Colours::grey);
+        g.drawText (String::formatted ("%2d/%2d/%2d  %s", a.block, a.instance, a.control,
+                                       fm1::paramStringId (a).c_str()),
+                    4, 0, 150, h, Justification::centredLeft);
+        g.setColour (Colours::white);
+        g.drawText (p->getName (40), 160, 0, 230, h, Justification::centredLeft);
+        g.setColour (Colour (0xff9fd0a0));
+        g.drawText (String (p->intValue()), 396, 0, 48, h, Justification::centredRight);
+        g.setColour (Colours::grey);
+        g.drawText (String (p->getNumSteps()) + " steps   kind "
+                        + String (p->kindByte())
+                        + (p->isBoolean() ? "   switch" : ""),
+                    456, 0, w - 460, h, Justification::centredLeft);
+    }
+
+private:
+    void rebuild()
+    {
+        rows.clearQuick();
+        const auto f = filter.getText().trim().toLowerCase();
+        const auto& params = proc.fm1Parameters();
+        for (int i = 0; i < (int) params.size(); ++i)
+        {
+            if (f.isEmpty())
+            {
+                rows.add (i);
+                continue;
+            }
+            auto* p = params[(size_t) i];
+            const auto a = p->address();
+            const String addr = String (a.block) + "/" + String (a.instance) + "/"
+                              + String (a.control);
+            if (p->getName (64).toLowerCase().contains (f) || addr.contains (f))
+                rows.add (i);
+        }
+    }
+
+    Fm1BridgeProcessor& proc;
+    Label banner, counters;
+    ListBox list;
+    TextButton rescanBtn;
+    TextEditor filter;
+    Array<int> rows;
+    int lastCount = -1;
+};
+
+// ===========================================================================
 
 Fm1BridgeEditor::Fm1BridgeEditor (Fm1BridgeProcessor& p)
     : AudioProcessorEditor (&p), proc (p)
@@ -696,9 +860,11 @@ Fm1BridgeEditor::Fm1BridgeEditor (Fm1BridgeProcessor& p)
     devicePage = new DevicePage (proc);
     libraryPage = new LibraryPage (proc);
     telemetryPage = new TelemetryPage (proc);
+    parameterPage = new ParameterPage (proc);
 
     const auto bg = Colour (0xff1e2126);
     tabs.addTab ("Device", bg, devicePage, true);
+    tabs.addTab ("Parameters", bg, parameterPage, true);
     tabs.addTab ("Librarian", bg, libraryPage, true);
     tabs.addTab ("Telemetry", bg, telemetryPage, true);
     addAndMakeVisible (tabs);
@@ -757,10 +923,14 @@ void Fm1BridgeEditor::refresh()
               + String (s.info.globals) + " globals";
     if (s.patchValid)
         head += "   mirror ok";
+    head += "   " + String (proc.publishedParameterCount()) + " params";
+    if (s.descriptorsValid)
+        head += " (device-told)";
     statusLine.setText (head, dontSendNotification);
     detailLine.setText (s.detail, dontSendNotification);
 
     devicePage->refresh (s);
     libraryPage->refresh();
     telemetryPage->refresh (s);
+    parameterPage->refresh (s);
 }

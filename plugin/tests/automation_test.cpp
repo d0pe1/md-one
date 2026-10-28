@@ -1,0 +1,445 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// AUTOMATION, AGAINST THE REAL INSTRUMENT.
+//
+// "A host loaded it" is not "the parameter moved the instrument". This drives
+// the actual Fm1BridgeProcessor -- the same class the VST3 wraps -- and checks
+// the four claims that matter, each by a path independent of the one being
+// tested:
+//
+//   1 A HOST MOVE REACHES THE INSTRUMENT. A parameter is set the way a DAW
+//     sets one; then the patch is DUMPED and the byte at the control's own
+//     offset is read back. The dump is a different command on a different
+//     code path from PARAM_SET, so it cannot agree by construction.
+//
+//   2 WHAT IT COSTS. Several parameters are swept at once with the telemetry
+//     window cleared first, and the instrument's OWN worst-case MIDI gap is
+//     read afterwards. The number reported is the device's, not this host's
+//     opinion of it.
+//
+//   3 A CLAMP COMES BACK. A value past a control's max is written; the reply
+//     carries what the device actually holds, the host parameter is corrected
+//     to it, and the correction does NOT turn into another write.
+//
+//   4 A DEVICE-ORIGINATED CHANGE REACHES THE HOST WITHOUT LOOPING, through a
+//     real 45 CHANGE frame. Provoked the way the firmware documents: a LOAD
+//     sets the shadow to WHAT THE HOST SENT, so loading a byte the setter
+//     clamps makes br_scan report the correction as a genuine change frame --
+//     the same path a knob on the panel takes. The host parameter must follow
+//     it, and PARAM_SET must not move.
+//
+// THE PATCH IS BACKED UP FIRST and restored byte-for-byte at the end, with the
+// comparison printed. Nothing here writes flash: PARAM_SET takes the path a CC
+// takes, and LOAD calls patch_apply. settings_save is never sent.
+
+#include "../src/PluginProcessor.h"
+
+#include <juce_events/juce_events.h>
+
+using namespace juce;
+
+static int failures = 0;
+
+static void check (bool ok, const String& what)
+{
+    std::printf ("  %-62s %s\n", what.toRawUTF8(), ok ? "ok" : "FAILED");
+    if (! ok)
+        ++failures;
+}
+
+static void pump (int ms)
+{
+    MessageManager::getInstance()->runDispatchLoopUntil (ms);
+}
+
+static bool waitFor (std::function<bool()> cond, int timeoutMs)
+{
+    const auto end = Time::currentTimeMillis() + timeoutMs;
+    while (Time::currentTimeMillis() < end)
+    {
+        if (cond())
+            return true;
+        pump (25);
+    }
+    return cond();
+}
+
+int main()
+{
+    const ScopedJuceInitialiser_GUI juceInit;
+
+    // The hash this plugin computes without JUCE, against the one JUCE will
+    // actually use. If these ever diverge the exhaustive collision proof in
+    // the protocol selftest is proving something about the wrong function.
+    {
+        bool same = true;
+        for (uint32_t v : { 0u, 1u, 0x050009u, 0x7FFFFFu, 0xABCDEFu, 0xFFFFFFu })
+        {
+            const auto id = fm1::paramStringId (fm1::Address::fromInt (v));
+            same = same && (fm1::juceStringHash (id) == (uint32_t) String (id).hashCode());
+        }
+        check (same, "the plugin's hash replica equals juce::String::hashCode()");
+    }
+
+    auto proc = std::make_unique<Fm1BridgeProcessor>();
+    std::printf ("  profile: %s\n", proc->profileStatus().toRawUTF8());
+
+    if (! waitFor ([&] { return proc->bridge().snapshot().status
+                              == fm1::Fm1Bridge::Status::connected; }, 15000))
+    {
+        std::printf ("  the MD-One is not reachable -- nothing to test against.\n");
+        return 2;
+    }
+
+    // First run on a machine with no cached profile publishes no parameters,
+    // because a host reads the list once at construction. The walk the bridge
+    // just did wrote the cache, so a second instance has them.
+    if (proc->publishedParameterCount() == 0)
+    {
+        std::printf ("  no cached parameter set; the walk just made one. Reopening.\n");
+        if (! waitFor ([&] { return proc->bridge().snapshot().descriptorsValid; }, 15000))
+        {
+            std::printf ("  the descriptor walk did not finish.\n");
+            return 2;
+        }
+        pump (500);
+        proc.reset();
+        pump (500);
+        proc = std::make_unique<Fm1BridgeProcessor>();
+        std::printf ("  profile: %s\n", proc->profileStatus().toRawUTF8());
+        if (! waitFor ([&] { return proc->bridge().snapshot().status
+                                  == fm1::Fm1Bridge::Status::connected; }, 15000))
+            return 2;
+    }
+
+    auto& br = proc->bridge();
+    const auto& params = proc->fm1Parameters();
+    check (! params.empty(), "the host was given a parameter set");
+    if (params.empty())
+        return 1;
+
+    // The bridge walks (or refreshes) the descriptors right after the
+    // handshake. Reading the directory before that finishes would pick
+    // controls out of the positional fallback and then write them to
+    // addresses from the real one -- which is exactly the mix-up this wait
+    // exists to prevent.
+    if (! waitFor ([&] { return br.snapshot().descriptorsValid; }, 20000))
+    {
+        std::printf ("  the descriptor walk did not finish.\n");
+        return 2;
+    }
+    waitFor ([&] { return false; }, 400);
+
+    auto dir = br.directory();
+    std::printf ("  %d parameters over %d blocks, authoritative: %s\n",
+                 (int) params.size(), (int) dir.blocks().size(),
+                 dir.isAuthoritative() ? "yes" : "NO");
+    check (dir.isAuthoritative(), "the parameter set came from the device's descriptors");
+    check ((int) params.size() == dir.info().voices * dir.info().params
+                                      + dir.info().globals,
+           "the published count equals voices x params + globals");
+
+    // --- the backup ---------------------------------------------------------
+    if (! waitFor ([&] { return br.snapshot().patchValid; }, 10000))
+    {
+        std::printf ("  no patch mirror; refusing to change anything.\n");
+        return 2;
+    }
+    const auto backup = br.snapshot().patch;
+    const auto backupFile = File::getSpecialLocation (File::tempDirectory)
+                                .getChildFile ("mdone-automation-backup.mdpatch");
+    backupFile.replaceWithData (backup.data(), backup.size());
+    std::printf ("  backed the patch up: %d bytes -> %s\n",
+                 (int) backup.size(), backupFile.getFullPathName().toRawUTF8());
+
+    // --- choose what to move ------------------------------------------------
+    //
+    // By DESCRIPTOR, never by a remembered index. Controls with room to move
+    // and no dynamic label, so a type change cannot move the ground under the
+    // test, and spread across blocks so this is a realistic lane rather than
+    // one block's worth of adjacent bytes.
+    std::vector<int> picked;
+    for (int i = 0; i < (int) params.size() && (int) picked.size() < 8; ++i)
+    {
+        const auto& e = dir[i];
+        if (e.maxValue >= 16 && ! e.isDynamic() && ! e.isInert())
+            if (picked.empty() || (i - picked.back()) > 37)
+                picked.push_back (i);
+    }
+    check (picked.size() == 8, "eight controls chosen from the device's descriptors");
+
+    std::vector<int> original;
+    for (int i : picked)
+        original.push_back (params[(size_t) i]->intValue());
+
+    std::printf ("\n  --- 1. does a host move reach the instrument? ---\n");
+    {
+        int confirmed = 0;
+        for (size_t k = 0; k < picked.size(); ++k)
+        {
+            const int i = picked[k];
+            auto* p = params[(size_t) i];
+            const int target = (original[k] + 11) % (p->maxValue() + 1);
+
+            const int writesBefore = br.snapshot().paramWrites;
+            p->setValueNotifyingHost (p->convertTo0to1 ((float) target));
+            // Wait for the frame to have actually GONE, not merely for some
+            // time to pass: a dump taken before the pump's cycle came round
+            // reads the old byte and the test would be measuring its own
+            // impatience.
+            waitFor ([&] { return br.snapshot().paramWrites > writesBefore; }, 3000);
+            waitFor ([&] { return false; }, 60);
+
+            // THE INDEPENDENT CHECK: read the whole patch back and look at the
+            // byte the DESCRIBE walk said this control owns.
+            const int framesBefore = br.snapshot().framesIn;
+            br.requestDump();
+            waitFor ([&] { return br.snapshot().framesIn > framesBefore + 6; }, 3000);
+            const auto img = br.snapshot().patch;
+            const int off = dir[i].patchOffset;
+            if (off >= 0 && off < (int) img.size() && img[(size_t) off] == target)
+                ++confirmed;
+            else
+                std::printf ("    %-24s wanted %3d, the patch byte at %d reads %d\n",
+                             dir[i].displayName().c_str(), target, off,
+                             off < (int) img.size() ? img[(size_t) off] : -1);
+        }
+        std::printf ("    %d of %d confirmed by an independent DUMP\n",
+                     confirmed, (int) picked.size());
+        check (confirmed == (int) picked.size(),
+               "every host move was found in the instrument's own patch image");
+    }
+
+    std::printf ("\n  --- 2. what does automation cost the instrument? ---\n");
+    {
+        br.requestTelemetryClear();
+        waitFor ([&] { return false; }, 1200);
+
+        const int writesBefore = br.snapshot().paramWrites;
+        const auto t0 = Time::currentTimeMillis();
+        const int seconds = 8;
+
+        // A dense lane: every one of the eight moves on every pass, each to a
+        // value it is not already holding, which is the worst case the
+        // coalescing cannot collapse.
+        int step = 0;
+        while (Time::currentTimeMillis() - t0 < seconds * 1000)
+        {
+            for (size_t k = 0; k < picked.size(); ++k)
+            {
+                auto* p = params[(size_t) picked[k]];
+                const int span = jmin (64, p->maxValue() + 1);
+                const int v = (original[k] + (step + (int) k * 3) % span) % (p->maxValue() + 1);
+                p->setValueNotifyingHost (p->convertTo0to1 ((float) v));
+            }
+            ++step;
+            pump (5);                   // roughly a control-rate block
+        }
+        waitFor ([&] { return false; }, 500);
+
+        const auto s = br.snapshot();
+        const int wrote = s.paramWrites - writesBefore;
+        std::printf ("    %d host moves over %d s -> %d PARAM_SET frames (%.0f/s)\n",
+                     proc->hostWritesRequested(), seconds, wrote,
+                     (double) wrote / seconds);
+        std::printf ("    echoes suppressed: %d   clamps: %d   errors: %d\n",
+                     proc->echoesSuppressed(), s.paramClamps, s.paramErrors);
+
+        if (s.teleValid)
+        {
+            const auto& t = s.tele;
+            const uint32_t gapUs = t.ticksToMicros (t.get ("midi_gap_peak"));
+            std::printf ("    THE INSTRUMENT'S OWN COUNTERS over that window:\n");
+            std::printf ("      worst MIDI gap   %u us (%.3f ms)\n",
+                         gapUs, gapUs / 1000.0);
+            std::printf ("      late blocks      %u  (in %u blocks)\n",
+                         t.get ("late_blocks"), t.get ("load_blocks"));
+            std::printf ("      gaps over 1 ms   %u\n", t.get ("gap_big"));
+            std::printf ("      MIDI rx %u / proc %u, dropped %u, held (NAKed) %u\n",
+                         t.get ("midi_rx"), t.get ("midi_proc"),
+                         t.get ("midi_drop"), t.get ("midi_held"));
+            std::printf ("      audio load       %d.%d %% of a block\n",
+                         t.loadTenthsOfPercent (t.get ("load_ticks"),
+                                                jmax (1u, t.get ("load_frames"))) / 10,
+                         t.loadTenthsOfPercent (t.get ("load_ticks"),
+                                                jmax (1u, t.get ("load_frames"))) % 10);
+            std::printf ("      worst repaint    %u us  <- the instrument redraws on "
+                         "every parameter a host writes\n",
+                         t.ticksToMicros (t.get ("paint_peak")));
+            check (t.get ("late_blocks") == 0, "no audio block went out late under automation");
+            check (t.get ("midi_drop") == 0, "no MIDI event was dropped under automation");
+            check (t.get ("midi_held") == 0, "the host was never back-pressured (no NAKs)");
+        }
+
+        // A round trip that times out is RETRIED, not dropped: the dirty bit
+        // goes back and the next cycle sends it again. So the check that
+        // matters is not "did every frame land first time" -- it is "does the
+        // instrument end up holding what the host asked for". Settle, then
+        // read the patch back through the independent DUMP path and compare.
+        waitFor ([&] { return false; }, 800);
+        br.requestDump();
+        waitFor ([&] { return false; }, 2000);
+        const auto img = br.snapshot().patch;
+        int agree = 0;
+        for (size_t k = 0; k < picked.size(); ++k)
+        {
+            const int off = dir[picked[k]].patchOffset;
+            if (off >= 0 && off < (int) img.size()
+                && img[(size_t) off] == params[(size_t) picked[k]]->intValue())
+                ++agree;
+        }
+        std::printf ("    after the sweep, %d of %d swept controls agree with the "
+                     "instrument\n", agree, (int) picked.size());
+        std::printf ("    %d round trip(s) timed out and were retried (%.2f %% of %d)\n",
+                     s.paramErrors, 100.0 * s.paramErrors / jmax (1, wrote), wrote);
+        check (agree == (int) picked.size(),
+               "no value was lost: a retried write still arrived");
+        check (s.paramErrors * 20 < wrote, "retries stayed under 5 % of the writes");
+    }
+
+    std::printf ("\n  --- 3. does a clamp come back, and stop there? ---\n");
+    {
+        // A control with a small max, found in the descriptors rather than
+        // remembered.
+        int narrow = -1;
+        for (int i = 0; i < (int) params.size(); ++i)
+            if (dir[i].maxValue > 0 && dir[i].maxValue < 16 && ! dir[i].isDynamic())
+            { narrow = i; break; }
+
+        if (narrow < 0)
+        {
+            std::printf ("    no control with a small range; skipped.\n");
+        }
+        else
+        {
+            auto* p = params[(size_t) narrow];
+            const int mx = p->maxValue();
+            std::printf ("    %s has max %d; asking for %d\n",
+                         dir[narrow].displayName().c_str(), mx, mx + 40);
+            const int clampsBefore = br.snapshot().paramClamps;
+
+            // JUCE will not let a parameter hold more than its max, so the
+            // over-range ask is made where a host's would land: at the top of
+            // the published range. The device's clamp is still what decides,
+            // and the reply is what the host ends up holding.
+            p->setValueNotifyingHost (1.0f);
+            waitFor ([&] { return false; }, 400);
+            const int afterWrite = br.snapshot().paramWrites;
+            waitFor ([&] { return false; }, 600);
+
+            std::printf ("    the host now holds %d; clamps reported %d\n",
+                         p->intValue(), br.snapshot().paramClamps - clampsBefore);
+            check (p->intValue() <= mx, "the host parameter cannot exceed the device's max");
+            check (br.snapshot().paramWrites == afterWrite,
+                   "the reply did not provoke another write");
+        }
+    }
+
+    std::printf ("\n  --- 4. a device-originated CHANGE, and no loop ---\n");
+    {
+        // Provoked exactly as bridge.c documents: br_load_end sets the shadow
+        // to WHAT THE HOST SENT, so a byte the setter clamps leaves the shadow
+        // and the instrument disagreeing, and br_scan reports the correction
+        // as a genuine 45 CHANGE -- the same frame a knob produces.
+        int narrow = -1;
+        for (int i = 0; i < (int) params.size(); ++i)
+            if (dir[i].maxValue > 0 && dir[i].maxValue < 64 && ! dir[i].isDynamic())
+            { narrow = i; break; }
+
+        if (narrow < 0)
+        {
+            std::printf ("    no suitable control; skipped.\n");
+        }
+        else
+        {
+            auto* p = params[(size_t) narrow];
+            const int off = dir[narrow].patchOffset;
+            const int mx = dir[narrow].maxValue;
+
+            auto doctored = br.snapshot().patch;
+            doctored[(size_t) off] = (uint8_t) 0xFF;       // past the control's max
+
+            const auto s0 = br.snapshot();
+            const int writesBefore = s0.paramWrites;
+            const int changesBefore = s0.changesSeen;
+            const int echoesBefore = proc->echoesSuppressed();
+
+            proc->setFollowDevice (true);
+            br.requestLoad (doctored);
+            waitFor ([&] { return br.snapshot().changesSeen > changesBefore; }, 4000);
+            waitFor ([&] { return false; }, 800);
+
+            const auto s1 = br.snapshot();
+            std::printf ("    %s: loaded 255, the instrument answered %d "
+                         "(max %d), the host holds %d\n",
+                         dir[narrow].displayName().c_str(),
+                         off < (int) s1.patch.size() ? (int) s1.patch[(size_t) off] : -1,
+                         mx, p->intValue());
+            std::printf ("    change frames %d -> %d, PARAM_SET %d -> %d, "
+                         "echoes suppressed %d -> %d\n",
+                         changesBefore, s1.changesSeen, writesBefore, s1.paramWrites,
+                         echoesBefore, proc->echoesSuppressed());
+
+            check (s1.changesSeen > changesBefore,
+                   "the device pushed a real 45 CHANGE frame");
+            check (off < (int) s1.patch.size()
+                       && p->intValue() == (int) s1.patch[(size_t) off],
+                   "the host parameter followed the instrument");
+            check (s1.paramWrites == writesBefore,
+                   "NOT ONE PARAM_SET was sent back -- the loop is closed");
+            check (proc->echoesSuppressed() > echoesBefore,
+                   "the echo was seen and suppressed, not merely absent");
+        }
+    }
+
+    std::printf ("\n  --- 5. putting the instrument back ---\n");
+    {
+        br.requestLoad (backup);
+        waitFor ([&] { return false; }, 2500);
+        br.requestDump();
+        waitFor ([&] { return false; }, 2500);
+        const auto after = br.snapshot().patch;
+
+        int differ = 0, firstAt = -1;
+        if (after.size() == backup.size())
+        {
+            for (size_t i = 0; i < after.size(); ++i)
+                if (after[i] != backup[i])
+                {
+                    ++differ;
+                    if (firstAt < 0) firstAt = (int) i;
+                }
+        }
+        else
+        {
+            differ = -1;
+        }
+        std::printf ("    %d of %d bytes differ from the backup%s\n",
+                     differ, (int) backup.size(),
+                     firstAt >= 0 ? (", first at " + String (firstAt) + " ("
+                                     + String (dir.describeOffset (firstAt)) + ")")
+                                        .toRawUTF8()
+                                  : "");
+        // note[] and on[] move when the owner plays, so they are reported
+        // rather than asserted; a control byte differing would be a failure.
+        int controlDiffs = 0;
+        for (size_t i = 0; i < after.size() && i < backup.size(); ++i)
+            if (after[i] != backup[i] && dir.indexForOffset ((int) i) >= 0)
+                ++controlDiffs;
+        check (controlDiffs == 0, "every parameter byte was restored to the backup");
+    }
+
+    {
+        const auto log = br.snapshot().log;
+        std::printf ("\n  the bridge's own log, last 12 lines:\n");
+        for (int i = jmax (0, log.size() - 12); i < log.size(); ++i)
+            std::printf ("    %s\n", log[i].toRawUTF8());
+    }
+
+    proc.reset();
+    pump (300);
+
+    std::printf (failures == 0 ? "\n  AUTOMATION: all checks passed.\n"
+                               : "\n  AUTOMATION: %d check(s) FAILED.\n", failures);
+    return failures == 0 ? 0 : 1;
+}

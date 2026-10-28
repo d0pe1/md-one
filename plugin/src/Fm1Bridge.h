@@ -42,6 +42,7 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 
 #include <deque>
+#include <map>
 #include <vector>
 
 namespace fm1
@@ -83,6 +84,14 @@ public:
         int  changesSeen = 0;
         int  framesIn = 0;
         int  framesOut = 0;
+
+        bool descriptorsValid = false;
+        int  descriptorBytes = 0;
+        int  describeWalks = 0;         // full walks since the bridge started
+        int  describeRefreshes = 0;     // narrow re-walks for dynamic names
+        int  paramWrites = 0;           // PARAM_SET frames actually sent
+        int  paramClamps = 0;           // ... that came back changed
+        int  paramErrors = 0;
 
         juce::StringArray log;              // newest last, bounded
         juce::StringArray recentChanges;    // newest last, bounded
@@ -131,10 +140,66 @@ public:
 
     void requestTelemetryClear();
 
+    // --- the parameter address ---------------------------------------------
+
+    // Walk the instrument's descriptors. block < 0 walks everything (494
+    // records, ~3.6 ms of the device's MIDI gap); block >= 0 with instance < 0
+    // walks one block; both >= 0 walks one instance, which is what a dynamic
+    // FX name costs to refresh.
+    void requestDescribe (int block = -1, int instance = -1);
+
+    // Seed the directory from a cached profile so the host can be given its
+    // parameters before any device is reachable. Must be called before the
+    // thread starts.
+    void seedDirectory (const ParameterDirectory& d);
+
+    // Called on the bridge thread after a walk or a successful merge changed
+    // something a host would care about. `namesChanged` is false for the
+    // first full walk and true for a rename.
+    std::function<void (bool namesChanged)> onDescriptorsChanged;
+
+    // --- parameter writes ---------------------------------------------------
+
+    // Called on the bridge thread once per cycle when there is room to send.
+    // The callback writes with writeParamNow() and returns how many it sent.
+    // It is the ONLY place writeParamNow may be called from.
+    std::function<int (int budget)> onPumpWrites;
+
+    // One PARAM_SET and its reply, which carries the value AFTER the device's
+    // own clamp -- a host that wrote 200 into a 0..9 control needs to be told
+    // it holds 9, and the protocol answers that in the same round trip. The
+    // reply is also the back-pressure: nothing else is sent until it lands.
+    //
+    // Writes RAM only. br_param takes the path a CC takes -- set the target,
+    // mark midi_dirty, land it at the top of the next block -- so it cannot
+    // provoke a flash write and does not re-trigger a gate.
+    bool writeParamNow (const Address& a, uint8_t value, uint8_t& clamped);
+
+    // How many writes one cycle may send. Each is a round trip, and each sits
+    // between two midi_service calls on the device, so this is the knob that
+    // decides how much of the instrument's MIDI gap automation costs.
+    void setWriteBudget (int perCycle);
+    int  writeBudget() const { return writeBudgetPerCycle.load(); }
+    static constexpr int kDefaultWriteBudget = 16;
+
+    // Nudge the bridge thread so a parameter a finger just moved goes out on
+    // the next cycle rather than at the end of the idle wait. Signalling an
+    // event is all it does, so it is safe from the audio thread -- but the
+    // caller should still do it only on the 0 -> 1 edge of having work, not
+    // once per parameter per block.
+    void wake() { rxReady.signal(); }
+
     // Called on the bridge thread whenever the mirror moves, so the processor
     // can keep the project's copy in step without polling. Set once, before
-    // the thread starts.
-    std::function<void (const std::vector<uint8_t>&)> onPatchChanged;
+    // the thread starts. `wholeImage` is true for a dump or a load -- where
+    // every byte is news -- and false for a CHANGE frame, where only the
+    // bytes reported by onDeviceValue moved.
+    std::function<void (const std::vector<uint8_t>&, bool wholeImage)> onPatchChanged;
+
+    // Called on the bridge thread for every patch byte the device pushed, so
+    // the host's parameters can follow the panel. `isFine` marks the Q8
+    // fraction, which must not be written into a coarse host parameter.
+    std::function<void (const Address&, uint8_t value, bool isFine)> onDeviceValue;
 
 private:
     void run() override;
@@ -144,10 +209,11 @@ private:
 
     struct Job
     {
-        enum class Type { dump, load, save, subscribe, telemetry };
+        enum class Type { dump, load, save, subscribe, telemetry, describe };
         Type type = Type::dump;
         std::vector<uint8_t> payload;
         bool flag = false;
+        int  a = -1, b = -1;
     };
 
     void post (Job job);
@@ -157,6 +223,7 @@ private:
     void closePorts();
     bool deviceStillListed() const;
 
+    void discardStaleFrames();
     void send (uint8_t cmd, const uint8_t* body = nullptr, size_t n = 0);
     bool await (uint8_t& cmd, std::vector<uint8_t>& body, int timeoutMs);
     bool awaitAck (const char* what, int timeoutMs = 2000);
@@ -167,6 +234,10 @@ private:
     bool doSave();
     bool doSubscribe (bool on);
     bool doTelemetry (bool clear);
+    bool doDescribe (int block, int instance);
+    bool collectDescriptorStream (std::vector<uint8_t>& out);
+    void scheduleDynamicRefresh (int block, int instance);
+    void serviceDynamicRefresh();
     void drainChanges (int forMs);
     void applyChangeFrame (const std::vector<uint8_t>& body);
 
@@ -197,6 +268,16 @@ private:
     juce::int64 nextTeleAt = 0;
     juce::int64 nextProbeAt = 0;
     int consecutiveTimeouts = 0;
+
+    std::atomic<int> writeBudgetPerCycle { kDefaultWriteBudget };
+    std::atomic<bool> inPump { false };     // writeParamNow is only legal here
+
+    // A dynamic FX label is a SNAPSHOT of the channel's loaded TYPE, so any
+    // move inside such an instance can rename its siblings. Debounced per
+    // instance: a knob sweep arrives as a CHANGE every 25 ms and re-walking
+    // on each would cost more than the walk is worth.
+    static constexpr int kDynamicDebounceMs = 400;
+    std::map<uint32_t, juce::int64> dynamicDue;   // (block<<8|instance) -> when
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Fm1Bridge)
 };
