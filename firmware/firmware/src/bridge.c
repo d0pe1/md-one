@@ -468,6 +468,27 @@ static void br_desc_flush(void)
     if (br_send(BR_R_DESC, br_body, 2u + br_dn) < 0)
         br_dgone = 1;
     br_dn = 0;
+
+    /* LET MIDI THROUGH BETWEEN FRAMES.
+     *
+     * A whole-instrument DESCRIBE is the longest run in this file: 494
+     * records over ~84 consecutive blocking sends, and bridge_service
+     * normally sits BETWEEN two midi_service calls, so for the length of
+     * the walk nothing drains the EP1 ring. Measured on the device, a full
+     * walk took the worst MIDI gap to 148 ms -- notes arriving during it
+     * would sit in the ring that whole time.
+     *
+     * Audio never suffers for this (it is an interrupt; the same run shows
+     * 0 late blocks and 0 gaps over 1 ms), but a player holding the keyboard
+     * while a plugin enumerates would hear the delay, and enumerating is
+     * exactly what a plugin does on connect.
+     *
+     * One drain per frame rather than per record: the ring holds 64 and a
+     * frame is at most BR_CHUNK bytes, so this bounds the gap to a single
+     * send instead of the whole walk, without turning a tight loop into a
+     * state machine. Safe here because this is the main loop -- the same
+     * context midi_service is always called from. */
+    midi_service();
 }
 
 /* Records are packed end to end and MAY straddle a frame: the host
