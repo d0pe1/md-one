@@ -249,6 +249,36 @@ static_assert(FM1_VOICES <= 8, "fm1_drone.h: the note event carries 3 bits of vo
  * divides the index type's modulus. */
 static_assert((65536u % FM1_NQ) == 0u, "FM1_NQ must divide the uint16 wrap");
 
+/* DRAW THE NOTE'S TWO RANDOM VALUES.
+ *
+ * Called from exactly two places: Init, so a voice holds a value before it
+ * has ever been played, and the NEV_NOTE_ON branch of the drain, which is
+ * the one event in this engine that means "a note was struck". NOT from
+ * NEV_GATE and not from NEV_STRIKE -- a mute, a solo and a re-strike move
+ * the gate or the oscillator without a note existing, and none of them is
+ * allowed to redraw. That is the same line DroneVoice::vel and
+ * DroneVoice::strikes are already drawn on, and it is what makes this an
+ * EDGE rather than a level: in DRONE mode the gate never falls, so a
+ * level-triggered random would draw once per patch.
+ *
+ * TWO STEPS OF ONE STREAM, always both, whether or not anything is routed.
+ * Two steps because RNDQ must not be a staircase of RND (fm1_params.h says
+ * why); unconditionally because a sequence that depends on which rows are
+ * filled in is not reproducible from the seed.
+ *
+ * Four multiplies and a handful of shifts, once per note. Not measurable
+ * against a note's other work, which includes re-solving a filter and
+ * striking a Braids oscillator. */
+static inline void NoteRandomDraw(DroneVoice &d)
+{
+    int32_t x = MD_RND_Q15(fm1_lcg_next(&d.nrng) >> 16);
+    /* The one draw in 65536 that lands on -32768. Every other source states
+     * its range as +-32767; this one may as well mean it. */
+    if (x < -32767) x = -32767;
+    d.nrnd  = (int16_t)x;
+    d.nrndq = (int16_t)MD_RNDQ_Q15(fm1_lcg_next(&d.nrng) >> 16);
+}
+
 void Drone::Init(uint32_t seed)
 {
     /* Everything stays on this core until something asks otherwise, so an
@@ -339,6 +369,17 @@ void Drone::Init(uint32_t seed)
         fm1_drift_init(&d.drift, seed + v * 0x9E3779B9u);
         /* and the same for its Braids noise, for the same reason */
         d.rng = seed ^ (0x21u + v * 0x85EBCA6Bu);
+        /* and the note's random a third stream, seeded apart from both, so
+         * four voices under one ALL VOICES row are four randoms rather than
+         * one wired four ways */
+        d.nrng = seed ^ (0xA5A5u + v * 0xC2B2AE35u);
+        /* DRAWN AT INIT, not left at zero. A voice can sound in DRONE mode
+         * without a note ever arriving -- the gate alone opens one -- and a
+         * RND row on a patch that has not been played would otherwise be a
+         * dead row. Drawing here gives every voice a held offset from the
+         * start, four different ones because the seeds differ, which is the
+         * useful thing for a drone and costs one call. */
+        NoteRandomDraw(d);
         d.note = 36 + 12 * v;          /* spread across octaves by default */
         /* The same 100 every non-MIDI note uses, so a VEL row on an engine
          * that has not been played yet reads as an ordinary note rather than
@@ -536,6 +577,16 @@ void Drone::ApplyNote(uint32_t e)
          * the envelope sees one restart, which is what the counter's own
          * comment in fm1_drone.h already promises for that case. */
         d.strikes++;
+        /* THE NOTE'S RANDOM, drawn HERE -- in the drain, on NEV_NOTE_ON, one
+         * line below the strike counter and for exactly the same reason.
+         * This is the note-on EDGE: a note repeated at the same pitch takes
+         * this branch again and draws a new value, which is the whole
+         * behaviour the source exists for and the thing a gate level could
+         * never give. The matrix reads nrnd/nrndq in ModBlock a few lines
+         * further down Render, so a value drawn here is in force on exactly
+         * the block its note is applied to -- not a block early, which is
+         * what drawing in the producer would have given. */
+        NoteRandomDraw(d);
         /* A voice that has never sounded has nowhere to glide FROM, and
          * sliding up from note 0 on the first keypress is not portamento,
          * it is a swoop nobody asked for. */
@@ -1333,6 +1384,18 @@ int32_t Drone::ModSrc(uint8_t src, uint8_t vi) const
         if (k < -32767) k = -32767;
         return k;
     }
+
+    /* THE NOTE'S RANDOM, continuous and quantised. Per-voice for the same
+     * reason VEL and KEY are: the draw belongs to a note and a note belongs
+     * to a voice, so one row aimed at ALL VOICES gives three unrelated
+     * randoms rather than three copies of voice 1's.
+     *
+     * A plain field read. There is no accumulator here and no rate -- the
+     * value was written once, in the drain, on the note-on edge, and is a
+     * constant until the next note. That is what makes it a random rather
+     * than a very short LFO. */
+    if (src == MD_SRC_RND)  return v_[vi].nrnd;
+    if (src == MD_SRC_RNDQ) return v_[vi].nrndq;
 
     return lfo_out_[src - 1];
 }

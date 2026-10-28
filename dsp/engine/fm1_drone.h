@@ -141,6 +141,26 @@ struct DroneVoice {
      * its render. Per voice so three noisy voices are three noises, and so
      * that a voice sounds the same whichever core renders it. */
     uint32_t     rng;
+
+    /* THE NOTE'S RANDOM. A SEPARATE STREAM FROM `rng` ABOVE, and that is the
+     * point of its existing at all: `rng` is swapped into stmlib::Random
+     * around this voice's render, so it IS Braids' noise. Drawing a
+     * modulation value out of it would shift the oscillator's noise sequence
+     * -- a patch would change timbre because somebody filled in a matrix row.
+     * So the modulation random gets its own word, seeded apart from both the
+     * noise and the drift, and nothing but the note drain touches it.
+     *
+     * Stepped TWICE per note-on, once for each of the two sources, so RNDQ
+     * is an independent draw rather than a staircase of RND. Unconditionally
+     * -- whether or not anything is routed -- so the sequence a seed gives
+     * is a property of the firmware and not of the patchbay. */
+    uint32_t     nrng;
+    /* What those two draws produced, Q15 bipolar, held until the next note.
+     * Written in the drain and read by ModSrc; no accumulator, no rate and
+     * no slew, exactly like `vel` and `note` above. */
+    int16_t      nrnd;          /* continuous, -32767..32767 */
+    int16_t      nrndq;         /* MD_RNDQ_LEVELS steps, zero in the middle */
+
     uint8_t      gate;          /* sounding at all */
 
     /* HOW MANY NOTES THIS VOICE HAS BEEN STRUCK, wrapping freely.

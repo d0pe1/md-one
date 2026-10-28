@@ -118,7 +118,12 @@ extern "C" {
 #define FD_MD_SRC_EN1     7
 #define FD_MD_SRC_VEL    11
 #define FD_MD_SRC_KEY    12
-#define FD_MD_SRC_COUNT  13
+/* The note's random and its quantised twin, appended. See fm1_params.h for
+ * why they are bipolar, why they draw twice off one stream, and what the
+ * seven levels are for. */
+#define FD_MD_SRC_RND    13
+#define FD_MD_SRC_RNDQ   14
+#define FD_MD_SRC_COUNT  15
 
 /* What a matrix slot can reach inside ONE voice. Sixteen of these, and the
  * target map below addresses them per voice and all at once.

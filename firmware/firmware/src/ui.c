@@ -57,7 +57,7 @@
  * reaches every source" and test_mix's S2. */
 _Static_assert(sizeof FM1_MODSRC_NAME / sizeof FM1_MODSRC_NAME[0]
                == MD_SRC_COUNT, "a modulation source has a name but no number");
-_Static_assert(MD_SRC_KEY < MD_SRC_COUNT,
+_Static_assert(MD_SRC_RNDQ < MD_SRC_COUNT,
                "the last source is past the knob's maximum");
 
 /* The latched note of a voice. Owned by drone.c, which is the instrument;

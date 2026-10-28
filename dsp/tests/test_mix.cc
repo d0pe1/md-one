@@ -16,6 +16,9 @@
 
 #include "../shared/fm1_fixed.h"
 #include "../engine/fm1_drone.h"
+/* The label sets, for the one assertion that asks whether a new source is
+ * NAMED to a host as well as reachable on the knob. */
+#include "../engine/fm1_enum.h"
 
 static int failures = 0;
 
@@ -8549,9 +8552,20 @@ static void test_note_sources(void)
      * PATCH_MAGIC does not move for this. Spelled as literals on purpose:
      * reading them from the macros would assert that the macros equal
      * themselves. */
+    /* MD_SRC_COUNT IS DELIBERATELY NOT IN THIS LIST. The literals are the
+     * thing being guarded -- byte 11 must still be VELOCITY and byte 12 must
+     * still be KEY, for ever -- and the COUNT is the thing that is SUPPOSED
+     * to move every time a source is appended. Pinning the count here would
+     * turn every legitimate append into a failure of this test and teach
+     * whoever hit it to edit the line without reading it, which is how a
+     * guard stops guarding. R1 below pins the same literals and the two new
+     * ones, and asks only that the count GREW. What the count has to agree
+     * with -- the name table, the knob's maximum, the label set a host is
+     * handed -- is asserted against the count itself, in R2 and in ui.c's
+     * _Static_assert, where an append moves both sides together. */
     ok(MD_SRC_NONE == 0 && MD_SRC_LFO1 == 1 && MD_SRC_DRIFT == 5 &&
        MD_SRC_ENV == 6 && MD_SRC_EN1 == 7 &&
-       MD_SRC_VEL == 11 && MD_SRC_KEY == 12 && MD_SRC_COUNT == 13,
+       MD_SRC_VEL == 11 && MD_SRC_KEY == 12 && MD_SRC_COUNT > MD_SRC_KEY,
        "S1: the new sources are APPENDED, old bytes keep their meaning",
        "a source was inserted rather than appended: every stored patch now "
        "names a different modulator and PATCH_MAGIC would have to move");
@@ -8733,6 +8747,428 @@ static void test_note_sources(void)
         ok(d.NoteDrops() == 0,
            "    and the widened entry did not change the sizing",
            "the ring refused an event");
+    }
+}
+
+/* --- THE NOTE'S RANDOM, CONTINUOUS AND DISCRETE ---------------------------
+ *
+ * Two sources that are a value drawn when a note arrives and held until the
+ * next one. Everything that can go wrong with them has gone wrong in this
+ * engine before, which is what this section is shaped around:
+ *
+ *   - sampling on the GATE LEVEL instead of the note-on EDGE. In DRONE mode
+ *     the gate never falls, so a level-triggered source draws once at the
+ *     first note of a patch and is a constant for ever after. The modulation
+ *     envelopes had exactly this bug and EN1 "fired once and never again";
+ *     a repeated note at the SAME PITCH is the case that catches it, because
+ *     nothing else about the voice changes.
+ *   - SLEWING to the new value, which turns a random into a short strange
+ *     LFO and lands the deviation somewhere after the note.
+ *   - drawing from DroneVoice::rng, the Braids noise stream, which would
+ *     change the oscillator's timbre as a side effect of adding a modulator.
+ *   - not being reproducible, which would make every assertion below a
+ *     statistical one and this whole section worthless as a regression test.
+ *
+ * Measured at the FILTER wherever a filter will do, the way the VEL and KEY
+ * section is: a source that reads correctly into a destination that does not
+ * move is the defect this family exists for. The distribution tests read the
+ * voice state directly because a histogram of cut_p would be measuring the
+ * filter's cutoff map rather than the quantiser.
+ */
+
+/* Play `n` notes at ONE pitch and one velocity, collecting what the source
+ * delivered to voice 0's first filter on the block each note landed on.
+ * Same pitch every time on purpose: the only thing that may differ between
+ * two of these notes is the random draw. */
+static fm1::Drone nr_a, nr_b;       /* two engines, for the determinism pair */
+
+static void nr_run(fm1::Drone &d, int src, int32_t *out, int n)
+{
+    static int16_t buf[FM1_BLOCK * 2];
+
+    d.Init();
+    d.SetGlobal(G_SPREAD, 0);
+    d.SetParam(0, P_F1_TYPE, F_LP);
+    d.SetParam(0, P_F1_CUT, 64);        /* MID: a bipolar source needs both */
+    d.SetParam(0, P_GLIDE, 0);
+    mod_slot(d, 0, src, mt_voice(0, MD_F1CUT), MC_LIN, 127);
+    d.SnapParams();
+    for (int i = 0; i < n; i++) {
+        d.NoteOn(0, 45, 100);           /* THE SAME NOTE, every time */
+        mb_block(d, buf);
+        out[i] = d.VoiceState(0).f[0].cut_p;
+    }
+}
+
+static void test_note_random(void)
+{
+    static int16_t buf[FM1_BLOCK * 2];
+
+    printf("\nthe note's random as a modulation source\n");
+
+    /* --- R1. APPENDED. Literals, not the macros, or this would assert that
+     * the macros equal themselves. A stored SOURCE byte 0..12 has to still
+     * name the source it named, which is why PATCH_MAGIC does not move, and
+     * 13 and 14 are now part of that promise too.
+     *
+     * The COUNT is asserted to have GROWN rather than to equal 15. It is the
+     * one number here that is meant to move: the next append moves it again,
+     * and a test that has to be edited by every legitimate change is a test
+     * that gets edited without being read. Everything the count must agree
+     * with is checked against the count in R2. */
+    ok(MD_SRC_NONE == 0 && MD_SRC_LFO1 == 1 && MD_SRC_DRIFT == 5 &&
+       MD_SRC_ENV == 6 && MD_SRC_EN1 == 7 && MD_SRC_VEL == 11 &&
+       MD_SRC_KEY == 12 && MD_SRC_RND == 13 && MD_SRC_RNDQ == 14 &&
+       MD_SRC_COUNT > MD_SRC_RNDQ,
+       "R1: the random sources are APPENDED, bytes 0..12 unchanged",
+       "a source was inserted rather than appended: every stored patch now "
+       "names a different modulator and PATCH_MAGIC would have to move");
+
+    /* --- R2. THE KNOB REACHES THEM, and the label set grew with it. Bug
+     * family 12: five implemented, named, documented sources were once
+     * unselectable because a maximum was a literal beside a growing table. */
+    {
+        int bad_max = 0;
+        for (int s = 0; s < FM1_MD_SLOTS; s++)
+            if (FM1_GDEF[G_MD(s, G_MD_SRC)].max != MD_SRC_COUNT - 1) bad_max++;
+        printf("    SOURCE knob maximum %d, MD_SRC_COUNT - 1 is %d; "
+               "MODSRC label set has %u members, top two \"%s\" \"%s\"\n",
+               (int)FM1_GDEF[G_MD(0, G_MD_SRC)].max, MD_SRC_COUNT - 1,
+               (unsigned)fm1_enum_count(K_MODSRC),
+               FM1_MODSRC_NAME[MD_SRC_RND], FM1_MODSRC_NAME[MD_SRC_RNDQ]);
+        ok(bad_max == 0 &&
+           fm1_enum_count(K_MODSRC) == (uint16_t)MD_SRC_COUNT &&
+           fm1_enum_name(K_MODSRC, 0, MD_SRC_RND) &&
+           fm1_enum_name(K_MODSRC, 0, MD_SRC_RNDQ),
+           "R2: the SOURCE knob reaches both, and both are labelled",
+           "the maximum or the label set is stale, so a source at the top "
+           "of the list cannot be selected or shows as a bare integer");
+    }
+
+    /* --- R3. THE CASE THE WHOLE FEATURE IS: A REPEATED NOTE AT THE SAME
+     * PITCH DRAWS A NEW VALUE. The same note, the same velocity, the same
+     * patch, sixteen times. If the source were read off the gate LEVEL these
+     * would all be identical from the second note on -- which is the bug
+     * this engine has already shipped twice. */
+    {
+        int32_t c[16];
+        int distinct = 0;
+
+        nr_run(nr_a, MD_SRC_RND, c, 16);
+        for (int i = 0; i < 16; i++) {
+            int seen = 0;
+            for (int j = 0; j < i; j++) if (c[j] == c[i]) seen = 1;
+            if (!seen) distinct++;
+        }
+        printf("    RND -> V1 F1CUT, 16 strikes of note 45: cut_p");
+        for (int i = 0; i < 6; i++) printf(" %ld", (long)c[i]);
+        printf(" ... (%d distinct of 16)\n", distinct);
+        ok(distinct >= 14,
+           "R3: a note repeated at the same pitch draws a NEW random value",
+           "the value is stuck: the source is reading the gate LEVEL rather "
+           "than the note-on EDGE, which in DRONE mode never falls");
+        ok(c[0] != c[1],
+           "    and the very first repeat already moves it",
+           "the second note of a patch is identical to the first");
+    }
+
+    /* --- R4. BIPOLAR, AND ABOUT THE KNOB. Sixteen draws must land on both
+     * sides of the unmodulated cutoff. A unipolar random would sit entirely
+     * above it and would be a detune rather than a deviation. */
+    {
+        int32_t c[64];
+        int below = 0, above = 0;
+        int32_t base = 64 * 128;        /* P_F1_CUT 64, unmodulated */
+
+        nr_run(nr_a, MD_SRC_RND, c, 64);
+        for (int i = 0; i < 64; i++) {
+            if (c[i] < base) below++;
+            if (c[i] > base) above++;
+        }
+        printf("    64 draws: %d below the knob, %d above it (base %ld)\n",
+               below, above, (long)base);
+        ok(below >= 16 && above >= 16,
+           "R4: RND is BIPOLAR -- it deviates either side of the knob",
+           "every draw landed on one side: the source is unipolar, so "
+           "adding randomness also moves the average");
+    }
+
+    /* --- R5. IT DOES NOT SLEW, AND THE GLIDE DOES NOT DRAG IT. The same
+     * assertion S5 makes about KEY, for the same reason and against the same
+     * failure: a value that glides to its target is not a random value. */
+    {
+        static fm1::Drone d;
+        int32_t c1, c2, p1, p2;
+
+        d.Init();
+        d.SetGlobal(G_SPREAD, 0);
+        d.SetParam(0, P_F1_TYPE, F_LP);
+        d.SetParam(0, P_F1_CUT, 64);
+        d.SetParam(0, P_GLIDE, 110);
+        mod_slot(d, 0, MD_SRC_RND, mt_voice(0, MD_F1CUT), MC_LIN, 127);
+        d.NoteOn(0, 36, 100);
+        d.SetGate(0, 1);
+        d.SnapParams();
+        mb_block(d, buf);
+
+        d.NoteOn(0, 72, 100);
+        mb_block(d, buf);               /* the block the note lands on */
+        c1 = d.VoiceState(0).f[0].cut_p;
+        p1 = d.VoiceState(0).pitch_now;
+        for (int b = 0; b < 24; b++) mb_block(d, buf);
+        c2 = d.VoiceState(0).f[0].cut_p;
+        p2 = d.VoiceState(0).pitch_now;
+
+        printf("    with GLIDE 110: cut_p %ld then %ld, pitch_now %ld "
+               "then %ld\n", (long)c1, (long)c2, (long)p1, (long)p2);
+        ok(c1 == c2,
+           "R5: the drawn value LANDS with the note, it does not glide to it",
+           "the cutoff is still moving blocks after the note: the random is "
+           "being slewed, which makes it a short strange LFO");
+        ok(p1 != p2,
+           "    while the pitch really is still gliding underneath it",
+           "the glide did nothing, so the test proved nothing");
+    }
+
+    /* --- R6. HELD BETWEEN NOTES, AND THE THREE THINGS THAT ARE NOT NOTES DO
+     * NOT TOUCH IT. A mute, a solo and a bare strike move the gate or the
+     * oscillator; none of them is a note and none may redraw. */
+    {
+        static fm1::Drone d;
+        int32_t a, b2, c3;
+
+        d.Init();
+        d.SetGlobal(G_SPREAD, 0);
+        d.SetParam(0, P_F1_TYPE, F_LP);
+        d.SetParam(0, P_F1_CUT, 64);
+        mod_slot(d, 0, MD_SRC_RND, mt_voice(0, MD_F1CUT), MC_LIN, 127);
+        d.NoteOn(0, 45, 100);
+        d.SnapParams();
+        mb_block(d, buf);
+        a = d.VoiceState(0).f[0].cut_p;
+        for (int i = 0; i < 16; i++) mb_block(d, buf);
+        b2 = d.VoiceState(0).f[0].cut_p;
+        ok(a == b2,
+           "R6: the value is HELD for the whole note, not re-drawn per block",
+           "it moved between notes: the draw is in the block prologue rather "
+           "than in the note drain");
+
+        d.SetGate(0, 0);
+        d.SetGate(0, 1);
+        d.Strike(0);
+        d.NoteOff(0);
+        mb_block(d, buf);
+        c3 = d.VoiceState(0).f[0].cut_p;
+        ok(c3 == a,
+           "    and a mute, a solo, a re-strike and a note-off do not redraw",
+           "something that is not a note drew a new random value");
+    }
+
+    /* --- R7. DETERMINISTIC FROM THE SEED. Two engines, the same seed, the
+     * same notes: the same numbers. This is the property fm1_drift.h states
+     * as the standard for everything random in here, and without it nothing
+     * above could be an assertion. */
+    {
+        int32_t a[32], b2[32];
+        int same = 0;
+
+        nr_run(nr_a, MD_SRC_RND, a, 32);
+        nr_run(nr_b, MD_SRC_RND, b2, 32);
+        for (int i = 0; i < 32; i++) if (a[i] == b2[i]) same++;
+        printf("    two engines, same seed, 32 notes: %d of 32 identical\n",
+               same);
+        ok(same == 32,
+           "R7: the sequence is deterministic from the seed",
+           "two identically-seeded engines diverged: the draw is reading "
+           "state that is not part of the seed");
+    }
+
+    /* --- R8. IT IS NOT THE BRAIDS NOISE STREAM. DroneVoice::rng is swapped
+     * into stmlib::Random around the voice's render, so it IS the
+     * oscillator's noise; a modulation source that drew from it would change
+     * the TIMBRE of a patch as a side effect of somebody filling in a matrix
+     * row, which is a defect no listener could ever attribute to its cause.
+     *
+     * TWO ENGINES, NOT ONE ENGINE TWICE, and that is not fussiness: Init()
+     * on an already-used Drone does not reproduce its first render (see the
+     * note at the end of this section), so a before/after on one object
+     * would be measuring Braids' leftover delay lines. Each of these is
+     * Init'd exactly once from zeroed storage.
+     *
+     * ASSERTED ON THE rng WORD ITSELF as well as on the audio. The audio is
+     * what a player would hear; the word is the exact thing that must not
+     * move, and it says so without a mixer in the way. */
+    {
+        static fm1::Drone da, db;
+        static int16_t plain[FM1_BLOCK * 2], routed[FM1_BLOCK * 2];
+        int differs;
+
+        /* Voice 2 makes the sound and has NOTHING routed to it. Voice 1
+         * carries the RND row, aimed at its own cutoff, and draws a value
+         * every note. */
+        da.Init();
+        da.SetGlobal(G_SPREAD, 0);
+        da.SetParam(1, P_SHAPE, 3);
+        da.NoteOn(1, 50, 100);
+        da.NoteOn(0, 45, 100);
+        da.SnapParams();
+        for (int b = 0; b < 4; b++) mb_block(da, buf);
+        mb_zero(plain, FM1_BLOCK);
+        da.Render(plain, FM1_BLOCK);
+
+        db.Init();
+        db.SetGlobal(G_SPREAD, 0);
+        db.SetParam(1, P_SHAPE, 3);
+        mod_slot(db, 0, MD_SRC_RND, mt_voice(0, MD_F1CUT), MC_LIN, 127);
+        db.NoteOn(1, 50, 100);
+        db.NoteOn(0, 45, 100);
+        db.SnapParams();
+        for (int b = 0; b < 4; b++) mb_block(db, buf);
+        mb_zero(routed, FM1_BLOCK);
+        db.Render(routed, FM1_BLOCK);
+
+        differs = mb_differs(plain, routed, FM1_BLOCK);
+        printf("    a RND row on voice 1: voice 2's noise word %08lX vs "
+               "%08lX, audio %s\n",
+               (unsigned long)da.VoiceState(1).rng,
+               (unsigned long)db.VoiceState(1).rng,
+               differs ? "CHANGED" : "bit-identical");
+        ok(da.VoiceState(0).rng == db.VoiceState(0).rng &&
+           da.VoiceState(1).rng == db.VoiceState(1).rng,
+           "R8: the draw does not touch the Braids noise stream",
+           "a voice's rng moved because a modulation row was added: the "
+           "random is being drawn from DroneVoice::rng");
+        ok(!differs,
+           "    and an unrouted voice renders the same samples either way",
+           "adding a modulation row changed another voice's audio");
+    }
+
+    /* --- R9. THE DISCRETE ONE LANDS ON SEVEN LEVELS AND ON NOTHING ELSE.
+     * Read off the voice state rather than the filter: a histogram of cut_p
+     * would be measuring the cutoff map. Every draw must be an exact
+     * multiple of MD_RNDQ_STEP within MD_RNDQ_LEVELS/2 of zero, every one of
+     * the seven must be reached, and zero must be one of them -- an even
+     * level count could never land on the value the knob is set to. */
+    {
+        static fm1::Drone d;
+        int hits[MD_RNDQ_LEVELS];
+        int off_grid = 0, missing = 0;
+
+        for (int i = 0; i < MD_RNDQ_LEVELS; i++) hits[i] = 0;
+        d.Init();
+        for (int i = 0; i < 700; i++) {
+            d.NoteOn(0, 45, 100);
+            mb_block(d, buf);
+            {
+                int32_t q = d.VoiceState(0).nrndq;
+                int32_t l = q / MD_RNDQ_STEP;
+                if (q != l * MD_RNDQ_STEP ||
+                    l < -(MD_RNDQ_LEVELS / 2) || l > MD_RNDQ_LEVELS / 2)
+                    off_grid++;
+                else
+                    hits[l + MD_RNDQ_LEVELS / 2]++;
+            }
+        }
+        printf("    700 draws over %d levels:", MD_RNDQ_LEVELS);
+        for (int i = 0; i < MD_RNDQ_LEVELS; i++) printf(" %d", hits[i]);
+        printf("  (off-grid %d)\n", off_grid);
+        for (int i = 0; i < MD_RNDQ_LEVELS; i++) if (!hits[i]) missing++;
+        ok(off_grid == 0 && missing == 0,
+           "R9: RNDQ lands on exactly MD_RNDQ_LEVELS values, all reachable",
+           "a draw fell off the grid or a level is unreachable: the "
+           "quantiser's step and level count disagree");
+        ok(MD_RNDQ_LEVELS % 2 == 1 && hits[MD_RNDQ_LEVELS / 2] > 0,
+           "    and ZERO is one of them, so the root note is reachable",
+           "an even level count: the middle of the range -- the note you "
+           "played -- can never be drawn");
+        /* Roughly flat. 700 draws over 7 levels is 100 each; +-40% is wide
+         * enough never to flake and narrow enough to catch a quantiser that
+         * has folded two levels together or clipped an end. */
+        {
+            int lopsided = 0;
+            for (int i = 0; i < MD_RNDQ_LEVELS; i++)
+                if (hits[i] < 60 || hits[i] > 140) lopsided++;
+            ok(lopsided == 0,
+               "    and the seven are drawn about equally often",
+               "the distribution is lumpy: levels are folding together or "
+               "an end of the range is clipped");
+        }
+    }
+
+    /* --- R10. THE TWO ARE INDEPENDENT. They share one per-voice stream and
+     * step it twice a note, rather than RNDQ being a quantisation of RND. If
+     * they were one draw, RNDQ would be a staircase of RND and the pair
+     * could never be patched apart -- a high note would always arrive with a
+     * bright filter. So: the sign of one must not predict the sign of the
+     * other. */
+    {
+        static fm1::Drone d;
+        int agree = 0, n = 0;
+
+        d.Init();
+        for (int i = 0; i < 256; i++) {
+            d.NoteOn(0, 45, 100);
+            mb_block(d, buf);
+            {
+                int32_t a = d.VoiceState(0).nrnd;
+                int32_t q = d.VoiceState(0).nrndq;
+                if (q == 0) continue;       /* the centre level has no sign */
+                n++;
+                if ((a < 0) == (q < 0)) agree++;
+            }
+        }
+        printf("    %d notes with a signed RNDQ: signs agree %d times "
+               "(%d%%)\n", n, agree, n ? agree * 100 / n : 0);
+        ok(n > 100 && agree * 100 / n > 30 && agree * 100 / n < 70,
+           "R10: RND and RNDQ are independent draws, not one value twice",
+           "the two sources agree or disagree far too often: RNDQ is a "
+           "quantisation of RND, so the pair cannot be patched apart");
+    }
+
+    /* --- R11. PER VOICE, LIKE DRIFT. One row aimed at ALL VOICES has to
+     * give each voice its own draw, or it is one random wired three ways. */
+    {
+        static fm1::Drone d;
+        int32_t v0, v1, v2;
+
+        d.Init();
+        for (uint8_t v = 0; v < FM1_VOICES; v++) d.NoteOn(v, 45, 100);
+        mb_block(d, buf);
+        v0 = d.VoiceState(0).nrnd;
+        v1 = d.VoiceState(1).nrnd;
+        v2 = d.VoiceState(2).nrnd;
+        printf("    one note per voice: %ld %ld %ld\n",
+               (long)v0, (long)v1, (long)v2);
+        ok(v0 != v1 && v1 != v2 && v0 != v2,
+           "R11: each voice draws its own, so ALL VOICES is not one random",
+           "two voices drew the same value: the streams are not seeded "
+           "apart, as DRIFT's already are");
+    }
+
+    /* --- R12. DRONE MODE, STATED RATHER THAN DISCOVERED. A voice can sound
+     * without a note arriving -- SetGate alone opens one -- and in that case
+     * the source NEVER RESAMPLES. It is not silent, though: Init draws, so a
+     * patch that has never been played still has a held per-voice offset
+     * rather than a dead row. Both halves are asserted because both are
+     * surprises a player would otherwise find out the hard way. */
+    {
+        static fm1::Drone d;
+        int32_t at_init, after;
+
+        d.Init();
+        at_init = d.VoiceState(0).nrnd;
+        d.SetGate(0, 1);
+        for (int b = 0; b < 32; b++) mb_block(d, buf);
+        after = d.VoiceState(0).nrnd;
+        printf("    never played, gate only: %ld at init, %ld after 32 "
+               "blocks\n", (long)at_init, (long)after);
+        ok(at_init != 0,
+           "R12: a voice that has never been played still holds a value",
+           "the source reads zero until the first note, so a DRONE patch "
+           "with a RND row does nothing at all");
+        ok(after == at_init,
+           "    and without note-ons it never resamples -- gate is not a note",
+           "something other than a note redrew it");
     }
 }
 
@@ -9176,6 +9612,7 @@ int main(void)
     test_no_mid_block_apply();
     test_no_mid_block_note();
     test_note_sources();
+    test_note_random();
     test_modulator_targets();
     test_modulator_feedback();
 

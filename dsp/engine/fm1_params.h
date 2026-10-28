@@ -260,10 +260,61 @@ enum {
  * knob reads in a unit a player knows -- see MD_KEY_Q15 below. */
 #define MD_SRC_VEL   11
 #define MD_SRC_KEY   12
-#define MD_SRC_COUNT 13
+/* THE NOTE'S RANDOM, and its quantised twin. APPENDED for the same reason
+ * VEL and KEY were, and the same consequences follow: bytes 0..12 of every
+ * stored patch keep their meaning, nothing about the SHAPE of a patch
+ * changes, and PATCH_MAGIC does not move. The SOURCE knob's maximum is
+ * `MD_SRC_COUNT - 1` in FM1_GDEF below, so it follows this constant without
+ * a literal to go stale -- which is bug family 12 and the reason that line
+ * is spelled the way it is.
+ *
+ * SAMPLED ON THE NOTE-ON EDGE AND HELD FOR THE NOTE. Not on gate LEVEL: in
+ * DRONE mode -- the default -- a note latches and the gate never falls, so a
+ * level-triggered random would draw once at the first note of a patch and
+ * never again. The drain bumps DroneVoice::strikes on NEV_NOTE_ON and on no
+ * other kind, and the draw happens in exactly that branch, so a note
+ * REPEATED AT THE SAME PITCH draws a new value -- which is the entire point
+ * of the source and is what the two previously-fixed edge bugs in this
+ * engine got wrong.
+ *
+ * NEITHER SLEWS. There is no accumulator and no rate: the value is written
+ * once at the note and read as a constant until the next one. A random that
+ * glided to its new target would be a weird LFO, and DRIFT is already the
+ * instrument's continuous random. Same house convention as VEL and KEY, and
+ * as ApplyPitch tracking pitch_base rather than pitch_now.
+ *
+ * BOTH ARE BIPOLAR, and that is a different answer from VEL on purpose. VEL
+ * is unipolar because a velocity has no negative half -- there is no such
+ * thing as a note struck less than not at all. A random DEVIATION does have
+ * one, and three things follow from giving it one:
+ *
+ *   - the AMOUNT knob's centre detent stays "no modulation", the way it is
+ *     for every LFO and for DRIFT, which is what RND most resembles: it is
+ *     a random modulator, merely one that steps at note rate;
+ *   - turning the randomness up does not also move the AVERAGE. A unipolar
+ *     random on a cutoff would raise the mean brightness as you added
+ *     spread, so one knob would be doing two jobs and you could not set the
+ *     tone and the variation independently;
+ *   - on PITCH it wanders either side of the note you played. A unipolar
+ *     random would transpose the whole melody upward and never down, which
+ *     is a detune with jitter rather than a melody generator.
+ *
+ * TWO SOURCES, ONE STREAM, TWO DRAWS. Each voice owns one LCG and steps it
+ * TWICE at every note -- once for RND and once for RNDQ -- rather than
+ * deriving RNDQ by quantising RND. If they shared a draw they would be
+ * locked together: a high note would always come with a bright filter, and
+ * no amount of patching could separate them. Two draws off one stream costs
+ * one extra multiply-add a note and makes the pair independent while
+ * keeping the state to a single word. Both are drawn UNCONDITIONALLY, even
+ * when nothing is routed to them, so adding or removing a matrix row does
+ * not shift the other source's sequence -- determinism that depends on the
+ * patchbay is not determinism. */
+#define MD_SRC_RND   13
+#define MD_SRC_RNDQ  14
+#define MD_SRC_COUNT 15
 static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
     "---", "LFO1", "LFO2", "LFO3", "LFO4", "DRIFT", "VCA",
-    "EN1", "EN2", "EN3", "EN4", "VEL", "KEY"
+    "EN1", "EN2", "EN3", "EN4", "VEL", "KEY", "RND", "RNDQ"
 };
 
 /* MIDI 1..127 into unipolar Q15. 127 * 258 = 32766, one short of full scale
@@ -285,6 +336,69 @@ static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
  * AMOUNT byte's positive half reaches 63, not 64.) Full scale is reached at
  * five and a third octaves either side, which is wider than the keyboard. */
 #define MD_KEY_Q15(n)  (((int32_t)(n) - MD_KEY_CENTRE) * 512)
+
+/* --- the note's random ----------------------------------------------------
+ *
+ * Sixteen bits of an LCG draw into bipolar Q15. The SAME arithmetic
+ * fm1_drift.h has always used for its targets -- `(u >> 16) - 32768` on the
+ * same generator -- because there is no reason for this instrument to have
+ * two ideas of what a random number is. fm1_lcg_next() in fm1_drift.h is now
+ * the one place the step itself is written.
+ *
+ * Clamped at -32767 rather than letting -32768 through. One draw in 65536
+ * lands there; every other source in the matrix states its range as +-32767
+ * and this one may as well be honest about it. The cost is a compare at note
+ * rate, which is nothing. */
+#define MD_RND_Q15(u)  ((int32_t)((uint32_t)(u) & 0xFFFFu) - 32768)
+
+/* HOW MANY LEVELS THE DISCRETE RANDOM HAS. SEVEN, and the number is the
+ * whole feature -- a quantiser with the wrong level count is either a
+ * continuous random with stairs or a coin toss.
+ *
+ * Seven because:
+ *
+ * 1. IT IS ODD, SO ZERO IS ONE OF THEM. The middle level is exactly 0, which
+ *    means "the value you set the knob to" -- the note you played, the
+ *    cutoff you dialled. A melody generator that can never play the root is
+ *    not a melody generator, and an even level count can never land on the
+ *    centre at all. This is the constraint that rules out 4, 8 and 16, which
+ *    are otherwise the convenient numbers.
+ *
+ * 2. SEVEN IS THE SIZE OF A SCALE. It is the count a listener already has an
+ *    ear for -- the number of distinct pitches a melody in a key draws from
+ *    -- so a run of notes off this source reads as a tune rather than as a
+ *    list of numbers.
+ *
+ * 3. IT IS WHERE REPETITION BECOMES AUDIBLE. That is the measurable half of
+ *    the argument. With N levels drawn uniformly, a four-note phrase repeats
+ *    at least one of its levels with probability 1 - (N-1)(N-2)(N-3)/N^3:
+ *    81% at N=4, 48% at N=7, 23% at N=16. At four levels nearly every phrase
+ *    repeats and the thing sounds like a two-note alternation; at sixteen a
+ *    repeat is rare enough that nothing ever rhymes and it is heard as
+ *    noise. Around half is where a phrase has SHAPE -- figures that come
+ *    back, but not every bar.
+ *
+ * What one level is WORTH depends on the destination and on AMOUNT, and that
+ * is a property of the matrix rather than of this constant: PITCH scales a
+ * full-scale source to +-12 semitones, so at full AMOUNT the seven outcomes
+ * are a major third apart and at half AMOUNT a whole tone apart. Both are
+ * usable on the first try, which is the test a default has to pass. */
+#define MD_RNDQ_LEVELS 7
+
+/* One level, in Q15. 32766 / 3, so the seven levels are -32766, -21844,
+ * -10922, 0, +10922, +21844, +32766: symmetric, with an EXACT zero in the
+ * middle and the ends one short of full scale (which is where MD_VEL_Q15
+ * stops too, for the same "monotonic in one multiply" reason). */
+#define MD_RNDQ_STEP   10922
+
+/* Sixteen bits of a draw onto that grid. `u * 7 >> 16` is a 32-bit multiply
+ * and a shift -- NO DIVISION, which is the dsp/ rule -- and maps 0..65535
+ * onto 0..6 with a bias of one part in ten thousand between the levels,
+ * which is well under the ear and well under anything a test could resolve.
+ * Subtracting LEVELS/2 centres it; multiplying by the step spreads it. */
+#define MD_RNDQ_Q15(u)                                                     \
+    ((((int32_t)((((uint32_t)(u) & 0xFFFFu) * MD_RNDQ_LEVELS) >> 16))      \
+      - (MD_RNDQ_LEVELS / 2)) * MD_RNDQ_STEP)
 
 /* --- what a modulation slot can reach ------------------------------------
  *

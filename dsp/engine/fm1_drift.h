@@ -16,6 +16,28 @@
 #include "../shared/fm1_fixed.h"
 #include "fm1_lfo.h"
 
+/* THE ONE LINEAR CONGRUENTIAL STEP THIS INSTRUMENT USES.
+ *
+ * Numerically what fm1_drift_block has always written inline -- Numerical
+ * Recipes' 1664525 / 1013904223 on a 32-bit word -- lifted out so there is
+ * exactly one place that says what "random" means here. The note's random
+ * (MD_SRC_RND, see fm1_params.h) uses it too, and two generators with two
+ * sets of constants is how two things that should sound related stop being.
+ *
+ * TAKE THE HIGH BITS. The low bits of an LCG have short periods -- bit 0
+ * alternates -- so every caller shifts right by 16 and uses the top half,
+ * which is what drift already did and the reason the shift is in the callers
+ * rather than hidden in here.
+ *
+ * No multiplier state and no struct: the caller owns the word, which is what
+ * lets a voice keep its modulation stream separate from the Braids noise
+ * stream it must not disturb. */
+static inline uint32_t fm1_lcg_next(uint32_t *s)
+{
+    *s = *s * 1664525u + 1013904223u;
+    return *s;
+}
+
 typedef struct {
     uint32_t rng;
     uint32_t phase;     /* wraps once per drift cycle; the rate IS a rate */
@@ -55,10 +77,8 @@ static inline int32_t fm1_drift_block(fm1_drift_t *d, int32_t rate_q8, uint8_t d
      * one survived because the knob said 0..127 and nobody could tell what
      * it was supposed to be doing. */
     d->phase += inc;
-    if (d->phase < prev) {              /* wrapped: pick somewhere new */
-        d->rng = d->rng * 1664525u + 1013904223u;
-        d->target = (int32_t)((d->rng >> 16) & 0xFFFFu) - 32768;
-    }
+    if (d->phase < prev)                /* wrapped: pick somewhere new */
+        d->target = (int32_t)((fm1_lcg_next(&d->rng) >> 16) & 0xFFFFu) - 32768;
 
     /* Glide toward it at a rate proportional to the cycle, so the movement
      * stays continuous instead of stepping -- a fast drift that crawled

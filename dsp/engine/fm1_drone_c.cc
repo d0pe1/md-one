@@ -117,6 +117,8 @@ static_assert(FD_MD_SRC_ENV   == MD_SRC_ENV,    "mod source mirror drifted");
 static_assert(FD_MD_SRC_EN1   == MD_SRC_EN1,    "mod source mirror drifted");
 static_assert(FD_MD_SRC_VEL   == MD_SRC_VEL,    "mod source mirror drifted");
 static_assert(FD_MD_SRC_KEY   == MD_SRC_KEY,    "mod source mirror drifted");
+static_assert(FD_MD_SRC_RND   == MD_SRC_RND,    "mod source mirror drifted");
+static_assert(FD_MD_SRC_RNDQ  == MD_SRC_RNDQ,   "mod source mirror drifted");
 static_assert(FD_MD_SRC_COUNT == MD_SRC_COUNT,  "mod source mirror drifted");
 /* The matrix. Every one of these is a literal on the C side and an enum on
  * the C++ side, and the target bases are the ones worth asserting: they are

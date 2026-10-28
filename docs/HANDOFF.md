@@ -265,7 +265,13 @@ per-segment curves + trigger + loop), all available as matrix sources.
 CURVE / AMOUNT`, one per knob on one page (MOD → MATRIX), ALGORITHM walking
 the rows in a seven-row window with a live bar per row.
 
-- Sources: `---`, LFO1-4, DRIFT, VCA, EN1-4 (`MD_SRC_*`).
+- Sources: `---`, LFO1-4, DRIFT, VCA, EN1-4, VEL, KEY, RND, RNDQ
+  (`MD_SRC_*`, `MD_SRC_COUNT` 15). The last four are per-voice and sampled
+  at the note-on EDGE — the `strikes` counter, not the gate level — and held
+  without slewing until the next note. RND is a continuous random, RNDQ the
+  same thing quantised to `MD_RNDQ_LEVELS` (7) steps with an exact zero in
+  the middle. Appended, so stored SOURCE bytes keep their meaning and
+  `PATCH_MAGIC` does not move.
 - Targets: a flat byte, **139 of them** (`MT_NTARGET` is 140 counting NONE),
   grouped so SHIFT + the target knob jumps an INSTANCE — 3 voices × 16
   destinations (`MD_NDEST`), an **ALL VOICES** run of 16, 4 FX channels × 16
