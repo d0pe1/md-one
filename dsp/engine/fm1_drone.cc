@@ -338,6 +338,48 @@ void Drone::Init(uint32_t seed)
         lfo_trig_[n] = ENT_FREE;
         lfo_gate_[n] = 0;
     }
+    /* AND THEN PUT THE TABLE'S VALUES IN FORCE, because fm1_lfo_init has
+     * just overwritten them with ITS defaults.
+     *
+     * The g_[] loop above runs first and only RECORDS: it writes what the
+     * table says without pushing it anywhere. For almost every global the
+     * two agree, so this never showed. LFO3 is the one place they do not --
+     * FM1_GDEF defaults its MODE to SMOOTH, fm1_lfo_init leaves every LFO on
+     * SINE -- so a fresh boot RAN SINE while the screen, the patch dump and
+     * every host read SMOOTH.
+     *
+     * And it could not be corrected by hand, which is what made it nasty:
+     * ApplyGlobal short-circuits when g_[param] already holds the value, so
+     * turning the knob to SMOOTH did nothing because the engine was already
+     * certain it was there. Only passing through another mode and back could
+     * clear it.
+     *
+     * Found by an agent whose LFO3 SLEW row read dead in a sweep whose
+     * wiring was perfect. The same Init() incompleteness has now been
+     * reported independently by four of them, which is what finally made it
+     * worth code rather than another note.
+     *
+     * Scoped to the LFO block deliberately. The general rule -- never record
+     * a value that has not been pushed -- would have Init apply all 312, and
+     * that is a bigger change than this bug justifies: ApplyGlobal reaches
+     * fx_chan_set_type, which owes a 32 KiB line clear per channel. This
+     * closes the one place they actually disagree; the test added beside it
+     * is what will catch the next one. */
+    for (uint8_t n = 0; n < FM1_LFOS; n++)
+        for (uint8_t j = 0; j < G_LFO_STRIDE; j++) {
+            fm1_gidx_t i = (fm1_gidx_t)G_LFO(n, j);
+            uint8_t    d = FM1_GDEF[i].def;
+            /* THE SHORT-CIRCUIT HAS TO BE OPENED FIRST. ApplyGlobal returns
+             * immediately when g_[param] already equals the value, and the
+             * loop above has just recorded every default -- so pushing them
+             * straight back is a no-op. It was exactly that, silently, until
+             * the test below was run against it.
+             *
+             * 255 is outside the range of every LFO control (the widest is
+             * 127), so it can never collide with a real default. */
+            g_[i] = 0xFFu;
+            ApplyGlobal(i, d);
+        }
     /* The meters and the SUM trace. Easy to forget because the engine lives
      * in .pool on the device, which the loader zeroes at boot -- so a field
      * left out of here is correct on hardware and garbage anywhere else.

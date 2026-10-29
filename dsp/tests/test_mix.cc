@@ -4167,6 +4167,63 @@ static void test_bypassed_filter_no_coeffs(void)
        "the skip latches: a bypassed filter stays deaf after it is enabled");
 }
 
+/* --- INIT MUST PUT THE TABLE'S LFO DEFAULTS IN FORCE, NOT JUST RECORD THEM
+ *
+ * Init fills g_[] from FM1_GDEF and then calls fm1_lfo_init, which resets
+ * every LFO to ITS OWN defaults. For almost every global the two agree, so
+ * the gap was invisible -- except LFO3, whose MODE the table defaults to
+ * SMOOTH while fm1_lfo_init leaves it on SINE. A fresh boot ran SINE while
+ * the screen, the patch dump and every host read SMOOTH.
+ *
+ * The knob could not fix it either: ApplyGlobal short-circuits when g_[param]
+ * already holds the value, so selecting SMOOTH did nothing at all.
+ *
+ * Which is why this compares BEHAVIOUR rather than reading g_[] -- g_[] is
+ * the thing that was lying. The reference engine is forced through another
+ * mode and back, the only route past the short-circuit, so it genuinely
+ * holds what the table asks for. */
+static void test_init_lfo_in_force(void)
+{
+    static int16_t buf[FM1_BLOCK * 2];
+
+    printf("\nInit puts the table's LFO defaults in force\n");
+
+    for (uint8_t n = 0; n < FM1_LFOS; n++) {
+        fm1::Drone a, b;
+        fm1_gidx_t m    = (fm1_gidx_t)G_LFO(n, G_LFO_MODE);
+        uint8_t    want = FM1_GDEF[m].def;
+        uint8_t    away = (uint8_t)(want == 0u ? 1u : 0u);
+        int        same = 1, k;
+
+        /* AMOUNT first, on both, because it defaults to ZERO -- without it
+         * LfoValue is 0 whatever the wave and this test compares nothing.
+         * It did, until the red run caught it. */
+        a.Init();                       /* as the instrument boots */
+        a.SetGlobal((fm1_gidx_t)G_LFO(n, G_LFO_AMT), 127);
+        a.SnapParams();
+
+        b.Init();                       /* the same, but actually applied */
+        b.SetGlobal((fm1_gidx_t)G_LFO(n, G_LFO_AMT), 127);
+        b.SetGlobal(m, away);
+        b.SnapParams();
+        b.SetGlobal(m, want);
+        b.SnapParams();
+
+        for (k = 0; k < 64 && same; k++) {
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            a.Render(buf, FM1_BLOCK);
+            for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) buf[i] = 0;
+            b.Render(buf, FM1_BLOCK);
+            if (a.LfoValue(n) != b.LfoValue(n)) same = 0;
+        }
+
+        printf("    LFO%u default MODE %u: %s\n", (unsigned)(n + 1u),
+               (unsigned)want, same ? "in force" : "RECORDED BUT NOT IN FORCE");
+        ok(same, "Init puts the table's LFO mode in force",
+           "g_[] claims a mode the engine does not hold, and the knob cannot fix it");
+    }
+}
+
 static void test_mod_unroute_restores(void)
 {
     printf("\nunplugging a matrix row restores the voice parameter\n");
@@ -9822,6 +9879,7 @@ int main(void)
     test_matrix_reach();
     test_voice_dest_reach();
     test_bypassed_filter_no_coeffs();
+    test_init_lfo_in_force();
     test_mod_unroute_restores();
     test_mod_target_wrap();
     test_fx_label_matches_behaviour();
