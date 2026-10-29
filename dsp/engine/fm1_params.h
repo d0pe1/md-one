@@ -526,7 +526,15 @@ static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
 #define MT_LFO_PHASE  2
 #define MT_LFO_JIT    3
 #define MT_LFO_ENERGY 4
-#define MT_LFO_N      5      /* MODE, TRIG and POL are enums: see above */
+/* SLEW, added in the same breath as the control itself and for a reason
+ * that is purely arithmetic: every target byte above MT_LBASE is moving
+ * anyway this release, so the FIVE places adding a sixth LFO sub would
+ * normally cost -- MT_EBASE, MT_CBASE, MT_NTARGET, the SHIFT ladder and the
+ * PATCH_MAGIC bump -- are already being paid. Deferring it to the next
+ * release would buy nothing and cost a second bump. It is continuous, so
+ * unlike MODE/TRIG/POL it is a legitimate thing to sweep. */
+#define MT_LFO_SLEW   5
+#define MT_LFO_N      6      /* MODE, TRIG and POL are enums: see above */
 
 /* The modulation envelope's seven continuous controls. They are G_EN_ATK
  * through G_EN_RCRV in that order, so a sub IS the G_EN offset and there is
@@ -715,7 +723,7 @@ static const char *const FM1_MTGLO_NAME[MT_GLO_N] = { "MASTER", "SPREAD", "GAIN"
  * curves, and a shared list with a shorter count would be a table whose
  * length is a lie the day somebody reads past it. */
 static const char *const FM1_MTLFO_NAME[MT_LFO_N] = {
-    "RATE", "AMT", "PHASE", "JIT", "ENERGY"
+    "RATE", "AMT", "PHASE", "JIT", "ENERGY", "SLEW"
 };
 static const char *const FM1_MTEN_NAME[MT_EN_N] = {
     "ATK", "HOLD", "DEC", "SUS", "REL", "ACRV", "RCRV"
@@ -930,14 +938,22 @@ enum {
      * per-voice on purpose: per-voice independence is already what the drift
      * gives, and what these add is the opposite, all four voices moving
      * together (fm1_lfo.h). */
+    /* SLEW IS THE NINTH, AND IT IS APPENDED INSIDE THE STRIDE rather than
+     * bolted on at the end of the table. That costs a PATCH_MAGIC bump --
+     * every global above the LFOs moves by four -- and it was chosen over
+     * the free alternatives knowingly: a control that belongs to an LFO has
+     * to live at a fixed offset from that LFO's base or G_LFO(n, j), the
+     * descriptor's LFO block, the page's subject stride and the matrix's
+     * FM1_MTLFO_OFF all stop being arithmetic and start being tables.
+     * tools/fm1_patch_e7_to_e8.py is the price, paid once, offline. */
     G_LFO1_RATE, G_LFO1_AMT, G_LFO1_PHASE, G_LFO1_MODE,
-    G_LFO1_JIT,  G_LFO1_ENG,  G_LFO1_TRIG,  G_LFO1_POL,
+    G_LFO1_JIT,  G_LFO1_ENG,  G_LFO1_TRIG,  G_LFO1_POL,  G_LFO1_SLEW,
     G_LFO2_RATE, G_LFO2_AMT, G_LFO2_PHASE, G_LFO2_MODE,
-    G_LFO2_JIT,  G_LFO2_ENG,  G_LFO2_TRIG,  G_LFO2_POL,
+    G_LFO2_JIT,  G_LFO2_ENG,  G_LFO2_TRIG,  G_LFO2_POL,  G_LFO2_SLEW,
     G_LFO3_RATE, G_LFO3_AMT, G_LFO3_PHASE, G_LFO3_MODE,
-    G_LFO3_JIT,  G_LFO3_ENG,  G_LFO3_TRIG,  G_LFO3_POL,
+    G_LFO3_JIT,  G_LFO3_ENG,  G_LFO3_TRIG,  G_LFO3_POL,  G_LFO3_SLEW,
     G_LFO4_RATE, G_LFO4_AMT, G_LFO4_PHASE, G_LFO4_MODE,
-    G_LFO4_JIT,  G_LFO4_ENG,  G_LFO4_TRIG,  G_LFO4_POL,
+    G_LFO4_JIT,  G_LFO4_ENG,  G_LFO4_TRIG,  G_LFO4_POL,  G_LFO4_SLEW,
     /* The four mix buses. Each sums whatever points at it, applies a level
      * and a pan, and goes to the main output -- there is no DEST here on
      * purpose (fm1_route.h). Appended rather than placed beside the
@@ -1111,7 +1127,7 @@ typedef char fm1_global_index_fits_a_halfword[NGPARAM <= 65534 ? 1 : -1];
 
 /* LFO n (0-based), control j. Same shape as G_FX(). */
 #define G_LFO_BASE   G_LFO1_RATE
-#define G_LFO_STRIDE 8
+#define G_LFO_STRIDE 9
 #define G_LFO(n, j)  (G_LFO_BASE + (n) * G_LFO_STRIDE + (j))
 #define G_LFO_RATE   0
 #define G_LFO_AMT    1
@@ -1121,6 +1137,13 @@ typedef char fm1_global_index_fits_a_halfword[NGPARAM <= 65534 ? 1 : -1];
 #define G_LFO_ENG    5      /* how far the random modes jump */
 #define G_LFO_TRIG   6      /* FREE, or restart with a voice */
 #define G_LFO_POL    7      /* LFP_* -- which half of the swing comes out */
+/* EIGHT, not inserted beside ENERGY where it belongs by subject. The eight
+ * offsets above are what fm1_drone_c.h mirrors, what the descriptor issues
+ * as control indices and what a host's automation lane stores; appending
+ * leaves every one of them where it was and confines the damage to the
+ * STRIDE -- which is one renumbering of the globals above the LFOs rather
+ * than that plus a reshuffle inside every LFO. */
+#define G_LFO_SLEW   8      /* how much of the cycle a random mode ramps over */
 
 /* A MODULATION TARGET'S LFO SUB -> THE LFO CONTROL IT NAMES.
  *
@@ -1132,7 +1155,7 @@ typedef char fm1_global_index_fits_a_halfword[NGPARAM <= 65534 ? 1 : -1];
  * Declared here rather than beside MT_LFO_N because it needs the G_LFO_*
  * offsets, which the patchbay's layout puts below the target map. */
 static const uint8_t FM1_MTLFO_OFF[MT_LFO_N] = {
-    G_LFO_RATE, G_LFO_AMT, G_LFO_PHASE, G_LFO_JIT, G_LFO_ENG
+    G_LFO_RATE, G_LFO_AMT, G_LFO_PHASE, G_LFO_JIT, G_LFO_ENG, G_LFO_SLEW
 };
 
 /* THE ENVELOPE AND VCA SUBS ARE OFFSETS, NOT TABLE INDICES, and these hold
@@ -1256,7 +1279,21 @@ enum {
      * needs the CHANNEL'S ROOM as well as the knob -- the four rooms' loop
      * lengths differ by a factor of 2.7 and their RT60s by sixteen. Resolved
      * the way FM1_FX_PN's labels are resolved, from the sibling slot. */
-    K_RVSEC
+    K_RVSEC,
+    /* AN LFO'S SLEW, SHOWN AS THE FRACTION OF THE CYCLE IT RAMPS OVER.
+     *
+     * Not K_PCT, and the difference is the whole point of the control. K_PCT
+     * prints v * 100 / 127 -- the KNOB'S position as a percentage -- and the
+     * slew knob is a SQUARE taper, so at 90 it would read "70%" while the
+     * engine ramps over 50.2% of the cycle. A number with a unit attached is
+     * a promise (see K_CENTS above, which is here for the same reason), and
+     * this one would be broken by a factor of 1.4 across most of the travel.
+     *
+     * ui_slew in firmware/src/ui.c prints it from the SAME expression
+     * fm1_lfo_set_slew runs on, so the screen and the ramp cannot disagree.
+     * Zero reads STEP rather than "0.000%", because zero is not a small
+     * slew -- it is the hard edge, bit-identical to S&H. */
+    K_SLEW
 };
 
 typedef struct {
@@ -1561,6 +1598,13 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_LFO1_ENG]   = {"LFO1 ENERGY",127,127, K_PCT,     0},
     [G_LFO1_TRIG]  = {"LFO1 TRIG",    3,   0, K_ENTRIG,  0},
     [G_LFO1_POL]   = {"LFO1 POL",     2,   0, K_LFOPOL,  0},
+    /* SLEW DEFAULTS TO FULL, and that is the compatibility decision as well
+     * as the musical one: 127 is a ramp across the whole cycle, which is
+     * exactly what LFO_SMOOTH has always done. So every LFO already set to
+     * SMOOTH -- including LFO3's factory default -- sounds the same with
+     * this control in the table as it did without it, and the converter can
+     * stamp the default into an old patch and change nothing. */
+    [G_LFO1_SLEW]  = {"LFO1 SLEW",127, 127, K_SLEW,    0},
     [G_LFO2_RATE]  = {"LFO2 RATE",127,  30, K_RATE,    0},
     [G_LFO2_AMT]   = {"LFO2 AMOUNT",127,   0, K_NUM,     0},
     [G_LFO2_PHASE] = {"LFO2 PHASE",127,  32, K_NUM,     0},
@@ -1569,6 +1613,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_LFO2_ENG]   = {"LFO2 ENERGY",127,127, K_PCT,     0},
     [G_LFO2_TRIG]  = {"LFO2 TRIG",    3,   0, K_ENTRIG,  0},
     [G_LFO2_POL]   = {"LFO2 POL",     2,   0, K_LFOPOL,  0},
+    [G_LFO2_SLEW]  = {"LFO2 SLEW",127, 127, K_SLEW,    0},
     [G_LFO3_RATE]  = {"LFO3 RATE",127,  18, K_RATE,    0},
     [G_LFO3_AMT]   = {"LFO3 AMOUNT",127,   0, K_NUM,     0},
     [G_LFO3_PHASE] = {"LFO3 PHASE",127,  64, K_NUM,     0},
@@ -1577,6 +1622,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_LFO3_ENG]   = {"LFO3 ENERGY",127,127, K_PCT,     0},
     [G_LFO3_TRIG]  = {"LFO3 TRIG",    3,   0, K_ENTRIG,  0},
     [G_LFO3_POL]   = {"LFO3 POL",     2,   0, K_LFOPOL,  0},
+    [G_LFO3_SLEW]  = {"LFO3 SLEW",127, 127, K_SLEW,    0},
     [G_LFO4_RATE]  = {"LFO4 RATE",127,  36, K_RATE,    0},
     [G_LFO4_AMT]   = {"LFO4 AMOUNT",127,   0, K_NUM,     0},
     [G_LFO4_PHASE] = {"LFO4 PHASE",127,  96, K_NUM,     0},
@@ -1585,6 +1631,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_LFO4_ENG]   = {"LFO4 ENERGY",127,127, K_PCT,     0},
     [G_LFO4_TRIG]  = {"LFO4 TRIG",    3,   0, K_ENTRIG,  0},
     [G_LFO4_POL]   = {"LFO4 POL",     2,   0, K_LFOPOL,  0},
+    [G_LFO4_SLEW]  = {"LFO4 SLEW",127, 127, K_SLEW,    0},
 
     /* Last, because the mix buses are last in the enum and C++ wants
      * designated initialisers in declaration order. */

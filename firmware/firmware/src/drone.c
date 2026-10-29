@@ -587,11 +587,49 @@ typedef struct {
  * unchanged, so nothing would have caught this: the patch would load
  * cleanly and just sound wrong, which is the quiet loss this magic exists
  * to prevent. */
-/* ===> E6 -> E7 IS OWED AND HAS NOT BEEN TAKEN. <===
+/* E7 -> E8: THE LFOs GREW A NINTH CONTROL, AND THE STRIDE MOVED WITH IT.
  *
- * NOT BUMPED HERE because the change that needs it was made under an
- * instruction not to touch this constant. The owner has to choose; this
- * note is so the choice is made knowingly rather than discovered later.
+ * G_LFO_STRIDE went 8 -> 9 for SLEW, which is one new byte per LFO and FOUR
+ * new bytes in the middle of the global table -- so every global above the
+ * LFOs slid up by four. g[] goes 308 -> 312 and sizeof(patch_t) with it, so
+ * the FM-Bridge's size check refuses an E7 image on arrival rather than
+ * misreading it; but the device's own flash has no size check, which is why
+ * the magic has to move as well.
+ *
+ * The damage is exact and worth writing down, because the converter
+ * implements precisely this list:
+ *
+ *   g[103..134]  the four LFOs, eight bytes each. Each LFO keeps its eight
+ *                in order and gains a ninth, SLEW, at its end. Stamped at
+ *                127 -- full slew, which is what LFO_SMOOTH has always done
+ *                -- so a converted patch sounds identical.
+ *   g[135..306]  the envelopes, the mix buses and the whole matrix: the same
+ *                bytes, four places higher.
+ *   g[307]       OUT GAIN, now g[311].
+ *
+ * AND THE MATRIX TARGET BYTES MOVED, which is the half a straight memmove
+ * would miss. MT_LFO_N went 5 -> 6, so an LFO's run of targets is six wide
+ * instead of five:
+ *
+ *   t <  140     unchanged. Voices, ALL, FX, MIX, the three globals.
+ *   140..159     an LFO target: inst = (t-140)/5, sub = (t-140)%5, and the
+ *                new byte is 140 + inst*6 + sub. LFO1 is unmoved, LFO2
+ *                shifts one, LFO3 two, LFO4 three.
+ *   >= 160       the envelope and VCA runs, +4. MT_EBASE 160 -> 164,
+ *                MT_CBASE 188 -> 192, MT_NTARGET 203 -> 207.
+ *
+ * NOTHING ELSE CHANGED MEANING. No byte is reinterpreted, no range moved,
+ * no default was redialled -- it is a pure insertion, which is exactly the
+ * case a converter CAN handle faithfully. Hence tools/fm1_patch_e7_to_e8.py,
+ * and hence it being offline: an E7 patch is a file on a host, where a
+ * migration is testable, and not a code path in an instrument.
+ *
+ * ===> THE E6 -> E7 BUMP THAT WAS OWED IS TAKEN IN THE SAME STEP. <===
+ *
+ * It had not been taken because the change that needed it was made under an
+ * instruction not to touch this constant. One bump covers both: there is no
+ * ordering in which a patch is valid between them, and the converter deals
+ * with the E7 layout the firmware actually shipped.
  *
  * THREE INDEPENDENT REASONS, any one of which alone would earn a bump:
  *
@@ -631,8 +669,12 @@ typedef struct {
  * Reason 2 is why a MIGRATION is not obviously worth writing: the arithmetic
  * for reasons 1 and 1b is trivial on its own, but it would faithfully restore
  * rows that were already pointing at the wrong parameter. Refusing the patch
- * is the honest outcome, which is exactly what a bump does. */
-#define PATCH_MAGIC 0xE7
+ * is the honest outcome, which is exactly what a bump does.
+ *
+ * (That argument is about E6 patches and it still stands: the converter does
+ * not claim to rescue one. It converts the E7 LAYOUT -- which is what every
+ * patch currently on a device and in the owner's backups is.) */
+#define PATCH_MAGIC 0xE8
 
 static void patch_store(patch_t *q)
 {

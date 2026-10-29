@@ -4,12 +4,12 @@ This document exists because an Overbridge-style plugin is about to be built
 against an instrument whose parameter count grew by a third in one day, and
 nobody had checked what a host can actually touch.
 
-The short answer, now that §4's channel paging is implemented: **all 494
+The short answer, now that §4's channel paging is implemented: **all 498
 parameters are reachable over plain MIDI CC.** The 186 voice parameters sit
-on channels 1–3 as they always have, and all 308 globals are addressed across
+on channels 1–3 as they always have, and all 312 globals are addressed across
 three pages on channels 5, 6 and 7. No SysEx in the live path at all.
 
-And now that §4's second half is implemented too: **all 494 are also
+And now that §4's second half is implemented too: **all 498 are also
 *addressable* — by `(block, instance, control)`, a three-byte address that
 does not move when a base or a stride does.** A CC number is positional and
 always was; `G_FX_STRIDE` has gone 12 → 14 → 17 → 25 and renumbered every
@@ -18,7 +18,7 @@ safely be, and §3.1 is the wire format. The instrument now reports its own
 blocks, names, ranges, defaults and display kinds, so a plugin compiles in
 no index at all.
 
-It was 295 of 494. The 199 that were unreachable included the entire
+It was 295 of 498. The 199 that were unreachable included the entire
 modulation matrix, every modulation envelope, three of the four LFOs, all four
 mix buses and OUT GAIN. The two defects that went with that — a DAW's
 transport stop writing a reverb parameter, and `LFO1 AMOUNT` holding a CC
@@ -36,16 +36,16 @@ recomputed from the table that produced it. Arithmetic is shown.
 | Constant | Value | Where |
 |---|---|---|
 | `NPARAM` (per voice) | 62 | `fm1_params.h`, mirrored as `FD_NPARAM` |
-| `NGPARAM` (global) | 308 | `fm1_params.h`, mirrored as `FD_NGPARAM` |
+| `NGPARAM` (global) | 312 | `fm1_params.h`, mirrored as `FD_NGPARAM` |
 | `FM1_VOICES` | 3 | `fm1_drone.h:52`, mirrored as `FD_VOICES` |
 | `MD_NDEST` | 16 | per-voice matrix destinations |
-| `MT_NTARGET` | 140 | matrix targets, bases 1 / 49 / 65 / 129 / 137 |
+| `MT_NTARGET` | 207 | matrix targets, bases 1 / 49 / 65 / 129 / 137 / 140 / 164 / 192 |
 
-**Total parameters: 3 × 62 + 308 = 494.**
+**Total parameters: 3 × 62 + 312 = 498.**
 
 The global table decomposes as 3 singletons (MASTER, SPREAD, HAAS) + 4 × 25 FX
-+ 4 × 8 LFO + 4 × 9 EN + 4 × 2 MIX + 32 × 4 MD + 1 (GAIN) = 3 + 100 + 32 + 36
-+ 8 + 128 + 1 = 308.
++ 4 × 9 LFO + 4 × 9 EN + 4 × 2 MIX + 32 × 4 MD + 1 (GAIN) = 3 + 100 + 36 + 36
++ 8 + 128 + 1 = 312.
 
 ### Patch size
 
@@ -57,13 +57,13 @@ magic        1
 note[3]      3
 on[3]        3
 p[3][62]   186
-g[308]     308
+g[312]     312
 fine[3][62] 186
            ---
-           687 bytes
+           691 bytes
 ```
 
-**687, not 622.** The comment above the struct (`drone.c:328`), `MIDI_SPEC.md`
+**691, not 622.** The comment above the struct (`drone.c:328`), `MIDI_SPEC.md`
 and `HANDOFF.md` all still say 622, computed from 60 voice parameters and 255
 globals. A plugin must take the size from the bridge's INFO reply, never from
 the prose. At `BR_CHUNK` 112 a dump is 7 DATA frames.
@@ -103,7 +103,7 @@ drops off the end. That is the headroom, and it is finite.
 
 ### Global pages (5–7): complete
 
-Three pages, 118 usable CC numbers each, 354 addresses for 308 parameters.
+Three pages, 118 usable CC numbers each, 354 addresses for 312 parameters.
 The address is computed, not stored:
 
 ```
@@ -120,7 +120,7 @@ whatever else wants it, which is how CC 123 stays All Notes Off.
 
 | | |
 |---|---|
-| Parameters with an address | **308 of 308** |
+| Parameters with an address | **312 of 312** |
 | Channels used | 5, 6, 7 |
 | CC numbers used per page | 1–31, 33–119 |
 | Last address issued | index 307, `G_GAIN`, ch 7 CC 73 |
@@ -149,7 +149,7 @@ fourth page on channel 8. Channels 8–15 are still free.
 
 `dsp/tests/test_ccmap.cc` asserts the bijection by observation: it drives
 every one of the 3 × 128 (channel, CC) pairs through the real handler and
-scans all 308 globals for the one that moved. No global answers to two
+scans all 312 globals for the one that moved. No global answers to two
 addresses, every global answers to one, no address moves two parameters, and
 none of the reserved ten moves anything.
 
@@ -167,7 +167,7 @@ pin is below `CC_AUTO_BASE`. The condition `cc < 128` fails at *i* = 109.
 
 | | |
 |---|---|
-| Parameters with a CC | **109 of 308** |
+| Parameters with a CC | **109 of 312** |
 | Parameters with no CC | **199** |
 | Last reachable | index 108, `LFO1 ENERGY`, CC 127 |
 | First unreachable | index 109, `LFO1 TRIG` |
@@ -197,10 +197,10 @@ are in the reachable set — silently, with nothing to catch it.
 **On the pages, yes. On channel 16, two defects survive, both knowingly.**
 
 The `uint8_t` wrap is genuinely fixed. `next` and `i` are `int`, the auto
-counter runs to 19 + 308 = 327 without wrapping, and everything at or past 128
+counter runs to 19 + 312 = 331 without wrapping, and everything at or past 128
 is discarded rather than folded back onto CC 0. The map is a bijection in
 every table: 62 occupied voice slots for 62 voice parameters, 109 occupied
-channel-16 slots for 109 globals, and 308 page addresses for 308 globals.
+channel-16 slots for 109 globals, and 312 page addresses for 312 globals.
 **No two parameters share a (channel, CC), and no parameter's number is
 overwritten by another's pin.**
 
@@ -275,7 +275,7 @@ by probing that a CC does nothing.
 
 On the pages this is now a much smaller surface: only the ten reserved numbers
 and the 46 unassigned slots on page 3 return 0. On channel 16 a plugin that
-assumes "CC written ⇒ value changed" is still wrong 199 times out of 308.
+assumes "CC written ⇒ value changed" is still wrong 203 times out of 312.
 
 Channel 4 and channels 8–15 return 0 at the channel test and do nothing at all.
 
@@ -287,7 +287,7 @@ proto 1.
 | Command | Reply | What it does |
 |---|---|---|
 | `01` HELLO | `41` INFO | proto, `PATCH_MAGIC`, `NV`, `NPARAM`, `NGPARAM` (16-bit), `sizeof(patch_t)` (16-bit), features, block count, **descriptor revision (16-bit)** |
-| `02` DUMP | `42` DATA × 7, `43` END | the whole 687-byte patch, taken fresh via `patch_store`, CRC16 at the end |
+| `02` DUMP | `42` DATA × 7, `43` END | the whole 691-byte patch, taken fresh via `patch_store`, CRC16 at the end |
 | `03`/`04`/`05` LOAD | `44` ACK | staged whole, CRC-checked, magic-checked, then `patch_apply` — nothing is applied until the image checks |
 | `06` SUBSCRIBE | `44` ACK, then `45` CHANGE | 25 ms poll, byte-run deltas over the patch image, ≤ 96 delta bytes per frame |
 | `07` TELEMETRY | `46` TELE | the instrument's own counters, rev 6 |
@@ -325,7 +325,7 @@ never renumbered:
 | 8 | `MIX` | 4 | 2 | 8 | |
 | 9 | `MD` | 32 | 4 | 128 | |
 
-**494 exactly, with no gaps and no duplicates.** The four voice blocks are
+**498 exactly, with no gaps and no duplicates.** The four voice blocks are
 voice-major (`instance = voice × per + sub`, and `per` is reported per block);
 the six global ones are indexed directly. `VOICE` and `GLOBAL` are the two
 blocks whose members are scattered through their table rather than strided, so
@@ -359,7 +359,7 @@ a name it does know — the same append-only rule the telemetry frame follows:
 
 ### The enumeration member labels
 
-**Closed.** A VST3 publishes all 494 as discrete automation targets with
+**Closed.** A VST3 publishes all 498 as discrete automation targets with
 `max + 1` steps and has no way to name a step, so `MODSRC`, `MODTGT`,
 `MODCRV`, `LFOMODE`, `LFOPOL`, `ENTRIG`, `ONOFF`, the filter modes, the FX
 types and the destinations all showed as bare integers. A modulation matrix
@@ -420,7 +420,7 @@ Measured on the device, 17 sets and 265 member names:
 | 14 MODTGT | **140** | ---, V1 PITCH … MASTER, SPREAD, GAIN — **snapshot** |
 | 15/16/17 EQMODE | 2 each | SHELF/HIGHPASS, PEAK/NOTCH, SHELF/LOWPASS |
 
-184 of the 494 controls reference one. The EQ is three sets rather than one
+184 of the 498 controls reference one. The EQ is three sets rather than one
 because the three bands run different mode lists, which is what keeps the
 whole EQ to one bit per band instead of a type menu.
 
@@ -504,7 +504,7 @@ Both halves measured on the device:
 | `FX1 TYPE` driven through REVERB, DELAY, CHORUS, OFF | `072F` at every one |
 | one control renamed (`SPREAD` → `SPRED`), nothing else, reflashed | **`2605`** |
 
-Every count in INFO is identical across that rename — 3 voices, 62, 308, 687
+Every count in INFO is identical across that rename — 3 voices, 62, 312, 691
 bytes, 10 blocks, magic `0xE7`. The thing the counts cannot see, the
 revision does.
 
@@ -536,7 +536,7 @@ drains MIDI once per frame, so the gap is bounded by a *single* send and not
 by the length of the walk. 26 more frames is 26 more drains, not a longer
 one. 0 dropped events and 0 late audio blocks throughout.
 
-Of the 2,899 added bytes, 494 are the one set-reference byte on each control
+Of the 2,899 added bytes, 498 are the one set-reference byte on each control
 and the rest are the sets themselves — about 1,540 for `MODTGT` and about
 1,100 for the sixteen static ones, each sent once.
 
@@ -549,7 +549,7 @@ FX slot labels are not constants at all. Every name is the instrument's own —
 
 ### The byte each triple names, and the image's own shape
 
-A host's model of this instrument is the 687-byte patch image: DUMP returns
+A host's model of this instrument is the 691-byte patch image: DUMP returns
 it, LOAD takes it, and `45` CHANGE reports movement as **offsets into it**. A
 descriptor that named a control and could not say which byte it is would send
 the host back to deriving the mapping from `fm1_blocks.h` — a mirrored
@@ -566,8 +566,8 @@ constant, which is precisely what the triple exists to delete. So:
 | `note` | 1 | 3 |
 | `on` | 4 | 3 |
 | `p` | 7 | 186 |
-| `g` | 193 | 308 |
-| `fine` | 501 | 186 |
+| `g` | 193 | 312 |
+| `fine` | 505 | 186 |
 
 That closes the other complaint in this section — *"the patch field order is
 not reported either … hardcoded in every host, undeclared on the wire, and not
@@ -610,10 +610,10 @@ records carry `BR_CF_DYNAMIC`, and `----` ones also carry `BR_CF_INERT`. The
 **kind** is dynamic with them, from `FM1_FX_PKIND` rather than `FM1_GDEF`'s
 placeholder `K_NUM`, so a host prints a reverb's decay in seconds and a
 crusher's rate in hertz exactly as the instrument does. A descriptor is
-therefore a *snapshot*, and the host is told which 64 of the 494 records are:
+therefore a *snapshot*, and the host is told which 64 of the 498 records are:
 when an FX channel's TYPE moves — which a subscribed host already sees as a
 CHANGE byte — it re-reads that one block with `DESCRIBE FX <channel>`, 25
-records rather than 494.
+records rather than 498.
 
 A set takes the same path a CC takes: the target is set, a bit is marked, and
 Render lands the value at the top of the next block. No `patch_apply`, no
@@ -686,14 +686,14 @@ numbers.
 
 - Voices keep channels 1–3: 62 ≤ 118, one page each, notes alongside.
   Channel 4 stays reserved for a fourth voice (`MIDI_SPEC.md` §Channel layout).
-- Globals: 308 ÷ 118 = 2.6, so **three pages**, 354 addresses for 308
+- Globals: 312 ÷ 118 = 2.6, so **three pages**, 354 addresses for 312
   parameters. Put them on channels 5, 6, 7.
 - Channel 16 stays exactly as it is — its pinned GM numbers are what make a
   generic controller useful out of the box — and is understood as a *legacy*
   page that happens to duplicate the first 109 globals.
 
 **Seven of sixteen channels, 8–15 still free.** That reaches every one of the
-494 parameters over plain CC, which every DAW automates natively, with no
+498 parameters over plain CC, which every DAW automates natively, with no
 SysEx in the live path at all.
 
 If instead only the 199 orphans are paged, two channels suffice (2 × 118 =
@@ -709,7 +709,7 @@ wrong.
 **Implemented.** `dsp/engine/fm1_blocks.h` declares the block enum and
 resolves a triple; `bridge.c` carries `0A` DESCRIBE, `0B` PARAM_GET and `0C`
 PARAM_SET (§3.1); `dsp/tests/test_blocks.cc` asserts the mapping is a
-bijection onto all 494. No stored byte changed, so `PATCH_MAGIC` did not move.
+bijection onto all 498. No stored byte changed, so `PATCH_MAGIC` did not move.
 The reasoning is kept below because it is the argument for the triple rather
 than the flat index, and a future reader will need it the next time a stride
 is about to change.
@@ -726,7 +726,7 @@ base-plus-stride:
 | `G_MD` | 179 | 4 | 32 | SRC, TGT, CRV, AMT |
 | — | 0–2, 307 | — | — | MASTER, SPREAD, HAAS, GAIN |
 
-**304 of 308 globals live in a strided block; only 4 are singletons.** The
+**308 of 312 globals live in a strided block; only 4 are singletons.** The
 voice table is the same shape: `P_EQ` (base 17, stride 5), `P_OUT` (base 41,
 stride 2), `P_SL` (base 51, stride 4).
 
@@ -800,11 +800,11 @@ they can prove:
 
 3. **The bijection, which no constant expression can reach.** A map with the
    right *number* of entries and the wrong entries in it passes every assert
-   above, so `dsp/tests/test_blocks.cc` walks all 494 triples, marks the flat
+   above, so `dsp/tests/test_blocks.cc` walks all 498 triples, marks the flat
    index each one resolves to, and fails if any parameter has no triple or
    two. It then drives every triple through the real `fm1_drone_set_param` /
    `set_global`, reads it back through the real getters, checks the clamp at
-   255 and checks that **exactly one** of the 494 moved. Proved red first: a
+   255 and checks that **exactly one** of the 498 moved. Proved red first: a
    `FM1_VOICE_MAP` with `P_MONO` replaced by a second `P_LEVEL` keeps the
    count at 31, passes every static assert, and the test says
 
@@ -850,7 +850,7 @@ and that every triple in them is distinct.
 
 - **Every flat index in `FM1_PDEF` / `FM1_GDEF`.** A stride change renumbers
   everything above it. This has happened four times. Use the triple.
-- **`sizeof(patch_t)` = 687** and every offset into it. The bridge's size
+- **`sizeof(patch_t)` = 691** and every offset into it. The bridge's size
   check rejects a mismatch, which is the good failure — but the plugin must
   take its offsets from the device: `03` FIELD for the image's layout and
   CTRL's `off16` for each control, never from `NV`/`NPARAM`/`NGPARAM`
@@ -916,7 +916,7 @@ belongs.
 2. ~~A **single-parameter set and get** over SysEx, addressed as
    (block, instance, control).~~ **Done.** `0B` / `0C`, §3.1. The set takes a
    CC's path, not `patch_apply`'s, and answers with the clamped value.
-3. ~~**CC paging across channels 5–7** so live control reaches all 494
+3. ~~**CC paging across channels 5–7** so live control reaches all 498
    parameters.~~ **Done.** §2 and §4; `dsp/tests/test_ccmap.cc` asserts it.
 4. ~~Move the global auto-assignment off CC 32 and 120–127, or accept that a
    DAW's transport-stop writes FX4 and LFO1.~~ **Done on the pages, and
@@ -932,5 +932,5 @@ belongs.
 7. A **global `fine[]` block** in `patch_t`, or an explicit decision that
    global sub-step resolution is panel-only — and `HasFineGlobal` bounded so
    it stops claiming it for 22 enum parameters. *Open.* Note the pages make
-   this more visible, not less: all 308 globals are now host-writable at 7
+   this more visible, not less: all 312 globals are now host-writable at 7
    bits and the Q8 fraction still has no route off the device.

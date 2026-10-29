@@ -193,24 +193,30 @@ extern "C" {
 /* Cable c of effect channel n: DEST then GAIN, four times, from G_FX_DEST. */
 #define FD_G_FX_OUT(n, c, j) (FD_G_FX(n, FD_G_FX_DEST) + (c) * 2 + (j))
 
-/* Four LFOs, four controls each. FD_G_LFO(n, j) addresses LFO n, control j. */
+/* Four LFOs, NINE controls each. FD_G_LFO(n, j) addresses LFO n, control j.
+ *
+ * The stride went 8 -> 9 when SLEW was added, and that is the move that
+ * renumbered every global below -- the envelopes, the mix buses, the whole
+ * matrix and OUT GAIN all slid up by four. It is the reason PATCH_MAGIC is
+ * 0xE8 and the reason tools/fm1_patch_e7_to_e8.py exists. */
 #define FD_G_LFO_BASE    103
-#define FD_G_LFO_STRIDE   8
+#define FD_G_LFO_STRIDE   9
 #define FD_G_LFO(n, j)   (FD_G_LFO_BASE + (n) * FD_G_LFO_STRIDE + (j))
 #define FD_G_LFO_RATE     0
 #define FD_G_LFO_AMT      1
 #define FD_G_LFO_PHASE    2
 #define FD_G_LFO_MODE     3
+#define FD_G_LFO_SLEW     8
 #define FD_LFOS           4
 /* +8 for the four mix buses (LEVEL, PAN), appended after the LFOs. */
 /* Four modulation envelopes, nine controls each, between the LFOs and
  * the mix buses. */
-#define FD_G_EN_BASE     135
+#define FD_G_EN_BASE     139
 #define FD_G_EN_STRIDE    9
 #define FD_G_EN(n, j)    (FD_G_EN_BASE + (n) * FD_G_EN_STRIDE + (j))
 #define FD_MOD_ENVS       4
 
-#define FD_G_MIX_BASE    171
+#define FD_G_MIX_BASE    175
 #define FD_G_MIX_STRIDE   2
 #define FD_G_MIX(n, j)   (FD_G_MIX_BASE + (n) * FD_G_MIX_STRIDE + (j))
 #define FD_G_MIX_LEVEL    0
@@ -222,7 +228,7 @@ extern "C" {
  * Global rather than per-voice, which is why the eighteen per-voice
  * parameters above vanished: a slot NAMES its target, so one of these can
  * reach a voice, an effect channel, a mix bus or the master. */
-#define FD_G_MD_BASE     179
+#define FD_G_MD_BASE     183
 #define FD_G_MD_STRIDE     4
 #define FD_G_MD(n, j)    (FD_G_MD_BASE + (n) * FD_G_MD_STRIDE + (j))
 #define FD_G_MD_SRC        0
@@ -244,7 +250,7 @@ extern "C" {
  * every stored TARGET byte above 9, where the first only reached above 36.
  * See the migration note on PATCH_MAGIC in firmware/src/drone.c.
  *
- * THEN THE MODULATORS THEMSELVES -- four LFOs of five controls, four
+ * THEN THE MODULATORS THEMSELVES -- four LFOs of SIX controls, four
  * modulation envelopes of seven, three VCA envelopes of five. APPENDED, and
  * that is the whole of why the move above it did not happen again: every
  * base below is the number it has always been, so every TARGET byte in
@@ -254,8 +260,8 @@ extern "C" {
  * would have shifted every V2 and V3 target, which is exactly the move the
  * paragraph above is still apologising for.
  *
- * 202 is the largest target and the byte holds 255, so there is room for
- * another fifty-odd before the TYPE is the limit. The SHIFT ladder is the
+ * 206 is the largest target and the byte holds 255, so there is room for
+ * another forty-odd before the TYPE is the limit. The SHIFT ladder is the
  * nearer ceiling: see FM1_MTJUMP in fm1_params.h. */
 #define FD_MT_NONE         0
 #define FD_MT_VBASE        1
@@ -264,9 +270,9 @@ extern "C" {
 #define FD_MT_MBASE      129
 #define FD_MT_GBASE      137
 #define FD_MT_LBASE      140
-#define FD_MT_EBASE      160
-#define FD_MT_CBASE      188
-#define FD_MT_NTARGET    203
+#define FD_MT_EBASE      164
+#define FD_MT_CBASE      192
+#define FD_MT_NTARGET    207
 
 /* Curves, mirroring MC_* in fm1_params.h. */
 #define FD_MC_LIN          0
@@ -287,8 +293,8 @@ extern "C" {
 /* OUT GAIN, appended at the very end rather than beside FD_G_MASTER: every
  * index here is a stored patch byte, and inserting would renumber 300-odd
  * of them. See the note on G_GAIN in fm1_params.h. */
-#define FD_G_GAIN        307
-#define FD_NGPARAM       308
+#define FD_G_GAIN        311
+#define FD_NGPARAM       312
 
 /* LFO shapes, mirroring the LFO_* enum in fm1_lfo.h. */
 #define FD_LFO_TRI        0

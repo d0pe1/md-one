@@ -35,7 +35,7 @@
  *
  * dsp/tests/test_blocks.cc proves the stronger statement the asserts cannot
  * reach in a constant expression: that the triple -> flat mapping is a
- * BIJECTION onto all 494 parameters.
+ * BIJECTION onto all 498 parameters.
  *
  * Only fm1_params.h is needed. The band and LFO counts are taken from the
  * enum symbols rather than from fm1_eq.h and fm1_lfo.h so this header stays
@@ -58,7 +58,7 @@
  * never reordered. firmware/firmware/src/bridge.c sends these bytes and a
  * host stores them in a project file.
  *
- * Ten blocks tile all 494 parameters. The four voice blocks are indexed by a
+ * Ten blocks tile all 498 parameters. The four voice blocks are indexed by a
  * voice-major instance (`instance = voice * per + sub`); the six global ones
  * are indexed directly.
  *
@@ -193,11 +193,16 @@ static inline int fm1_block_addr(uint8_t blk, uint8_t inst, uint8_t ctl,
  *
  * They catch the two things that actually happen:
  *
- *   A STRIDE GROWS. `G_FX_STRIDE` 25 -> 26 adds four parameters to the
+ *   A STRIDE GROWS. `G_LFO_STRIDE` 8 -> 9 adds four parameters to the
  *   global table, NGPARAM goes 308 -> 312, and the sum below follows it --
- *   because FM1_BLOCK[FM1_B_FX].nctl IS G_FX_STRIDE. That one is meant to
- *   pass: the FX block simply has one more control and every control index
- *   already issued still means what it meant. What it proves is that nothing
+ *   because FM1_BLOCK[FM1_B_LFO].nctl IS G_LFO_STRIDE. That one is meant to
+ *   pass once the stride itself moves: the LFO block simply has one more
+ *   control and every control index already issued still means what it
+ *   meant. It is NOT meant to pass before that, and it did not -- adding
+ *   G_LFO1_SLEW..G_LFO4_SLEW to the enum with the stride still at 8 fired
+ *   this exact assertion ("size '-1' of array
+ *   'fm1_global_blocks_tile_the_global_table' is negative"), which is the
+ *   file doing the only job it has. What it proves is that nothing
  *   ELSE silently absorbed the change.
  *
  *   A PARAMETER IS APPENDED. A new global singleton, or a new voice control,

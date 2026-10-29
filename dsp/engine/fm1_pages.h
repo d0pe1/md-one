@@ -345,7 +345,7 @@ static const fm1_page_t FM1_PG_FX[] = {
  * or an FX channel, so there is nothing new to learn about navigating them.
  */
 static const fm1_page_t FM1_PG_LFO[] = {
-    /* Eight controls over two pages, SELECT picking the LFO and ALGORITHM
+    /* Nine controls over two pages, SELECT picking the LFO and ALGORITHM
      * carrying the WAVE on both -- it is an enum, which is what that encoder
      * is for, and it is the one control you want in sight while adjusting
      * any of the others. */
@@ -354,15 +354,22 @@ static const fm1_page_t FM1_PG_LFO[] = {
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       G_LFO(0, G_LFO_MODE), SUBJ_LFO, G_LFO_STRIDE, 0, 0, 0, 0, PB_MODS },
 
-    /* WAVE on the free knob here, and NOT also on ALGORITHM: a parameter
-     * twice on one page is two controls for one value, which invariant 1
-     * forbids and test_no_duplicate_on_page enforces. It stays on
-     * ALGORITHM on the page before this one, so it is reachable either
-     * way. */
+    /* THE NINTH CONTROL LIVES HERE, and WAVE moved off the knob to make
+     * room for it -- onto ALGORITHM, where it already is on the page
+     * before this one. Nothing is lost: that encoder is what an enum is
+     * for, and MODE is the one control you want in sight while adjusting
+     * any of the others, which is the argument the LFO page already makes.
+     * A parameter twice on ONE page is what invariant 1 forbids
+     * (test_no_duplicate_on_page); the same parameter on the ALGORITHM
+     * encoder of two different pages is how every other menu here works.
+     *
+     * SLEW sits beside ENERGY because they are the same family: ENERGY is
+     * how FAR the random modes jump and SLEW is how LONG they take over
+     * it, and neither does anything in the four periodic shapes. */
     { "MOVE",   { G_LFO(0, G_LFO_JIT), G_LFO(0, G_LFO_ENG),
-                  G_LFO(0, G_LFO_TRIG), G_LFO(0, G_LFO_MODE) },
+                  G_LFO(0, G_LFO_TRIG), G_LFO(0, G_LFO_SLEW) },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
-      PG_NONE, SUBJ_LFO, G_LFO_STRIDE, 0, 0, 0, 0, PB_MODS },
+      G_LFO(0, G_LFO_MODE), SUBJ_LFO, G_LFO_STRIDE, 0, 0, 0, 0, PB_MODS },
 };
 
 /* --- MENV: the four modulation envelopes ---------------------------------

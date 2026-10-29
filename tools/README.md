@@ -1,6 +1,23 @@
 # tools/
 
-**Empty.** Nothing needed to live here, and that is deliberate.
+**Two host-side scripts**, and that is deliberately all. This said "empty"
+until the bridge arrived and then went on saying it; the rule has not changed,
+only what qualifies.
+
+| Script | What it does |
+| --- | --- |
+| `fm1_bridge.py` | read, restore and inspect a patch over MIDI SysEx; `describe`, `get`, `set`, `bench`, `save` |
+| `fm1_patch_e7_to_e8.py` | rewrite a saved patch from the E7 layout to the E8 one, offline. `--selftest` proves the mapping without a device or a file |
+
+The converter exists because the LFOs grew a ninth control (SLEW) *inside*
+the per-LFO stride, which slid every global above them up by four and moved
+`PATCH_MAGIC` to 0xE8. The instrument refuses an E7 image rather than
+migrating one: a migration is a code path that runs at boot on the one input
+nobody can re-supply. Here it is a file in and a file out, on a machine with
+a debugger.
+
+    python tools/fm1_patch_e7_to_e8.py old.syx new.syx -v
+    python tools/fm1_bridge.py load new.syx
 
 ## Where the tooling actually is
 

@@ -17,7 +17,7 @@ the CC number. Nothing is addressable in two places.
 | --- | --- |
 | **1–3** | voices 1–3: notes, and that voice's own parameters |
 | 4 | **reserved for a fourth voice**, currently ignored |
-| **5–7** | the **global pages**: all 308 globals, 118 per page |
+| **5–7** | the **global pages**: all 312 globals, 118 per page |
 | **16** | global, **legacy**: the first 109 globals, General MIDI pins |
 | 8–15 | unused |
 
@@ -29,7 +29,7 @@ audio budget, and it should find its channel waiting.
 
 ## Reaching every global
 
-There are **308 global parameters** and 128 CC numbers, so one channel cannot
+There are **312 global parameters** and 128 CC numbers, so one channel cannot
 hold them. The address space was never the problem: a CC is addressed by
 *channel and number*, and channels 5–15 were ignored entirely.
 
@@ -43,7 +43,7 @@ cc_slot = idx % 118          cc      = the cc_slot'th CC number that is not
 
 A page never uses **CC 0, 32** (bank select) or **120–127** (channel mode),
 which leaves 118 numbers — CC 1–31 and 33–119 — and 3 × 118 = 354 addresses
-for 308 parameters. A reserved CC on a page is *not consumed*, so CC 123
+for 312 parameters. A reserved CC on a page is *not consumed*, so CC 123
 remains All Notes Off everywhere. Overflowing 354 is a compile error, not a
 parameter quietly losing its number.
 
@@ -56,7 +56,7 @@ arrives. Automate on channels 5–7; use 16 for a knob box.
 docs/dsp/HOST_CONTROL.md §2 has the full write-up.
 
 What CC still cannot do, and what SysEx is therefore for: a patch dump or
-load (687 bytes, and it needs to be atomic), the sub-step `fine[]` fraction
+load (691 bytes, and it needs to be atomic), the sub-step `fine[]` fraction
 that 7 bits cannot carry, and a **descriptor dump** — the device reporting
 its own parameter table so a host never hardcodes an index. Parameter
 indices are positional, so any firmware change that alters a stride moves

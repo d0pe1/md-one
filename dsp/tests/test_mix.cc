@@ -2961,6 +2961,215 @@ static void test_lfo(void)
     }
 }
 
+/* --- SLEW: the ss&h ramp, as a fraction of the cycle -----------------------
+ *
+ * The claims, in the order they are worth making:
+ *
+ *   1. SLEW 0 is LFO_SH. Not "sounds like": the same integers, block for
+ *      block, off the same generator.
+ *   2. SLEW 127 is what LFO_SMOOTH was before this control existed. Also
+ *      bit for bit, against the old expression written out below.
+ *   3. SLEW DOES NOT TOUCH LFO_SH. A patch stored with S&H sounds the same
+ *      at every setting of a control it never knew about.
+ *   4. THE SHAPE IS INVARIANT UNDER RATE. This is the whole argument for
+ *      the unit: the same slew at 0.11 Hz and at 2.2 Hz holds for the same
+ *      FRACTION of its cycle, where a slew in milliseconds would smear the
+ *      fast one and vanish on the slow one.
+ *   5. THE TAPER IS FINE WHERE IT MATTERS. Counted, not asserted in prose.
+ */
+
+/* The LFO_SMOOTH arm EXACTLY as it stood before SLEW, and the tail of
+ * fm1_lfo_block with it (BI polarity, the >> 7 amount scaling). Reading the
+ * state out of the struct is what makes this a comparison against the old
+ * ARITHMETIC rather than against a second simulation of the whole LFO. */
+static int32_t lfo_old_smooth(const fm1_lfo_t *l)
+{
+    int32_t frac  = (int32_t)(l->phase >> 16);
+    int32_t delta = (int32_t)l->nxt - (int32_t)l->cur;
+    int32_t v = (int32_t)l->cur + (((delta >> 1) * (frac >> 1)) >> 14);
+    if (v > Q15_ONE) v = Q15_ONE;
+    if (v < Q15_MIN) v = Q15_MIN;
+    return (v * (int32_t)l->amount) >> 7;
+}
+
+/* The leading HOLD of one whole cycle, as a count of blocks and as a count
+ * of the blocks in that cycle. Steps to a wrap first so the cycle measured
+ * is a complete one. */
+static void lfo_hold_fraction(uint8_t rate, uint8_t slew, uint32_t seed,
+                              int *hold, int *total)
+{
+    fm1_lfo_t l;
+    uint32_t before;
+    int32_t  first, v;
+    int      n = 0, h = 0, counting = 0;
+
+    fm1_lfo_init(&l, seed);
+    fm1_lfo_set_mode(&l, LFO_SMOOTH);
+    fm1_lfo_set_amount(&l, 127);
+    fm1_lfo_set_rate(&l, rate);
+    fm1_lfo_set_slew(&l, slew);
+
+    first = 0;
+    for (int i = 0; i < 400000; i++) {
+        before = l.phase;
+        v = fm1_lfo_block(&l);
+        if (l.phase < before) {             /* a cycle boundary */
+            if (counting) break;
+            counting = 1;
+            first = v;
+            n = 1; h = 1;
+            continue;
+        }
+        if (!counting) continue;
+        n++;
+        if (h == n - 1 && v == first) h++;  /* still in the leading run */
+    }
+    *hold = h;
+    *total = n;
+}
+
+static void test_lfo_slew(void)
+{
+    printf("\nLFO SLEW -- the ramp as a fraction of the cycle\n");
+
+    static fm1_lfo_t a, b;
+    int i;
+
+    /* 1. SLEW 0 IS LFO_SH, BIT FOR BIT.
+     *
+     * Same seed, same rate, and the random draw happens at the cycle wrap
+     * in every mode -- so the two generators stay in lockstep and any
+     * difference in the output is a difference in the SHAPE. */
+    {
+        int same = 1;
+        fm1_lfo_init(&a, 0xA5A5u);
+        fm1_lfo_init(&b, 0xA5A5u);
+        fm1_lfo_set_mode(&a, LFO_SH);
+        fm1_lfo_set_mode(&b, LFO_SMOOTH);
+        fm1_lfo_set_slew(&b, 0);
+        fm1_lfo_set_amount(&a, 127);
+        fm1_lfo_set_amount(&b, 127);
+        fm1_lfo_set_rate(&a, 70);
+        fm1_lfo_set_rate(&b, 70);
+        for (i = 0; i < 40000; i++)
+            if (fm1_lfo_block(&a) != fm1_lfo_block(&b)) { same = 0; break; }
+        ok(same, "SLEW 0 is S&H, block for block",
+           "the bottom of the knob is not the hard step it claims to be");
+    }
+
+    /* 2. SLEW 127 IS THE OLD LFO_SMOOTH, BIT FOR BIT. */
+    {
+        int same = 1;
+        fm1_lfo_init(&a, 0x1234u);
+        fm1_lfo_set_mode(&a, LFO_SMOOTH);
+        fm1_lfo_set_amount(&a, 127);
+        fm1_lfo_set_rate(&a, 70);
+        fm1_lfo_set_slew(&a, 127);
+        for (i = 0; i < 40000; i++) {
+            int32_t got = fm1_lfo_block(&a);
+            if (got != lfo_old_smooth(&a)) { same = 0; break; }
+        }
+        printf("    at SLEW 127: slew_at %u, gain %u\n",
+               (unsigned)a.slew_at, (unsigned)a.slew_g);
+        ok(same && a.slew_at == 0u && a.slew_g == 1u,
+           "SLEW 127 is the LFO_SMOOTH that shipped, block for block",
+           "the top of the knob is not today's SMOOTH");
+    }
+
+    /* 3. SLEW DOES NOT REACH LFO_SH. */
+    {
+        int same = 1;
+        fm1_lfo_init(&a, 0x77u);
+        fm1_lfo_init(&b, 0x77u);
+        fm1_lfo_set_mode(&a, LFO_SH);
+        fm1_lfo_set_mode(&b, LFO_SH);
+        fm1_lfo_set_amount(&a, 127);
+        fm1_lfo_set_amount(&b, 127);
+        fm1_lfo_set_rate(&a, 70);
+        fm1_lfo_set_rate(&b, 70);
+        fm1_lfo_set_slew(&a, 0);
+        fm1_lfo_set_slew(&b, 127);
+        for (i = 0; i < 20000; i++)
+            if (fm1_lfo_block(&a) != fm1_lfo_block(&b)) { same = 0; break; }
+        ok(same, "S&H is a hard step at every SLEW setting",
+           "a patch saved with S&H changed character");
+    }
+
+    /* 4. THE SHAPE IS INVARIANT UNDER RATE.
+     *
+     * Rate 40 is 0.11 Hz (a nine-second cycle, about 1570 blocks) and rate
+     * 90 is 2.2 Hz (79 blocks) -- a factor of twenty. A slew in
+     * MILLISECONDS would hold for 95% of the slow cycle and 0% of the fast
+     * one; as a fraction of the cycle both hold for the same share of it,
+     * to within the one block the faster cycle can resolve. */
+    {
+        int h1, n1, h2, n2, p1, p2;
+        lfo_hold_fraction(40, 64, 0xBEEFu, &h1, &n1);
+        lfo_hold_fraction(90, 64, 0xBEEFu, &h2, &n2);
+        p1 = h1 * 1000 / n1;
+        p2 = h2 * 1000 / n2;
+        printf("    SLEW 64 (25.4%% of a cycle): held %d/%d = %d.%d%% at "
+               "0.11 Hz, %d/%d = %d.%d%% at 2.2 Hz\n",
+               h1, n1, p1 / 10, p1 % 10, h2, n2, p2 / 10, p2 % 10);
+        ok(p1 > 710 && p1 < 780 && p2 > 710 && p2 < 780,
+           "the same SLEW holds the same FRACTION at both rates",
+           "the ramp is a time, not a fraction: it changes with the rate");
+    }
+
+    /* 5. AND IT IS MONOTONIC: more slew, less hold. */
+    {
+        static const uint8_t V[] = { 0, 32, 64, 96, 127 };
+        int mono = 1, prev = 1 << 20;
+        for (i = 0; i < (int)(sizeof V); i++) {
+            int h, n;
+            lfo_hold_fraction(40, V[i], 0xBEEFu, &h, &n);
+            printf("    SLEW %3u -> held %4d of %4d blocks\n",
+                   (unsigned)V[i], h, n);
+            if (h >= prev) mono = 0;
+            prev = h;
+        }
+        ok(mono, "every step of the knob shortens the hold",
+           "the taper is not monotonic");
+    }
+
+    /* 6. THE TAPER, COUNTED.
+     *
+     * The square law's whole justification is where its resolution goes, so
+     * the numbers are printed and the two that matter are asserted. A
+     * linear 0..127 would put 13 positions below 10% and 8 between 2% and
+     * 8%; this puts 41 and 18.
+     *
+     * And the bottom step is not wasted: 0.0062% of a cycle is one block
+     * and a sixteenth of the table's slowest rate (0.01 Hz, 17227 blocks),
+     * which is the finest ramp a BLOCK-rate LFO can express at all. */
+    {
+        int below10 = 0, in2to8 = 0, distinct = 1, monotonic = 1;
+        uint32_t prev = 0;
+        for (i = 0; i <= 127; i++) {
+            uint32_t mp = FM1_LFO_SLEW_MPCT(i);     /* thousandths of a % */
+            if (mp < 10000u) below10++;
+            if (mp >= 2000u && mp <= 8000u) in2to8++;
+            if (i && FM1_LFO_SLEW_SPAN(i) == prev) distinct = 0;
+            if (i && FM1_LFO_SLEW_SPAN(i) < prev)  monotonic = 0;
+            prev = FM1_LFO_SLEW_SPAN(i);
+        }
+        printf("    the first ten positions: ");
+        for (i = 0; i <= 9; i++) {
+            uint32_t mp = FM1_LFO_SLEW_MPCT(i);
+            printf("%u.%03u%% ", mp / 1000u, mp % 1000u);
+        }
+        printf("\n    positions below 10%%: %d (linear would give 13); "
+               "between 2%% and 8%%: %d (linear: 8)\n", below10, in2to8);
+        ok(below10 == 41 && in2to8 == 18,
+           "the taper spends 41 of 128 positions under 10% of the cycle",
+           "the resolution is not where the music is");
+        ok(distinct && monotonic && FM1_LFO_SLEW_SPAN(127) == 65536u
+               && FM1_LFO_SLEW_SPAN(1) == 4u,
+           "128 distinct spans, rising, 4 .. 65536 in Q16",
+           "two knob positions are the same slew, or the ends are wrong");
+    }
+}
+
 /* The RATE knob, moved while the LFO is already running.
  *
  * Reported from the bench: "if you change speeds, the lfo will finish it's
@@ -9230,6 +9439,13 @@ static void modtgt_scene(fm1::Drone &d)
         d.SetGlobal((fm1_gidx_t)G_LFO(n, G_LFO_PHASE), (uint8_t)(n * 16));
         d.SetGlobal((fm1_gidx_t)G_LFO(n, G_LFO_JIT),   20);
         d.SetGlobal((fm1_gidx_t)G_LFO(n, G_LFO_ENG),  100);
+        /* NOT the default 127. SLEW's default is the TOP of its range, so a
+         * row pushing it upward would clamp and the sweep would record
+         * "moves nothing" about a live target -- the same reason ENERGY is
+         * set to 100 here rather than left at its own default. 90 is 50.2%
+         * of the cycle, which at rate 118 is about seven blocks of ramp:
+         * comfortably resolvable in the 48 blocks the run lasts. */
+        d.SetGlobal((fm1_gidx_t)G_LFO(n, G_LFO_SLEW),  90);
     }
     for (uint8_t n = 0; n < FM1_MOD_ENVS; n++) {
         /* Bound to voice 1's gate, which this sweep drops half way through,
@@ -9257,6 +9473,23 @@ static void modtgt_scene(fm1::Drone &d)
     mod_slot(d, 5, (MD_SRC_EN1 + 1),  mt_voice(1, MD_F2CUT), MC_LIN, 110);
     mod_slot(d, 6, (MD_SRC_EN1 + 2),  mt_voice(2, MD_F2CUT), MC_LIN, 110);
     mod_slot(d, 7, (MD_SRC_EN1 + 3),  MT_ABASE + MD_TIMBRE,  MC_LIN, 100);
+    /* AND THE SCENE IS PUT IN FORCE BEFORE THE SWEEP LAYERS A ROW ON IT.
+     *
+     * Not tidiness. Drone::Init records every default in g_[] WITHOUT
+     * pushing it into the device it belongs to -- it relies on each
+     * device's own init agreeing -- and ApplyGlobal short-circuits on
+     * `g_[param] == value`. LFO3 is the one control where those two
+     * disagree: FM1_GDEF defaults its MODE to SMOOTH and fm1_lfo_init
+     * leaves it SINE. So the scene's SetGlobal(LFO_TRI) followed by the
+     * sweep's SetGlobal(LFO_SMOOTH) cancelled out in gtgt_, ApplyGlobal
+     * saw 6 == 6 and returned, and LFO3 went on running the SINE it booted
+     * with -- which made LFO3 SLEW, and only LFO3 SLEW, read DEAD while
+     * the wiring was perfect. Snapping here lands the scene for real, so
+     * the second SetGlobal is a genuine change.
+     *
+     * (The engine behaviour behind that is pre-existing and worth a look
+     * on its own: an LFO3 that boots SINE while the screen says SMOOTH.) */
+    d.SnapParams();
 }
 
 /* 48 blocks with the gates dropped at the half way mark, hashed. The drop is
@@ -9298,6 +9531,14 @@ static void test_modulator_targets(void)
              * "does nothing in this mode". */
             if (dd.cat == MTC_LFO && dd.sub == MT_LFO_ENERGY)
                 d.SetGlobal((fm1_gidx_t)G_LFO(dd.inst, G_LFO_MODE), LFO_SH);
+            /* SLEW IS A SMOOTH-MODE CONTROL, for the same reason and with
+             * the same consequence: it sizes the ramp LFO_SMOOTH runs
+             * between its endpoints, and S&H and the four periodic shapes
+             * do not read it at all. Measured against the scene's triangle
+             * it would read DEAD, which would be a true statement about the
+             * triangle and a false one about the wiring. */
+            if (dd.cat == MTC_LFO && dd.sub == MT_LFO_SLEW)
+                d.SetGlobal((fm1_gidx_t)G_LFO(dd.inst, G_LFO_MODE), LFO_SMOOTH);
             /* VEL rather than an LFO: it is sampled at note-on and HELD, so
              * the row is a steady offset. An LFO that happens to be near
              * its centre when the run ends would prove nothing. */
@@ -9574,6 +9815,7 @@ int main(void)
     test_env();
     test_slew();
     test_lfo();
+    test_lfo_slew();
     test_lfo_rate_change();
     test_mod_matrix();
     test_fx_does_not_modulate();

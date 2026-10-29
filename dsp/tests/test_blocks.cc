@@ -16,12 +16,12 @@
  * a map with the right NUMBER of entries and the wrong entries in it passes
  * every one of them. So the expensive claim is made here, by walking:
  *
- *   1. The triple -> flat mapping is a BIJECTION. Every one of the 494
+ *   1. The triple -> flat mapping is a BIJECTION. Every one of the 498
  *      parameters is named by exactly one triple, and no triple names two.
  *      Counted, not eyeballed.
  *   2. A triple SET, read back by the triple GET, returns what was written,
  *      and clamps where the knob clamps.
- *   3. Writing one triple moves exactly ONE of the 494 parameters -- driven
+ *   3. Writing one triple moves exactly ONE of the 498 parameters -- driven
  *      through the real engine and read back through the real getters, the
  *      way test_ccmap.cc establishes the CC map by observation rather than
  *      by asking the table that produced it.
@@ -30,7 +30,7 @@
  *      the flat index moves by 52 and the triple does not move at all.
  *   5. The descriptor walk -- blocks, then instances, then controls, which
  *      is exactly what the bridge emits and what a host consumes -- reaches
- *      all 494 with a name on every one.
+ *      all 498 with a name on every one.
  *   6. Every enumeration a host is shown has exactly `max + 1` NAMED
  *      members. A max that lags its name table is recurring bug family 12,
  *      and it has already cost five unreachable modulation sources.
@@ -117,11 +117,13 @@ static void test_bijection(void)
     ok("the triples number exactly as many as the parameters",
        total == FD_VOICES * FD_NPARAM + FD_NGPARAM, msg);
 
-    /* 494 is the number docs/dsp/HOST_CONTROL.md is written around. Stated
+    /* 498 is the number docs/dsp/HOST_CONTROL.md is written around. Stated
      * as a literal on purpose: if it ever changes, the document and this
-     * line are the two places that have to be revisited together. */
-    sprintf(msg, "%d, and HOST_CONTROL.md section 1 says 494", total);
-    ok("... which is 494", total == 494, msg);
+     * line are the two places that have to be revisited together. It was
+     * 494 until the LFOs took a ninth control -- four more parameters, one
+     * per LFO, and this line is one of the two places that had to move. */
+    sprintf(msg, "%d, and HOST_CONTROL.md section 1 says 498", total);
+    ok("... which is 498", total == 498, msg);
 
     walk_marks();
 
@@ -220,7 +222,7 @@ static uint8_t triple_set(int blk, int inst, int ctl, uint8_t value)
     return fm1_drone_get_global(idx);
 }
 
-/* How many of the 494 moved away from the snapshot. */
+/* How many of the 498 moved away from the snapshot. */
 static int moved_count(int *where_blk, int *where_idx)
 {
     int v, i, n = 0;
@@ -512,13 +514,13 @@ static void test_descriptor_walk(void)
 
 /* A HOST SHOWING "SOURCE = 4" IS A HOST THAT CANNOT BE USED.
  *
- * A VST3 publishes each of the 494 as a discrete target with `max + 1` steps
+ * A VST3 publishes each of the 498 as a discrete target with `max + 1` steps
  * and has no way to name a step, so every enumeration on the instrument --
  * MODSRC, MODTGT, MODCRV, LFOMODE, LFOPOL, ENTRIG, ONOFF, the filter modes,
  * the FX types -- reads as a bare integer. fm1_enum.h is the device's answer,
  * and this is the claim it has to keep.
  *
- * THE CLAIM: for every one of the 494 parameters whose kind is an
+ * THE CLAIM: for every one of the 498 parameters whose kind is an
  * enumeration, the set has EXACTLY `max + 1` members and every one of them
  * has a name. Not "about the right number" -- exactly, because the two ways
  * it can be wrong are both silent:
@@ -610,7 +612,7 @@ static void test_enum_sets(void)
     ok("no member name is truncated on the wire", toolong == 0, msg);
 
     /* A set is only useful if it covers the enumerations a player meets.
-     * 494 parameters, and the labelled ones should be the enum-valued ones
+     * 498 parameters, and the labelled ones should be the enum-valued ones
      * rather than a handful that happened to be easy. */
     sprintf(msg, "%d of %d parameters carry a label set",
             labelled, FD_VOICES * FD_NPARAM + FD_NGPARAM);
@@ -656,7 +658,7 @@ static void test_enum_sets(void)
 
 /* A descriptor that named a control and could not say WHICH BYTE of the patch
  * image it is would be half an answer: a host's model of this instrument is
- * the 687-byte image, because DUMP returns it, LOAD takes it and 45 CHANGE
+ * the 691-byte image, because DUMP returns it, LOAD takes it and 45 CHANGE
  * reports movement as offsets into it. Without the offset the host would
  * re-derive the mapping from this header -- a mirrored constant, which is the
  * exact thing the triple exists to delete.
@@ -734,7 +736,10 @@ static void test_patch_offsets(void)
 
     sprintf(msg, "%d bytes, and the firmware's sizeof(patch_t) is what INFO "
                  "reports", PT_SIZE);
-    ok("the image is 687 bytes", PT_SIZE == 687, msg);
+    /* 691, up from 687: G_LFO_STRIDE 8 -> 9 put four more bytes in g[].
+     * A literal, because the whole point of this assertion is that the
+     * image size is a number a host is told and must not discover. */
+    ok("the image is 691 bytes", PT_SIZE == 691, msg);
     printf("\n");
 }
 

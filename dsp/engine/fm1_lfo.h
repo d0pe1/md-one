@@ -39,9 +39,90 @@ enum {
     LFO_RAMP,           /* rising */
     LFO_SQR,
     LFO_SH,             /* sample and hold: a new level each cycle */
-    LFO_SMOOTH,         /* the same levels, interpolated: random but gradual */
+    LFO_SMOOTH,         /* the same levels, SLEWed: random but gradual */
     LFO_NMODES
 };
+
+/* --- SLEW -----------------------------------------------------------------
+ *
+ * How much of the cycle LFO_SMOOTH spends ramping from this cycle's level to
+ * the next. The rest of the cycle it HOLDS, exactly as S&H does.
+ *
+ * MEASURED AS A FRACTION OF THE CYCLE, NOT IN MILLISECONDS, and that is the
+ * whole design. A slew expressed as a time changes character with the rate:
+ * 50 ms of glide is a total smear on a 20 Hz LFO whose whole cycle is 50 ms,
+ * and an inaudible blip on a hundred-second one. Set as a fraction, the SHAPE
+ * of the wave is invariant under RATE -- turn the rate knob and you get the
+ * same gesture faster or slower, which is what makes this a musical control
+ * rather than a time constant you have to re-dial every time you change
+ * speed. (It is also why JITTER composes with it for free: a cycle running
+ * 30% long ramps for 30% longer and looks identical.)
+ *
+ * THE KNOB IS A SQUARE TAPER:
+ *
+ *     span = (v / 127)^2  of the cycle,  v = 0..127
+ *
+ * because the interesting range is all at the bottom -- 2% and 8% are
+ * different instruments, 70% and 80% are the same gesture -- and a linear
+ * 0..127 would put thirteen of its hundred and twenty-eight positions below
+ * 10%. The square puts FORTY-ONE there (v = 0..40, the last being 9.92%) and
+ * EIGHTEEN between 2% and 8% (v = 18..35) against a linear eight. The top
+ * half of the knob, 64..127, spans 25.4% to 100%: coarse, and nothing is
+ * lost, because that is the region where one position sounds like the next.
+ *
+ * THE BOTTOM STEP IS NOT WASTED, which is what rules out a cube law. The
+ * LFOs run at BLOCK rate, so the finest slew that is anything other than a
+ * step is ONE BLOCK: at the table's slowest rate, 0.01 Hz, a cycle is
+ * 17227 blocks and one block is 0.0058% of it. The square's first position,
+ * v = 1, is 1/16129 = 0.0062% -- one block and a sixteenth. The taper
+ * bottoms out exactly where the engine does. A cube would have spent its
+ * first twenty-five positions below one block of anything.
+ *
+ * AND THE TWO ENDS ARE THE TWO EXISTING BEHAVIOURS, exactly:
+ *
+ *     SLEW 0    -> span 0, the ramp never starts: the level is held for the
+ *                  whole cycle. Bit-identical to LFO_SH.
+ *     SLEW 127  -> span 1.0, the ramp fills the cycle: bit-identical to what
+ *                  LFO_SMOOTH did before this control existed.
+ *
+ * so the knob SPANS the two modes rather than sitting beside them. Both are
+ * asserted in dsp/tests/test_mix.cc rather than described.
+ *
+ * SLEW DOES NOT TOUCH LFO_SH. They stay two stored enum values and LFO_SH
+ * stays a hard step at every slew setting, for three reasons: a patch saved
+ * with S&H must not change character because a control it never knew about
+ * defaults to full; "S&H" is the name of a hard step and a slewed one is not
+ * one; and the knob reaching the same sound from the other end means nobody
+ * is denied anything -- LFO_SMOOTH at slew 0 IS S&H, proved below. What the
+ * separation buys is that S&H costs one load and no arithmetic, which is the
+ * right thing for the mode whose whole character is that it does not move.
+ *
+ * THE RAMP IS AT THE END OF THE CYCLE, not the start. Hold, then glide into
+ * the next value -- which is what a slew limiter does to a stepped signal,
+ * and what makes both identities above EXACT rather than merely similar: a
+ * front-loaded ramp would arrive at the next level a cycle early and leave
+ * slew 0 playing S&H's sequence one step out of phase.
+ */
+/* The span in Q16, from the knob. 65536 * v^2 / 127^2, rounded.
+ *
+ * 65536 * 16129 = 1,057,030,144, which fits a uint32 with room to spare --
+ * no 64-bit arithmetic and certainly no pow(). The two divides are by a
+ * CONSTANT and live here rather than in fm1_lfo_block: this runs when the
+ * knob moves or when a matrix row pushes SLEW, not once per block per LFO.
+ * (fm1_lfo_block's own `nx * energy / 127` is a divide in a hotter place
+ * than this one.) */
+#define FM1_LFO_SLEW_SPAN(v) \
+    ((((uint32_t)(v) * (uint32_t)(v) * 65536u) + 8064u) / 16129u)
+
+/* The SAME fraction in THOUSANDTHS OF A PERCENT, for the screen.
+ *
+ * Not `span * 100000 / 65536` from the macro above, which would be the
+ * honest spelling and overflows: 65536 * 100000 is 6.55e9. Scaling the
+ * square directly keeps the worst case at 127^2 * 100000 = 1.613e9, inside
+ * a uint32 -- and it is the same v^2/127^2, so the screen and the ramp
+ * cannot round apart. */
+#define FM1_LFO_SLEW_MPCT(v) \
+    ((((uint32_t)(v) * (uint32_t)(v) * 100000u) + 8064u) / 16129u)
 
 /* Six characters at most, to match the knob column (fm1_pages.h). */
 static const char *const FM1_LFO_MODE_NAME[LFO_NMODES] = {
@@ -70,6 +151,24 @@ typedef struct {
     uint8_t  jitter;        /* how far the period wanders, cycle to cycle */
     uint8_t  energy;        /* how far the random modes jump */
     uint8_t  pol;           /* LFP_* */
+    /* SLEW, pre-chewed into the two numbers the block needs. The knob byte
+     * itself is not kept -- the engine's gacc_ already holds it, and a
+     * second copy is a second truth.
+     *
+     * slew_at   where in the cycle the ramp begins: 65536 - span. The hold
+     *           runs from 0 to here and the ramp from here to the wrap.
+     * slew_g    the ramp's gain, ceil(65536 / span), so that
+     *           (frac - slew_at) * slew_g reaches full scale by the end of
+     *           the cycle. CEILING rather than nearest, so the ramp always
+     *           ARRIVES: rounding down would leave the LFO a few parts in a
+     *           thousand short of the level it is supposed to be holding
+     *           when the next one is drawn.
+     *
+     * Zero in slew_g is the sentinel for a HARD STEP, which is why the
+     * smallest real span is 4 (v = 1) and g therefore never exceeds 16384 --
+     * both numbers fit a uint16 with the top bit spare. */
+    uint16_t slew_at;
+    uint16_t slew_g;
 } fm1_lfo_t;
 
 /* xorshift32. Cheap, and its only job is to sound unrelated to itself. */
@@ -96,6 +195,9 @@ static inline void fm1_lfo_init(fm1_lfo_t *l, uint32_t seed)
     l->energy = 127;
     l->pol = LFP_BI;
     l->amount = 0;
+    /* FULL SLEW, so an untouched LFO_SMOOTH is what LFO_SMOOTH always was. */
+    l->slew_at = 0u;
+    l->slew_g  = 1u;
     l->cur = 0;
     l->nxt = (int16_t)((int32_t)(fm1_lfo_rand(l) >> 16) - 32768);
 }
@@ -166,6 +268,23 @@ static inline void fm1_lfo_set_jitter(fm1_lfo_t *l, uint8_t v)
     }
 }
 static inline void fm1_lfo_set_energy(fm1_lfo_t *l, uint8_t v) { l->energy = v; }
+
+/* SLEW, 0..127. See the block comment above the enum for the taper and why
+ * it is a fraction of the cycle rather than a time. */
+static inline void fm1_lfo_set_slew(fm1_lfo_t *l, uint8_t v)
+{
+    uint32_t span;
+
+    if (v > 127u) v = 127u;
+    if (!v) {                           /* a hard step, exactly LFO_SH */
+        l->slew_at = 0u;
+        l->slew_g  = 0u;
+        return;
+    }
+    span = FM1_LFO_SLEW_SPAN(v);        /* 4 .. 65536 */
+    l->slew_at = (uint16_t)(65536u - span);
+    l->slew_g  = (uint16_t)((65536u + span - 1u) / span);
+}
 static inline void fm1_lfo_set_pol(fm1_lfo_t *l, uint8_t v)
 { l->pol = v < LFP_NPOL ? v : LFP_BI; }
 
@@ -274,7 +393,8 @@ static inline q15_t fm1_lfo_block(fm1_lfo_t *l)
         break;
     case LFO_SMOOTH:
     default: {
-        /* Linear between this cycle's level and the next. Not a curve: the
+        /* Linear from this cycle's level to the next, over the last SLEW of
+         * the cycle. Not a curve: the
          * corner at each endpoint is inaudible on something whose whole job
          * is to move slowly, and a cubic here would cost more than the rest
          * of the LFO put together.
@@ -290,11 +410,34 @@ static inline q15_t fm1_lfo_block(fm1_lfo_t *l)
          * it shows up as an occasional click in whatever the LFO reaches --
          * roughly one cycle in two, found by a test rather than by ear.
          *
-         * (delta/2) * (frac/2) >> 14 is the same value with two bits of
-         * precision traded for a factor of four of headroom. */
-        int32_t frac  = (int32_t)(l->phase >> 16);          /* 0..65535 */
-        int32_t delta = (int32_t)l->nxt - (int32_t)l->cur;
-        v = (int32_t)l->cur + (((delta >> 1) * (frac >> 1)) >> 14);
+         * (delta/2) * (ramp/2) >> 14 is the same value with two bits of
+         * precision traded for a factor of four of headroom.
+         *
+         * `l->phase`, NOT `p`. The PHASE knob shifts where the periodic
+         * shapes are READ from; the random endpoints change at the real
+         * wrap, so offsetting the ramp against them would tear it. */
+        uint32_t frac = l->phase >> 16;                     /* 0..65535 */
+        int32_t  delta, ramp;
+
+        /* SLEW 0: the ramp never starts, so the level stands for the whole
+         * cycle. The same `v = l->cur` LFO_SH runs, reached by a compare --
+         * which is also the proof that the two ends of the knob are the two
+         * existing modes rather than approximations of them. */
+        if (!l->slew_g) { v = l->cur; break; }
+
+        /* HOLD, then RAMP. Below slew_at nothing has moved yet; above it the
+         * gain carries the remaining fraction up to full scale. The product
+         * cannot overflow: (frac - slew_at) < span and slew_g is 65536/span
+         * rounded up, so it stays within a few counts of 65536 whatever the
+         * span -- the clamp is there for the rounding, not for the range. */
+        if (frac <= l->slew_at) {
+            ramp = 0;
+        } else {
+            uint32_t r = (frac - l->slew_at) * (uint32_t)l->slew_g;
+            ramp = (int32_t)(r > 65535u ? 65535u : r);
+        }
+        delta = (int32_t)l->nxt - (int32_t)l->cur;
+        v = (int32_t)l->cur + (((delta >> 1) * (ramp >> 1)) >> 14);
         break;
     }
     }

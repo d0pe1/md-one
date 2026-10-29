@@ -896,6 +896,7 @@ void Drone::ApplyGlobal(fm1_gidx_t param, uint8_t value)
         case G_LFO_AMT:   fm1_lfo_set_amount(l, value); break;
         case G_LFO_PHASE: fm1_lfo_set_phase(l, value);  break;
         case G_LFO_MODE:  fm1_lfo_set_mode(l, value);   break;
+        case G_LFO_SLEW:  fm1_lfo_set_slew(l, value);   break;
         default: break;
         }
     } else if (param >= G_FX_BASE) {
@@ -1658,6 +1659,11 @@ void Drone::ModPushGlobals()
             case G_LFO_PHASE: fm1_lfo_set_phase(l,  (uint8_t)(x >> 8)); break;
             case G_LFO_JIT:   fm1_lfo_set_jitter(l, (uint8_t)(x >> 8)); break;
             case G_LFO_ENG:   fm1_lfo_set_energy(l, (uint8_t)(x >> 8)); break;
+            /* SLEW takes the byte, not the Q8. The setter squares the knob
+             * and divides twice to get the span, and a fraction of a knob
+             * step is well under one BLOCK of the ramp it is sizing -- the
+             * same reason JITTER and ENERGY are handed the byte. */
+            case G_LFO_SLEW:  fm1_lfo_set_slew(l,   (uint8_t)(x >> 8)); break;
             default: break;
             }
         } else if (d.cat == MTC_ENV) {

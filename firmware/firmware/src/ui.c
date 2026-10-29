@@ -1038,6 +1038,23 @@ static void ui_fmt(int id, char *out)
         out[3] = '%';
         out[4] = 0;
         break;
+    /* AN LFO'S SLEW, as the share of the CYCLE it ramps over -- the unit the
+     * control is actually defined in (fm1_lfo.h). The knob is a square
+     * taper, so this is NOT v * 100 / 127: at 90 the engine ramps over
+     * 50.2% of the cycle and K_PCT would have printed 70%.
+     *
+     * Computed from FM1_LFO_SLEW_SPAN, the same expression fm1_lfo_set_slew
+     * sizes the ramp with, scaled to thousandths of a percent so ui_sig4
+     * moves the point for it: "0.006%" at the bottom of the travel, "2.008%"
+     * where the interesting range starts, "100.0%" at the top. Four
+     * significant figures all the way down is what shows that the first
+     * forty positions are forty DIFFERENT slews and not one rounded number
+     * repeated. Zero reads STEP: it is not a small slew, it is the hard
+     * edge, and it is bit-identical to S&H. */
+    case K_SLEW:
+        if (!v) { ui_str(out, &i, "STEP"); out[i] = 0; }
+        else    ui_sig4(FM1_LFO_SLEW_MPCT(v), "%", out);
+        break;
     case K_MODTGT:
         ui_modtgt(v, out);
         break;
@@ -1378,7 +1395,15 @@ static void ui_draw_knobs(void)
                         (d->kind == K_NUM  || d->kind == K_PCT ||
                                d->kind == K_BIP  || d->kind == K_CENTS ||
                                d->kind == K_OCT  || d->kind == K_HZ ||
-                               d->kind == K_MS   || d->kind == K_RATE);
+                               d->kind == K_MS   || d->kind == K_RATE ||
+                               /* SLEW has travel -- 128 positions from a
+                                * hard step to a full-cycle ramp -- so it
+                                * gets a bar like JITTER and ENERGY beside
+                                * it. The bar reads the KNOB, which is the
+                                * right thing here even though the text
+                                * reads the cycle fraction: "where in its
+                                * travel" is a question about the knob. */
+                               d->kind == K_SLEW);
             uint32_t q = graded ? ui_heat_of(d, ui_get(id)) : 0u;
             uint16_t c = inert ? C_TRACK : (graded ? ui_heat(q) : C_WHITE);
             int32_t  bx = x + 6, bw = COL_W - 12;
