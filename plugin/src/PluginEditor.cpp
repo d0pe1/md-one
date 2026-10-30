@@ -216,6 +216,242 @@ void setTextKeepingScroll (TextEditor& e, const String& text)
         e.moveCaretToEnd();
 }
 
+// ---------------------------------------------------------------------------
+// The strip's small furniture.
+//
+// DRAWN, NOT TYPESET. A gear and a warning triangle exist as characters, and
+// using them would make the strip's meaning depend on which symbol font the
+// machine happens to have -- a missing glyph is a box, and a box beside a
+// parameter count reads as a bug in the plugin. §12.3 already says everything
+// is a juce::Path for the DPI and the bundle size; this is the third reason.
+// ---------------------------------------------------------------------------
+
+class IconButton final : public Button
+{
+public:
+    enum class Icon { gear, warning, close, caret };
+
+    explicit IconButton (Icon i, const String& tip = {})
+        : Button ("icon"), icon (i)
+    {
+        setTooltip (tip);
+    }
+
+    // Only the warning carries one, and only when it is non-zero: a badge
+    // that is always there is furniture, and furniture is not read.
+    void setBadge (int n)
+    {
+        if (n == badge)
+            return;
+        badge = n;
+        repaint();
+    }
+
+    void setGlyphColour (Colour c)
+    {
+        if (c == tint)
+            return;
+        tint = c;
+        repaint();
+    }
+
+    void paintButton (Graphics& g, bool over, bool down) override
+    {
+        auto r = getLocalBounds().toFloat();
+        if (over || down)
+        {
+            g.setColour (fm1::colour::line.withAlpha (down ? 0.9f : 0.6f));
+            g.fillRoundedRectangle (r, 3.0f);
+        }
+
+        g.setColour (tint);
+        switch (icon)
+        {
+            case Icon::gear:
+            {
+                // Stroked, with no filled hole: a hole has to be painted in
+                // the background's colour, and this button sits on two of
+                // them (the strip, and its own hover fill).
+                const auto c = r.getCentre();
+                const float outer = jmin (r.getWidth(), r.getHeight()) * 0.40f;
+                Path p;
+                p.addStar (c, 7, outer * 0.70f, outer, 0.0f);
+                g.strokePath (p, PathStrokeType (1.2f, PathStrokeType::curved,
+                                                 PathStrokeType::rounded));
+                g.drawEllipse (Rectangle<float> (outer * 0.62f, outer * 0.62f)
+                                   .withCentre (c), 1.2f);
+                break;
+            }
+
+            case Icon::warning:
+            {
+                auto tri = r.removeFromLeft (r.getHeight());
+                const auto c = tri.getCentre();
+                const float s = tri.getHeight() * 0.40f;
+                Path p;
+                p.addTriangle (c.x, c.y - s, c.x + s * 1.12f, c.y + s * 0.84f,
+                               c.x - s * 1.12f, c.y + s * 0.84f);
+                g.strokePath (p, PathStrokeType (1.4f, PathStrokeType::curved,
+                                                 PathStrokeType::rounded));
+                g.fillRect (c.x - 0.7f, c.y - s * 0.30f, 1.4f, s * 0.70f);
+                g.fillRect (c.x - 0.7f, c.y + s * 0.56f, 1.4f, 1.4f);
+                if (badge > 0)
+                {
+                    g.setFont (fm1::monoFont (11.0f));
+                    g.drawText (String (badge), r, Justification::centredLeft);
+                }
+                break;
+            }
+
+            case Icon::close:
+            {
+                const auto c = r.getCentre();
+                const float s = jmin (r.getWidth(), r.getHeight()) * 0.26f;
+                g.drawLine (c.x - s, c.y - s, c.x + s, c.y + s, 1.4f);
+                g.drawLine (c.x - s, c.y + s, c.x + s, c.y - s, 1.4f);
+                break;
+            }
+
+            case Icon::caret:
+            {
+                const auto c = r.getCentre();
+                Path p;
+                p.addTriangle (c.x - 3.5f, c.y - 2.0f, c.x + 3.5f, c.y - 2.0f, c.x, c.y + 2.5f);
+                g.fillPath (p);
+                break;
+            }
+        }
+    }
+
+private:
+    Icon icon;
+    int badge = 0;
+    Colour tint { fm1::colour::textSecondary };
+};
+
+// A HEALTH DOT, which is the only telemetry §12.11 allows on the face. It is
+// a diamond rather than a circle so that it is not mistaken for the status
+// dot three inches to its left: they answer different questions.
+class HealthDot final : public Button
+{
+public:
+    HealthDot() : Button ("health")
+    {
+        setTooltip ("The instrument's schedule: green if no block was ever late and no "
+                    "10 kHz tick went over a millisecond, amber if a tick did, red if "
+                    "the DMA overtook the fill. Click for the whole frame.");
+    }
+
+    void setDotColour (Colour c)
+    {
+        if (c == dot)
+            return;
+        dot = c;
+        repaint();
+    }
+
+    void paintButton (Graphics& g, bool over, bool down) override
+    {
+        auto r = getLocalBounds().toFloat();
+        if (over || down)
+        {
+            g.setColour (fm1::colour::line.withAlpha (down ? 0.9f : 0.6f));
+            g.fillRoundedRectangle (r, 3.0f);
+        }
+        const auto c = r.getCentre();
+        const float s = 4.5f;
+        Path p;
+        p.startNewSubPath (c.x, c.y - s);
+        p.lineTo (c.x + s, c.y);
+        p.lineTo (c.x, c.y + s);
+        p.lineTo (c.x - s, c.y);
+        p.closeSubPath();
+        g.setColour (dot);
+        g.fillPath (p);
+    }
+
+private:
+    Colour dot { fm1::colour::textDim };
+};
+
+// ---------------------------------------------------------------------------
+// FOLLOW DEVICE | HOLD PROJECT
+//
+// §4: "This is the most consequential switch in the plugin and it is a
+// checkbox on page two today. A checkbox with an invisible consequence is how
+// people lose patches." So both words are always visible, the selected one is
+// in capitals and lit and the other is in lower case and dim, and the fill
+// under the selected word carries the consequence: §7's amber when the
+// project is holding a patch the instrument does not have, and nothing
+// alarming when it is following.
+// ---------------------------------------------------------------------------
+
+class SegmentedSwitch final : public Component,
+                              public SettableTooltipClient
+{
+public:
+    SegmentedSwitch (String leftWord, String rightWord, Colour leftFill, Colour rightFill)
+        : a (std::move (leftWord)), b (std::move (rightWord)),
+          fillA (leftFill), fillB (rightFill)
+    {
+    }
+
+    void setLeftSelected (bool shouldBeLeft)
+    {
+        if (left == shouldBeLeft)
+            return;
+        left = shouldBeLeft;
+        repaint();
+    }
+
+    std::function<void (bool leftSelected)> onChange;
+
+    void paint (Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat();
+        g.setColour (fm1::colour::bgApp);
+        g.fillRoundedRectangle (r, 3.0f);
+
+        auto half = r.withWidth (r.getWidth() * 0.5f);
+        auto sel = left ? half : half.withX (r.getCentreX());
+        g.setColour ((left ? fillA : fillB).withAlpha (0.22f));
+        g.fillRoundedRectangle (sel, 3.0f);
+        g.setColour ((left ? fillA : fillB).withAlpha (0.85f));
+        g.fillRect (sel.getX() + 2.0f, sel.getY(), sel.getWidth() - 4.0f, 2.0f);
+
+        g.setColour (fm1::colour::line);
+        g.drawVerticalLine ((int) r.getCentreX(), r.getY() + 3.0f, r.getBottom() - 3.0f);
+
+        auto word = [&] (const String& text, Rectangle<float> where, bool on)
+        {
+            g.setFont (fm1::captionFont());
+            g.setColour (on ? fm1::colour::textPrimary : fm1::colour::textDim);
+            g.drawText (on ? text.toUpperCase() : text.toLowerCase(),
+                        where, Justification::centred, false);
+        };
+        word (a, half, left);
+        word (b, half.withX (r.getCentreX()), ! left);
+    }
+
+    void mouseDown (const MouseEvent& e) override
+    {
+        const bool wantLeft = e.x < getWidth() / 2;
+        if (wantLeft == left)
+            return;
+        left = wantLeft;
+        repaint();
+        if (onChange != nullptr)
+            onChange (left);
+    }
+
+private:
+    String a, b;
+    Colour fillA, fillB;
+    bool left = true;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SegmentedSwitch)
+};
+
 } // namespace
 
 // ===========================================================================
@@ -227,11 +463,15 @@ class Fm1BridgeEditor::DevicePage : public Component
 public:
     explicit DevicePage (Fm1BridgeProcessor& p) : proc (p)
     {
-        banner.setJustificationType (Justification::centredLeft);
-        banner.setColour (Label::backgroundColourId, Colour (0xff4a3a12));
-        banner.setColour (Label::textColourId, Colours::white);
-        addAndMakeVisible (banner);
-
+        // THE HELD BANNER IS NOT HERE ANY MORE. It is the state in which the
+        // plugin and the instrument are knowingly telling two different
+        // stories, and §4 puts it on the face, where it cannot be two clicks
+        // away. Saying it twice would make neither place authoritative.
+        //
+        // FOLLOW DEVICE has gone the same way, and for a sharper reason: it
+        // was a checkbox on page two, and §4 is explicit that "a checkbox
+        // with an invisible consequence is how people lose patches". It is
+        // now the segmented switch on the strip, with both words showing.
         auto button = [this] (TextButton& b, const String& text, const String& tip)
         {
             b.setButtonText (text);
@@ -249,11 +489,6 @@ public:
                 "What SHIFT+PATCH does on the panel. Erases a 4 KiB sector with the "
                 "interrupts off -- the audio WILL break for the duration. Never automatic.");
 
-        followBtn.setButtonText ("Follow the device");
-        followBtn.setTooltip ("While on, the project's copy of the patch tracks whatever the "
-                              "instrument is doing, so saving the project saves what you heard.");
-        addAndMakeVisible (followBtn);
-
         subBtn.setButtonText ("Subscribe to panel changes");
         subBtn.setTooltip ("SUBSCRIBE: the instrument pushes what moved on its panel, every 25 ms.");
         addAndMakeVisible (subBtn);
@@ -261,7 +496,6 @@ public:
         dumpBtn.onClick  = [this] { proc.bridge().requestDump(); };
         sendBtn.onClick  = [this] { confirmSend(); };
         saveBtn.onClick  = [this] { confirmSave(); };
-        followBtn.onClick = [this] { proc.setFollowDevice (followBtn.getToggleState()); };
         subBtn.onClick   = [this] { proc.bridge().setSubscribed (subBtn.getToggleState()); };
 
         changes.reset (makeConsole());
@@ -283,23 +517,6 @@ public:
         saveBtn.setEnabled (connected);
         subBtn.setEnabled (connected);
         subBtn.setToggleState (s.subscribed, dontSendNotification);
-        followBtn.setToggleState (proc.followDevice(), dontSendNotification);
-
-        const bool wasShowingBanner = banner.isVisible();
-        if (proc.projectPatchIsHeld())
-        {
-            banner.setVisible (true);
-            banner.setText ("  The project's patch (\"" + proc.projectPatchName() + "\", "
-                                + String ((int) proc.projectPatch().size())
-                                + " bytes) is HELD and has not been sent. "
-                                  "Press \"Send project patch\" to put it on the instrument, "
-                                  "or \"Follow the device\" to keep what the instrument has.",
-                            dontSendNotification);
-        }
-        else
-        {
-            banner.setVisible (false);
-        }
 
         setTextKeepingScroll (*changes,
                               s.recentChanges.isEmpty()
@@ -308,18 +525,11 @@ public:
                                                 : "  not subscribed.")
                                   : s.recentChanges.joinIntoString ("\n"));
         setTextKeepingScroll (*log, s.log.joinIntoString ("\n"));
-        // Only when the banner appeared or went, because that is the one thing
-        // on this page that changes the layout.
-        if (wasShowingBanner != banner.isVisible())
-            resized();
     }
 
     void resized() override
     {
         auto r = getLocalBounds().reduced (8);
-        if (banner.isVisible())
-            banner.setBounds (r.removeFromTop (44));
-        r.removeFromTop (6);
 
         auto row = r.removeFromTop (28);
         dumpBtn.setBounds (row.removeFromLeft (150));
@@ -330,8 +540,6 @@ public:
 
         r.removeFromTop (6);
         auto row2 = r.removeFromTop (24);
-        followBtn.setBounds (row2.removeFromLeft (180));
-        row2.removeFromLeft (10);
         subBtn.setBounds (row2.removeFromLeft (230));
 
         r.removeFromTop (8);
@@ -375,9 +583,9 @@ private:
     }
 
     Fm1BridgeProcessor& proc;
-    Label banner, changesTitle, logTitle;
+    Label changesTitle, logTitle;
     TextButton dumpBtn, sendBtn, saveBtn;
-    ToggleButton followBtn, subBtn;
+    ToggleButton subBtn;
     std::unique_ptr<TextEditor> changes, log;
 };
 
@@ -488,7 +696,48 @@ public:
     void listBoxItemDoubleClicked (int, const MouseEvent&) override { recall(); }
     void selectedRowsChanged (int) override { refresh(); }
 
+    // THE ONE RECALL PATH. The connection strip's patch-name dropdown (§4)
+    // is a second way to reach it and deliberately not a second copy of it:
+    // the size and magic checks below are the reason a file from another
+    // firmware cannot quietly become the project's patch, and a duplicate of
+    // them is a duplicate that will one day disagree.
+    bool recallFile (const File& f, const String& name)
+    {
+        String err;
+        auto bytes = proc.librarian().read (f, err);
+        if (bytes.empty())
+            return fail (err);
+
+        // Checked before it becomes the project's patch, not after. The bridge
+        // checks again before a byte leaves -- these are the same two checks
+        // fm1_bridge.py makes and they are cheap enough to make twice.
+        const auto nfo = proc.bridge().snapshot().info;
+        if (nfo.valid && (int) bytes.size() != nfo.bytes)
+            return fail (name + " is " + String ((int) bytes.size())
+                             + " bytes; this firmware wants " + String (nfo.bytes));
+        if (nfo.valid && bytes[0] != (uint8_t) nfo.magic)
+            return fail (name + " was written by patch format 0x"
+                             + String::toHexString (bytes[0]).toUpperCase()
+                             + "; this firmware is 0x"
+                             + String::toHexString (nfo.magic).toUpperCase());
+
+        proc.adoptPatch (bytes, name);
+        nameBox.setText (name, false);
+        status.setColour (Label::textColourId, Colours::lightgreen);
+        status.setText ("  \"" + name + "\" is now the project's patch -- "
+                                "not sent. Use Send on the held bar, or the Device page.",
+                        dontSendNotification);
+        return true;
+    }
+
 private:
+    bool fail (const String& message)
+    {
+        status.setColour (Label::textColourId, Colours::orangered);
+        status.setText ("  " + message, dontSendNotification);
+        return false;
+    }
+
     void store()
     {
         String err;
@@ -516,45 +765,7 @@ private:
         if (row < 0 || row >= items.size())
             return;
         const auto& it = items.getReference (row);
-
-        String err;
-        auto bytes = proc.librarian().read (it.file, err);
-        if (bytes.empty())
-        {
-            status.setColour (Label::textColourId, Colours::orangered);
-            status.setText ("  " + err, dontSendNotification);
-            return;
-        }
-
-        // Checked before it becomes the project's patch, not after. The bridge
-        // checks again before a byte leaves -- these are the same two checks
-        // fm1_bridge.py makes and they are cheap enough to make twice.
-        const auto nfo = proc.bridge().snapshot().info;
-        if (nfo.valid && (int) bytes.size() != nfo.bytes)
-        {
-            status.setColour (Label::textColourId, Colours::orangered);
-            status.setText ("  " + it.name + " is " + String ((int) bytes.size())
-                                + " bytes; this firmware wants " + String (nfo.bytes),
-                            dontSendNotification);
-            return;
-        }
-        if (nfo.valid && bytes[0] != (uint8_t) nfo.magic)
-        {
-            status.setColour (Label::textColourId, Colours::orangered);
-            status.setText ("  " + it.name + " was written by patch format 0x"
-                                + String::toHexString (bytes[0]).toUpperCase()
-                                + "; this firmware is 0x"
-                                + String::toHexString (nfo.magic).toUpperCase(),
-                            dontSendNotification);
-            return;
-        }
-
-        proc.adoptPatch (bytes, it.name);
-        nameBox.setText (it.name, false);
-        status.setColour (Label::textColourId, Colours::lightgreen);
-        status.setText ("  \"" + it.name + "\" is now the project's patch -- "
-                                "not sent. Device page -> Send project patch.",
-                        dontSendNotification);
+        recallFile (it.file, it.name);
     }
 
     void chooseFolder()
@@ -924,21 +1135,604 @@ private:
 };
 
 // ===========================================================================
+// The connection strip -- §4, and permanent
+// ===========================================================================
+
+class Fm1BridgeEditor::ConnectionStrip final : public Component,
+                                               public SettableTooltipClient
+{
+public:
+    explicit ConnectionStrip (Fm1BridgeProcessor& p) : proc (p)
+    {
+        // THE PATCH NAME IS THE PROJECT'S, NOT THE DEVICE'S. The instrument
+        // has no name for what it is holding; this is the name the project
+        // will be saved under and the name the Librarian will store.
+        name.setEditable (false, true, false);
+        name.setColour (Label::textColourId, fm1::colour::textPrimary);
+        name.setFont (fm1::sansFont (13.0f));
+        name.setTooltip ("The project's patch name. Double-click to rename; the caret "
+                         "lists the patch library.");
+        name.onTextChange = [this] { proc.setProjectPatchName (name.getText().trim()); };
+        addAndMakeVisible (name);
+
+        caret.onClick = [this] { showLibraryMenu(); };
+        caret.setTooltip ("Recall a patch from the library into the project. Does NOT "
+                          "touch the instrument.");
+        addAndMakeVisible (caret);
+
+        follow.onChange = [this] (bool toDevice) { proc.setFollowDevice (toDevice); };
+        follow.setTooltip ("FOLLOW DEVICE: the project's copy of the patch tracks the "
+                           "instrument, so saving the project saves what you heard.\n"
+                           "HOLD PROJECT: the project keeps its own patch and the "
+                           "instrument is left alone -- the two are then telling "
+                           "different stories, and the bar below says so.");
+        addAndMakeVisible (follow);
+
+        health.onClick = [this] { if (onTelemetry) onTelemetry(); };
+        addAndMakeVisible (health);
+
+        gear.onClick = [this] { if (onDrawer) onDrawer(); };
+        addAndMakeVisible (gear);
+
+        unplaced.onClick = [this] { if (onUnplaced) onUnplaced(); };
+        unplaced.setGlyphColour (fm1::colour::inFlight);
+        addChildComponent (unplaced);   // only when there is something to say
+    }
+
+    std::function<void()> onDrawer, onTelemetry, onUnplaced;
+    std::function<void (const File&)> onRecall;
+
+    void refresh (const fm1::Fm1Bridge::Snapshot& s, int pending, int unplacedCount)
+    {
+        const bool held = proc.projectPatchIsHeld();
+
+        const auto wasWord = word;
+        const auto wasSecondary = secondary;
+        const auto wasDetail = detail;
+        const auto wasWordColour = wordColour;
+        const auto wasSecondaryColour = secondaryColour;
+
+        word = "OFFLINE";
+        wordColour = fm1::colour::textDim;
+        switch (s.status)
+        {
+            case fm1::Fm1Bridge::Status::connected:
+                word = "LIVE";   wordColour = Colour (0xff5fb87a); break;
+            case fm1::Fm1Bridge::Status::portBusy:
+                // §4 names four words. A port that will not open and a port
+                // that has not answered yet are both "the cable is occupied",
+                // which is what BUSY says; the sentence beside it says which.
+                word = "BUSY";   wordColour = Colour (0xffe0864a); break;
+            case fm1::Fm1Bridge::Status::handshaking:
+                word = "BUSY";   wordColour = fm1::colour::inFlight; break;
+            case fm1::Fm1Bridge::Status::mismatch:
+                word = "MISMATCH"; wordColour = Colour (0xffe05c5c); break;
+            case fm1::Fm1Bridge::Status::searching:
+            case fm1::Fm1Bridge::Status::stopped:
+            default: break;
+        }
+
+        // §7's three states on the face, in priority order: the one that can
+        // lose work first, the transient one next, the steady one last.
+        if (held)
+        {
+            secondary = "held -- not sent";
+            secondaryColour = fm1::colour::inFlight;
+        }
+        else if (pending > 0)
+        {
+            secondary = String (pending) + " pending";
+            secondaryColour = fm1::colour::inFlight;
+        }
+        else
+        {
+            secondary = proc.followDevice() ? "following" : "holding";
+            secondaryColour = fm1::colour::textSecondary;
+        }
+
+        detail = s.status == fm1::Fm1Bridge::Status::connected ? String() : s.detail;
+
+        String tip = "MD-One " + fm1::statusText (s.status);
+        if (s.info.valid)
+            tip << "\n" << s.info.bytes << "-byte patch, " << s.info.voices << " x "
+                << s.info.params << " + " << s.info.globals << " globals";
+        tip << "\n" << proc.publishedParameterCount() << " published parameters"
+            << (s.descriptorsValid ? " (device-told)" : " (from the cache)");
+        if (s.detail.isNotEmpty())
+            tip << "\n" << s.detail;
+        setTooltip (tip);
+
+        follow.setLeftSelected (proc.followDevice());
+
+        if (! name.isBeingEdited())
+        {
+            const auto n = proc.projectPatchName();
+            if (name.getText() != n)
+                name.setText (n, dontSendNotification);
+        }
+
+        // THE SAME TWO COUNTERS THE TELEMETRY HEADLINE USES (§4). One dot
+        // cannot say more than this, and §12.11 refuses to let it try.
+        health.setDotColour (! s.teleValid
+                                 ? fm1::colour::textDim
+                                 : (s.tele.get ("late_blocks") ? Colour (0xffe05c5c)
+                                    : s.tele.get ("gap_big")   ? fm1::colour::inFlight
+                                                               : Colour (0xff5fb87a)));
+
+        if (unplacedCount != shownUnplaced)
+        {
+            shownUnplaced = unplacedCount;
+            unplaced.setBadge (unplacedCount);
+            unplaced.setVisible (unplacedCount > 0);
+            unplaced.setTooltip (String (unplacedCount) + " control(s) matched no layout "
+                                 "rule and are in the OTHER tab. The firmware and the "
+                                 "plugin's arrangement have drifted apart.");
+            resized();
+        }
+
+        // §1: NOTHING MOVES ON SCREEN UNLESS THE INSTRUMENT MOVED. The
+        // buttons and the label repaint themselves when their own state
+        // changes; the only thing this has to notice is the text it paints
+        // by hand, and eight repaints a second of a word that has not
+        // changed is exactly the flicker in a musician's peripheral vision
+        // that §12.11 refuses elsewhere.
+        if (word != wasWord || secondary != wasSecondary || detail != wasDetail
+            || wordColour != wasWordColour || secondaryColour != wasSecondaryColour)
+            repaint();
+    }
+
+    void paint (Graphics& g) override
+    {
+        g.fillAll (fm1::colour::bgApp);
+        g.setColour (fm1::colour::line);
+        g.drawHorizontalLine (getHeight() - 1, 0.0f, (float) getWidth());
+
+        g.setFont (fm1::sansFont (12.0f, true));
+        g.setColour (fm1::colour::textSecondary);
+        g.drawText ("MD-ONE", markArea, Justification::centredLeft, false);
+
+        auto r = statusArea;
+        auto dot = r.removeFromLeft (14);
+        g.setColour (wordColour);
+        g.fillEllipse (Rectangle<float> (7.0f, 7.0f).withCentre (dot.toFloat().getCentre()));
+
+        g.setFont (fm1::captionFont());
+        const int wordWidth = jmin (r.getWidth(),
+                                    GlyphArrangement::getStringWidthInt (fm1::captionFont(), word) + 2);
+        g.drawText (word, r.removeFromLeft (wordWidth), Justification::centredLeft, false);
+
+        r.removeFromLeft (8);
+        g.setColour (secondaryColour);
+        g.drawText (secondary, r, Justification::centredLeft, false);
+
+        if (detail.isNotEmpty())
+        {
+            g.setFont (fm1::monoFont (11.0f));
+            g.setColour (fm1::colour::textDim);
+            g.drawText (detail, detailArea, Justification::centredLeft, false);
+        }
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (10, 5);
+
+        if (unplaced.isVisible())
+        {
+            unplaced.setBounds (r.removeFromRight (38));
+            r.removeFromRight (4);
+        }
+        gear.setBounds (r.removeFromRight (24));
+        r.removeFromRight (6);
+        health.setBounds (r.removeFromRight (22));
+        r.removeFromRight (14);
+        follow.setBounds (r.removeFromRight (jlimit (170, 240, r.getWidth() / 3)));
+        r.removeFromRight (16);
+
+        markArea = r.removeFromLeft (62);
+        statusArea = r.removeFromLeft (190);
+        r.removeFromLeft (8);
+
+        auto nameArea = r.removeFromLeft (jmin (220, jmax (0, r.getWidth())));
+        caret.setBounds (nameArea.removeFromRight (18));
+        name.setBounds (nameArea);
+        r.removeFromLeft (10);
+        detailArea = r;
+    }
+
+private:
+    void showLibraryMenu()
+    {
+        proc.librarian().refresh();
+        auto items = proc.librarian().items();
+        // Newest first: a "recent list" ordered by the filesystem's idea of
+        // alphabetical is not a recent list.
+        std::sort (items.begin(), items.end(),
+                   [] (const fm1::Librarian::Item& a, const fm1::Librarian::Item& b)
+                   { return a.modified > b.modified; });
+
+        PopupMenu m;
+        m.addSectionHeader ("Recall into the project");
+        if (items.isEmpty())
+        {
+            m.addItem (1, "the patch library is empty", false, false);
+        }
+        else
+        {
+            int id = 2;
+            for (const auto& it : items)
+            {
+                if (id > 15)
+                    break;
+                m.addItem (id++, it.name + "   " + it.modified.formatted ("%Y-%m-%d %H:%M"));
+            }
+        }
+        m.addSeparator();
+        m.addItem (100, "Open the Librarian...");
+
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&caret),
+                         [this, items] (int result)
+                         {
+                             if (result == 100)
+                             {
+                                 if (onDrawer)
+                                     onDrawer();
+                                 return;
+                             }
+                             const int idx = result - 2;
+                             if (idx >= 0 && idx < items.size() && onRecall != nullptr)
+                                 onRecall (items.getReference (idx).file);
+                         });
+    }
+
+    Fm1BridgeProcessor& proc;
+
+    Label name;
+    IconButton caret { IconButton::Icon::caret };
+    SegmentedSwitch follow { "follow device", "hold project",
+                             fm1::colour::accent, fm1::colour::inFlight };
+    HealthDot health;
+    IconButton gear { IconButton::Icon::gear, "Device, Librarian, Telemetry and the "
+                                              "whole parameter list." };
+    IconButton unplaced { IconButton::Icon::warning };
+
+    String word { "OFFLINE" }, secondary, detail;
+    Colour wordColour { fm1::colour::textDim }, secondaryColour { fm1::colour::textSecondary };
+    Rectangle<int> markArea, statusArea, detailArea;
+    int shownUnplaced = -1;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ConnectionStrip)
+};
+
+// ===========================================================================
+// The held-patch bar -- §4, and the one thing allowed to push the page down
+// ===========================================================================
+
+class Fm1BridgeEditor::HeldPatchBar final : public Component
+{
+public:
+    explicit HeldPatchBar (Fm1BridgeProcessor& p) : proc (p)
+    {
+        sendBtn.setButtonText ("Send");
+        sendBtn.setTooltip ("LOAD: write the project's patch into the instrument's RAM and "
+                            "apply it. This changes what the instrument sounds like "
+                            "immediately. It does NOT write flash.");
+        sendBtn.onClick = [this] { confirmSend(); };
+        addAndMakeVisible (sendBtn);
+
+        followBtn.setButtonText ("Follow device");
+        followBtn.setTooltip ("Throw the project's held patch away and track the "
+                              "instrument from here on.");
+        followBtn.onClick = [this] { proc.setFollowDevice (true); };
+        addAndMakeVisible (followBtn);
+    }
+
+    void refresh (const fm1::Fm1Bridge::Snapshot& s)
+    {
+        sendBtn.setEnabled (s.status == fm1::Fm1Bridge::Status::connected
+                            && ! proc.projectPatch().empty());
+        const auto t = "\"" + proc.projectPatchName() + "\" is HELD and has not been sent. "
+                     + String ((int) proc.projectPatch().size()) + " bytes.";
+        if (t != text)
+        {
+            text = t;
+            repaint();
+        }
+    }
+
+    void paint (Graphics& g) override
+    {
+        // §6's idiom: a wash and a 2 px saturated top edge. No cage.
+        g.fillAll (fm1::colour::bgPage.overlaidWith (fm1::colour::inFlight.withAlpha (0.12f)));
+        g.setColour (fm1::colour::inFlight);
+        g.fillRect (0, 0, getWidth(), 2);
+
+        auto r = getLocalBounds().reduced (10, 0).withTrimmedRight (240);
+        auto tri = r.removeFromLeft (20);
+        const auto c = tri.toFloat().getCentre();
+        Path p;
+        p.addTriangle (c.x, c.y - 6.0f, c.x + 6.7f, c.y + 5.0f, c.x - 6.7f, c.y + 5.0f);
+        g.setColour (fm1::colour::inFlight);
+        g.strokePath (p, PathStrokeType (1.4f));
+        g.fillRect (c.x - 0.7f, c.y - 2.0f, 1.4f, 4.0f);
+        g.fillRect (c.x - 0.7f, c.y + 3.4f, 1.4f, 1.4f);
+
+        r.removeFromLeft (8);
+        g.setFont (fm1::sansFont (13.0f));
+        g.setColour (fm1::colour::textPrimary);
+        g.drawText (text, r, Justification::centredLeft, true);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (10, 8);
+        followBtn.setBounds (r.removeFromRight (110));
+        r.removeFromRight (6);
+        sendBtn.setBounds (r.removeFromRight (80));
+    }
+
+private:
+    void confirmSend()
+    {
+        // The bar is about VISIBILITY, not about removing the guard: one
+        // button away is the point, but a LOAD still rewrites every parameter
+        // on an instrument the owner may be playing.
+        AlertWindow::showAsync (
+            MessageBoxOptions()
+                .withIconType (MessageBoxIconType::WarningIcon)
+                .withTitle ("Send the project's patch?")
+                .withMessage ("Every parameter on the instrument will be overwritten with the "
+                              "project's patch and applied straight away.\n\n"
+                              "This writes RAM only -- nothing is written to flash, so the "
+                              "instrument's saved patch is untouched until you press SAVE.")
+                .withButton ("Send")
+                .withButton ("Cancel"),
+            [this] (int result) { if (result == 1) proc.sendProjectPatchToDevice(); });
+    }
+
+    Fm1BridgeProcessor& proc;
+    TextButton sendBtn, followBtn;
+    String text;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (HeldPatchBar)
+};
+
+// ===========================================================================
+// The drawer -- §3: plugin utilities are not instrument pages
+// ===========================================================================
+
+class Fm1BridgeEditor::Drawer final : public Component
+{
+public:
+    Drawer()
+    {
+        title.setText ("UTILITIES", dontSendNotification);
+        title.setFont (fm1::captionFont());
+        title.setColour (Label::textColourId, fm1::colour::textSecondary);
+        addAndMakeVisible (title);
+
+        closeBtn.onClick = [this] { if (onClose) onClose(); };
+        closeBtn.setTooltip ("Close the drawer.");
+        addAndMakeVisible (closeBtn);
+
+        pages.setOutline (0);
+        addAndMakeVisible (pages);
+    }
+
+    juce::TabbedComponent pages { TabbedButtonBar::TabsAtTop };
+    std::function<void()> onClose;
+
+    void paint (Graphics& g) override
+    {
+        g.fillAll (fm1::colour::bgPage);
+        g.setColour (fm1::colour::line);
+        g.drawVerticalLine (0, 0.0f, (float) getHeight());
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().withTrimmedLeft (1);
+        auto head = r.removeFromTop (24);
+        closeBtn.setBounds (head.removeFromRight (24).reduced (3));
+        title.setBounds (head.withTrimmedLeft (8));
+        pages.setBounds (r);
+    }
+
+private:
+    Label title;
+    IconButton closeBtn { IconButton::Icon::close };
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Drawer)
+};
+
+// ===========================================================================
+// Per-parameter provenance -- §7, and it only ever reads
+// ===========================================================================
+
+class Fm1BridgeEditor::ProvenanceOverlay final : public Component
+{
+public:
+    ProvenanceOverlay (Fm1BridgeProcessor& p, Component& pageHost)
+        : proc (p), host (pageHost)
+    {
+        // CLICK-THROUGH, BOTH WAYS. A sheet over 494 controls that ate one
+        // mouse event would be a worse bug than the thing it is drawing.
+        setInterceptsMouseClicks (false, false);
+    }
+
+    static constexpr int kFlashMs = 600;
+
+    void update (int pending, bool offline)
+    {
+        const uint32_t now = Time::getMillisecondCounter();
+        const uint32_t last = proc.lastDeviceMoveMs();
+        const bool anyFlash = last != 0 && (uint32_t) (now - last) < (uint32_t) kFlashMs;
+
+        // THE O(1) EARLY OUT, and the reason this costs nothing in the common
+        // case: no control can be flashing unless the newest stamp is live,
+        // and none can be in flight unless the pending count is non-zero. So
+        // the walk over the visible page happens only when there is something
+        // to find.
+        marks.clear();
+        if (anyFlash || pending > 0)
+            collect (host, getLocalBounds(), now);
+
+        if (offline != desaturated)
+        {
+            desaturated = offline;
+            previous = marks;
+            repaint();
+            return;
+        }
+
+        if (marks.size() == previous.size())
+        {
+            bool same = true;
+            for (size_t i = 0; i < marks.size() && same; ++i)
+                same = marks[i].area == previous[i].area
+                    && marks[i].vis == previous[i].vis
+                    && marks[i].inFlight == previous[i].inFlight
+                    && std::abs (marks[i].flash - previous[i].flash) < 0.03f;
+            if (same)
+                return;
+        }
+
+        // Only the rectangles that changed. A full repaint of this sheet is a
+        // full repaint of the page under it, because the sheet is transparent
+        // -- and at 30 Hz that would be the most expensive thing the plugin
+        // does, in service of two dots.
+        for (const auto& m : previous)
+            repaint (m.vis.expanded (2));
+        for (const auto& m : marks)
+            repaint (m.vis.expanded (2));
+        previous = marks;
+    }
+
+    void paint (Graphics& g) override
+    {
+        // §7: OFFLINE desaturates, it does not grey out and it does not
+        // disable. A neutral wash pulls every hue toward grey while leaving
+        // the brightness roughly where it was, which is what desaturation
+        // looks like; dimming would read as "disabled", and telling a user
+        // their automation pass is lost would be false.
+        if (desaturated)
+        {
+            g.setColour (Colour (0xff6b7279).withAlpha (0.20f));
+            g.fillRect (getLocalBounds());
+        }
+
+        for (const auto& m : marks)
+        {
+            Graphics::ScopedSaveState ss (g);
+            g.reduceClipRegion (m.vis);
+
+            if (m.flash > 0.0f)
+            {
+                // Cool white, §6's device accent, decaying over 600 ms. It
+                // moves because something happened, at the moment it
+                // happened. There is no other animation in this plugin.
+                g.setColour (fm1::colour::deviceAccent.withAlpha (0.10f + 0.60f * m.flash));
+                g.drawRoundedRectangle (m.area.toFloat().reduced (1.0f), 3.0f, 1.5f);
+            }
+
+            if (m.inFlight)
+            {
+                g.setColour (fm1::colour::inFlight);
+                g.fillEllipse ((float) m.area.getRight() - 6.0f,
+                               (float) m.area.getBottom() - 6.0f, 3.5f, 3.5f);
+            }
+        }
+    }
+
+private:
+    struct Mark
+    {
+        Rectangle<int> area;    // the control, for the drawing
+        Rectangle<int> vis;     // ... clipped by every viewport above it
+        float flash = 0.0f;
+        bool inFlight = false;
+    };
+
+    // Carries the clip DOWN the tree rather than testing at the bottom,
+    // because a control scrolled out of a viewport still has perfectly valid
+    // coordinates -- they are just somewhere nobody can see.
+    void collect (Component& c, Rectangle<int> clip, uint32_t now)
+    {
+        for (auto* child : c.getChildren())
+        {
+            if (! child->isVisible())
+                continue;
+
+            const auto area = getLocalArea (child, child->getLocalBounds());
+            const auto vis = area.getIntersection (clip);
+            if (vis.isEmpty())
+                continue;
+
+            if (auto* ps = dynamic_cast<fm1::ParamSlider*> (child))
+            {
+                // getParameterIndex() is the index the processor added this
+                // parameter at, which is the index into every one of its
+                // arrays. No second map to keep in step.
+                const int i = ps->parameter().getParameterIndex();
+                if (i >= 0)
+                {
+                    const uint32_t at = proc.deviceMovedAt (i);
+                    const uint32_t age = now - at;
+                    const float flash = (at != 0 && age < (uint32_t) kFlashMs)
+                                          ? 1.0f - (float) age / (float) kFlashMs
+                                          : 0.0f;
+                    const bool inFlight = proc.parameterInFlight (i);
+                    if (flash > 0.0f || inFlight)
+                        marks.push_back ({ area, vis, flash, inFlight });
+                }
+                continue;       // a slider's only children are its value box
+            }
+
+            collect (*child, vis, now);
+        }
+    }
+
+    Fm1BridgeProcessor& proc;
+    Component& host;
+    std::vector<Mark> marks, previous;
+    bool desaturated = false;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ProvenanceOverlay)
+};
+
+// ===========================================================================
 
 Fm1BridgeEditor::Fm1BridgeEditor (Fm1BridgeProcessor& p)
     : AudioProcessorEditor (&p), proc (p)
 {
     setLookAndFeel (&fm1::Fm1LookAndFeel::shared());
 
-    statusLine.setFont (Font (FontOptions (16.0f, Font::bold)));
-    addAndMakeVisible (statusLine);
-    detailLine.setFont (monoFont (12.0f));
-    detailLine.setColour (Label::textColourId, Colours::lightgrey);
-    addAndMakeVisible (detailLine);
+    strip = std::make_unique<ConnectionStrip> (proc);
+    strip->onDrawer = [this] { toggleDrawer(); };
+    strip->onTelemetry = [this] { openDrawer (2); };
+    strip->onUnplaced = [this] { showUnplaced(); };
+    strip->onRecall = [this] (const File& f) { recallFromLibrary (f); };
+    addAndMakeVisible (*strip);
+
+    heldBar = std::make_unique<HeldPatchBar> (proc);
+    addChildComponent (*heldBar);       // §4: the one thing that may push the page down
+
+    // THE DRAWER IS ADDED BEFORE THE PAGES ON PURPOSE. Child order is paint
+    // order AND hit-test order, and a closed drawer that sits last leaves the
+    // instrument's own tab bar buried under a utility nobody opened -- which
+    // is the exact inversion of §3. It is brought to the front when it is
+    // shown, which is the only time it has anything to be in front of.
+    drawer = std::make_unique<Drawer>();
+    drawer->onClose = [this] { closeDrawer(); };
+    addChildComponent (*drawer);
 
     addAndMakeVisible (tabs);
     tabs.setOutline (0);
     buildSynthTabs();
+
+    // Above the pages, and the drawer goes above it the moment it opens.
+    overlay = std::make_unique<ProvenanceOverlay> (proc, tabs);
+    addAndMakeVisible (*overlay);
 
     devicePage = new DevicePage (proc);
     libraryPage = new LibraryPage (proc);
@@ -946,18 +1740,21 @@ Fm1BridgeEditor::Fm1BridgeEditor (Fm1BridgeProcessor& p)
     parameterPage = new ParameterPage (proc);
 
     const auto bg = Colour (0xff1e2126);
-    tabs.addTab ("All", bg, parameterPage, true);
-    tabs.addTab ("Device", bg, devicePage, true);
-    tabs.addTab ("Librarian", bg, libraryPage, true);
-    tabs.addTab ("Telemetry", bg, telemetryPage, true);
+    drawer->pages.addTab ("Device", bg, devicePage, true);
+    drawer->pages.addTab ("Librarian", bg, libraryPage, true);
+    drawer->pages.addTab ("Telemetry", bg, telemetryPage, true);
+    drawer->pages.addTab ("All", bg, parameterPage, true);
 
     proc.bridge().addChangeListener (this);
-    startTimerHz (8);
+    timerRate = 8;
+    startTimerHz (timerRate);
     refresh();
 
     setResizable (true, true);
-    setResizeLimits (820, 520, 2400, 1600);
-    setSize (1060, 720);
+    // §4: 1180 is the width below which a matrix row would have to reflow,
+    // and a row that reflows is a row you cannot scan down.
+    setResizeLimits (1180, 720, 2800, 1800);
+    setSize (1440, 900);
 }
 
 void Fm1BridgeEditor::buildSynthTabs()
@@ -1005,16 +1802,77 @@ Fm1BridgeEditor::~Fm1BridgeEditor()
 
 void Fm1BridgeEditor::paint (Graphics& g)
 {
-    g.fillAll (Colour (0xff15171a));
+    g.fillAll (fm1::colour::bgApp);
 }
 
 void Fm1BridgeEditor::resized()
 {
+    // JUCE lays a component out as soon as it has a size, and setResizable
+    // does that from inside the constructor -- before the drawer exists.
+    if (strip == nullptr || heldBar == nullptr || overlay == nullptr || drawer == nullptr)
+        return;
+
     auto r = getLocalBounds();
-    auto head = r.removeFromTop (46).reduced (10, 4);
-    statusLine.setBounds (head.removeFromTop (20));
-    detailLine.setBounds (head);
+    strip->setBounds (r.removeFromTop (34));
+
+    // §4: the held bar is the ONE thing allowed to push the page down, and it
+    // is allowed to because the state it names is the state in which the
+    // plugin and the instrument are telling two different stories.
+    if (heldBar->isVisible())
+        heldBar->setBounds (r.removeFromTop (40));
+
     tabs.setBounds (r);
+    overlay->setBounds (r);
+
+    // The drawer slides over the pages rather than squeezing them: a utility
+    // must not reflow the instrument underneath it.
+    drawer->setBounds (r.removeFromRight (jlimit (380, 680, r.getWidth() * 45 / 100)));
+}
+
+void Fm1BridgeEditor::openDrawer (int page)
+{
+    if (page >= 0 && page < drawer->pages.getNumTabs())
+        drawer->pages.setCurrentTabIndex (page);
+    if (! drawer->isVisible())
+    {
+        drawer->setVisible (true);
+        resized();
+    }
+    drawer->toFront (false);
+    refresh();
+}
+
+void Fm1BridgeEditor::closeDrawer() { drawer->setVisible (false); }
+
+void Fm1BridgeEditor::toggleDrawer()
+{
+    if (drawer->isVisible())
+        closeDrawer();
+    else
+        openDrawer (-1);
+}
+
+void Fm1BridgeEditor::showUnplaced()
+{
+    // OTHER is a real tab in the layout (Fm1Layout.cpp) and must never be
+    // hidden: it is the safety net for a firmware that grew a control.
+    for (int i = 0; i < tabs.getNumTabs(); ++i)
+        if (tabs.getTabNames()[i].equalsIgnoreCase ("OTHER"))
+        {
+            tabs.setCurrentTabIndex (i);
+            return;
+        }
+    openDrawer (3);     // no such tab: the whole parameter list is the fallback
+}
+
+void Fm1BridgeEditor::recallFromLibrary (const File& f)
+{
+    if (libraryPage == nullptr)
+        return;
+    // The Librarian owns the size and magic checks; a failure has to be
+    // visible, so a refusal opens the page that just wrote the reason.
+    if (! libraryPage->recallFile (f, f.getFileNameWithoutExtension()))
+        openDrawer (1);
 }
 
 void Fm1BridgeEditor::changeListenerCallback (ChangeBroadcaster*) { refresh(); }
@@ -1024,38 +1882,51 @@ void Fm1BridgeEditor::timerCallback() { refresh(); }
 void Fm1BridgeEditor::refresh()
 {
     const auto s = proc.bridge().snapshot();
+    const bool connected = s.status == fm1::Fm1Bridge::Status::connected;
 
-    Colour c = Colours::grey;
-    switch (s.status)
+    // ONE SCAN, SHARED. Both the strip's "n pending" and the overlay's
+    // decision about whether to walk the page want the same number.
+    const int pending = proc.pendingParameterCount();
+
+    strip->refresh (s, pending, layout.unplacedCount());
+
+    const bool held = proc.projectPatchIsHeld();
+    if (held != heldBar->isVisible())
     {
-        case fm1::Fm1Bridge::Status::connected:   c = Colours::lightgreen; break;
-        case fm1::Fm1Bridge::Status::portBusy:    c = Colours::orangered; break;
-        case fm1::Fm1Bridge::Status::mismatch:    c = Colours::orangered; break;
-        case fm1::Fm1Bridge::Status::handshaking: c = Colours::orange; break;
-        default: break;
+        heldBar->setVisible (held);
+        resized();
     }
-    statusLine.setColour (Label::textColourId, c);
+    if (held)
+        heldBar->refresh (s);
 
-    String head = "MD-One  " + fm1::statusText (s.status).toUpperCase();
-    if (s.info.valid)
-        head += "   " + String (s.info.bytes) + "-byte patch   "
-              + String (s.info.voices) + " x " + String (s.info.params) + " + "
-              + String (s.info.globals) + " globals";
-    if (s.patchValid)
-        head += "   mirror ok";
-    head += "   " + String (proc.publishedParameterCount()) + " params";
-    if (s.descriptorsValid)
-        head += " (device-told)";
-    statusLine.setText (head, dontSendNotification);
-    detailLine.setText (s.detail, dontSendNotification);
-
-    if (devicePage != nullptr)
+    // THE DRAWER'S PAGES ARE REFRESHED ONLY WHEN THEY CAN BE SEEN. Two of
+    // them rebuild multi-kilobyte console text; doing that eight times a
+    // second behind a closed drawer bought nothing, and the health dot on the
+    // strip is now what the Telemetry page was being kept warm for.
+    if (devicePage != nullptr && drawer->isVisible())
     {
         devicePage->refresh (s);
         libraryPage->refresh();
         telemetryPage->refresh (s);
         parameterPage->refresh (s);
     }
+
+    // §7: the flash decays over 600 ms, so while one is live the window has
+    // to be looked at more often than eight times a second -- and at no other
+    // time. The rate is re-armed only when it actually changes.
+    const uint32_t lastMove = proc.lastDeviceMoveMs();
+    const bool flashLive =
+        lastMove != 0
+        && (uint32_t) (Time::getMillisecondCounter() - lastMove)
+               < (uint32_t) ProvenanceOverlay::kFlashMs;
+    const int wantRate = flashLive ? 30 : 8;
+    if (wantRate != timerRate)
+    {
+        timerRate = wantRate;
+        startTimerHz (timerRate);
+    }
+
+    overlay->update (pending, ! connected);
 
     // A first run that has just learned its parameters still cannot show them
     // -- the host has the old, empty list -- so the page that explains that

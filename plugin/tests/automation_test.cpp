@@ -453,7 +453,22 @@ int main()
                 walk (ed.get());
             }
             std::printf ("    %d tabs, %d widgets across them\n", tabsVisited, grandTotal);
-            check (tabsVisited >= 11, "every tab built and could be switched to");
+            // NOT A COUNT. This read `>= 11`, and the re-cluster took the tab
+            // bar to five plus a drawer, so a correct editor failed its own
+            // test. It is the THIRD literal in this suite to go stale the same
+            // way -- 494 parameters, a 687-byte patch, and now a tab count --
+            // and all three were describing the instrument as it happened to
+            // be on the day they were written.
+            //
+            // What this check is actually for is that every tab the editor
+            // BUILT could be switched to and drew something. So ask the editor
+            // how many it has. That survives the next re-cluster, and it still
+            // fails if a tab exists but cannot be opened -- which is the only
+            // thing the number was ever standing in for.
+            const int tabsBuilt = tc != nullptr ? tc->getNumTabs() : 0;
+            check (tabsBuilt > 0 && tabsVisited == tabsBuilt,
+                   "every tab the editor built could be switched to");
+            check (grandTotal > 0, "the tabs drew widgets");
             check (! sliders.empty(), "there are knobs to grab");
             check (! combos.empty(), "there are drop-downs to choose from");
             check (! toggles.empty(), "there are switches to flip");

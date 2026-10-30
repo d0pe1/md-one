@@ -98,10 +98,12 @@ void Fm1BridgeProcessor::buildParametersFromProfile()
 
     deviceValue = std::vector<std::atomic<int>> (owned.size());
     dirty = std::vector<std::atomic<char>> (owned.size());
+    deviceMoved = std::vector<std::atomic<uint32_t>> (owned.size());
     for (size_t i = 0; i < owned.size(); ++i)
     {
         deviceValue[i].store (owned[i]->intValue());
         dirty[i].store (0);
+        deviceMoved[i].store (0);       // nothing has arrived from the panel yet
     }
 
     paramForOffset.assign (static_cast<size_t> (juce::jmax (1, profile.info.bytes)), -1);
@@ -262,6 +264,20 @@ int Fm1BridgeProcessor::pumpWrites (int budget)
     return sent;
 }
 
+int Fm1BridgeProcessor::pendingParameterCount() const
+{
+    // A straight scan, on the message thread, at the editor's refresh rate.
+    // 494 compares of two atomics is a few microseconds and it needs no extra
+    // counter to go stale: dirtyCount would be cheaper and would be WRONG,
+    // because a dirty bit whose value already agrees with the device is an
+    // echo about to be suppressed, not a write in flight.
+    int n = 0;
+    for (size_t i = 0; i < owned.size(); ++i)
+        if (dirty[i].load() != 0 || owned[i]->intValue() != deviceValue[i].load())
+            ++n;
+    return n;
+}
+
 void Fm1BridgeProcessor::deviceValueArrived (const fm1::Address& a, uint8_t v, bool isFine)
 {
     // Bridge thread. The Q8 fraction belongs to the same control but is not
@@ -277,6 +293,17 @@ void Fm1BridgeProcessor::deviceValueArrived (const fm1::Address& a, uint8_t v, b
     // already knows the instrument holds this, so the dirty bit the host's
     // own notification raises finds nothing to send.
     deviceValue[static_cast<size_t> (it->second)].store (v);
+
+    // AND THE PROVENANCE WITH IT (§7). This is the ONE place a stamp is
+    // written, which is what makes a stamp mean exactly one thing: a 45
+    // CHANGE frame landed on this control. A dump or a LOAD is deliberately
+    // NOT stamped -- it moves every byte at once and flashing 494 controls
+    // would say "the panel moved all of these", which is not what happened.
+    {
+        const uint32_t now = juce::Time::getMillisecondCounter();
+        deviceMoved[static_cast<size_t> (it->second)].store (now);
+        lastDeviceMove.store (now);
+    }
     {
         const juce::ScopedLock sl (inboxLock);
         inbox.emplace_back (it->second, static_cast<int> (v));
@@ -345,7 +372,24 @@ void Fm1BridgeProcessor::syncParametersToPatch (const std::vector<uint8_t>& patc
         const int i = paramForOffset[off];
         if (i < 0)
             continue;
-        const int v = patch[off];
+        // CLAMPED TO THE CONTROL'S OWN MAX, and that is not defensive
+        // tidiness -- it removes a disagreement the plugin was inventing.
+        //
+        // A patch byte is not always something the instrument holds. After a
+        // LOAD this runs on the bytes WE SENT (bridge.c's br_load_end sets
+        // the shadow to exactly that), so a byte past a control's max would
+        // be stored as "what the instrument holds" while the host parameter,
+        // whose published range stops at max, necessarily held max. The pump
+        // then found host != device, sent one PARAM_SET nobody asked for, and
+        // the device's own 45 CHANGE arrived moments later saying the same
+        // thing. Clamping makes the two agree at the only value the
+        // instrument can actually be in, so the echo is suppressed instead.
+        //
+        // Nothing is lost if the firmware clamps somewhere other than max:
+        // the CHANGE still arrives and still corrects deviceValue. The only
+        // thing that goes away is a write that was never needed.
+        const int v = juce::jlimit (0, owned[static_cast<size_t> (i)]->maxValue(),
+                                    static_cast<int> (patch[off]));
         if (alsoAdoptAsDeviceValue)
             deviceValue[static_cast<size_t> (i)].store (v);
         if (owned[static_cast<size_t> (i)]->intValue() != v)

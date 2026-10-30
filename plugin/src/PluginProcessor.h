@@ -145,6 +145,56 @@ public:
     int echoesSuppressed() const { return echoes.load(); }
     int hostWritesRequested() const { return writesRequested.load(); }
 
+    // --- provenance: which side of the cable moved it (docs §7, §8.3) -------
+    //
+    // THIS OBSERVES THE LOOP. IT IS NOT A SECOND DOOR INTO IT. Nothing below
+    // writes a parameter, sets a dirty bit, or moves deviceValue; every one of
+    // these reads state the loop already keeps, and the single-door invariant
+    // -- every write through beginChangeGesture / setValueNotifyingHost /
+    // endChangeGesture -- is untouched by all of it.
+    //
+    // The one new piece of storage is `deviceMoved`: a millisecond stamp per
+    // parameter, written in deviceValueArrived and nowhere else, so a stamp
+    // means "a 45 CHANGE landed on this control at that moment" and can mean
+    // nothing else. The editor decays it into the cool-white flash.
+    //
+    // Cost per audio block: zero. processBlock does not touch any of this, the
+    // stamp is written on the bridge thread, and the editor reads it on the
+    // message thread.
+
+    // When the device last moved this control, as juce::Time's millisecond
+    // counter. 0 means "never". Compare with UNSIGNED subtraction -- the
+    // counter wraps about every 49 days and `now - stamp` stays correct
+    // across the wrap, while any signed comparison does not.
+    uint32_t deviceMovedAt (int index) const
+    {
+        return index >= 0 && index < static_cast<int> (deviceMoved.size())
+                 ? deviceMoved[static_cast<size_t> (index)].load() : 0u;
+    }
+
+    // The newest of all of them. This is what makes the editor's 8 Hz / 30 Hz
+    // decision O(1): no flash can be live unless this one is, so the whole
+    // 494-entry scan is skipped in the common case where nothing moved.
+    uint32_t lastDeviceMoveMs() const { return lastDeviceMove.load(); }
+
+    // IN FLIGHT: the host holds a value the instrument has not confirmed. Two
+    // ways that is true and both are already recorded -- the dirty bit is set
+    // (the pump has not reached it), or the bit has been taken but the write's
+    // reply has not landed yet, which shows as host != deviceValue. No third
+    // state and no new flag: a flag would be a thing that can disagree with
+    // the loop, and the loop is the truth.
+    bool parameterInFlight (int index) const
+    {
+        if (index < 0 || index >= static_cast<int> (owned.size()))
+            return false;
+        const auto i = static_cast<size_t> (index);
+        return dirty[i].load() != 0 || owned[i]->intValue() != deviceValue[i].load();
+    }
+
+    // The `n` in §7's "LIVE - n pending". Transient by design; a number that
+    // sticks is the symptom, which is exactly why it is on the face.
+    int pendingParameterCount() const;
+
     // Bumped whenever a label really moved, so the editor can rebuild the
     // widgets that carry them -- a drop-down's items are filled when it is
     // built, and a dynamic set renames members rather than controls.
@@ -192,6 +242,12 @@ private:
     std::vector<std::atomic<int>> deviceValue;      // what the instrument holds
     std::vector<std::atomic<char>> dirty;           // the host moved this one
     std::atomic<int> dirtyCount { 0 };
+
+    // Provenance, and the only storage §7 needed: when the DEVICE last moved
+    // each control. Read-only to everything except deviceValueArrived.
+    std::vector<std::atomic<uint32_t>> deviceMoved;
+    std::atomic<uint32_t> lastDeviceMove { 0 };
+
     std::atomic<int> echoes { 0 };
     std::atomic<int> writesRequested { 0 };
     int pumpCursor = 0;                             // bridge thread only
