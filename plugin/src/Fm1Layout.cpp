@@ -13,111 +13,125 @@ namespace
 // =========================================================================
 // THE ARRANGEMENT. Everything about which control appears where is here.
 //
-// Read down the left column and it is the instrument's own menu list:
+// WHAT MOVED, AND WHAT DID NOT. docs/PLUGIN_DESIGN.md Section 3 is the
+// argument; this is its executable form. The device's menus are kept as the
+// GROUPS -- their names, their contents and their within-group order, which
+// is signal flow and is already right -- and the TABS are the plugin's own:
 //
-//   device menu        this tab      why
-//   -----------------  ------------  --------------------------------------
-//   EDIT               VOICE         the oscillator and its voice. The
-//                                    device spreads it over eight pages of
-//                                    four knobs; a plugin has room to show
-//                                    the same eight groups at once.
-//   LFO                LFO           the four LFOs.
-//   ENV                ENV           the AMPLITUDE envelope. Kept separate
-//                                    from the modulation envelopes for the
-//                                    same reason the device keeps it:
-//                                    what decides the menu is not whether it
-//                                    is an envelope, it is whether it is
-//                                    wired to the amplitude.
-//   MENV               MENV          the four modulation envelopes.
-//   FX                 FX            four channels, routing and 16 slots.
-//   GLO                GLOBAL        what is left.
-//   MIX                MIX           the four mixer channels and the sum.
-//   MTX                MATRIX        32 slots x 4. Its own table.
+//   was                        is            why
+//   -------------------------  ------------  ----------------------------
+//   EDIT + ENV                 VOICE         the device separates the
+//                                            amplitude envelope from the
+//                                            modulation ones because a menu
+//                                            key had to choose. 8 controls
+//                                            x 3 voices do not earn a tab;
+//                                            the amp contour belongs beside
+//                                            the amp.
+//   LFO + MENV                 MOD           two keys because a key selects
+//                                            a PAGE. The plugin shows all
+//                                            eight modulators at once, which
+//                                            is how a drone's movement
+//                                            actually gets set up.
+//   MTX                        MATRIX        still its own tab. Step 6 moves
+//                                            it onto MOD under a splitter;
+//                                            this step only has to make MOD
+//                                            exist so that is a move and not
+//                                            a rewrite.
+//   FX                         FX            unchanged.
+//   MIX + GLO                  MIX           SPREAD and HAAS are stereo
+//                                            image controls and belong in
+//                                            the master strip beside MASTER
+//                                            and OUT GAIN. A tab for two
+//                                            controls is a tab that teaches
+//                                            people to ignore the tab bar.
 //
-// THE DEVICE CAUGHT UP WITH THIS FILE. This table used to carry a note
-// against the LFO row reading "the device calls this menu LFO and then puts
-// the four modulation envelopes in it; MOD is what it actually is" -- the
-// plugin renaming a device menu because the device's own name for it was
-// wrong. That has been fixed at the source: the instrument's panel has an
-// LFO key and a separate MENV key now, so both ends use the same two names
-// and neither has to translate. The device's MOD menu became MTX for the
-// matching reason -- it holds the matrix and nothing else.
+// PATCH (Section 5.1) is step 10 and has no rules here yet: it is a digest
+// of pages that have to exist first. Device, Librarian, Telemetry and All
+// are plugin utilities rather than instrument pages and belong behind the
+// drawer (Section 3); they are added by the editor, not by this table.
 //
-// The order below is the instrument's BUTTON order: its top row left to
-// right, then the three menu keys on its bottom row. Somebody with the
-// hardware in front of them reads the tabs in the order their thumbs
-// already know.
+// OTHER IS NOT IN THIS TABLE EITHER, on purpose. It is built by build()
+// below out of whatever matched nothing, so it exists only when it has
+// something in it -- which is Section 3's "a badge, not a tab" in the only
+// form this file can express.
 //
-// Groups inside a tab are the device's PAGES, in the device's order, so
-// somebody who knows the instrument finds things where they expect them.
+// THE SECTION COLUMN is Section 6's hue table. A group states which family
+// it belongs to and the look and feel turns that into a wash, an edge and a
+// caption colour; nothing here knows a colour.
 // =========================================================================
 constexpr LayoutRule kRules[] =
 {
-    // --- VOICE: the EDIT menu's eight pages -----------------------------
-    { "VOICE", "OSC",        "VOICE",  0,  5 },   // BRAIDS page + DRIFT RATE
-    { "VOICE", "PITCH",      "VOICE",  6,  8 },
-    { "VOICE", "FILTER 1",   "VOICE",  9, 12 },
-    { "VOICE", "FILTER 1",   "VOICE", 26, 26 },   // F1 SLOPE, page 1's 4th knob
-    { "VOICE", "SLOTS",      "SL",    -1, -1 },
-    { "VOICE", "FILTER 2",   "VOICE", 13, 16 },
-    { "VOICE", "FILTER 2",   "VOICE", 27, 27 },
-    { "VOICE", "EQ",         "EQ",    -1, -1 },
-    { "VOICE", "AMP",        "VOICE", 17, 17 },   // DRIVE
-    { "VOICE", "AMP",        "VOICE", 23, 25 },   // LEVEL, PAN, MONO
-    { "VOICE", "ROUTE",      "OUT",   -1, -1 },
+    // --- VOICE: the EDIT menu's pages, plus the amplitude envelope --------
+    //
+    // Group order is signal flow and is the device's own:
+    // OSC -> PITCH -> FILTER 1 -> SLOTS -> FILTER 2 -> EQ -> AMP -> ROUTE,
+    // with the envelope landing beside AMP, where it is wired.
+    { "VOICE", "OSC",        "VOICE",  0,  5, sec::voice },   // BRAIDS page + DRIFT RATE
+    { "VOICE", "PITCH",      "VOICE",  6,  8, sec::voice },
+    { "VOICE", "FILTER 1",   "VOICE",  9, 12, sec::filter },
+    { "VOICE", "FILTER 1",   "VOICE", 26, 26, sec::filter },  // F1 SLOPE, page 1's 4th knob
+    { "VOICE", "SLOTS",      "SL",    -1, -1, sec::fx },
+    { "VOICE", "FILTER 2",   "VOICE", 13, 16, sec::filter },
+    { "VOICE", "FILTER 2",   "VOICE", 27, 27, sec::filter },
+    { "VOICE", "EQ",         "EQ",    -1, -1, sec::filter },
+    { "VOICE", "AMP",        "VOICE", 17, 17, sec::amp },     // DRIVE
+    { "VOICE", "AMP",        "VOICE", 23, 25, sec::amp },     // LEVEL, PAN, MONO
+    // THE ENV TAB, FOLDED IN. Two rules rather than one because they are two
+    // device pages: the contour itself and the three shape controls that
+    // Section 5.2 puts behind "advanced". Keeping them one group keeps them
+    // one box of eight, which is two rows of four.
+    { "VOICE", "AMP ENV",    "VOICE", 18, 22, sec::amp },     // A H D S R
+    { "VOICE", "AMP ENV",    "VOICE", 28, 30, sec::amp },     // MODE ACRV RCRV
+    { "VOICE", "ROUTE",      "OUT",   -1, -1, sec::mix },
 
-    // --- ENV: the amplitude contour -------------------------------------
-    { "ENV",   "ADSR",       "VOICE", 18, 22 },
-    { "ENV",   "SHAPE",      "VOICE", 28, 30 },
-
-    // --- LFO and MENV: two menus on the device, two tabs here -------------
-    // These were one tab called MOD, because they were one menu on the
-    // device and that menu's name was wrong. The instrument has separate
-    // LFO and MENV keys now, so the translation this file used to perform
-    // is gone and both ends say the same thing.
-    { "LFO",   "LFO",        "LFO",   -1, -1 },
-    { "MENV",  "ENVELOPE",   "EN",    -1, -1 },
+    // --- MOD: the LFO and MENV menus, one page ----------------------------
+    // Two groups and two blocks, so neither can own a tab-wide selector and
+    // each draws its own -- which is what step 6 replaces with the 14-chip
+    // modulator strip and an inline editor.
+    { "MOD",   "LFO",        "LFO",   -1, -1, sec::mod },
+    { "MOD",   "MOD ENV",    "EN",    -1, -1, sec::mod },
 
     // --- MATRIX -----------------------------------------------------------
     // SOURCE, TARGET and CURVE are enumerations and are forced to drop-downs:
     // TARGET has 140 members, so the range alone would make it a knob and a
     // knob is useless for choosing one of a hundred and forty things.
-    { "MATRIX", "",          "MD",     0,  0, Widget::combo },
-    { "MATRIX", "",          "MD",     1,  1, Widget::combo },
-    { "MATRIX", "",          "MD",     2,  2, Widget::combo },
-    { "MATRIX", "",          "MD",     3,  3, Widget::slider },
+    { "MATRIX", "",          "MD",     0,  0, sec::matrix, Widget::combo },
+    { "MATRIX", "",          "MD",     1,  1, sec::matrix, Widget::combo },
+    { "MATRIX", "",          "MD",     2,  2, sec::matrix, Widget::combo },
+    { "MATRIX", "",          "MD",     3,  3, sec::matrix, Widget::slider },
 
     // --- FX ----------------------------------------------------------------
-    { "FX",    "ROUTING",    "FX",     0,  8 },   // TYPE + four cables
-    { "FX",    "PARAMETERS", "FX",     9, 24 },   // the 16 dynamic slots
+    { "FX",    "ROUTING",    "FX",     0,  8, sec::fx },      // TYPE + four cables
+    { "FX",    "PARAMETERS", "FX",     9, 24, sec::fx },      // the 16 dynamic slots
 
-    // --- MIX ---------------------------------------------------------------
-    { "MIX",   "CHANNELS",   "MIX",   -1, -1 },
-    // MASTER and OUT GAIN appear here AND on GLOBAL, exactly as they do on
-    // the instrument: the device's own comment says OUT GAIN belongs on the
-    // page that shows what the output is doing. One parameter, two widgets,
-    // and the attachment keeps them in step.
-    { "MIX",   "SUM",        "GLOBAL", 0,  0 },   // MASTER
-    { "MIX",   "SUM",        "GLOBAL", 3,  3 },   // OUT GAIN
-
-    // --- GLOBAL -------------------------------------------------------------
-    { "GLOBAL", "GLOBAL",    "GLOBAL", 0,  2 },
+    // --- MIX: four buses and the master strip GLOBAL dissolved into --------
+    { "MIX",   "CHANNELS",   "MIX",   -1, -1, sec::mix },
+    // THE WHOLE GLOBAL BLOCK, in the order the master strip reads rather than
+    // the order the block is in: the two level controls, then the stereo
+    // image pair. Three rules into one group, because control 3 was appended
+    // to the device's table after 1 and 2 and a control index is a history of
+    // what was added when, not a running order.
+    //
+    // There is no second home for MASTER and OUT GAIN now and so no need for
+    // `shared` here: GLOBAL is gone as a tab, so the mix sum IS the global
+    // strip. The first rule that wants them in two places at once is the
+    // PATCH digest (Section 5.1, step 10) and that is what `shared` is for.
+    { "MIX",   "SUM",        "GLOBAL", 0,  0, sec::mix },     // MASTER
+    { "MIX",   "SUM",        "GLOBAL", 3,  3, sec::mix },     // OUT GAIN
+    { "MIX",   "SUM",        "GLOBAL", 1,  2, sec::mix },     // SPREAD, HAAS
 };
 
-// The order tabs appear in, which is the order the instrument's buttons are
-// in rather than the order the rules happen to be written.
+// The order tabs appear in. Section 3's five, minus the two that are not
+// this file's to make: PATCH has no rules yet, and the utilities are the
+// editor's.
 //
-// THE PANEL, READ THE WAY A PLAYER READS IT -- its top row left to right,
-// then the three menu keys on its bottom row:
+// MATRIX sits next to MOD rather than at the end, because that is where it
+// is going: step 6 merges the two into one screen, and a tab that is about
+// to be absorbed should already be beside the thing absorbing it.
 //
-//     EDIT   LFO    ENV    MENV   FX     GLO
-//     SHIFT  PATCH  MIX    MTX    MUTE   HIT
-//
-// PATCH is not a tab: HOME and STORE are the device's overview and its save
-// screen, and a plugin has the host's own title bar and the Librarian tab
-// for both of those jobs. SHIFT, MUTE and HIT are not menus at all.
-const char* const kTabOrder[] = { "VOICE", "LFO", "ENV", "MENV", "FX",
-                                  "GLOBAL", "MIX", "MATRIX", "OTHER" };
+// OTHER is last and is usually not there at all.
+const char* const kTabOrder[] = { "PATCH", "VOICE", "MOD", "MATRIX",
+                                  "FX", "MIX", "OTHER" };
 
 bool matches (const LayoutRule& r, const ParameterEntry& e)
 {
@@ -137,6 +151,17 @@ int tabRank (const std::string& name)
 }
 
 } // namespace
+
+Section Layout::sectionForTab (const std::string& tabName)
+{
+    // The FIRST rule written for that tab, which is by construction the rule
+    // that opens its first group -- so this and Tab::section are the same
+    // answer reached from the two ends.
+    for (const auto& r : kRules)
+        if (tabName == r.tab)
+            return r.section;
+    return sec::none;
+}
 
 Widget Layout::automaticWidget (const ParameterEntry& e)
 {
@@ -186,15 +211,20 @@ void Layout::build (const ParameterDirectory& dir)
         std::string tab, group;
         std::vector<int> entries;
         std::vector<Widget> widgets;
+        Section section = sec::none;
     };
     std::vector<Slot> slots;
 
-    auto slotFor = [&] (const std::string& tab, const std::string& group) -> Slot&
+    // The section is the OPENING rule's: a group named twice is one group,
+    // and two rules that disagreed about its hue would make the second one
+    // silently useless. One box, one family.
+    auto slotFor = [&] (const std::string& tab, const std::string& group,
+                        Section section) -> Slot&
     {
         for (auto& s : slots)
             if (s.tab == tab && s.group == group)
                 return s;
-        slots.push_back ({ tab, group, {}, {} });
+        slots.push_back ({ tab, group, {}, {}, section });
         return slots.back();
     };
 
@@ -202,10 +232,14 @@ void Layout::build (const ParameterDirectory& dir)
 
     for (const auto& r : kRules)
     {
-        auto& s = slotFor (r.tab, r.group);
+        auto& s = slotFor (r.tab, r.group, r.section);
         for (int i = 0; i < dir.size(); ++i)
         {
-            if (placed[static_cast<size_t> (i)])
+            // FIRST MATCH WINS, unless the rule said out loud that it wants a
+            // control someone else already took. See LayoutRule::shared --
+            // the silent version of this check is what hid MASTER from the
+            // GLOBAL tab for as long as a comment claimed it was there.
+            if (placed[static_cast<size_t> (i)] && ! r.shared)
                 continue;
             if (! matches (r, dir[i]))
                 continue;
@@ -224,7 +258,8 @@ void Layout::build (const ParameterDirectory& dir)
         if (placed[static_cast<size_t> (i)])
             continue;
         ++unplaced;
-        auto& s = slotFor ("OTHER", dir[i].blockName.empty() ? "?" : dir[i].blockName);
+        auto& s = slotFor ("OTHER", dir[i].blockName.empty() ? "?" : dir[i].blockName,
+                           sec::none);
         s.entries.push_back (i);
         s.widgets.push_back (automaticWidget (dir[i]));
     }
@@ -244,10 +279,15 @@ void Layout::build (const ParameterDirectory& dir)
             t = &tabList.back();
             t->name = s.tab;
         }
+        // The tab wears its first group's hue.
+        if (t->groups.empty())
+            t->section = s.section;
+
         Group g;
         g.name = s.group;
         g.entries = s.entries;
         g.widgets = s.widgets;
+        g.section = s.section;
         int maxSub = 0;
         bool one = true;
         for (int i : s.entries)

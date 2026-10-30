@@ -31,11 +31,17 @@ using ParameterLookup = std::function<Fm1Parameter* (const Address&)>;
 
 // A titled box of controls, four to a row -- which is FM1_KNOBS, so a row
 // here is a row of the instrument's own knobs.
+//
+// IT WEARS ITS SECTION'S HUE (Section 6): an 8 % wash over bg.group, a 2 px
+// fully saturated top edge, the caption at 70 % and the value arcs of the
+// controls inside it. There is no border and no rounded cage -- spacing
+// separates groups, which is what spacing is for, and a border per group is
+// a cage per control. The section is the Layout's answer, never this file's.
 class GroupBox final : public juce::Component
 {
 public:
-    GroupBox (const juce::String& title, bool withSelector, int instanceCount,
-              const juce::String& noun);
+    GroupBox (const juce::String& title, Section, bool withSelector,
+              int instanceCount, const juce::String& noun);
 
     void setContent (std::vector<std::unique_ptr<ParamControl>> controls);
     int  selectedInstance() const { return selector != nullptr ? selector->getSelectedId() - 1 : 0; }
@@ -49,6 +55,7 @@ public:
     void refreshCaptions();
 
 private:
+    const Section section;
     juce::Label titleLabel;
     std::unique_ptr<juce::ComboBox> selector;
     std::vector<std::unique_ptr<ParamControl>> cells;

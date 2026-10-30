@@ -2,6 +2,7 @@
 
 #include "Fm1SynthPages.h"
 
+#include "Fm1LookAndFeel.h"
 #include "Fm1ParamWidgets.h"
 
 #include <algorithm>
@@ -11,11 +12,33 @@ namespace fm1
 
 using namespace juce;
 
+// ONE ENUM, TWO HEADERS, AND HERE IS WHERE THEY ARE MADE TO AGREE.
+//
+// Fm1Layout.h declares `Section` opaquely and spells its members as ordinals,
+// because it is compiled into mdone_protocol, which has no JUCE in it and so
+// cannot see Fm1LookAndFeel.h where the enum is defined. This translation
+// unit sees both. If the hue table is ever reordered or has a member inserted
+// into the middle of it, the build stops here rather than painting FILTER in
+// the AMP blue and telling nobody.
+static_assert (sec::none   == Section::none,   "Section ramp moved under Fm1Layout.h");
+static_assert (sec::voice  == Section::voice,  "Section ramp moved under Fm1Layout.h");
+static_assert (sec::filter == Section::filter, "Section ramp moved under Fm1Layout.h");
+static_assert (sec::amp    == Section::amp,    "Section ramp moved under Fm1Layout.h");
+static_assert (sec::mod    == Section::mod,    "Section ramp moved under Fm1Layout.h");
+static_assert (sec::matrix == Section::matrix, "Section ramp moved under Fm1Layout.h");
+static_assert (sec::fx     == Section::fx,     "Section ramp moved under Fm1Layout.h");
+static_assert (sec::mix    == Section::mix,    "Section ramp moved under Fm1Layout.h");
+static_assert (sec::device == Section::device, "Section ramp moved under Fm1Layout.h");
+
 namespace
 {
 constexpr int kCellW = 82;
 constexpr int kPad = 10;
 constexpr int kTitleH = 20;
+
+// The saturated top edge, and the only saturated thing a section hue is
+// allowed to be (Section 6).
+constexpr int kEdgeH = 2;
 
 // Above this many controls a group gets a selector instead of showing every
 // instance at once. Four mixer channels (8 controls) are a mixer and should
@@ -32,12 +55,13 @@ Font uiFont (float h, bool bold = false)
 // GroupBox
 // ===========================================================================
 
-GroupBox::GroupBox (const String& title, bool withSelector, int instanceCount,
-                    const String& noun)
+GroupBox::GroupBox (const String& title, Section s, bool withSelector,
+                    int instanceCount, const String& noun)
+    : section (s)
 {
     titleLabel.setText (title, dontSendNotification);
-    titleLabel.setFont (uiFont (12.0f, true));
-    titleLabel.setColour (Label::textColourId, Colour (0xff7fb2d4));
+    titleLabel.setFont (sansFont (metric::groupTitleHeight, true));
+    titleLabel.setColour (Label::textColourId, sectionCaption (s));
     addAndMakeVisible (titleLabel);
 
     if (withSelector && instanceCount > 1)
@@ -54,11 +78,27 @@ GroupBox::GroupBox (const String& title, bool withSelector, int instanceCount,
 void GroupBox::setContent (std::vector<std::unique_ptr<ParamControl>> controls)
 {
     cells = std::move (controls);
+    const auto hue = sectionHue (section);
     bool anyRotary = false;
     for (auto& c : cells)
     {
         addAndMakeVisible (c.get());
         anyRotary = anyRotary || c->hasRotary();
+
+        // THE VALUE ARC IS THE SECTION'S HUE (Section 6's control table).
+        // Applied here and not in ParamControl's constructor because a
+        // control is built before it knows which group it landed in:
+        // Fm1Controls.h stays the place a control is BUILT and this stays the
+        // place it is PLACED. The default it overrides is the AMP blue, which
+        // is what every arc in the window was before there were sections.
+        for (auto* child : c->getChildren())
+        {
+            if (auto* sl = dynamic_cast<Slider*> (child))
+            {
+                sl->setColour (Slider::rotarySliderFillColourId, hue);
+                sl->setColour (Slider::trackColourId, hue);
+            }
+        }
     }
     // A box of nothing but switches and drop-downs does not need the height a
     // rotary needs, so a routing table stays compact.
@@ -78,20 +118,27 @@ int GroupBox::preferredHeight() const
 {
     const int rows = cells.empty() ? 1
                    : (static_cast<int> (cells.size()) + columns - 1) / columns;
-    return kTitleH + (selector != nullptr ? 26 : 0) + rows * cellHeight + kPad;
+    return kEdgeH + kTitleH + (selector != nullptr ? 26 : 0) + rows * cellHeight + kPad;
 }
 
 void GroupBox::paint (Graphics& g)
 {
-    g.setColour (Colour (0xff20252b));
-    g.fillRoundedRectangle (getLocalBounds().toFloat(), 5.0f);
-    g.setColour (Colour (0xff2e353d));
-    g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (0.5f), 5.0f, 1.0f);
+    // THE WHOLE OF THE SECTION TINT. An 8 % wash over bg.group and a 2 px
+    // fully saturated top edge -- no border, no rounded cage, no bevel. What
+    // separates one group from the next is the gap between them (Section 2,
+    // Valhalla); a rectangle drawn round each of them put every control in
+    // the instrument in a cage, and the cages were the loudest thing on the
+    // page.
+    g.setColour (sectionWash (section));
+    g.fillRect (getLocalBounds());
+    g.setColour (sectionEdge (section));
+    g.fillRect (0, 0, getWidth(), kEdgeH);
 }
 
 void GroupBox::resized()
 {
     auto r = getLocalBounds().reduced (kPad / 2, 0);
+    r.removeFromTop (kEdgeH);
     titleLabel.setBounds (r.removeFromTop (kTitleH));
     if (selector != nullptr)
         selector->setBounds (r.removeFromTop (24).reduced (2, 1).withWidth (96));
@@ -186,8 +233,8 @@ void SynthPage::buildControls()
         const bool needsOwn = groupInstances > 1
                            && static_cast<int> (filtered.size()) > kShowAllThreshold;
 
-        auto box = std::make_unique<GroupBox> (String (g.name), needsOwn, groupInstances,
-                                               String (g.blockName) + " ");
+        auto box = std::make_unique<GroupBox> (String (g.name), g.section, needsOwn,
+                                               groupInstances, String (g.blockName) + " ");
         if (needsOwn)
             box->onInstanceChanged = [this] { buildControls(); layOutGroups(); };
 

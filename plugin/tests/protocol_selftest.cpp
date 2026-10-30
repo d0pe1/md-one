@@ -559,8 +559,16 @@ static void testLayout()
     // three menu keys on its bottom row. PATCH is not a tab -- HOME and
     // STORE are the device's overview and save screen, and a plugin has the
     // host's title bar and the Librarian tab for both of those jobs.
+    //
+    // RE-CLUSTERED (PLUGIN_DESIGN.md section 3). The eight tabs this used to
+    // expect mirrored the device's button row; the plugin now breaks that
+    // mirror deliberately. What a player remembers is the VOCABULARY and the
+    // within-group ORDER, which is signal flow -- not which key reached which
+    // page. So every control name and group order survives and only the
+    // navigation moved: ENV folded into VOICE, LFO and MENV merged into MOD,
+    // GLOBAL dissolved into MIX's sum strip.
     const std::vector<std::string> want {
-        "VOICE", "LFO", "ENV", "MENV", "FX", "GLOBAL", "MIX", "MATRIX" };
+        "VOICE", "MOD", "MATRIX", "FX", "MIX" };
     CHECK (names == want);
 
     auto tabNamed = [&] (const char* n) -> const fm1::Tab*
@@ -575,9 +583,13 @@ static void testLayout()
     // records rather than being told.
     const auto* voice = tabNamed ("VOICE");
     CHECK (voice != nullptr && voice->perVoice && voice->voices == 3);
-    CHECK (voice->groups.size() == 8);          // the device's eight EDIT pages
-    CHECK (voice->groups[0].name == "OSC");
-    CHECK (voice->groups[4].name == "FILTER 2");
+    // Nine, not the device's eight EDIT pages: AMP ENV folded in from what
+    // was its own tab. The order is still the device's, which is the half of
+    // the mirror that was kept.
+    CHECK (voice != nullptr && voice->groups.size() == 9);
+    CHECK (voice != nullptr && voice->groups[0].name == "OSC");
+    CHECK (voice != nullptr && voice->groups[4].name == "FILTER 2");
+    CHECK (voice != nullptr && voice->groups[7].name == "AMP ENV");
 
     // One selector for the whole FX tab: a channel is one channel whether you
     // are looking at its routing or its sixteen slots.
@@ -607,15 +619,40 @@ static void testLayout()
     // The assertion is deliberately the OPPOSITE of the one it replaces:
     // `sharedInstance` going true here is the whole benefit of the split
     // reaching the plugin, not an incidental change.
-    const auto* lfo = tabNamed ("LFO");
-    CHECK (lfo != nullptr && lfo->sharedInstance && ! lfo->perVoice);
-    CHECK (lfo->instances == 4);
-    CHECK (lfo->groups.size() == 1);
+    // ONE `MOD` TAB, TWO GROUPS. The LFOs and the modulation envelopes were
+    // two tabs; they are one page now, because splitting a modulator from the
+    // thing it drives is menu diving performed with a mouse.
+    //
+    // Every deref below is guarded, and that is not style. These used to read
+    // `CHECK (lfo != nullptr && ...)` followed by `CHECK (lfo->instances...)`,
+    // and CHECK records a failure and KEEPS GOING -- so the moment the LFO tab
+    // stopped existing, the next line dereferenced null and the whole binary
+    // segfaulted. A test that crashes instead of failing tells you nothing
+    // about the other 700 assertions behind it.
+    // NOT sharedInstance, and the contrast with FX above is the point. FX is
+    // four of the SAME block, so one selector serves the whole tab -- a
+    // channel is one channel whether you are looking at its routing or its
+    // slots. MOD is two DIFFERENT blocks, so "instance 2" means LFO2 in one
+    // group and EN2 in the other, and a shared selector would silently tie
+    // them together. Each group carries its own.
+    const auto* mod = tabNamed ("MOD");
+    CHECK (mod != nullptr && ! mod->sharedInstance && ! mod->perVoice);
+    CHECK (mod != nullptr && mod->groups.size() == 2);
+    CHECK (mod != nullptr && mod->groups[0].instances == 4);
+    CHECK (mod != nullptr && mod->groups[1].instances == 4);
+    CHECK (mod != nullptr && mod->groups[0].name == "LFO");
+    CHECK (mod != nullptr && mod->groups[1].name == "MOD ENV");
 
-    const auto* menv = tabNamed ("MENV");
-    CHECK (menv != nullptr && menv->sharedInstance && ! menv->perVoice);
-    CHECK (menv->instances == 4);
-    CHECK (menv->groups.size() == 1);
+    // GLOBAL is gone: the mix sum IS the global strip now, so MASTER, OUT
+    // GAIN, SPREAD and HAAS all live on MIX/SUM. That also retires the bug
+    // where MIX claimed MASTER first and the GLOBAL tab silently never
+    // received it.
+    const auto* mix = tabNamed ("MIX");
+    CHECK (mix != nullptr && mix->groups.size() == 2);
+    CHECK (tabNamed ("GLOBAL") == nullptr);
+    CHECK (tabNamed ("LFO")    == nullptr);
+    CHECK (tabNamed ("MENV")   == nullptr);
+    CHECK (tabNamed ("ENV")    == nullptr);
 
     // The widget rules, against real ranges.
     using W = fm1::Widget;

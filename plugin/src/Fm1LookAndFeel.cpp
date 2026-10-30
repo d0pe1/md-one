@@ -638,9 +638,15 @@ void Fm1LookAndFeel::drawTabButton (juce::TabBarButton& button, juce::Graphics& 
 
     if (front)
     {
-        // Step 2 replaces this with the page's section hue, so that the tab
-        // bar and the page agree before you read either (§2, u-he).
-        g.setColour (colour::textPrimary);
+        // THE PAGE'S OWN HUE, so the tab bar and the page agree before you
+        // read either (§2, u-he). Keyed on the tab's NAME through the same
+        // rule table the groups on that page are tinted from, because a
+        // LookAndFeel is handed a button and never the Tab behind it -- and
+        // a name no rule mentions (Device, Librarian, Telemetry, All) has no
+        // section, which is right: they are plugin utilities, not instrument
+        // pages, and §3 moves them off this bar entirely.
+        g.setColour (sectionEdge (
+            Layout::sectionForTab (button.getButtonText().trim().toStdString())));
         g.fillRect (area.withHeight (2.0f));
     }
 
