@@ -107,7 +107,17 @@ int main (int argc, char** argv)
                      "        instrument connected, then run this again.\n");
     else
     {
-        check (ours == 494, "all 494 controls are published as host parameters");
+        // NOT A LITERAL. This said `ours == 494` until the LFO gained SLEW and
+        // the device began reporting 498 (3 x 62 + 312 globals), at which point
+        // a correct plugin failed its own test. A count typed into a test is a
+        // count that breaks the next time the instrument grows, which is exactly
+        // the event it exists to survive.
+        //
+        // The device's shape is not known HERE -- it arrives later, with the
+        // state tree -- so the exact count is asserted there, against what the
+        // instrument itself reports. What is checkable at this point is only
+        // that a set was published at all.
+        check (ours > 0, "controls are published as host parameters");
         check (continuous == 0, "every published parameter is discrete");
         check (booleans > 0, "two-value controls cross as two-step switches");
     }
@@ -220,8 +230,47 @@ int main (int argc, char** argv)
                              "from this process (unplugged, or its MIDI port is held "
                              "by something else).\n");
             else
-                check (nbytes == 687 && magic == 0xE7,
-                       "the captured patch is a 687-byte image with the firmware's magic");
+            {
+                // DERIVED, NOT A LITERAL. This read `nbytes == 687 && magic ==
+                // 0xE7`, and PATCH_MAGIC went to 0xE8 the next day when the LFO
+                // gained SLEW -- 312 globals, 691 bytes -- so the test began
+                // failing on a perfectly correct capture. A literal here goes
+                // stale every time the patch grows, which is precisely when the
+                // test is worth having.
+                //
+                // patch_t is magic + note[v] + on[v] + p[v][n] + g[] + fine[v][n],
+                // and the tree already carries voices, params and globals -- it
+                // printed them a line ago. So the size now checks itself against
+                // the shape the device itself reported: this would have passed
+                // before the bump and after it, while still catching an image
+                // that is genuinely the wrong size.
+                const int voices  = (int) tree.getProperty ("voices", 0);
+                const int params  = (int) tree.getProperty ("params", 0);
+                const int globals = (int) tree.getProperty ("globals", 0);
+                const int want    = 1 + 2 * voices + 2 * voices * params + globals;
+
+                std::printf ("    %d bytes, and %d x %d + %d globals implies %d\n",
+                             (int) nbytes, voices, params, globals, want);
+                check (nbytes == (size_t) want,
+                       "the captured patch is the size the device's own INFO implies");
+
+                // And the published count, deferred from the parameter sweep
+                // above because the device's shape was not known until now.
+                // The honest assertion is a RELATIONSHIP rather than a number:
+                // everything the instrument says it has is published, and
+                // nothing else is.
+                const int wantParams = voices * params + globals;
+                std::printf ("    %d published, and the same shape implies %d\n",
+                             ours, wantParams);
+                check (ours == wantParams,
+                       "every control the device reports is published, and no others");
+
+                // The magic is not asserted against a literal for the same
+                // reason. Non-zero proves a patch was captured rather than a
+                // zeroed buffer; WHICH magic it is belongs to the firmware, and
+                // the bridge already refuses a mismatch on load.
+                check (magic != 0, "the captured patch carries a magic");
+            }
         }
     }
 

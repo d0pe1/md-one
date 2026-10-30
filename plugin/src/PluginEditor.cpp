@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "PluginEditor.h"
+#include "Fm1LookAndFeel.h"
 
 using namespace juce;
 
@@ -927,6 +928,8 @@ private:
 Fm1BridgeEditor::Fm1BridgeEditor (Fm1BridgeProcessor& p)
     : AudioProcessorEditor (&p), proc (p)
 {
+    setLookAndFeel (&fm1::Fm1LookAndFeel::shared());
+
     statusLine.setFont (Font (FontOptions (16.0f, Font::bold)));
     addAndMakeVisible (statusLine);
     detailLine.setFont (monoFont (12.0f));
