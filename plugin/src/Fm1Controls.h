@@ -18,13 +18,27 @@
 // TYPING WORKS. Every rotary and slider carries an editable value box, and it
 // parses through the parameter's own getValueForText, so what you can type is
 // exactly what the parameter accepts -- including "on"/"off" for a switch.
+//
+// MODULATION IS VISIBLE HERE, NOT ONLY ON THE MATRIX (docs/PLUGIN_DESIGN.md
+// §10 step 7). A control wears one coloured arc per matrix row whose TARGET
+// names it, in that SOURCE's hue, with a tick mark outside it so the state is
+// never carried by colour alone; right-clicking it lists those rows and
+// offers `Send to matrix...`. Everything that reads is read-only, and the one
+// thing that writes -- Send to matrix -- goes through writeChoice, which is
+// beginChangeGesture / setValueNotifyingHost / endChangeGesture, the same
+// door everything else uses. §9 bounds what the arc may claim: it is a row's
+// CONFIGURED DEPTH and it does not move, because this plugin receives
+// parameter values and not modulator outputs.
 
 #pragma once
 
 #include "Fm1Layout.h"
+#include "Fm1LookAndFeel.h"
 #include "Fm1Parameter.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
+
+#include <vector>
 
 namespace fm1
 {
@@ -52,8 +66,74 @@ public:
         return param.convertFrom0to1 (param.getValueForText (text));
     }
 
+    // RIGHT-CLICK IS NOT A DRAG. The whole popup gesture is swallowed before
+    // juce::Slider sees any of it, so opening the menu cannot nudge the
+    // value on the way -- which on a drone that is already sounding is the
+    // difference between a question and an edit.
+    std::function<void()> onContextMenu;
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu() && onContextMenu != nullptr)
+        {
+            onContextMenu();
+            return;
+        }
+        juce::Slider::mouseDown (e);
+    }
+
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu() && onContextMenu != nullptr)
+            return;
+        juce::Slider::mouseDrag (e);
+    }
+
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu() && onContextMenu != nullptr)
+            return;
+        juce::Slider::mouseUp (e);
+    }
+
 private:
     Fm1Parameter& param;
+};
+
+// THE OTHER TWO CELLS, AND WHY THEY EXIST AT ALL.
+//
+// A ParamControl's combo and switch used to be a bare juce::ComboBox and a
+// bare juce::ToggleButton, which meant the one question anything outside
+// could ask them -- WHICH CONTROL ARE YOU? -- had no answer. §7's provenance
+// overlay walks the page looking for widgets it can attribute a device move
+// to, and it could only ever find ParamSliders; a `TYPE` moving on the
+// instrument's own panel flashed nothing.
+//
+// Matching them by COMPONENT NAME was considered and refused, and the refusal
+// is the point: two FX channels both have a control called TYPE, so a name
+// match would eventually flash the wrong one. A wrong attribution is worse
+// than a missing one, because it is believed. These two subclasses are the
+// whole fix -- same widget, same behaviour, one accessor.
+class ParamComboBox final : public juce::ComboBox
+{
+public:
+    explicit ParamComboBox (Fm1Parameter& p) : param (p) {}
+    Fm1Parameter& parameter() const { return param; }
+
+private:
+    Fm1Parameter& param;
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ParamComboBox)
+};
+
+class ParamToggleButton final : public juce::ToggleButton
+{
+public:
+    explicit ParamToggleButton (Fm1Parameter& p) : param (p) {}
+    Fm1Parameter& parameter() const { return param; }
+
+private:
+    Fm1Parameter& param;
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ParamToggleButton)
 };
 
 // One labelled control: the device's name for it, and the thing you grab.
@@ -73,7 +153,7 @@ public:
         {
             case Widget::toggle:
             {
-                auto* b = new juce::ToggleButton();
+                auto* b = new ParamToggleButton (param);
                 twoWayLabels = entry.enumLabels;
                 button.reset (b);
                 addAndMakeVisible (b);
@@ -84,7 +164,7 @@ public:
 
             case Widget::combo:
             {
-                auto* c = new juce::ComboBox();
+                auto* c = new ParamComboBox (param);
                 c->setJustificationType (juce::Justification::centred);
                 combo.reset (c);
                 addAndMakeVisible (c);
@@ -112,6 +192,7 @@ public:
                 s->setColour (juce::Slider::rotarySliderFillColourId, juce::Colour (0xff5fa8d3));
                 s->setColour (juce::Slider::thumbColourId, juce::Colour (0xff8fd0f0));
                 s->setDoubleClickReturnValue (true, param.convertFrom0to1 (param.getDefaultValue()));
+                s->onContextMenu = [this] { showContextMenu(); };
                 slider.reset (s);
                 addAndMakeVisible (s);
                 sliderAttach = std::make_unique<juce::SliderParameterAttachment> (param, *s, nullptr);
@@ -124,6 +205,21 @@ public:
         setTooltip();
     }
 
+    // The index is found by walking up to the editor, so it cannot be asked
+    // from the constructor -- a control has no parent yet. This is the first
+    // moment it can be, and after that the editor's refresh keeps it current.
+    void parentHierarchyChanged() override { refreshModulation(); }
+
+    // Which control this is. Everything outside that wants to attribute
+    // something to a parameter -- provenance, a search palette, a test -- asks
+    // here rather than matching on a component name.
+    Fm1Parameter& parameter() const { return param; }
+
+    // WHAT REACHES THIS CONTROL. The rows of the matrix whose TARGET names it,
+    // newest scan, in slot order. Empty is the common case and costs one map
+    // probe; the look and feel reads this straight out of drawRotarySlider.
+    const std::vector<ModulationArc>& modulation() const { return mods; }
+
     // An FX label follows the channel's loaded TYPE, so the caption has to be
     // able to move after construction.
     void refreshCaption()
@@ -132,6 +228,7 @@ public:
         // before the early return below -- a toggle whose caption never moves
         // would otherwise never update the word it is showing.
         refreshToggleText();
+        refreshModulation();
 
         const auto full = param.getName (64);
         if (full == captionSource)
@@ -188,6 +285,127 @@ public:
     }
 
 private:
+    // ===================================================================
+    // Modulation (docs/PLUGIN_DESIGN.md §10 step 7)
+    // ===================================================================
+    //
+    // READ-ONLY. This copies what the index already scanned; it never reads a
+    // matrix parameter itself and never writes one. The arcs it feeds state a
+    // row's CONFIGURED DEPTH and do not move -- §9, and the plugin has
+    // parameter values, not modulator outputs.
+    void refreshModulation()
+    {
+        auto* index = ModulationIndex::forComponent (*this);
+        const auto* found = index != nullptr ? index->forAddress (param.address())
+                                             : nullptr;
+
+        const bool same = (found == nullptr && mods.empty())
+                       || (found != nullptr && sameAs (*found));
+        if (same)
+            return;
+
+        mods = found != nullptr ? *found : std::vector<ModulationArc> {};
+        setTooltip();
+        if (slider != nullptr)
+            slider->repaint();
+    }
+
+    bool sameAs (const std::vector<ModulationArc>& other) const
+    {
+        if (other.size() != mods.size())
+            return false;
+        for (size_t i = 0; i < other.size(); ++i)
+            if (other[i].slot != mods[i].slot
+                || other[i].amount != mods[i].amount
+                || other[i].sourceName != mods[i].sourceName)
+                return false;
+        return true;
+    }
+
+    // WHAT REACHES IT, AND HOW TO ROUTE SOMETHING ELSE AT IT. §5.3's menu,
+    // minus the jump-to-row items: navigating to a matrix row means telling
+    // the editor to change tab, and the editor belongs to another round. The
+    // rows are listed as facts in the meantime, each in its source's hue.
+    void showContextMenu()
+    {
+        auto* index = ModulationIndex::forComponent (*this);
+
+        juce::PopupMenu menu;
+        menu.addSectionHeader (param.getName (64));
+
+        if (mods.empty())
+        {
+            menu.addItem (1, "Not modulated", false, false);
+        }
+        else
+        {
+            int id = 1;
+            for (const auto& m : mods)
+            {
+                juce::String text = "row " + juce::String (m.slot).paddedLeft ('0', 2)
+                                  + "   " + m.sourceName + "   "
+                                  + (m.amount > 0 ? "+" : "") + juce::String (m.amount);
+                if (m.allVoices)
+                    text += "   (all voices)";
+                menu.addItem (juce::PopupMenu::Item (text)
+                                  .setID (id++)
+                                  .setEnabled (false)
+                                  .setColour (m.hue));
+            }
+        }
+
+        menu.addSeparator();
+
+        // SEND TO MATRIX -- the lowest-numbered empty row, and §5.3 is
+        // emphatic about the failure case: if no row is free, SAY SO. Never
+        // silently steal one, because a row index is a published parameter
+        // triple and somebody's live automation lane.
+        juce::PopupMenu send;
+        const int free = index != nullptr ? index->lowestFreeSlot() : 0;
+        const int targetValue = index != nullptr ? index->targetValueFor (param.address())
+                                                 : -1;
+        if (index == nullptr)
+        {
+            send.addItem (1, "no matrix in this parameter set", false, false);
+        }
+        else if (targetValue < 0)
+        {
+            // 207 targets do not cover 494 controls. Saying which way the
+            // gap falls is better than a greyed item with no reason on it.
+            send.addItem (1, "no matrix target names this control", false, false);
+        }
+        else if (free <= 0)
+        {
+            send.addItem (1, "all 32 slots are in use", false, false);
+        }
+        else
+        {
+            send.addSectionHeader ("into row " + juce::String (free).paddedLeft ('0', 2));
+            for (const auto& s : index->sourceChoices())
+                send.addItem (juce::PopupMenu::Item (s.second)
+                                  .setID (kSendBase + s.first)
+                                  .setColour (sourceHue (s.second)));
+        }
+
+        menu.addSubMenu ("Send to matrix...", send);
+
+        juce::Component::SafePointer<ParamControl> self (this);
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this),
+                            [self] (int result)
+                            {
+                                if (self == nullptr || result < kSendBase)
+                                    return;
+                                if (auto* idx = ModulationIndex::forComponent (*self))
+                                    idx->sendToMatrix (self->param.address(),
+                                                       result - kSendBase);
+                                self->refreshModulation();
+                            });
+    }
+
+    // Menu ids above this are a SOURCE value. Nothing else in the menu is
+    // clickable, so there is no range to collide with.
+    static constexpr int kSendBase = 0x6000;
+
     void fillCombo (const ParameterEntry& entry)
     {
         // ONE ITEM PER STEP, which is the device's own max + 1.
@@ -230,6 +448,21 @@ private:
         if (inert)
             t += "\nThis slot is unused by the effect currently loaded, but it is "
                  "still a stable address and still automatable.";
+
+        // EVERY ROUTING, not just the three the arcs have room for. The arcs
+        // are the glance; this is the complete answer, and it is here so that
+        // a control reached by four sources is never drawn as though it were
+        // reached by three.
+        if (! mods.empty())
+        {
+            t += "\nmodulated by";
+            for (const auto& m : mods)
+                t += "\n  row " + juce::String (m.slot).paddedLeft ('0', 2) + "  "
+                   + m.sourceName + "  " + (m.amount > 0 ? "+" : "")
+                   + juce::String (m.amount) + (m.allVoices ? "  (all voices)" : "");
+            t += "\n(depth as configured -- nothing here shows a modulator's position)";
+        }
+
         if (slider != nullptr)
             slider->setTooltip (t);
         if (combo != nullptr)
@@ -242,6 +475,11 @@ private:
     const bool inert;
     juce::Label caption;
     juce::String captionSource;
+
+    // The rows that reach this control, copied from the index. Almost always
+    // empty: 26 of 32 slots are free in a typical patch and each filled one
+    // reaches one control.
+    std::vector<ModulationArc> mods;
 
     std::unique_ptr<juce::Slider> slider;
     std::unique_ptr<juce::ComboBox> combo;

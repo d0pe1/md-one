@@ -102,6 +102,7 @@ target_sources(MDOneBridge PRIVATE
     src/Fm1Librarian.cpp
     src/Fm1DeviceProfile.cpp
     src/Fm1LookAndFeel.cpp
+    src/Fm1ModPage.cpp
     src/Fm1SynthPages.cpp)
 
 target_compile_definitions(MDOneBridge PUBLIC
@@ -151,6 +152,7 @@ target_sources(mdone_automation_test PRIVATE
     src/Fm1Librarian.cpp
     src/Fm1DeviceProfile.cpp
     src/Fm1LookAndFeel.cpp
+    src/Fm1ModPage.cpp
     src/Fm1SynthPages.cpp)
 target_compile_definitions(mdone_automation_test PRIVATE
     JUCE_WEB_BROWSER=0

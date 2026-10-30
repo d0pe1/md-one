@@ -32,11 +32,18 @@ namespace
 //                                            eight modulators at once, which
 //                                            is how a drone's movement
 //                                            actually gets set up.
-//   MTX                        MATRIX        still its own tab. Step 6 moves
-//                                            it onto MOD under a splitter;
-//                                            this step only has to make MOD
-//                                            exist so that is a move and not
-//                                            a rewrite.
+//   LFO + MENV + MTX           MOD           AND THE MATRIX JOINS THEM, which
+//                                            is step 6 and the bigger of the
+//                                            two merges. A modulator and the
+//                                            rows it drives are one object;
+//                                            splitting them across two tabs
+//                                            is menu diving performed with a
+//                                            mouse, which is the exact
+//                                            weakness the device is being
+//                                            redesigned to remove. MATRIX is
+//                                            gone as a tab -- the table is
+//                                            the top half of MOD, above a
+//                                            draggable splitter.
 //   FX                         FX            unchanged.
 //   MIX + GLO                  MIX           SPREAD and HAAS are stereo
 //                                            image controls and belong in
@@ -84,21 +91,35 @@ constexpr LayoutRule kRules[] =
     { "VOICE", "AMP ENV",    "VOICE", 28, 30, sec::amp },     // MODE ACRV RCRV
     { "VOICE", "ROUTE",      "OUT",   -1, -1, sec::mix },
 
-    // --- MOD: the LFO and MENV menus, one page ----------------------------
-    // Two groups and two blocks, so neither can own a tab-wide selector and
-    // each draws its own -- which is what step 6 replaces with the 14-chip
-    // modulator strip and an inline editor.
+    // --- MOD: the LFO and MENV menus AND the matrix, one page -------------
+    //
+    // The LFO and EN rules come first and so set the tab's hue: MOD is the
+    // modulators' violet, because the chips are the thing the page is
+    // navigated by. The table keeps the matrix magenta inside it.
+    //
+    // Three groups and three blocks, so no tab-wide selector can exist here
+    // and none is wanted -- ModPage navigates by the 14-chip modulator strip,
+    // which the device's own SOURCE enumeration supplies, and by the 32 rows.
     { "MOD",   "LFO",        "LFO",   -1, -1, sec::mod },
     { "MOD",   "MOD ENV",    "EN",    -1, -1, sec::mod },
 
-    // --- MATRIX -----------------------------------------------------------
-    // SOURCE, TARGET and CURVE are enumerations and are forced to drop-downs:
-    // TARGET has 140 members, so the range alone would make it a knob and a
-    // knob is useless for choosing one of a hundred and forty things.
-    { "MATRIX", "",          "MD",     0,  0, sec::matrix, Widget::combo },
-    { "MATRIX", "",          "MD",     1,  1, sec::matrix, Widget::combo },
-    { "MATRIX", "",          "MD",     2,  2, sec::matrix, Widget::combo },
-    { "MATRIX", "",          "MD",     3,  3, sec::matrix, Widget::slider },
+    // THE MATRIX, on the same tab. SOURCE, TARGET and CURVE are enumerations
+    // and are forced to drop-downs: TARGET has 140 members, so the range
+    // alone would make it a knob and a knob is useless for choosing one of a
+    // hundred and forty things. (ModPage draws its own widgets for all four
+    // -- a chip, a hierarchical popup, a curve thumbnail and a centre-origin
+    // bar -- but the Widget here is still what the rule says a generic page
+    // would do with them, and OTHER would use it if a rule ever stopped
+    // matching.)
+    //
+    // The group name is empty, which is what puts all 128 entries in ONE
+    // group: the page splits them into rows by slot, and a group per slot
+    // would be 32 boxes of four knobs, which is the wall of knobs the table
+    // exists instead of.
+    { "MOD",   "",           "MD",     0,  0, sec::matrix, Widget::combo },
+    { "MOD",   "",           "MD",     1,  1, sec::matrix, Widget::combo },
+    { "MOD",   "",           "MD",     2,  2, sec::matrix, Widget::combo },
+    { "MOD",   "",           "MD",     3,  3, sec::matrix, Widget::slider },
 
     // --- FX ----------------------------------------------------------------
     { "FX",    "ROUTING",    "FX",     0,  8, sec::fx },      // TYPE + four cables
@@ -121,16 +142,17 @@ constexpr LayoutRule kRules[] =
     { "MIX",   "SUM",        "GLOBAL", 1,  2, sec::mix },     // SPREAD, HAAS
 };
 
-// The order tabs appear in. Section 3's five, minus the two that are not
-// this file's to make: PATCH has no rules yet, and the utilities are the
-// editor's.
+// The order tabs appear in. Section 3's five, minus the one that is not this
+// file's to make: PATCH has no rules yet, and the utilities are the editor's.
 //
-// MATRIX sits next to MOD rather than at the end, because that is where it
-// is going: step 6 merges the two into one screen, and a tab that is about
-// to be absorbed should already be beside the thing absorbing it.
+// MATRIX IS GONE FROM THIS LIST because it is gone as a tab -- step 6 moved
+// the table onto MOD, under the modulator strip and above a splitter. It is
+// left out rather than left in and unused, so that a rule accidentally
+// naming it would sort to the end and be visible rather than quietly
+// re-creating the tab the merge removed.
 //
 // OTHER is last and is usually not there at all.
-const char* const kTabOrder[] = { "PATCH", "VOICE", "MOD", "MATRIX",
+const char* const kTabOrder[] = { "PATCH", "VOICE", "MOD",
                                   "FX", "MIX", "OTHER" };
 
 bool matches (const LayoutRule& r, const ParameterEntry& e)

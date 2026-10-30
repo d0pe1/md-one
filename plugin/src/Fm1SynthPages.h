@@ -16,6 +16,7 @@
 
 #include "Fm1Controls.h"
 #include "Fm1Layout.h"
+#include "Fm1ModPage.h"
 #include "Fm1Parameter.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -26,8 +27,8 @@
 namespace fm1
 {
 
-// Looks a parameter up by address. The page does not own the parameters.
-using ParameterLookup = std::function<Fm1Parameter* (const Address&)>;
+// `ParameterLookup` lives in Fm1ModPage.h now, because that header cannot
+// include this one -- see the alias at the bottom of this file.
 
 // A titled box of controls, four to a row -- which is FM1_KNOBS, so a row
 // here is a row of the instrument's own knobs.
@@ -98,34 +99,19 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SynthPage)
 };
 
-// THE MODULATION MATRIX. Thirty-two slots of four controls is a table, not a
-// wall of a hundred and twenty-eight knobs: one row per slot, the source and
-// the target side by side so a routing reads left to right the way it is
-// spoken, and the amount as a bar you can compare down the column.
-class MatrixPage final : public juce::Component
-{
-public:
-    MatrixPage (const Tab&, const ParameterDirectory&, ParameterLookup);
-
-    void resized() override;
-    void refreshCaptions();
-    void rebuild (const ParameterDirectory&);
-
-private:
-    void build();
-
-    class Row;
-
-    Tab tab;
-    ParameterDirectory dir;
-    ParameterLookup lookup;
-
-    juce::Label header;
-    juce::Viewport viewport;
-    juce::Component canvas;
-    std::vector<std::unique_ptr<Row>> rows;
-
-    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MatrixPage)
-};
+// THE MODULATION MATRIX USED TO BE A PAGE OF ITS OWN and is not one any
+// more: step 6 merged it with the modulators into `MOD`, which is ModPage in
+// Fm1ModPage.{h,cpp}. The table itself did not change -- run-collapse, source
+// chips, hierarchical target popup, typeahead, curve thumbnails, centre-origin
+// amount -- it moved, and the modulator strip and its inline editor moved in
+// underneath it.
+//
+// THE ALIAS SURVIVES BECAUSE THE EDITOR STILL SPELLS THE TYPE. PluginEditor
+// builds this class for whichever tab the Layout marks `isMatrix`, and that
+// tab is `MOD` now. Renaming the member in PluginEditor.h is a one-line
+// follow-up for whoever owns that file next; it is not worth a cross-file
+// edit from here, and the name is accurate either way -- the page IS the
+// matrix, with the modulators that drive it in the same frame.
+using MatrixPage = ModPage;
 
 } // namespace fm1

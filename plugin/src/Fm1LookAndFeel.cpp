@@ -2,11 +2,31 @@
 
 #include "Fm1LookAndFeel.h"
 
-// Read-only, and only for one thing: telling a ParamControl's caption apart
-// from every other Label in the window, so the caption treatment lands on the
-// 494 captions and on nothing else. Nothing here modifies Fm1Controls.h and
-// nothing here depends on how a ParamControl works.
+// Read-only, and for two things: telling a ParamControl's caption apart from
+// every other Label in the window, so the caption treatment lands on the 494
+// captions and on nothing else -- and asking a ParamControl which routings
+// reach it, so drawRotarySlider can draw the arcs.
 #include "Fm1Controls.h"
+
+// For writeChoice -- THE ONE DOOR. sendToMatrix writes two parameters and it
+// uses the same helper the matrix table's own clear and choose use, rather
+// than a second copy of beginChangeGesture / setValueNotifyingHost /
+// endChangeGesture that could drift from it.
+#include "Fm1ParamWidgets.h"
+
+// THE ONE PLACE THIS FILE LOOKS UPWARDS, and the reason it has to.
+//
+// ModulationIndex::forComponent needs two things it cannot get from a
+// juce::Component: the PUBLISHED ParameterDirectory (for the SOURCE and
+// TARGET label sets, which is where "LFO1" and "V2 F1CUT" actually live) and
+// the address -> parameter lookup. Neither is reachable through
+// juce::AudioProcessor's interface -- Fm1Parameter carries an address and a
+// value and deliberately knows nothing about enumeration MEMBER names -- so
+// the only honest route is the concrete processor, read-only, from a .cpp.
+// Nothing here writes to it and nothing in the header knows it exists.
+#include "PluginProcessor.h"
+
+#include <cmath>
 
 namespace fm1
 {
@@ -38,31 +58,88 @@ juce::Colour rawSectionHue (Section s)
     return colour::textSecondary;
 }
 
-// The source ramp, indexed by the device's SOURCE byte. Fourteen saturated
-// hues walked once around the wheel so that no two adjacent modulators are
-// adjacent colours, plus index 0 for "---".
+// THE SOURCE RAMP. Fourteen sources plus "---"; fixed, so LFO2 is one hue
+// everywhere in the plugin for ever (§2, Bitwig).
 //
 // §6 forbids hue from carrying state on its own, and nothing here does: a
-// chip wears its name as well as its colour, and this ramp exists so that the
-// NAME has a consistent colour beside it, not instead of it.
-const juce::Colour kSourceHues[kNumSourceHues] =
+// chip wears its name as well as its colour, an arc is accompanied by a tick
+// mark, and this ramp exists so that the NAME has a consistent colour beside
+// it rather than instead of it.
+struct SourceHueEntry { const char* name; juce::uint32 argb; };
+
+const SourceHueEntry kSourceHues[] =
 {
-    juce::Colour (0xff5c656c),  //  0  ---      (text.dim: an unfilled row)
-    juce::Colour (0xffe05c5c),  //  1  LFO1     red
-    juce::Colour (0xffe0864a),  //  2  LFO2     orange
-    juce::Colour (0xffe8c44e),  //  3  LFO3     yellow
-    juce::Colour (0xffb7d44a),  //  4  LFO4     lime
-    juce::Colour (0xff6fcf6f),  //  5  DRIFT    green
-    juce::Colour (0xff4ec9a0),  //  6  VCA      spring
-    juce::Colour (0xff46c2d4),  //  7  EN1      cyan
-    juce::Colour (0xff4ea3e8),  //  8  EN2      azure
-    juce::Colour (0xff6f86e8),  //  9  EN3      indigo
-    juce::Colour (0xff9b6fe0),  // 10  EN4      violet
-    juce::Colour (0xffc76fe0),  // 11  VEL      purple
-    juce::Colour (0xffe06fc0),  // 12  KEY      magenta
-    juce::Colour (0xffe8638f),  // 13  RND      pink
-    juce::Colour (0xffc98a6a),  // 14  RNDQ     clay
+    { "LFO1",  0xffe0527au }, { "LFO2",  0xffe08a3cu },
+    { "LFO3",  0xffd9c23fu }, { "LFO4",  0xff7fc24au },
+    { "DRIFT", 0xff46c08au }, { "VCA",   0xff3fb8c0u },
+    { "EN1",   0xff4f9ae0u }, { "EN2",   0xff6f7fe0u },
+    { "EN3",   0xff9b7fd4u }, { "EN4",   0xffc06fd0u },
+    { "VEL",   0xffe05faeu }, { "KEY",   0xffa0b0bcu },
+    { "RND",   0xffc98f5fu }, { "RNDQ",  0xff8fa05fu },
 };
+
+// "V2 F1CUT" names the same control as "V2 F1 CUT": the matrix composes its
+// target names from its own suffix tables, the descriptor spells the control
+// with a space in it, and neither is wrong -- so the join is made on the
+// letters rather than on the spelling. The matrix's own breadcrumb already
+// joins them this way, and this must agree with it exactly.
+std::string squashName (const std::string& s)
+{
+    std::string out;
+    out.reserve (s.size());
+    for (char c : s)
+    {
+        if (c == ' ')
+            continue;
+        out.push_back (static_cast<char> (c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c));
+    }
+    return out;
+}
+
+// The device spells "nothing selected" with dashes in every enumeration that
+// has such a member, so asking the LABEL means nothing here has to know that
+// MD_SRC_NONE and MT_NONE both happen to be zero.
+bool isNoneText (const std::string& s)
+{
+    return s.empty() || s[0] == '-';
+}
+
+// THE ONE PLACE THE TWO VOCABULARIES DIFFER ON PURPOSE.
+//
+// A DYNAMIC slot's published name keeps its slot number -- "FX1 S09 MIX" --
+// and Fm1ParameterDirectory.h says exactly why: that label is the one thing a
+// TYPE change can move, and Ableton Live caches parameter names at creation
+// and never re-reads them, so the number is what keeps the lane identifiable.
+// The matrix's own name for the same destination has no such problem and does
+// not carry it: it is "FX1 MIX".
+//
+// So a published name whose SECOND token is S-followed-by-digits is ALSO
+// indexed without that token. Strictly S-then-digits, and nothing else: a
+// voice slot is "V1 SL1 P1" and an EQ band is "V2 EQ3 FREQ", and reducing
+// either would invent a join the device never made. Returns false when there
+// is nothing to reduce.
+bool slotReducedName (const std::string& full, std::string& out)
+{
+    const auto firstSpace = full.find (' ');
+    if (firstSpace == std::string::npos)
+        return false;
+    const auto secondSpace = full.find (' ', firstSpace + 1);
+    if (secondSpace == std::string::npos)
+        return false;
+
+    const auto token = full.substr (firstSpace + 1, secondSpace - firstSpace - 1);
+    if (token.size() < 2 || (token[0] != 'S' && token[0] != 's'))
+        return false;
+    for (size_t i = 1; i < token.size(); ++i)
+        if (token[i] < '0' || token[i] > '9')
+            return false;
+
+    out = full.substr (0, firstSpace) + full.substr (secondSpace);
+    return true;
+}
+
+// A reduced key two different controls both answer to is no key at all.
+constexpr uint32_t kAmbiguousAddr = 0xFFFFFFFFu;
 
 // Is this Label the device's name for a control, rather than one of the
 // window's own pieces of prose?
@@ -109,14 +186,19 @@ juce::Colour sectionEdge (Section s) { return rawSectionHue (s); }
 
 juce::Colour sectionCaption (Section s) { return rawSectionHue (s).withAlpha (0.7f); }
 
-juce::Colour sourceHue (int sourceIndex)
+juce::Colour sourceHue (const juce::String& sourceName)
 {
-    // A firmware that grew a source must still be drawable (§3's OTHER tab is
-    // the same argument), so an index past the end falls back rather than
-    // asserting.
-    if (sourceIndex < 0 || sourceIndex >= kNumSourceHues)
-        return colour::textPrimary;
-    return kSourceHues[sourceIndex];
+    for (const auto& e : kSourceHues)
+        if (sourceName.equalsIgnoreCase (e.name))
+            return juce::Colour (e.argb);
+
+    // A firmware that GREW a source must still be drawable -- §3's OTHER tab
+    // is the same argument -- so an unknown name gets a stable, distinct hue
+    // off its own hash rather than an assertion or a shared fallback. The
+    // golden-ratio step keeps two new names from landing on one colour.
+    const float h = static_cast<float> (sourceName.hashCode() & 0xffff) / 65535.0f;
+    return juce::Colour::fromHSV (std::fmod (h * 0.61803399f + 0.137f, 1.0f),
+                                  0.55f, 0.82f, 1.0f);
 }
 
 juce::Font sansFont (float height, bool semibold)
@@ -138,6 +220,421 @@ juce::Font captionFont()
     // the height, so it is divided here rather than being written down twice.
     return sansFont (metric::captionHeight)
         .withExtraKerningFactor (metric::captionTracking / metric::captionHeight);
+}
+
+// ===========================================================================
+// ModulationIndex -- the 32-row scan
+// ===========================================================================
+
+namespace
+{
+
+// The four controls of a slot, in the device's own knob order on PG_MOD:
+// G_MD_SRC, G_MD_TGT, G_MD_CRV, G_MD_AMT. The matrix table in
+// Fm1SynthPages.cpp is built on the same four in the same order; a routing
+// then reads left to right the way it is spoken, here and there.
+constexpr int kSrc = 0, kTgt = 1, kAmt = 3, kSlotControls = 4;
+
+// THE MATRIX IS RECOGNISED BY ITS SHAPE, NOT BY ITS NAME -- a block with many
+// instances of a few controls each. That is the same rule Fm1Layout.cpp uses
+// to decide a tab is a matrix, and it is deliberate: keying on "MD" would be
+// a table mirrored out of the firmware, which is the one thing this whole
+// protocol exists to avoid.
+constexpr int kMatrixInstances = 16;
+
+// 25 ms between fingerprints. Every control on a page asks its index as it
+// refreshes, and the answer cannot differ between two of them in the same
+// sweep -- so this is 54 answers for one scan rather than 54 scans. It is
+// well under the editor's 8 Hz refresh and far under any speed a human moves
+// a matrix row at.
+constexpr uint32_t kRecheckMs = 25;
+
+} // namespace
+
+void ModulationIndex::rebuild (const ParameterDirectory& d, Lookup lookup)
+{
+    slots.clear();
+    targetAddrs.clear();
+    targetIsAll.clear();
+    valueForAddr.clear();
+    sources.clear();
+    sourceLabels.clear();
+    byAddress.clear();
+    lastPrint = 0;
+    everBuilt = true;
+
+    if (! d.isBuilt() || ! lookup)
+        return;
+
+    int matrixBlock = -1;
+    int slotCount = 0;
+    for (const auto& b : d.blocks())
+    {
+        if (b.ninst >= kMatrixInstances && b.nctl >= kSlotControls)
+        {
+            matrixBlock = b.id;
+            slotCount = b.ninst;
+            break;
+        }
+    }
+    if (matrixBlock < 0)
+        return;     // a directory with no matrix in it. Nothing to index.
+
+    slots.assign (static_cast<size_t> (slotCount), Slot {});
+
+    const ParameterEntry* srcEntry = nullptr;
+    const ParameterEntry* tgtEntry = nullptr;
+
+    for (int i = 0; i < d.size(); ++i)
+    {
+        const auto& e = d[i];
+        if (e.addr.block != matrixBlock)
+            continue;
+        const int c = e.addr.control;
+        if (c >= kSlotControls)
+            continue;       // a control a firmware appended to a slot. Not ours.
+        if (e.sub < 0 || e.sub >= slotCount)
+            continue;
+
+        auto* p = lookup (e.addr);
+        if (p == nullptr)
+            continue;       // published set and live set disagree; skip, never guess
+
+        auto& w = slots[static_cast<size_t> (e.sub)];
+        if (c == kSrc)
+        {
+            w.src = p;
+            if (srcEntry == nullptr)
+                srcEntry = &e;
+        }
+        else if (c == kTgt)
+        {
+            w.tgt = p;
+            if (tgtEntry == nullptr)
+                tgtEntry = &e;
+        }
+        else if (c == kAmt)
+        {
+            w.amt = p;
+            // The sign is taken about the DEVICE'S OWN default, so a firmware
+            // that moves the detent moves this with it.
+            w.amtCentre = juce::roundToInt (p->convertFrom0to1 (p->getDefaultValue()));
+        }
+    }
+
+    // The SOURCE enumeration's members, spelled the way the panel spells them.
+    // A firmware from before label sets sends none; then there are no hues and
+    // no names, and the whole index degrades to empty rather than to numbers
+    // nobody can read.
+    if (srcEntry != nullptr && srcEntry->hasLabels())
+    {
+        const auto& names = srcEntry->enumLabels;
+        sourceLabels.reserve (names.size());
+        for (size_t v = 0; v < names.size(); ++v)
+        {
+            sourceLabels.emplace_back (names[v]);
+            if (! isNoneText (names[v]))
+                sources.emplace_back (static_cast<int> (v), sourceLabels.back());
+        }
+    }
+
+    // WHERE A TARGET LIVES. Every published control by its squashed display
+    // name, then every TARGET label resolved against it -- the same join the
+    // matrix's own hover breadcrumb makes, and it has to be the same one or
+    // the two would disagree about what "V2 F1CUT" means.
+    if (tgtEntry != nullptr && tgtEntry->hasLabels())
+    {
+        std::map<std::string, uint32_t> exact, reduced;
+        for (int i = 0; i < d.size(); ++i)
+        {
+            const auto full = d[i].displayName();
+            const uint32_t a = d[i].addr.toInt();
+            exact.emplace (squashName (full), a);
+
+            std::string shorter;
+            if (slotReducedName (full, shorter))
+            {
+                const auto key = squashName (shorter);
+                const auto ins = reduced.emplace (key, a);
+                if (! ins.second && ins.first->second != a)
+                    ins.first->second = kAmbiguousAddr;
+            }
+        }
+
+        // Exact first, always. The reduced key is a fallback and may never
+        // override a name the device actually published.
+        auto resolve = [&exact, &reduced] (const std::string& label, uint32_t& out)
+        {
+            const auto key = squashName (label);
+            const auto it = exact.find (key);
+            if (it != exact.end())
+            {
+                out = it->second;
+                return true;
+            }
+            const auto jt = reduced.find (key);
+            if (jt != reduced.end() && jt->second != kAmbiguousAddr)
+            {
+                out = jt->second;
+                return true;
+            }
+            return false;
+        };
+
+        const auto& labels = tgtEntry->enumLabels;
+        targetAddrs.assign (labels.size(), {});
+        targetIsAll.assign (labels.size(), 0);
+
+        for (size_t v = 0; v < labels.size(); ++v)
+        {
+            const auto& raw = labels[v];
+            if (isNoneText (raw))
+                continue;
+
+            uint32_t found = 0;
+            if (resolve (raw, found))
+            {
+                targetAddrs[v].push_back (found);
+                // Only a NAMED-CONTROL match may claim the reverse direction,
+                // so "Send to matrix" from V2's knob picks "V2 F1CUT" and
+                // never the "ALL" row that also happens to reach it.
+                valueForAddr.emplace (found, static_cast<int> (v));
+                continue;
+            }
+
+            // "ALL PITCH" is three controls, not one -- it reaches every
+            // voice, and every one of them should wear the arc.
+            if (raw.rfind ("ALL ", 0) == 0)
+            {
+                targetIsAll[v] = 1;
+                const std::string rest = raw.substr (4);
+                for (int voice = 1; voice <= 3; ++voice)
+                    if (resolve ("V" + std::to_string (voice) + " " + rest, found))
+                        targetAddrs[v].push_back (found);
+            }
+
+            // A TARGET NO PUBLISHED CONTROL ANSWERS TO IS LEFT UNRESOLVED,
+            // and that is the right outcome rather than a near miss. On the
+            // real instrument, with no effect loaded on any FX channel, the
+            // join lands 90 of 207; the 117 it does not are these, and every
+            // one of them is a real reason rather than a bug here:
+            //
+            //   66  "FX1 -P2-"  an inert slot: neither side has a name for
+            //                   it. Load a reverb and those sixteen become
+            //                   "FX1 DECAY" against "FX1 S11 DECAY", which
+            //                   the slot reduction above joins.
+            //   12  "V1 S1TUNE" the voice slots PUBLISH static names
+            //                   ("V1 SL1 P1") and the matrix names them after
+            //                   whatever type is loaded. Only the firmware
+            //                   knows that join.
+            //    8  "ALL S1P1"  the same gap, reached through the ALL form.
+            //    4  "V1 PITCH"  a destination, not a control -- the voice has
+            //                   OCTAVE, DETUNE and GLIDE, and the matrix adds
+            //                   to a pitch the panel reaches three ways.
+            //   27  "LFO1 AMT"  THE ONLY ONE WORTH A FIRMWARE ASK. The
+            //       "LFO1 JIT"  control is published as "LFO1 AMOUNT",
+            //       "EN1 ATK"   "LFO1 JITTER", "EN1 ATT", "OUT GAIN" -- the
+            //       "GAIN"      two tables abbreviate the same control
+            //                   differently. Closing it here would mean a
+            //                   synonym table mirrored out of the firmware,
+            //                   which is the one thing this protocol exists
+            //                   to avoid and which would go stale the first
+            //                   time a name moved. The honest fix is on the
+            //                   device: spell a target the way the descriptor
+            //                   spells the control, or send the target's
+            //                   ADDRESS and retire name-joining entirely.
+            //
+            // The matrix's own hover breadcrumb has exactly this gap and says
+            // so in words ("no page carries this one"). Here it is a missing
+            // arc, which is the same honesty in a quieter form -- and §9's
+            // standard decides it: a control with no arc is a gap, a control
+            // with SOMEONE ELSE'S arc is a lie.
+        }
+    }
+
+    rescanRows();
+
+}
+
+void ModulationIndex::rescanRows()
+{
+    byAddress.clear();
+
+    for (size_t i = 0; i < slots.size(); ++i)
+    {
+        const auto& w = slots[i];
+        if (w.src == nullptr || w.tgt == nullptr || w.amt == nullptr)
+            continue;
+
+        const int sv = w.src->intValue();
+        if (sv < 0 || sv >= static_cast<int> (sourceLabels.size()))
+            continue;
+        const auto& name = sourceLabels[static_cast<size_t> (sv)];
+        if (name.isEmpty() || name.startsWithChar ('-'))
+            continue;       // SOURCE is "---": the slot is free, not a routing
+
+        const int tv = w.tgt->intValue();
+        if (tv < 0 || tv >= static_cast<int> (targetAddrs.size()))
+            continue;
+        if (targetAddrs[static_cast<size_t> (tv)].empty())
+            continue;       // a target no published control answers to
+
+        ModulationArc arc;
+        arc.slot = static_cast<int> (i) + 1;
+        arc.sourceName = name;
+        arc.hue = sourceHue (name);
+        arc.amount = w.amt->intValue() - w.amtCentre;
+        arc.depth = juce::jlimit (-1.0f, 1.0f,
+                                  static_cast<float> (arc.amount)
+                                      / static_cast<float> (juce::jmax (1, w.amtCentre)));
+        arc.allVoices = targetIsAll[static_cast<size_t> (tv)] != 0;
+
+        for (uint32_t a : targetAddrs[static_cast<size_t> (tv)])
+            byAddress[a].push_back (arc);
+    }
+
+    lastPrint = fingerprint();
+}
+
+uint64_t ModulationIndex::fingerprint() const
+{
+    // FNV-1a over the slots' four values. 128 relaxed loads and 128 multiplies
+    // -- cheaper than any attempt to be told about the change, and it cannot
+    // miss one, which a change notification from four different write paths
+    // could.
+    uint64_t h = 1469598103934665603ull;
+    for (const auto& w : slots)
+    {
+        const int v[kSlotControls] = {
+            w.src != nullptr ? w.src->intValue() : -1,
+            w.tgt != nullptr ? w.tgt->intValue() : -1,
+            w.crv != nullptr ? w.crv->intValue() : -1,
+            w.amt != nullptr ? w.amt->intValue() : -1
+        };
+        for (int x : v)
+        {
+            h ^= static_cast<uint64_t> (static_cast<uint32_t> (x));
+            h *= 1099511628211ull;
+        }
+    }
+    return h;
+}
+
+void ModulationIndex::ensureCurrent()
+{
+    const uint32_t now = juce::Time::getMillisecondCounter();
+    if (lastCheckMs != 0 && static_cast<uint32_t> (now - lastCheckMs) < kRecheckMs)
+        return;
+    lastCheckMs = now;
+
+    if (fingerprint() != lastPrint)
+        rescanRows();
+}
+
+const std::vector<ModulationArc>* ModulationIndex::forAddress (const Address& a) const
+{
+    const auto it = byAddress.find (a.toInt());
+    return it == byAddress.end() ? nullptr : &it->second;
+}
+
+int ModulationIndex::rowsDrivenBy (const juce::String& sourceName) const
+{
+    int n = 0;
+    for (const auto& w : slots)
+    {
+        if (w.src == nullptr)
+            continue;
+        const int v = w.src->intValue();
+        if (v >= 0 && v < static_cast<int> (sourceLabels.size())
+            && sourceLabels[static_cast<size_t> (v)].equalsIgnoreCase (sourceName))
+            ++n;
+    }
+    return n;
+}
+
+int ModulationIndex::lowestFreeSlot() const
+{
+    for (size_t i = 0; i < slots.size(); ++i)
+    {
+        const auto& w = slots[i];
+        if (w.src == nullptr)
+            continue;
+        const int v = w.src->intValue();
+        if (v >= 0 && v < static_cast<int> (sourceLabels.size()))
+        {
+            const auto& name = sourceLabels[static_cast<size_t> (v)];
+            if (name.isEmpty() || name.startsWithChar ('-'))
+                return static_cast<int> (i) + 1;
+        }
+    }
+    return 0;
+}
+
+int ModulationIndex::targetValueFor (const Address& a) const
+{
+    const auto it = valueForAddr.find (a.toInt());
+    return it == valueForAddr.end() ? -1 : it->second;
+}
+
+int ModulationIndex::sendToMatrix (const Address& target, int sourceValue)
+{
+    const int slot = lowestFreeSlot();
+    const int tv = targetValueFor (target);
+    if (slot <= 0 || tv < 0)
+        return 0;           // §5.3: if no row is free, say so. Never steal one.
+
+    auto& w = slots[static_cast<size_t> (slot) - 1];
+    if (w.src == nullptr || w.tgt == nullptr)
+        return 0;
+
+    // TARGET first, so the row is never momentarily a live routing pointing
+    // at whatever the slot happened to be left aimed at. Both writes go
+    // through writeChoice, which is the one door.
+    writeChoice (*w.tgt, tv);
+    writeChoice (*w.src, sourceValue);
+
+    rescanRows();
+    return slot;
+}
+
+ModulationIndex* ModulationIndex::forComponent (const juce::Component& c)
+{
+    auto* ed = c.findParentComponentOfClass<juce::AudioProcessorEditor>();
+    if (ed == nullptr)
+        return nullptr;
+
+    auto* proc = dynamic_cast<Fm1BridgeProcessor*> (ed->getAudioProcessor());
+    if (proc == nullptr)
+        return nullptr;
+
+    // ONE INDEX PER WINDOW, living in that window's own property set, so it
+    // is destroyed exactly when the editor is and two instances of the plugin
+    // in one session can never show each other's routings.
+    static const juce::Identifier key ("fm1_modulation_index");
+
+    auto& props = ed->getProperties();
+    auto* index = dynamic_cast<ModulationIndex*> (props[key].getObject());
+    if (index == nullptr)
+    {
+        juce::ReferenceCountedObjectPtr<ModulationIndex> made (new ModulationIndex());
+        props.set (key, juce::var (made.get()));
+        index = made.get();
+    }
+
+    // A label set moving is more than a repaint: an FX TYPE change renames 64
+    // of the matrix's 140 targets, so the whole name-to-address join has to be
+    // made again. The generation counter is bumped by the processor only when
+    // a merge found a name that actually moved.
+    const int gen = proc->descriptorGeneration();
+    if (! index->everBuilt || gen != index->builtForGeneration)
+    {
+        index->builtForGeneration = gen;
+        index->rebuild (proc->parameterDirectory(),
+                        [proc] (const Address& a) { return proc->parameterForAddress (a); });
+    }
+
+    index->ensureCurrent();
+    return index;
 }
 
 // ---------------------------------------------------------------------------
@@ -277,11 +774,50 @@ void Fm1LookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int widt
         return;
 
     const auto centre = bounds.getCentre();
-    const float thickness = jmin (metric::ringThickness, radius * 0.35f);
-    const float ringR = radius - thickness * 0.5f;
     const float angle = rotaryStartAngle
                       + sliderPosProportional * (rotaryEndAngle - rotaryStartAngle);
     const float dim = slider.isEnabled() ? 1.0f : 0.45f;
+
+    // --- what reaches this control (§10 step 7) ---------------------------
+    //
+    // Asked of the ParamControl this slider lives in, which holds the answer
+    // its own refresh already fetched. A rotary that is not one of ours, or
+    // one nothing modulates, costs one dynamic_cast and takes the fast path.
+    const std::vector<ModulationArc>* mods = nullptr;
+    if (auto* owner = dynamic_cast<ParamControl*> (slider.getParentComponent()))
+        if (! owner->modulation().empty())
+            mods = &owner->modulation();
+
+    // THREE RINGS IS THE CAP, and at S size there is not room for even one:
+    // a 40 px knob has about five pixels outside its value arc, so a fourth
+    // ring would be a smudge nobody could count. A control with more than
+    // three routings into it draws three and says the whole truth in its
+    // tooltip and its right-click menu, both of which list every row. A
+    // smudge that LOOKED complete would be the worse failure.
+    const int modCount = (mods != nullptr && radius >= 9.0f)
+                           ? jmin (3, (int) mods->size()) : 0;
+
+    // THE VALUE RING GIVES UP THE ROOM, because §6 puts the modulation arcs
+    // OUTSIDE it and the component's bounds are fixed. kTickRoom is the band
+    // beyond the outermost arc that the tick marks live in -- §6: never
+    // encode state in hue alone, so a modulated control carries a mark whose
+    // mere presence says so.
+    constexpr float kTickRoom = 2.5f;
+    constexpr float kArcGap = 0.8f;
+    float arcThick = 0.0f, valueRadius = radius;
+    if (modCount > 0)
+    {
+        const float band = jmin (5.0f, radius * 0.30f);
+        arcThick = jmax (1.0f, (band - kArcGap * (float) (modCount - 1))
+                                   / (float) modCount);
+        valueRadius = radius - kTickRoom
+                    - (arcThick * (float) modCount + kArcGap * (float) (modCount - 1))
+                    - 1.0f;
+        valueRadius = jmax (radius * 0.45f, valueRadius);
+    }
+
+    const float thickness = jmin (metric::ringThickness, valueRadius * 0.35f);
+    const float ringR = valueRadius - thickness * 0.5f;
 
     // FLAT RING. No bevel, no gradient, no cap -- §6 and §12.2.
     Path track;
@@ -308,7 +844,7 @@ void Fm1LookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int widt
     // One radial tick, because an arc states the quantity and a tick states
     // the position -- and at S size the arc alone is a few pixels long.
     const float rootR = ringR - thickness * 0.5f - 1.5f;
-    const float tipR = jmax (rootR - radius * 0.38f, 1.0f);
+    const float tipR = jmax (rootR - valueRadius * 0.38f, 1.0f);
     if (rootR > tipR)
     {
         Path tick;
@@ -317,6 +853,58 @@ void Fm1LookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int widt
                                  .translated (centre.x, centre.y));
         g.setColour (fill.brighter (0.4f));
         g.fillPath (tick);
+    }
+
+    if (modCount == 0)
+        return;
+
+    // --- the modulation arcs ----------------------------------------------
+    //
+    // ONE RING PER SOURCE, outermost first, each in that source's own hue --
+    // which is a SATURATED FOREGROUND and the only kind of thing a source hue
+    // may ever be. The panel behind it is a section wash, which is a
+    // DESATURATED BACKGROUND and the only kind of thing a section hue may
+    // ever be. The two ramps are separate functions for exactly this reason.
+    //
+    // WHAT THE ARC MEANS, precisely: it runs from where the control IS to
+    // where that row's configured AMOUNT could carry it, and it does not
+    // move. It is not a modulator's position -- §9 -- and the one thing that
+    // would make it honest to animate is the firmware ask in §11.
+    const float sweep = rotaryEndAngle - rotaryStartAngle;
+
+    for (int i = 0; i < modCount; ++i)
+    {
+        const auto& m = (*mods)[static_cast<size_t> (i)];
+        const float r = radius - kTickRoom - arcThick * 0.5f
+                      - (float) i * (arcThick + kArcGap);
+        if (r <= 1.0f)
+            break;
+
+        const float to = jlimit (rotaryStartAngle, rotaryEndAngle,
+                                 angle + m.depth * sweep);
+        const auto hue = m.hue.withMultipliedAlpha (dim);
+
+        if (std::fabs (to - angle) > 1.0e-3f)
+        {
+            Path arc;
+            arc.addCentredArc (centre.x, centre.y, r, r, 0.0f,
+                               jmin (angle, to), jmax (angle, to), true);
+            g.setColour (hue.withAlpha (0.9f * dim));
+            g.strokePath (arc, PathStrokeType (arcThick, PathStrokeType::curved,
+                                               PathStrokeType::butt));
+        }
+
+        // THE MARK THAT IS NOT A COLOUR (§6: never encode state in hue
+        // alone). It is drawn whatever the depth, so a routing configured at
+        // zero still says it exists -- which is a fact about the patch, and
+        // the one an arc of no length would otherwise hide.
+        Path mark;
+        mark.addLineSegment (Line<float> (0.0f, -(r + arcThick * 0.5f + 0.4f),
+                                          0.0f, -(r + arcThick * 0.5f + 2.2f)), 1.3f);
+        mark.applyTransform (AffineTransform::rotation (to)
+                                 .translated (centre.x, centre.y));
+        g.setColour (hue.brighter (0.45f));
+        g.fillPath (mark);
     }
 }
 

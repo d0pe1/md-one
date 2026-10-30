@@ -16,8 +16,9 @@
 //
 //   PATCH   a digest (Section 10 step 10 -- it has no rules here yet)
 //   VOICE   the EDIT menu plus the amplitude envelope folded back in
-//   MOD     the four LFOs and the four modulation envelopes, one page
-//   MATRIX  32 slots x 4, still its own tab until step 6 merges it into MOD
+//   MOD     the four LFOs, the four modulation envelopes AND the 32 matrix
+//           slots, one page: the table on top, the modulator strip and the
+//           selected modulator's editor under a splitter beneath it
 //   FX      four channels, routing and 16 slots
 //   MIX     the four mixer buses and the master strip GLOBAL dissolved into
 //   OTHER   the safety net, and it exists only when it has something in it
@@ -42,50 +43,24 @@
 //
 // NO JUCE IN HERE. Fm1Layout.cpp is part of mdone_protocol, the static library
 // the byte-for-byte protocol tests link without a GUI framework anywhere near
-// them (plugin/CMakeLists.txt says so and means it). That is why `Section`
-// below is declared and not defined -- see the note on it.
+// them (plugin/CMakeLists.txt says so and means it). `Section` therefore comes
+// from Fm1Section.h, which has no JUCE in it either and is included by the
+// look and feel as well -- one definition, two readers, nothing to drift.
+//
+// It used to be declared opaquely here with its members spelled as ordinals in
+// `namespace sec`, held together by nine static_asserts in the one translation
+// unit that saw both headers. That is what Fm1Section.h replaced.
 
 #pragma once
 
 #include "Fm1ParameterDirectory.h"
+#include "Fm1Section.h"
 
 #include <string>
 #include <vector>
 
 namespace fm1
 {
-
-// WHICH FAMILY A GROUP BELONGS TO. Section 6's hue table, by name: a section
-// is WHERE a control lives, and the look and feel turns it into an 8 % wash,
-// a 2 px top edge and a caption at 70 %.
-//
-// DECLARED HERE, DEFINED IN Fm1LookAndFeel.h. One enum, two headers, and the
-// split is forced rather than chosen: this header is reached from
-// mdone_protocol, which has no JUCE include path at all, and Fm1LookAndFeel.h
-// opens with <juce_gui_basics/juce_gui_basics.h>. An opaque enum declaration
-// gives a complete type with an unknown enumerator list, which is exactly
-// enough to carry one around.
-//
-// The enumerators are therefore spelled below as their ordinals, and
-// Fm1SynthPages.cpp -- the one translation unit that sees both headers --
-// carries a static_assert per member, so the two lists cannot drift without
-// the build stopping. THE BETTER FIX is to move the enum into a small
-// JUCE-free header both sides include; it was not taken here only because
-// Fm1LookAndFeel.* belongs to another session this round.
-enum class Section;
-
-namespace sec
-{
-inline constexpr Section none   = static_cast<Section> (0);
-inline constexpr Section voice  = static_cast<Section> (1);  // OSC, PITCH   amber
-inline constexpr Section filter = static_cast<Section> (2);  // F1, F2, EQ   green
-inline constexpr Section amp    = static_cast<Section> (3);  // AMP, ENV     blue
-inline constexpr Section mod    = static_cast<Section> (4);  // LFO, MENV    violet
-inline constexpr Section matrix = static_cast<Section> (5);  // the matrix   magenta
-inline constexpr Section fx     = static_cast<Section> (6);  // FX, SLOTS    teal
-inline constexpr Section mix    = static_cast<Section> (7);  // MIX, ROUTE   slate
-inline constexpr Section device = static_cast<Section> (8);  // from the wire
-} // namespace sec
 
 // How a control is drawn. Decided from what the device said about it, with
 // the layout allowed to override where the range alone is misleading.

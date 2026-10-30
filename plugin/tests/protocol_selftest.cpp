@@ -568,7 +568,7 @@ static void testLayout()
     // navigation moved: ENV folded into VOICE, LFO and MENV merged into MOD,
     // GLOBAL dissolved into MIX's sum strip.
     const std::vector<std::string> want {
-        "VOICE", "MOD", "MATRIX", "FX", "MIX" };
+        "VOICE", "MOD", "FX", "MIX" };
     CHECK (names == want);
 
     auto tabNamed = [&] (const char* n) -> const fm1::Tab*
@@ -600,11 +600,24 @@ static void testLayout()
     // The four matrix rules share one (empty) group name, so they land in one
     // group of 128 and the page splits it into rows by slot. Four rules
     // rather than one because each names a different widget.
-    const auto* mtx = tabNamed ("MATRIX");
+    //
+    // AND THE MATRIX IS NO LONGER ITS OWN TAB. Step 6 merged it onto MOD --
+    // the table on top, the modulator chips and the selected modulator's
+    // editor beneath -- because a modulator and the rows it drives are one
+    // object, and keeping MATRIX as well would have shipped the menu dive
+    // alongside its own fix.
+    //
+    // Guarded derefs throughout, for the reason this file learned the hard
+    // way one commit ago: CHECK records a failure and KEEPS GOING, so an
+    // unguarded `mtx->` after a tab stops existing takes the whole binary
+    // down and hides the other seven hundred assertions behind it.
+    const auto* mtx = tabNamed ("MOD");
     CHECK (mtx != nullptr && mtx->isMatrix);
-    CHECK (mtx->groups.size() == 1);
-    CHECK (mtx->groups[0].entries.size() == 128);
-    CHECK (mtx->groups[0].instances == 32);
+    CHECK (mtx != nullptr && mtx->groups.size() == 3);
+    CHECK (mtx != nullptr && mtx->groups[2].entries.size() == 128);
+    CHECK (mtx != nullptr && mtx->groups[2].instances == 32);
+    CHECK (mtx != nullptr && mtx->groups[2].name == "");
+    CHECK (tabNamed ("MATRIX") == nullptr);
 
     // THE MODULATORS ARE TWO TABS NOW, and splitting them gave each one a
     // selector it could not have had before.
@@ -637,7 +650,9 @@ static void testLayout()
     // them together. Each group carries its own.
     const auto* mod = tabNamed ("MOD");
     CHECK (mod != nullptr && ! mod->sharedInstance && ! mod->perVoice);
-    CHECK (mod != nullptr && mod->groups.size() == 2);
+    // Three groups now, not two: LFO, MOD ENV, and the matrix's own unnamed
+    // group of 128 that step 6 moved onto this tab.
+    CHECK (mod != nullptr && mod->groups.size() == 3);
     CHECK (mod != nullptr && mod->groups[0].instances == 4);
     CHECK (mod != nullptr && mod->groups[1].instances == 4);
     CHECK (mod != nullptr && mod->groups[0].name == "LFO");

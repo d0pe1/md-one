@@ -35,12 +35,17 @@
 // endChangeGesture: the same door host automation comes through, which is the
 // door the processor's dirty bit and its back-pressure already sit behind.
 //
-// COLOURS ARE LOCAL CONSTANTS FOR NOW. They are the tokens of
-// docs/PLUGIN_DESIGN.md Section 6 and they belong in Fm1LookAndFeel the moment
-// it exists; this file is deliberately not coupled to it yet.
+// WHERE THE COLOURS AND THE FONTS LIVE. In Fm1LookAndFeel.h, and only there.
+// They used to be a second copy in `namespace ui` down here -- the quick fix
+// for an LNK2005 when two sessions declared font helpers in `namespace fm1`
+// independently -- and the copies had drifted: the source ramp in this file
+// and the one in the look and feel disagreed about what colour LFO1 is, which
+// is precisely the one thing Section 2 takes from Bitwig and the one way to
+// get it wrong. There is one of each now.
 
 #pragma once
 
+#include "Fm1LookAndFeel.h"
 #include "Fm1Parameter.h"
 #include "Fm1ParameterDirectory.h"
 
@@ -57,48 +62,30 @@ namespace fm1
 {
 
 // ===========================================================================
-// The palette. PLUGIN_DESIGN.md Section 6, verbatim.
+// `fm1::ui` -- A FORWARDING BLOCK, NOT A SECOND PALETTE. DELETE IT.
 // ===========================================================================
-
+//
+// Every name here is a using-declaration for, or a one-line call to, the
+// definition in Fm1LookAndFeel.h. It holds no colour of its own and no font
+// of its own, so there is nothing left to drift.
+//
+// It survives this round for exactly one reason: Fm1SynthPages.cpp still
+// spells seven of these `ui::`, and that file belongs to another session
+// merging MOD into it right now. The next edit to Fm1SynthPages.cpp should
+// spell `colour::textDim`, `sansFont(...)` and `monoFont(...)` directly and
+// delete this block; nothing else refers to it.
 namespace ui
 {
-inline const juce::Colour bgApp         { 0xff121416u };
-inline const juce::Colour bgPage        { 0xff191c1fu };
-inline const juce::Colour bgGroup       { 0xff1f2328u };
-inline const juce::Colour line          { 0xff2b3137u };
-inline const juce::Colour textPrimary   { 0xffe3e8ecu };
-inline const juce::Colour textSecondary { 0xff8c969eu };
-inline const juce::Colour textDim       { 0xff5c656cu };
+using colour::bgApp;
+using colour::bgPage;
+using colour::bgGroup;
+using colour::line;
+using colour::textPrimary;
+using colour::textSecondary;
+using colour::textDim;
 
-// Section hues are DESATURATED BACKGROUNDS and nothing else; source hues are
-// SATURATED FOREGROUNDS and nothing else. The two ramps must not be mixed.
-inline const juce::Colour matrixSection { 0xffcc6f9eu };
-
-// THE SOURCE RAMP. Fourteen sources plus "---"; fixed, so LFO2 is one hue
-// everywhere in the plugin for ever. Keyed by the device's NAME rather than by
-// the enumeration's index, so a firmware that inserts a source does not
-// recolour the ones after it -- and one that ADDS a source (the SHIFT macros
-// in Section 11, say) still gets a stable, distinct hue from the fallback.
-inline juce::Colour sourceHue (const juce::String& name)
-{
-    struct Entry { const char* name; juce::uint32 argb; };
-    static const Entry table[] = {
-        { "LFO1",  0xffe0527au }, { "LFO2",  0xffe08a3cu },
-        { "LFO3",  0xffd9c23fu }, { "LFO4",  0xff7fc24au },
-        { "DRIFT", 0xff46c08au }, { "VCA",   0xff3fb8c0u },
-        { "EN1",   0xff4f9ae0u }, { "EN2",   0xff6f7fe0u },
-        { "EN3",   0xff9b7fd4u }, { "EN4",   0xffc06fd0u },
-        { "VEL",   0xffe05faeu }, { "KEY",   0xffa0b0bcu },
-        { "RND",   0xffc98f5fu }, { "RNDQ",  0xff8fa05fu },
-    };
-    for (const auto& e : table)
-        if (name.equalsIgnoreCase (e.name))
-            return juce::Colour (e.argb);
-
-    const float h = static_cast<float> (name.hashCode() & 0xffff) / 65535.0f;
-    return juce::Colour::fromHSV (std::fmod (h * 0.61803399f + 0.137f, 1.0f),
-                                  0.55f, 0.82f, 1.0f);
-}
+inline juce::Font mono (float height) { return monoFont (height); }
+inline juce::Font sans (float height, bool bold = false) { return sansFont (height, bold); }
 } // namespace ui
 
 // The device spells "nothing selected" with dashes, in every enumeration that
@@ -120,25 +107,10 @@ inline void writeChoice (Fm1Parameter& p, int v)
     p.endChangeGesture();
 }
 
-// MONOSPACE FOR EVERY NUMBER, sans for every name. The split is semantic and
-// the mechanical reason is that numbers which change under a timer must not
-// reflow. These are local for now and belong in Fm1LookAndFeel the moment the
-// matrix is allowed to use it; they live under ui:: so that they cannot
-// collide with the ones that file is growing.
-namespace ui
-{
-inline juce::Font mono (float height)
-{
-    return juce::Font (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(),
-                                          height, juce::Font::plain));
-}
-
-inline juce::Font sans (float height, bool bold = false)
-{
-    return juce::Font (juce::FontOptions (height, bold ? juce::Font::bold
-                                                       : juce::Font::plain));
-}
-} // namespace ui
+// The matrix's own section hue. A DESATURATED BACKGROUND wherever it is used
+// below -- a selection wash, a highlight -- and never a saturated foreground,
+// which is what the source ramp is for and nothing else.
+inline juce::Colour matrixSection() { return sectionHue (Section::matrix); }
 
 // ===========================================================================
 // Typeahead
@@ -161,18 +133,18 @@ public:
                   std::function<void (int)> onPick, const juce::String& seed)
         : labels (std::move (itemLabels)), picked (std::move (onPick)), current (currentValue)
     {
-        editor.setFont (ui::sans (13.0f));
-        editor.setTextToShowWhenEmpty ("type to filter", ui::textDim);
-        editor.setColour (juce::TextEditor::backgroundColourId, ui::bgGroup);
-        editor.setColour (juce::TextEditor::outlineColourId, ui::line);
-        editor.setColour (juce::TextEditor::textColourId, ui::textPrimary);
+        editor.setFont (sansFont (13.0f));
+        editor.setTextToShowWhenEmpty ("type to filter", colour::textDim);
+        editor.setColour (juce::TextEditor::backgroundColourId, colour::bgGroup);
+        editor.setColour (juce::TextEditor::outlineColourId, colour::line);
+        editor.setColour (juce::TextEditor::textColourId, colour::textPrimary);
         editor.addListener (this);
         editor.addKeyListener (this);
         addAndMakeVisible (editor);
 
         list.setModel (this);
         list.setRowHeight (20);
-        list.setColour (juce::ListBox::backgroundColourId, ui::bgPage);
+        list.setColour (juce::ListBox::backgroundColourId, colour::bgPage);
         addAndMakeVisible (list);
 
         refilter();
@@ -188,7 +160,7 @@ public:
         list.setBounds (r);
     }
 
-    void paint (juce::Graphics& g) override { g.fillAll (ui::bgPage); }
+    void paint (juce::Graphics& g) override { g.fillAll (colour::bgPage); }
 
     void parentHierarchyChanged() override
     {
@@ -242,9 +214,9 @@ private:
             return;
         const int v = matches[static_cast<size_t> (row)];
         if (selected)
-            g.fillAll (ui::matrixSection.withAlpha (0.22f));
-        g.setColour (v == current ? ui::matrixSection : ui::textPrimary);
-        g.setFont (ui::sans (13.0f));
+            g.fillAll (matrixSection().withAlpha (0.22f));
+        g.setColour (v == current ? matrixSection() : colour::textPrimary);
+        g.setFont (sansFont (13.0f));
         g.drawText (labels[static_cast<size_t> (v)],
                     juce::Rectangle<int> (6, 0, w - 12, h),
                     juce::Justification::centredLeft, true);
@@ -325,9 +297,22 @@ public:
         return true;
     }
 
+    // WHICH CONTROL THIS IS, and why the provenance overlay needs it said out
+    // loud. §7's in-flight dot and device-moved flash are per-parameter, and
+    // the overlay finds its targets by walking the page. Until this existed
+    // the only widget that could be matched was ParamSlider, so a SOURCE or a
+    // TARGET moving on the device's own panel flashed nothing -- and matching
+    // these by COMPONENT NAME instead would have been worse than nothing: two
+    // FX channels both have a control called TYPE, and a wrong attribution is
+    // a lie where a missing one is only a gap.
+    Fm1Parameter& parameter() const { return param; }
+
+    // The descriptor record behind it: the label set, the address, the flags.
+    const ParameterEntry& descriptor() const { return entry; }
+
     int value() const { return cached; }
     juce::String currentLabel() const { return labelFor (param.intValue()); }
-    juce::Colour accent() const { return ui::sourceHue (currentLabel()); }
+    juce::Colour accent() const { return sourceHue (currentLabel()); }
     bool isNone() const { return isNoneLabel (currentLabel()); }
 
     std::function<void()> onChosen;
@@ -341,13 +326,13 @@ protected:
 
         if (style == Look::chip)
         {
-            const auto hue = none ? ui::textDim : ui::sourceHue (word);
+            const auto hue = none ? colour::textDim : sourceHue (word);
             g.setColour (hue.withAlpha (none ? 0.06f : (down ? 0.34f : over ? 0.26f : 0.18f)));
             g.fillRoundedRectangle (r, r.getHeight() * 0.5f);
             g.setColour (hue.withAlpha (none ? 0.35f : 0.85f));
             g.drawRoundedRectangle (r.reduced (0.5f), r.getHeight() * 0.5f, 1.0f);
-            g.setColour (none ? ui::textDim : hue.brighter (0.4f));
-            g.setFont (ui::sans (11.5f, true));
+            g.setColour (none ? colour::textDim : hue.brighter (0.4f));
+            g.setFont (sansFont (11.5f, true));
             g.drawText (none ? juce::String ("---") : word, r.reduced (8.0f, 0.0f),
                         juce::Justification::centredLeft, true);
             return;
@@ -355,11 +340,11 @@ protected:
 
         if (over || down || hasKeyboardFocus (false))
         {
-            g.setColour (ui::line.withAlpha (down ? 0.9f : 0.55f));
+            g.setColour (colour::line.withAlpha (down ? 0.9f : 0.55f));
             g.drawRoundedRectangle (r.reduced (0.5f), 3.0f, 1.0f);
         }
-        g.setColour (none ? ui::textDim : ui::textPrimary);
-        g.setFont (ui::sans (12.0f));
+        g.setColour (none ? colour::textDim : colour::textPrimary);
+        g.setFont (sansFont (12.0f));
         g.drawText (word, r.reduced (6.0f, 0.0f).withTrimmedRight (12.0f),
                     juce::Justification::centredLeft, true);
 
@@ -369,7 +354,7 @@ protected:
             juce::Path caret;
             const float cx = r.getRight() - 9.0f, cy = r.getCentreY();
             caret.addTriangle (cx - 3.5f, cy - 2.0f, cx + 3.5f, cy - 2.0f, cx, cy + 2.5f);
-            g.setColour (ui::textSecondary);
+            g.setColour (colour::textSecondary);
             g.fillPath (caret);
         }
     }
@@ -562,7 +547,7 @@ inline juce::Path curvePath (const juce::String& name, int index,
 inline void drawCurve (juce::Graphics& g, const juce::String& name, int index,
                        juce::Rectangle<float> area, juce::Colour c)
 {
-    g.setColour (ui::line);
+    g.setColour (colour::line);
     g.drawHorizontalLine (juce::roundToInt (area.getCentreY()),
                           area.getX(), area.getRight());
     g.setColour (c);
@@ -579,6 +564,10 @@ public:
         cached = param.intValue();
         setTooltip ("CURVE -- click for the six shapes with their names");
     }
+
+    // Which control this is -- see the note on ParamChoiceButton::parameter().
+    Fm1Parameter& parameter() const { return param; }
+    const ParameterEntry& descriptor() const { return entry; }
 
     bool refresh()
     {
@@ -598,7 +587,7 @@ protected:
         auto r = getLocalBounds().toFloat().reduced (2.0f);
         if (over || down)
         {
-            g.setColour (ui::line.withAlpha (0.6f));
+            g.setColour (colour::line.withAlpha (0.6f));
             g.drawRoundedRectangle (r, 3.0f, 1.0f);
         }
         drawCurve (g, labelFor (param.intValue()), param.intValue(),
@@ -627,27 +616,27 @@ private:
 
         void paint (juce::Graphics& g) override
         {
-            g.fillAll (ui::bgPage);
+            g.fillAll (colour::bgPage);
             const int cur = owner.param.intValue();
             for (int v = 0; v <= owner.param.maxValue(); ++v)
             {
                 auto cell = cellFor (v);
                 if (v == cur)
                 {
-                    g.setColour (ui::matrixSection.withAlpha (0.18f));
+                    g.setColour (matrixSection().withAlpha (0.18f));
                     g.fillRoundedRectangle (cell.toFloat(), 3.0f);
                 }
                 if (v == hover)
                 {
-                    g.setColour (ui::line);
+                    g.setColour (colour::line);
                     g.drawRoundedRectangle (cell.toFloat().reduced (0.5f), 3.0f, 1.0f);
                 }
                 auto area = cell.reduced (6, 4);
                 auto nameArea = area.removeFromBottom (14);
                 drawCurve (g, owner.labelFor (v), v, area.toFloat(),
-                           v == cur ? ui::matrixSection : ui::textSecondary);
-                g.setColour (v == cur ? ui::textPrimary : ui::textSecondary);
-                g.setFont (ui::sans (10.5f, v == cur));
+                           v == cur ? matrixSection() : colour::textSecondary);
+                g.setColour (v == cur ? colour::textPrimary : colour::textSecondary);
+                g.setFont (sansFont (10.5f, v == cur));
                 g.drawText (owner.labelFor (v), nameArea, juce::Justification::centred, false);
             }
         }
@@ -696,7 +685,7 @@ private:
 
     Fm1Parameter& param;
     const ParameterEntry& entry;
-    juce::Colour accent { ui::textSecondary };
+    juce::Colour accent { colour::textSecondary };
     int cached = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CurveThumb)
@@ -719,6 +708,12 @@ public:
     }
 
     void setAccent (juce::Colour c) { accent = c; repaint(); }
+
+    // Which control this is -- see the note on ParamChoiceButton::parameter().
+    // A CentreBar is a juce::Slider, so the overlay could in principle have
+    // reached its SliderParameterAttachment; it could not, because an
+    // attachment exposes no parameter either.
+    Fm1Parameter& parameter() const { return param; }
 
     // Signed about the device's own default, so a firmware that moves the
     // detent moves this with it.
@@ -743,7 +738,7 @@ public:
         const float mid = static_cast<float> (getPositionOfValue (static_cast<double> (centre)));
         const float edge = static_cast<float> (getPositionOfValue (getValue()));
 
-        g.setColour (ui::bgGroup);
+        g.setColour (colour::bgGroup);
         g.fillRoundedRectangle (left, r.getY(), juce::jmax (1.0f, right - left),
                                 r.getHeight(), 2.0f);
 
@@ -756,7 +751,7 @@ public:
         }
 
         // The detent, always drawn, so zero is a place and not an absence.
-        g.setColour (v == 0 ? accent : ui::line.brighter (0.4f));
+        g.setColour (v == 0 ? accent : colour::line.brighter (0.4f));
         g.fillRect (mid - 0.5f, r.getY() - 1.0f, 1.0f, r.getHeight() + 2.0f);
     }
 
@@ -774,7 +769,7 @@ public:
 
 private:
     Fm1Parameter& param;
-    juce::Colour accent { ui::textSecondary };
+    juce::Colour accent { colour::textSecondary };
     int centre = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CentreBar)
@@ -797,6 +792,18 @@ public:
 
     void setTint (juce::Colour c) { tint = c; repaint(); }
 
+    // THE ONE THAT RETURNS A POINTER, AND IT IS NOT AN OVERSIGHT.
+    //
+    // A GlyphButton is the only widget in this file that is not a control for
+    // one parameter: `add`, `expand` and `collapse` act on a RUN of slots and
+    // on nothing the host has ever heard of, and `clear` acts on four
+    // parameters at once. So this is null unless somebody has said what the
+    // glyph stands for, and the provenance overlay must read a null as "no
+    // attribution" -- which is the honest answer and the whole reason it
+    // refused to match widgets by component name in the first place.
+    void setParameter (Fm1Parameter* p) { param = p; }
+    Fm1Parameter* parameter() const { return param; }
+
 protected:
     void paintButton (juce::Graphics& g, bool over, bool down) override
     {
@@ -805,7 +812,7 @@ protected:
 
         if (over || down)
         {
-            g.setColour (ui::line.withAlpha (down ? 0.9f : 0.5f));
+            g.setColour (colour::line.withAlpha (down ? 0.9f : 0.5f));
             g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (1.0f), 3.0f, 1.0f);
         }
         g.setColour (c);
@@ -838,7 +845,8 @@ protected:
 
 private:
     const Glyph glyph;
-    juce::Colour tint { ui::textSecondary };
+    Fm1Parameter* param = nullptr;
+    juce::Colour tint { colour::textSecondary };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (GlyphButton)
 };

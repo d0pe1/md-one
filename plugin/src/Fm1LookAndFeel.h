@@ -29,15 +29,35 @@
 // lives; a source is WHAT is moving it. Nothing is ever both.
 // ===========================================================================
 //
-// WHAT STEP 1 DOES NOT DO. The section hues are defined here and consumed by
-// nobody yet: `LayoutRule` grows its `section` field in step 2, and painting
-// the wash and the edge is step 2's work in Fm1SynthPages.cpp. They are
-// written now so that step 2 is a wiring job rather than a colour-picking
-// one. Likewise the source ramp waits for step 6's modulator strip.
+// ===========================================================================
+// ONE PALETTE, ONE SET OF FONTS, AND THE REASON THIS FILE GREW.
+//
+// Two sessions once declared font helpers in `namespace fm1` independently
+// and the link failed with LNK2005; the matrix widgets moved into `fm1::ui`
+// as the quick fix, and the plugin ended up with two namespaces doing one
+// job -- two spellings of the base ramp, two monospace helpers, and two
+// different fourteen-entry source ramps that disagreed about what colour
+// LFO1 is. A source hue that is one colour on the matrix and another on a
+// voice knob is the exact opposite of what §2 takes from Bitwig.
+//
+// So the definitions all live HERE now, once. Fm1ParamWidgets.h keeps a thin
+// `namespace ui` of using-declarations pointing straight at them, because
+// Fm1SynthPages.cpp still spells them that way and that file belongs to
+// another round; that block is marked for deletion and holds no definitions.
+// ===========================================================================
 
 #pragma once
 
+#include "Fm1Parameter.h"
+#include "Fm1ParameterDirectory.h"
+#include "Fm1Section.h"
+
 #include <juce_gui_basics/juce_gui_basics.h>
+
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
 
 namespace fm1
 {
@@ -79,21 +99,9 @@ inline const juce::Colour accent        { 0xff5fa8d3 };
 // ---------------------------------------------------------------------------
 // Sections. §6's hue table.
 //
-// Step 2 adds `Section section` to LayoutRule and the kRules table names one
-// of these per group. Nothing reads it yet.
-
-enum class Section
-{
-    none,       // no tint; the group paints bg.group bare
-    voice,      // OSC / PITCH / voice character   amber
-    filter,     // FILTER 1, FILTER 2, EQ          green
-    amp,        // AMP / ENV                       blue
-    mod,        // LFOs and mod envelopes          violet
-    matrix,     // the modulation matrix           magenta
-    fx,         // FX, SLOTS                       teal
-    mix,        // MIX, ROUTE, master              slate
-    device,     // device-originated events        cool white
-};
+// `Section` itself is in Fm1Section.h, which has no JUCE in it, because
+// Fm1Layout.* carries a Section on every rule and is compiled into
+// mdone_protocol where this header cannot go.
 
 // The hue itself. BACKGROUND USE ONLY except for the 2 px edge and the
 // caption -- see the rule at the top of this file.
@@ -110,20 +118,22 @@ juce::Colour sectionEdge (Section);
 juce::Colour sectionCaption (Section);
 
 // ---------------------------------------------------------------------------
-// Sources. A separate, fixed ramp, indexed by the device's own SOURCE byte.
+// Sources. A separate, fixed ramp, and the one the matrix chips already wear.
 //
-// The order is FM1_MODSRC_NAME in dsp/engine/fm1_params.h and it is not a
-// list typed in here: index 0 is "---", 1..14 are LFO1..LFO4, DRIFT, VCA,
-// EN1..EN4, VEL, KEY, RND, RNDQ. The firmware appends at the top of the range
-// whenever a source is added, so an index that exists today means the same
-// thing tomorrow -- and an index past the end of this ramp falls back to
-// text.primary rather than asserting, because a firmware that grew a source
-// must still be drawable.
+// KEYED BY THE DEVICE'S OWN NAME, not by the SOURCE byte. The names come off
+// the wire in the descriptor's label set, and keying on them means a firmware
+// that INSERTS a source does not recolour every source after it -- while one
+// that merely ADDS one (the SHIFT macros of §11, say) still gets a stable,
+// distinct hue from the hash fallback rather than nothing.
+//
+// There used to be a second, index-keyed ramp here with different values, so
+// LFO1 was one red on the matrix and a different red everywhere else. §2 takes
+// exactly one thing from Bitwig -- a modulator's colour propagates to
+// everything it reaches -- and two ramps is the one way to get that wrong.
+// This is now the only one.
 //
 // FOREGROUND USE ONLY: chips, arcs, a 6 % row tint. Never a panel background.
-inline constexpr int kNumSourceHues = 15;
-
-juce::Colour sourceHue (int sourceIndex);
+juce::Colour sourceHue (const juce::String& sourceName);
 
 // ---------------------------------------------------------------------------
 // Type. §6: two families and the split is semantic -- sans for names,
@@ -167,6 +177,132 @@ inline constexpr int groupPadding = 8;
 
 } // namespace metric
 
+// ===========================================================================
+// MODULATION ON THE CONTROLS IT REACHES -- §10 step 7
+// ===========================================================================
+//
+// WHAT IT IS FOR. The matrix and the modulator editor are excellent and they
+// are on one tab. This is what makes them pay off on every OTHER tab: stand
+// on VOICE and see that `F1CUT` is being moved, by what, and how far, without
+// going to look.
+//
+// WHAT IT IS NOT. §9 is the hard edge and it is not taste: this plugin
+// receives PARAMETER VALUES, not modulator outputs. An arc drawn from here
+// states a row's CONFIGURED DEPTH and nothing else. It does not move, it does
+// not sweep, and it is not a simulation of where an LFO currently is -- the
+// device's clock phase is unknown and `JIT` and the random modes are
+// genuinely unpredictable, so a ring turning at approximately the right speed
+// would be worse than no ring, because it would be believed.
+//
+// READ-ONLY, EXCEPT THROUGH THE ONE DOOR. The scan only ever reads parameter
+// values. `sendToMatrix` is the single thing here that writes, and it writes
+// through writeChoice -- beginChangeGesture / setValueNotifyingHost /
+// endChangeGesture -- which is the same door host automation comes through
+// and the door the processor's dirty bit, coalescing and echo suppression
+// already sit behind. There is no second door.
+
+// One routing that reaches a control.
+struct ModulationArc
+{
+    int          slot = 0;          // 1..32 -- the PUBLISHED row number, which
+                                    // is a live automation lane and never moves
+    juce::String sourceName;        // "LFO1" -- the device's own word
+    juce::Colour hue;               // sourceHue(sourceName): saturated foreground
+    int          amount = 0;        // signed about the device's own detent
+    float        depth = 0.0f;      // amount as -1..+1 of full scale
+    bool         allVoices = false; // the row targets "ALL ...", not this voice
+};
+
+// THE 32-ROW SCAN, and the index it produces.
+//
+// A ReferenceCountedObject because it lives in the editor's own property set
+// (see forComponent below): one index per window, dying exactly when that
+// window does, so two instances of the plugin in one session cannot show each
+// other's routings.
+class ModulationIndex final : public juce::ReferenceCountedObject
+{
+public:
+    using Lookup = std::function<Fm1Parameter* (const Address&)>;
+
+    ModulationIndex() = default;
+
+    // Full rebuild: re-reads the directory, re-resolves every TARGET label to
+    // the address it names, then scans the rows. Costs one pass over the
+    // published set (~494 entries) plus one over the target labels (~140).
+    // Called when the parameter set or a label set has moved, not per frame.
+    void rebuild (const ParameterDirectory&, Lookup);
+
+    // Cheap staleness check: a fingerprint over the 128 matrix bytes, and a
+    // row rescan only when it differs. Throttled, because an index asked by
+    // every control on a page would otherwise fingerprint once per control.
+    void ensureCurrent();
+
+    // What reaches this control. Null when nothing does, which is the common
+    // case and costs one map probe.
+    const std::vector<ModulationArc>* forAddress (const Address&) const;
+
+    // Every routing, newest scan. Used by the modulator strip's row counts.
+    int rowsDrivenBy (const juce::String& sourceName) const;
+
+    // --- what the right-click menu needs ---------------------------------
+
+    // The lowest-numbered slot whose SOURCE is "---", as a 1-based row
+    // number, or 0 when all 32 are in use. §5.3: never silently steal a row.
+    int lowestFreeSlot() const;
+
+    // The TARGET value that names this control, or -1 when no matrix target
+    // does. 207 targets do not cover 494 controls and saying so is the honest
+    // answer; guessing one would point a routing at the wrong knob.
+    int targetValueFor (const Address&) const;
+
+    // (value, label) for every SOURCE except "---", in the device's order.
+    const std::vector<std::pair<int, juce::String>>& sourceChoices() const
+    {
+        return sources;
+    }
+
+    // Writes SOURCE and TARGET into the lowest free slot, through the one
+    // door. Returns the 1-based row it used, or 0 if there was none free or
+    // no target names this control. Writes nothing on failure.
+    int sendToMatrix (const Address& target, int sourceValue);
+
+    // The index belonging to the window this component is in, built on first
+    // ask and kept current. Null when the component is not inside one of our
+    // editors -- a unit test, say -- and every caller treats that as "no
+    // modulation information", never as an error.
+    static ModulationIndex* forComponent (const juce::Component&);
+
+private:
+    struct Slot
+    {
+        Fm1Parameter* src = nullptr;
+        Fm1Parameter* tgt = nullptr;
+        Fm1Parameter* crv = nullptr;
+        Fm1Parameter* amt = nullptr;
+        int amtCentre = 0;      // the device's own default, so a firmware that
+                                // moves the detent moves the sign with it
+    };
+
+    void rescanRows();
+    uint64_t fingerprint() const;
+
+    std::vector<Slot> slots;                        // index 0 is row 01
+    std::vector<std::vector<uint32_t>> targetAddrs; // TARGET value -> addresses
+    std::vector<char> targetIsAll;                  // ... and whether it was "ALL"
+    std::map<uint32_t, int> valueForAddr;           // address -> TARGET value
+    std::vector<std::pair<int, juce::String>> sources;
+    std::vector<juce::String> sourceLabels;         // by SOURCE value
+
+    std::map<uint32_t, std::vector<ModulationArc>> byAddress;
+
+    uint64_t lastPrint = 0;
+    uint32_t lastCheckMs = 0;
+    int builtForGeneration = -1;
+    bool everBuilt = false;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ModulationIndex)
+};
+
 // ---------------------------------------------------------------------------
 
 class Fm1LookAndFeel final : public juce::LookAndFeel_V4
@@ -186,6 +322,12 @@ public:
     static Fm1LookAndFeel& shared();
 
     // --- sliders ----------------------------------------------------------
+    //
+    // drawRotarySlider also draws the MODULATION ARCS (§10 step 7): one ring
+    // per source that reaches this control, OUTSIDE the value arc, in the
+    // SOURCE's hue, with a tick mark beyond it so the state is never carried
+    // by colour alone. It finds them by asking the ParamControl it is drawn
+    // inside; a rotary that is not one of ours simply has none.
     void drawRotarySlider (juce::Graphics&, int x, int y, int width, int height,
                            float sliderPosProportional, float rotaryStartAngle,
                            float rotaryEndAngle, juce::Slider&) override;
