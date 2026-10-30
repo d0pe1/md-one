@@ -46,7 +46,8 @@ moved.
 | **u-he (Diva, Hive, Zebra)** | A section's identity is carried by its **panel tint**, so the eye finds FILTER without reading the word. Applied flat: an 8 % hue wash over the group's background plus a 2 px saturated top edge. The tab button carries the same hue, so the tab bar and the page agree before you read either. |
 | **Valhalla** | Hierarchy made entirely of **type size, weight and spacing** — no boxes, no bevels, no borders to separate things that spacing already separates. Valhalla earns this with 10 parameters; the technique is worth more here, not less, because 494 borders is 494 cages. |
 | **FabFilter (Pro-Q, Pro-C)** | The **drawing is the control**. The amp envelope is an ADSHR curve you drag, not five rotaries; an LFO is its waveform with JIT/SLEW/POL actually applied. Both are `juce::Path` and no new data. |
-| **Xfer Serum / Vital** | The **gesture**: drag a source chip onto any control and the routing exists; the control then wears a coloured arc showing depth. |
+| **Xfer Serum 2** | **The structure, and it is the biggest single thing taken from anywhere.** The matrix and the modulator editor are *one screen*: a uniform row table on top, a modulator tab strip under it (`MACROS`, `ENV 1–4`, `LFO 1–6`, `VELO`, `NOTE`), and the selected modulator's **full editor inline beneath** — so you pick the modulator, edit it, and can still see the row you are assigning it into. Also taken: **`CRV` as a clickable curve thumbnail** rather than a dropdown, a per-row clear affordance, and centre-origin bipolar `AMOUNT`. |
+| **Xfer Serum 1 / Vital** | The **gesture**: drag a source chip onto any control and the routing exists; the control then wears a coloured arc showing depth. |
 | **Bitwig** | A modulator's **colour propagates to everything it reaches**. LFO2 is one hue, everywhere in the plugin, for ever. |
 | **Elektron Overbridge, Access Virus Control** | The one reference that shares this plugin's actual problem: a hardware instrument moving underneath the window. Connection state is **always on the face and never a dialog**; hardware-originated changes are visible as they land. |
 | **Arturia** | One idea only: the **collapsed advanced drawer**. Filter poles, envelope curves, LFO jitter and the second-through-fourth output cables fold away by default and unfold per group. |
@@ -57,7 +58,8 @@ moved.
 |---|---|
 | **Skeuomorphism of any kind** (u-he's and Arturia's main act) | Every pixel of bevel, screw, brushed metal or knob-cap highlight is paid 494 times. It also fights the one thing this UI must do, which is state a fact clearly. |
 | **A picture of the FM-1** | The owner was explicit, and the argument holds on its own: the panel's shape is the consequence of seven encoders and a page model. Reproducing it would import the menu diving without importing the reason for it. |
-| **Serum/Vital's modulation *model*** | In Serum a row is created by the gesture and can be compacted away. Here a row is a **fixed, addressable resource** — 32 of them, each a published parameter triple and a live automation lane. Rows must never move, never auto-compact, never sort. The gesture is kept; the model underneath it is not. |
+| **Serum 1 / Vital's modulation *model*** — but see the correction below | In **Serum 1** a row is brought into being by the gesture and can be compacted away; the list is a by-product of the assignments. **Serum 2 ships a fixed table with persistent rows**, which is the model chosen here independently — so the reference has moved *toward* this design, not away from it, and an earlier draft of this document refused a behaviour the current product no longer has. What survives the correction is the part that was never about Serum: **our** rows are published parameter triples that a host has already bound to automation lanes, so they may never reorder, compact or sort *whatever any reference does next*. Serum 2 may reorder its table tomorrow and be right to; we may not, and the reason is in the project file, not in the taste. |
+| **The idea that gesture and table are in tension** | An earlier draft said "take the gesture, refuse the model". That framing was wrong. Serum 2 has **both** a persistent table and drag-to-assign, which is exactly the combination specified here — the table is the truth, the drag is an input method that fills the lowest free row. There is nothing to refuse; step 11 in §10 is the same product's answer arrived at from the same constraints. |
 | **Bitwig's modal "click modulator, then click targets"** | A mode whose state is invisible from the controls it affects. This plugin already has FOLLOW, SUBSCRIBE and HELD-patch to keep straight; it does not need a fourth modal state. |
 | **Reaktor / Max patch-cable graphs** for the matrix | 32 rows against 207 targets as a node graph is unreadable, and the drone engine's topology is fixed anyway. The table is the better instrument. |
 | **Valhalla's "everything on one screen"** | Possible at 10 parameters. At 494 the honest answer is a digest page plus complete detail pages, not a heroic single screen. |
@@ -103,20 +105,27 @@ So: **keep the words and the within-group order; break the navigation freely.**
 | Change | Why |
 |---|---|
 | **ENV folds back into VOICE.** | The device separates the amplitude envelope from the modulation envelopes because a menu key had to choose. 8 controls × 3 voices do not earn a tab; the amp contour belongs in the voice strip, drawn as a curve. |
-| **LFO + MENV merge into one `MOD` tab.** | This reverses a split the firmware just made, and the reversal is legitimate: the device needed two keys because a key selects *a page*. The plugin shows all eight modulators at once, which is exactly how a drone's movement gets set up — you are comparing an LFO's rate against an envelope's decay constantly. One tab, two sections. |
+| **LFO + MENV + MATRIX all merge into one `MOD` tab.** | Two merges, and the second is the important one. The LFO/MENV split reverses something the firmware just did, legitimately: the device needed two keys because a key selects *a page*; the plugin shows all eight modulators at once, which is how a drone's movement actually gets set up. **The matrix then joins them on the same screen**, because a modulator and the rows it drives are one object and splitting them across two tabs is menu diving performed with a mouse — the exact weakness the device is being redesigned to remove. You pick the modulator, edit it, and can still see the row you are assigning it into. See §5.3. |
 | **GLOBAL dissolves.** | `SPREAD` and `HAAS` are stereo-image controls and belong in the master strip on MIX, beside `MASTER` and `OUT GAIN`. A tab for two controls is a tab that teaches people to ignore the tab bar. |
 | **VOICE shows all three voices, not one with a selector.** | This is a drone. The voices are always sounding together and the musical act is balancing them — detune beating against the comb, levels, pans. SELECT is a four-knob workaround. Three columns side by side; the selector survives only as *focus* (click a column header to expand it full width). |
 | **Device / Librarian / Telemetry / All leave the tab bar** for a drawer. | They are plugin utilities, not instrument pages. Mixing two tiers of thing in one tab row is why there are eleven tabs. |
 | **`OTHER` appears as a badge, not a tab.** | It must never be removed — it is the safety net for a firmware that grew a control — but it is empty 99 % of the time. A count badge on the connection strip that opens the drawer is the honest form. |
 
-Net: **six tabs** — `PATCH · VOICE · MOD · MATRIX · FX · MIX` — plus a drawer.
+Net: **five tabs** — `PATCH · VOICE · MOD · FX · MIX` — plus a drawer.
+
+The one honest cost of merging MATRIX into MOD: the matrix no longer owns a
+full window, so a patch with twenty-odd routings scrolls where it would not
+have. Two mitigations, neither of them a tab switch — a **draggable splitter**
+between the table and the modulator pane, and a **focus toggle** that collapses
+the modulator pane entirely for bulk matrix work. §5.3 also sizes the table so
+that a typical patch never scrolls at all.
 
 ### The click budget, stated
 
 | Depth | What is there |
 |---|---|
 | 0 | `PATCH`: the ~40 controls that define what the sound *is*, plus the filled matrix rows and the modulators' shapes. |
-| 1 | Every page. Every control on VOICE / MOD / MATRIX / FX / MIX. |
+| 1 | Every page. Every control on VOICE / MOD / FX / MIX — including any matrix row *and* the editor of the modulator driving it, which are now the same click. |
 | 2 | A group's collapsed **advanced** row: filter poles, envelope curves, LFO JIT/ENG/SLEW/POL/TRIG, output cables 2–4, EQ band detail. |
 | 3 | The drawer: Device, Librarian, Telemetry, All-parameters, Other. |
 
@@ -140,7 +149,7 @@ a row that reflows is a row you cannot scan down.
 ├───────────────────────────────────────────────────────────────────────────────┤
 │ ⚠ "bell-04" is HELD and has not been sent.            [ Send ]  [ Follow ]     │ 0 or 40
 ├───────────────────────────────────────────────────────────────────────────────┤
-│  PATCH    VOICE    MOD    MATRIX    FX    MIX                        ⌕ search  │ 30
+│  PATCH    VOICE    MOD    FX    MIX                                  ⌕ search  │ 30
 ├───────────────────────────────────────────────────────────────────────────────┤
 │                                                                               │
 │                              (the page)                                       │
@@ -193,7 +202,7 @@ full on the detail pages — no parameter lives only here.
 ├──────────────────┴─────────┬────────┴──────────────────┴────────────────────┤
 │ FX1 REVERB ▮ │ FX2 DELAY ▮ │ FX3 ---- ▮ │ FX4 COMB ▮ │  MASTER ▮  SPREAD (○)│
 ├────────────────────────────┴─────────────────────────────────────────────────┤
-│ ROUTING — 6 of 32                                            [open matrix →] │
+│ ROUTING — 6 of 32                                               [open MOD →] │
 │  01 ●LFO1 → ALL PITCH   +22    04 ●VEL  → ALL LEVEL  +48                     │
 │  02 ●DRIFT→ V2 F1CUT    −31    05 ●LFO3 → EN2 ATK     +9                     │
 │  03 ●EN1  → FX2 DECAY    +9    06 ●RNDQ → V1 PITCH   −40                     │
@@ -241,48 +250,90 @@ instead of once.
 └────────────────────────────┴────────────────┴────────────────┘
 ```
 
-### 5.3 `MOD` — eight modulators, all visible
+### 5.3 `MOD` — the matrix and the modulators, one screen
 
-Four LFO modules in a row, four envelope modules under them. Each module is
-~340 × 170: a drawn shape at the top (the actual waveform with MODE, POL, JIT
-and SLEW applied, or the ADSHR contour with ACRV/RCRV), the three or four
-primary knobs under it, a `▸ advanced` for the rest, and a **source chip in
-its header** with the modulator's hue — which is both the legend for that hue
-and the drag handle.
-
-The drawings are `juce::Path` built from values the plugin already holds. They
-show *shape*, not phase. See §9 on why nothing here animates.
-
-### 5.4 `MATRIX` — the hard one
-
-Today: 32 identical rows, each four widgets, and a 207-item flat dropdown for
-TARGET. Four things are wrong with it and each has a specific fix.
+Today the matrix is 32 identical rows of four widgets with a 207-item flat
+dropdown for TARGET, on a tab of its own, with the modulators two tabs away.
+The merged screen:
 
 ```
- MATRIX                              6 of 32 in use      [☑ collapse empty]
- ●LFO1 ●LFO2 ●LFO3 ●LFO4 ●DRIFT ●VCA ●EN1 ●EN2 ●EN3 ●EN4 ●VEL ●KEY ●RND ●RNDQ
-┌────┬──────────┬────────────────────┬──────┬──────────────────────────────┐
-│ 01 │ ● LFO1   │ ALL PITCH        ▾ │ LIN ▾│         ▕███████▏      +22   │  28px
-│ 02 │ ● DRIFT  │ V2 F1CUT         ▾ │ EXP ▾│  ███████▏              −31   │
-│ 03 │ ● EN1    │ FX2 DECAY        ▾ │ S   ▾│         ▕██▏            +9   │
-│ 04 │ ● VEL    │ ALL LEVEL        ▾ │ UNI ▾│         ▕████████████▏ +48   │
-│ 05 │ ● LFO3   │ EN2 ATK          ▾ │ LIN ▾│         ▕█▏             +3   │
-│ 06 │ ● RNDQ   │ V1 PITCH         ▾ │ LIN ▾│    █████▏              −40   │
-├────┼───────────────────────────────────────────────────────────────────── ┤
-│ 07 │ ─                                                                   │  16px
-│ 08 │ ─                                                                   │
-│ …  │                                                                     │
-│ 32 │ ─                                                                   │
-└────┴─────────────────────────────────────────────────────────────────────┘
-          ╰─ hovering row 02 ─╴ VOICE ▸ FILTER 1 ▸ CUT   (click to go there)
+┌─ MOD ─────────────────────────────────────────────── [⇅ focus matrix] ──┐
+│ ROUTING                                     6 of 32 in use              │
+│ ┌────┬─────────┬──────────────────┬─────┬───────────────────────┬───┐   │
+│ │ 01 │ ● LFO1  │ ALL PITCH      ▾ │ ╱   │      ▕███████▏  +22   │ ✕ │   │ 28
+│ │ 02 │ ● DRIFT │ V2 F1CUT       ▾ │ ⌐   │ ███████▏        −31   │ ✕ │   │
+│ │ 03 │ ● EN1   │ FX2 DECAY      ▾ │ ∫   │      ▕██▏        +9   │ ✕ │   │
+│ │ 04 │ ● VEL   │ ALL LEVEL      ▾ │ ⌊   │      ▕████████▏ +48   │ ✕ │   │
+│ │ 05 │ ● LFO3  │ EN2 ATK        ▾ │ ╱   │      ▕█▏         +3   │ ✕ │   │
+│ │ 06 │ ● RNDQ  │ V1 PITCH       ▾ │ ╱   │ █████▏          −40   │ ✕ │   │
+│ ├────┴──────────────────────────────────────────────────────────┴───┤   │
+│ │ 07–32    26 free                                    [＋] [⊞]      │   │ 20
+│ └────────────────────────────────────────────────────────────────────┘   │
+│         ╰─ hovering 02 ─╴ VOICE ▸ FILTER 1 ▸ CUT   (click to go there)   │
+├══════════════════════════ splitter ══════════════════════════════════════┤
+│ ◉LFO1 ◉LFO2 ◉LFO3 ◉LFO4 │ ◉EN1 ◉EN2 ◉EN3 ◉EN4 │ DRIFT VCA VEL KEY RND RNDQ │ 32
+├──────────────────────────────────────────────────────────────────────────┤
+│  LFO 2        ●  drives 2 rows                                           │
+│   ┌────────────────────────┐   MODE ▾ TRIANGLE   TRIG ▾ FREE   POL ▾ BI  │
+│   │   ╱‾╲    ╱‾╲    ╱‾╲    │                                             │
+│   │  ╱   ╲  ╱   ╲  ╱   ╲   │    (○)      (○)      (○)                    │
+│   │ ╱     ╲╱     ╲╱     ╲  │    RATE     AMT     PHASE                   │ ~300
+│   └────────────────────────┘    (○)      (○)      (○)                    │
+│      0.03 Hz                    JIT      ENG      SLEW                   │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
-**1. Empty rows collapse.** A filled row is 28 px and tinted at 6 % with its
-source's hue; an empty row is a 16 px dim line with its slot number. Six
-filled plus twenty-six empty is 584 px and fits without scrolling. This single
-change is the difference between a table and a wall.
+**The modulator strip and its inline editor.** Fourteen chips in three groups
+— four LFOs, four modulation envelopes, then the six sources that have no
+editor because they are not editable (`DRIFT`, `VCA`, `VEL`, `KEY`, `RND`,
+`RNDQ`). Clicking an LFO or envelope chip opens its full editor underneath:
+the drawn shape, the mode/trigger/polarity selectors and all nine controls,
+so `MOD` carries every one of the 72 LFO and envelope parameters without a
+second page. The six non-editable chips are still draggable sources and still
+show their row count; clicking one just selects it without opening anything.
 
-**2. TARGET is a hierarchical popup, and the hierarchy is free.** The 207
+Each chip is the modulator's **hue**, its **shape thumbnail**, and a **count
+of the matrix rows it drives** — `LFO2 · 2`. That count is the honest
+substitute for Serum's live indicator ring, which this plugin cannot draw
+(§9) and which is a firmware ask (§11). It is arguably the more useful of the
+two: a ring says the LFO is running, which you assumed; the count says
+whether it is connected to anything, which you frequently got wrong.
+
+#### Why the table is not uniform, re-decided
+
+Serum 2 uses uniform rows with `–` for unused, and it is right to: there an
+empty row is the *add* affordance, so empty rows are working controls. Ours
+are not — a row is filled by the `[＋]` button, by a right-click on any
+control, or by dragging a source onto one, and the 32 slots are a fixed
+addressable resource rather than a growing list.
+
+The earlier draft of this document collapsed each empty slot to its own 16 px
+line. Sharing the screen with the modulator editor kills that compromise:
+`6 × 28 + 26 × 16 = 584 px` no longer fits the ~490 px the table now gets, so
+it would scroll anyway and buy nothing. The decision changes:
+
+**Runs of consecutive empty slots collapse into one 20 px spacer** naming its
+range — `07–32  26 free` — with `[＋]` to fill the lowest slot in that run and
+`[⊞]` to expand the run into individual rows when you want a specific slot
+number (because automation already points at row 17, say). The arithmetic:
+
+| | 6 routings | 12 routings |
+|---|---|---|
+| uniform 28 px rows | 896 px — always scrolls, and *which* rows you see depends on which slots you happened to use | 896 px — always scrolls |
+| per-row collapse | 584 px — scrolls | 696 px — scrolls |
+| **run collapse** | **~210 px — no scroll** | **~390 px — no scroll** |
+
+The decisive property is not compactness, it is this: **run collapse
+guarantees the entire filled state is visible at once regardless of which
+slots were used.** Uniform rows guarantee only that slot *n* sits at a
+predictable height — and that is worth less than it looks, because the slot
+number is printed on every row and you navigate by what a routing *says*, not
+by where it sits. The one case where position matters is targeting a specific
+slot number, and `[⊞]` covers it explicitly.
+
+#### The rest of the row
+
+**TARGET is a hierarchical popup, and the hierarchy is free.** The 207
 targets are not a flat list — the firmware composes them
 (`fm1_modtgt_decode`) out of 9 categories and 25 instances, and the names it
 sends already carry that structure: `"V2 F1CUT"`, `"ALL PITCH"`,
@@ -309,16 +360,40 @@ calls `beginChangeGesture` / `setValueNotifyingHost` / `endChangeGesture`
 directly. That keeps the single-door invariant intact (§9) while dropping
 `ComboBoxParameterAttachment`, which cannot express a submenu.
 
-**3. SOURCE is a coloured chip**, not a dropdown — 15 entries is a fine flat
+**SOURCE is a coloured chip**, not a dropdown — 15 entries is a fine flat
 popup, and the chip is what makes the hue legible everywhere else in the
-plugin.
+plugin. Clicking a row's source chip also selects that modulator in the strip
+below, which is the whole point of the merge.
 
-**4. AMOUNT is centre-origin.** The parameter is `K_BIP`, `max 127`, default
-`64` — bipolar with a centre detent — and today it is drawn as a plain
-left-filling slider, which says the wrong thing. Draw it from the centre: a
-detent tick at zero, fill left for negative and right for positive, the signed
-number in mono at the right. Double-click already returns to the device's own
-default via `setDoubleClickReturnValue`. Shift-drag for fine.
+**CRV is a curve thumbnail, not a dropdown.** Six values — `LIN EXP LOG S UNI
+ABS` — and a 20 × 16 drawing says what each does far faster than its name
+does, especially for `UNI` and `ABS`, which are the two that earn their place
+in the firmware's own argument and the two whose names explain least. Click
+opens a 3 × 2 grid of thumbnails with names under them. All six are six
+`juce::Path`s written once.
+
+**AMOUNT is centre-origin.** The parameter is `K_BIP`, `max 127`, default `64`
+— bipolar with a centre detent — and today it is drawn as a plain left-filling
+slider, which says the wrong thing. Draw it from the centre: a detent tick at
+zero, fill left for negative and right for positive, the signed number in mono
+at the right. Double-click already returns to the device's own default via
+`setDoubleClickReturnValue`. Shift-drag for fine.
+
+**`✕` clears a row**; there is no bypass. Clearing writes `SOURCE = ---`,
+`TARGET = ---`, `CRV = LIN`, `AMOUNT = 64` — four ordinary parameter writes
+through the one door, and the engine already treats `src == MD_SRC_NONE` as
+off. A *bypass* that preserved the row's settings is a genuinely different
+thing and is not expressible today; see §11, where it is the one matrix
+firmware ask worth making.
+
+**On column order.** Serum 2 runs `SOURCE | CRV | AMOUNT | POL | DESTINATION`.
+This design keeps `SOURCE | TARGET | CRV | AMOUNT` instead, for two reasons
+that outweigh matching the reference: source and target adjacent means a
+routing reads left to right the way it is spoken, and that order is the
+device's own knob order on `PG_MOD` (`G_MD_SRC`, `G_MD_TGT`, `G_MD_CRV`,
+`G_MD_AMT`), so the plugin and the panel describe a row in the same sequence.
+AMOUNT stays rightmost regardless, because a bar is only comparable down a
+column if the column is straight.
 
 **Hover a row** and a breadcrumb appears naming where that target lives
 (`VOICE ▸ FILTER 1 ▸ CUT`); clicking it navigates there and flashes the
@@ -330,10 +405,18 @@ row is free, say so — never silently steal a row.
 
 **Rows never move.** No sorting, no compaction, no reordering, ever, because a
 row index *is* a published parameter triple and a live automation lane. The
-display collapses empties; the underlying 32 slots are a fixed addressable
-resource and the UI must not imply otherwise.
+display collapses *runs of empty slots*; it never renumbers a filled one, and
+the spacer always names the range it stands for so the fixed 32 are never
+implied to be a growing list.
 
-### 5.5 `FX` — four channels, type-aware
+**The editor's drawings** — the LFO waveform with `MODE`, `POL`, `JIT` and
+`SLEW` applied, the envelope's ADSHR contour with `ACRV`/`RCRV` — are
+`juce::Path` built from values the plugin already holds, and are draggable:
+dragging the envelope's breakpoints writes the five parameters through the
+same door everything else uses. They show **shape, not phase**; §9 explains
+why nothing in this pane animates.
+
+### 5.4 `FX` — four channels, type-aware
 
 Channel selector at top (already discovered by `Layout::build` as
 `sharedInstance`). Then `TYPE` large and prominent — it is the control that
@@ -347,7 +430,7 @@ number is their identity, the address is published, and the automation lane is
 real. A reverb's twelve live slots then read as twelve rather than as sixteen
 with four odd ones.
 
-### 5.6 `MIX` — four buses and the sum
+### 5.5 `MIX` — four buses and the sum
 
 All four channels at once (8 controls — they were never worth a selector), plus
 the master strip absorbing `MASTER`, `OUT GAIN`, `SPREAD` and `HAAS` from the
@@ -427,6 +510,8 @@ Two families, and the split is semantic:
 | **Combo** | Flat. Caret on hover only. |
 | **Switch** | A two-position **pill with both of the device's words visible** — `SHELF ∣ HIGHPASS` — not a checkbox. The labels are already in `ParamControl::twoWayLabels`; a checkbox can only show one of them and that is why `refreshToggleText` exists. A segmented pair makes the function readable without touching it. |
 | **Bar** (matrix amount, levels) | Centre-origin where the parameter is bipolar, left-origin where it is not. |
+| **Curve thumbnail** | A 20 × 16 drawing of the curve itself, in the section hue, standing in for a named enumeration whose names explain less than a picture. Used for the matrix `CRV`; reusable for the envelope `ACRV`/`RCRV` and `LFO MODE` wherever a picture beats a word. Click opens a grid of thumbnails with names under them, so the name is never lost — only demoted. |
+| **Source chip** | A pill carrying a modulator's hue, its name, its shape thumbnail and the count of matrix rows it drives. It is simultaneously the legend for that hue, the selector for the inline editor, and the drag handle for assignment. |
 
 ### Density
 
@@ -552,13 +637,18 @@ and it stays there. No event log on the face.
 A consequence of the position in §1: this window's job is to state the
 instrument's truth. Three specific refusals follow and they are not taste.
 
-- **No animated modulation.** The plugin receives parameter values, not
-  modulator outputs. It can honestly show a routing's *depth*, and it does —
-  the arcs. It cannot show an LFO's *position*. It could simulate one from
-  RATE/MODE/PHASE, and that simulation would be wrong within seconds: it does
-  not know the device's clock phase, and `JIT` and the random modes are
-  genuinely unpredictable. A moving dot that is not the instrument's dot is a
-  lie on the one screen that must not tell any.
+- **No animated modulation, and therefore no live indicator rings.** This is
+  the one thing taken from Serum 2 that is deliberately *not* taken, and it is
+  worth being explicit because the reference makes it look free. The plugin
+  receives parameter values, not modulator outputs. It can honestly show a
+  routing's *depth*, and it does — the arcs. It cannot show an LFO's
+  *position*. It could simulate one from `RATE`/`MODE`/`PHASE`, and that
+  simulation would be wrong within seconds: it does not know the device's
+  clock phase, and `JIT` and the random modes are genuinely unpredictable. A
+  ring that spins at approximately the right speed is worse than no ring,
+  because it is believed. The substitute is in §5.3 — each chip carries the
+  count of rows that modulator drives, which is a fact and a more useful one.
+  The real ring is unlocked by one firmware ask (§11) and not before.
 - **No meters that are not measured.** There is no audio in `processBlock`. If
   live levels are wanted, that is a firmware ask (§11), not a plugin trick.
 - **No stale label shown as current.** The FX slot names follow `TYPE`, and
@@ -581,32 +671,82 @@ Each step ships alone, is visible, and does not require the next one.
 | **1** | **`Fm1LookAndFeel`.** Colour tokens, two fonts, flat rotary, flat combo, pill switch, hover-only value-box outline, mono numbers everywhere. | one new file, one `setLookAndFeel` call | Zero layout change, zero risk, and the window stops looking like a form the first time you build it. Step one is achievable in an afternoon. |
 | **2** | **Section tint.** A `section` field on `LayoutRule`; `GroupBox` paints the wash and the 2 px edge; tab buttons inherit it. Drop the per-group border. | `Fm1Layout.h`, `Fm1SynthPages.cpp` | Still no re-clustering. The page becomes scannable. |
 | **3** | **The connection strip and bidirectionality.** Status, patch name, FOLLOW/HOLD segmented, held-patch bar, health dot, drawer. Per-parameter device-change flash and in-flight dot. | `PluginEditor.*`, one atomic array + two accessors on the processor | The point at which it stops being a control panel and starts being a bridge. |
-| **4** | **Matrix rewrite.** Collapse empties, source chips, hierarchical target popup with typeahead, centre-origin amount, hover breadcrumb. | `Fm1SynthPages.cpp` (`MatrixPage`), one new `ParamChoiceButton` | Biggest single usability jump in the product. |
-| **5** | **Modulation on the controls it reaches.** A 32-row scan into an `address → [(source, amount)]` index, rebuilt on any matrix change; arcs in `drawRotarySlider`; right-click menu; `Send to matrix…`. | `Fm1Controls.h`, LookAndFeel | Makes 4 pay off on every other page. |
-| **6** | **Re-cluster `kRules`.** ENV→VOICE, LFO+MENV→MOD, GLOBAL→MIX, utilities→drawer, `shared` flag for MASTER. | `Fm1Layout.cpp`, a few lines | Deliberately after the visual work, so the new clustering lands in a shell that is already good. |
-| **7** | **VOICE as three columns with focus.** `SynthPage` grows a column mode; the per-voice filter already exists and just runs three times. | `Fm1SynthPages.cpp` | |
-| **8** | **Global search palette.** Promote the `ParameterPage` filter to `Ctrl+F` over any page, with jump-and-flash. | `PluginEditor.cpp` | Unblocks the MIDImix mapping workflow (§8). Could move earlier if that workflow becomes urgent. |
-| **9** | **`PATCH` home page.** The 8 × (3 + 1) grid, the modulator rail, the routing digest. | new `Fm1PatchPage` | Last, because it is a digest of everything above and cannot be designed before they exist. |
-| **10** | **Drawn modulators and envelopes.** LFO shape and ADSHR contour as `juce::Path`, draggable. | `Fm1SynthPages.cpp` | Pure polish, no new data, no new protocol. |
-| **11** | **Drag-to-assign.** Source chip → any control → first free row. | builds on 4 and 5 | |
+| **4** | **Matrix table rewrite**, still on its own tab. Run-collapse of empty slots with `[＋]`/`[⊞]`, source chips, hierarchical target popup with typeahead, curve thumbnails, centre-origin amount, `✕` clear, hover breadcrumb. | `Fm1SynthPages.cpp` (`MatrixPage`), one new `ParamChoiceButton`, six `Path`s | Biggest single usability jump in the product, and it ships before the merge so the merge is a move rather than a rewrite. |
+| **5** | **Re-cluster `kRules`.** ENV→VOICE, LFO+MENV→`MOD`, GLOBAL→MIX, utilities→drawer, `shared` flag for MASTER. | `Fm1Layout.cpp`, a few lines | Moved ahead of the merge, which needs `MOD` to exist as a page first. |
+| **6** | **The merge.** `MOD` becomes splitter-over-strip: the step-4 table on top, the 14-chip modulator strip with hue, thumbnail and row count, and the selected modulator's inline editor with its drawn LFO shape or ADSHR contour, draggable. Absorbs what was previously a separate "drawn modulators" step. | `Fm1SynthPages.cpp`, new `Fm1ModPage` | The headline change, and the one the reference is for. |
+| **7** | **Modulation on the controls it reaches.** A 32-row scan into an `address → [(source, amount)]` index, rebuilt on any matrix change; arcs in `drawRotarySlider`; right-click menu; `Send to matrix…`. | `Fm1Controls.h`, LookAndFeel | Makes 4 and 6 pay off on every *other* page. Independent of 5–6 and may swap with them if the arcs are wanted sooner. |
+| **8** | **VOICE as three columns with focus.** `SynthPage` grows a column mode; the per-voice filter already exists and just runs three times. | `Fm1SynthPages.cpp` | |
+| **9** | **Global search palette.** Promote the `ParameterPage` filter to `Ctrl+F` over any page, with jump-and-flash. | `PluginEditor.cpp` | Unblocks the MIDImix mapping workflow (§8). Could move much earlier if that workflow becomes urgent. |
+| **10** | **`PATCH` home page.** The 8 × (3 + 1) grid, the modulator rail, the routing digest. | new `Fm1PatchPage` | Last, because it is a digest of everything above and cannot be designed before they exist. |
+| **11** | **Drag-to-assign.** Source chip → any control → lowest free slot. | builds on 6 and 7 | Not a separate model from the table — the same gesture Serum 2 pairs with its own persistent table (§2). |
 
 ---
 
-## 11. Firmware asks (small, and none of them blocking)
+## 11. Firmware asks
 
-Listed because they would each unlock a specific piece of UI, not because the
-plugin needs them.
+Listed because each unlocks a specific piece of UI, not because the plugin
+needs them. Nothing in §5 or §10 waits on any of this.
 
-- **A per-channel output level in the change or telemetry stream.** Four bytes
-  at the telemetry interval would let MIX and PATCH show real meters. Today
-  the plugin has no audio and will not fake them.
-- **A modulator-value push** (14 bytes: four LFOs, four envelopes, three VCAs,
-  coarse) would let the modulation arcs move honestly. Low priority and
-  bandwidth-sensitive — `br_param` already sets `midi_dirty` and the device
-  repaints on every host write, which is the real throughput ceiling.
+### The matrix row: what Serum 2 has that we do not
+
+The reference row is `SOURCE | CRV | AMOUNT | POL | DESTINATION | OUT |
+AUX SOURCE | INV | CRV | OUTPUT`. Ours is four bytes: `SRC | TGT | CRV | AMT`.
+Four of the missing fields are worth a verdict rather than a silent omission.
+
+**The cost model first, because it decides three of the four.** Growing
+`G_MD_STRIDE` is *additive-safe*: `fm1_blocks.h` addresses a control by its
+index within its block, so appending control index 4 leaves indices 0–3
+meaning exactly what they meant, and every saved automation lane survives. The
+price is arithmetic — one new byte per slot is **32 new parameters, 32 new
+patch bytes and a `PATCH_MAGIC` bump**. What is *not* cheap is the target map:
+`MD_NDEST` is at a hard compile-time ceiling (`fm1_voice_dests_fit_the_ladder`
+asserts `MD_NDEST <= MT_FX_N`, and both are 16), and the map itself leaves
+about fifty bytes under its 255 wall. So **row fields are affordable;
+destinations are not.** Any ask that needs new destinations is dead on
+arrival; any ask that needs a new row field costs 32 parameters.
+
+| Field | Verdict | Reasoning |
+|---|---|---|
+| **`INV`** | **Do not ask.** | Redundant here. Our `AMOUNT` is already bipolar (`K_BIP`, −64…+63 about a centre detent), so inversion is the left half of a control we already have. Serum carries `INV` separately because it also carries `AUX` and `POL`, which interact; we have neither, so `INV` would be a second way to spell a minus sign. |
+| **per-row `OUTPUT` trim** | **Do not ask.** | For a single row, output trim and `AMOUNT` are the same multiplication. It earns its place in a design where a row's output is further processed; ours goes straight to the destination accumulator. |
+| **`AUX SOURCE`** (a second modulator scaling the first) | **Not now.** | Mostly expressible already, and the firmware intended it to be: the modulators are themselves targets, so `EN2 → LFO1 AMT` is one ordinary row and gives the classic fade-the-vibrato-in. The real difference is scope — the row version scales *every* destination LFO1 reaches, where a true `AUX` scales only this one. That is a genuine expressive gap, but it costs a row to work around and **26 of 32 rows are free**. Revisit if real patches start running out of slots. |
+| **A `BYPASS` bit** | **Ask for this one.** | The only one not expressible at all. `✕` clears a row, which destroys its settings; A/B-ing a routing — *is this reverb modulation doing anything?* — is a thing people do constantly while sculpting, and today it costs re-entering a source, a target, a curve and an amount. Cleanest form is an appended control index 4, `ENABLE`, `max 1`, default 1 — a switch the plugin already knows how to draw and the host gets as a two-step parameter. 32 parameters and 32 patch bytes. (Packing it into the spare high bits of the `CRV` byte would cost zero bytes but would push `CRV`'s `max` from 5 to 13 and corrupt its label set, so it is cheaper in RAM and worse everywhere else.) |
+
+### The rest
+
+- **A modulator-value push** — promoted from "low priority" now that the
+  reference makes the cost of not having it visible. 11 coarse bytes (four
+  LFOs, four envelopes, three VCAs) at a slow interval would unlock **both**
+  the live indicator rings on the modulator strip chips and honestly moving
+  modulation arcs on every control. These are the two places §9 currently
+  forbids animation, and this is the one thing that would lift the ban.
+  Bandwidth-sensitive: `br_param` already sets `midi_dirty`, so the device
+  repaints on every host write and that repaint is the real throughput
+  ceiling — this should ride the telemetry cadence, not the change cadence,
+  and should be subscribable so it costs nothing when the MOD tab is closed.
+- **A per-channel output level** in the same push. Four more bytes would let
+  MIX and PATCH show real meters. Today the plugin has no audio and will not
+  fake them.
 - **Partial `eset` re-walk or a per-set revision**, already noted in
   `plugin/README.md`: a `TYPE` change currently re-sends all 140 target names
   when only the 64 FX entries can have moved.
+
+### A convergence worth noting, not designing
+
+Serum 2's left-hand panel is eight `MACROS` — assignable sources with no
+intrinsic shape, whose only job is to be a handle you grab. The hardware
+features work arrived at the same idea independently and from the opposite
+direction: the four `SHIFT`+knob gestures are unused on all 23 pages
+(`ks[]` is `PG_NONE` throughout), and making them **matrix sources** would
+turn 92 dead gestures into macros reachable from anywhere on the device.
+
+That is a firmware decision and this document does not make it. What it
+commits to is the plugin side: **if those sources appear in the descriptor
+walk, they are first-class chips in the `MOD` strip** — same hue treatment,
+same row count, same drag-to-assign — and they need no change here to be,
+because the strip is built from `FM1_MODSRC_NAME` as the device reports it,
+not from a list typed into the plugin. They would also be the obvious thing to
+put on the `PATCH` page's spare column and the MIDImix's eighth strip (§8).
 
 ---
 
@@ -621,11 +761,16 @@ plugin needs them.
    That keeps the VST3 small, makes it correct at any DPI for free, and means
    there is no asset pipeline to keep in step with a parameter set that comes
    off the wire.
-4. **No animated modulation, no simulated LFO position, no invented meters.**
-   §9.
-5. **No matrix sorting, filtering by source, or auto-compaction.** A row index
-   is an automation lane. The display may collapse empty rows; it may never
-   suggest that rows are interchangeable.
+4. **No animated modulation, no simulated LFO position, no live indicator
+   rings, no invented meters.** §9. The rings are the one thing in the
+   reference that is refused outright, and §11 says what would unlock them.
+5. **No matrix sorting, no filtering by source, no auto-compaction, no
+   renumbering.** A row index is an automation lane a host has already bound.
+   The display may collapse *runs of empty slots* behind a spacer that names
+   its range; it may never move a filled row or suggest the 32 are a growing
+   list. This holds even if a reference product does otherwise — Serum 2 may
+   reorder its table tomorrow and be right to, because its rows are not
+   published parameter triples.
 6. **No hiding of inert FX slots.** Dimmed and in place, never removed — the
    address is published and the lane is real.
 7. **No disabling of controls when the device is offline.** Desaturated, fully
