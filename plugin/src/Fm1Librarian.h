@@ -36,10 +36,52 @@
 // unreadable. The sidecar is deleted when both fields go empty, so a folder of
 // untagged patches has no litter in it.
 
+// --- WHAT A PATCH'S LIFE LOOKS LIKE -----------------------------------------
+//
+// store() was the whole of it, and a library you can only add to is not a
+// library. The rest of the verbs are here now, and two of them are worth an
+// argument:
+//
+//   discard()   deletes -- TO THE RECYCLE BIN, never an unlink. This page
+//               refused to delete at all, and the stated reason was good:
+//               "Explorer's delete has an undo this would not". A trash move
+//               HAS exactly that undo, so the objection is answered rather
+//               than dodged, and the owner no longer has to leave the plugin
+//               to throw away a patch he just decided against.
+//   observe()   is not about the folder at all. See THE TRAIL below.
+//
+// nextName() exists so that "new", "duplicate" and "save as" can all offer a
+// name that is free, rather than handing the owner an error he then has to
+// solve by inventing one. "drift-02" becomes "drift-03", "pad" becomes
+// "pad 2", and neither can collide with a file already there.
+//
+// --- THE TRAIL ---------------------------------------------------------------
+//
+// This instrument is played by leaving a sound running and sculpting it for
+// twenty minutes. The thing that costs a session is not losing a file; it is
+// having had it better four minutes ago and having no way back, because every
+// move since went straight into the instrument's RAM over the top of it.
+//
+// So the Librarian keeps the last `kMoments` RESTING STATES of the project's
+// patch in memory. observe() is handed the patch on the editor's ordinary
+// tick; it records one only when the bytes have STOPPED changing for
+// `kSettleMs` after having changed. That is deliberate: a moment is where you
+// paused, not every twitch of a knob, and a trail of twitches is a trail
+// nobody reads.
+//
+// IT TOUCHES NO DISK AND NO DEVICE. It is 48 x 687 bytes of RAM, it dies with
+// the plugin instance, and restoring one is adoptPatch -- the project holds
+// it, the held bar says so, and the instrument is not written until Send.
+// Anything in it worth keeping is one "Keep as a patch" away from being a
+// real .mdpatch, which is where permanence is supposed to come from.
+//
+// Message thread only, like the rest of this class.
+
 #pragma once
 
 #include <juce_core/juce_core.h>
 
+#include <utility>
 #include <vector>
 
 namespace fm1
@@ -108,6 +150,53 @@ public:
     // that "Drone" and "drone" are one tag rather than two.
     static juce::StringArray parseTags (const juce::String& commaSeparated);
 
+    // Every tag in the folder with how many patches wear it, by name. Counted
+    // off the sidecars as they are now, because that is where tags live --
+    // there is no index to go stale.
+    std::vector<std::pair<juce::String, int>> tagCounts() const;
+
+    // --- the rest of a patch's life ------------------------------------------
+
+    bool exists (const juce::String& name) const;
+
+    // A name no .mdpatch in the folder is using. Trailing digits increment and
+    // keep their width ("drift-02" -> "drift-03"), anything else gains a
+    // counter ("pad" -> "pad 2"). Never returns a name that exists.
+    juce::String nextName (const juce::String& base) const;
+
+    // Copies the patch AND its sidecar, so a duplicate arrives already
+    // carrying what you wrote about the thing it came from.
+    juce::File duplicate (const juce::File& patch, const juce::String& newName,
+                          juce::String& error);
+
+    // TO THE RECYCLE BIN. The sidecar goes with it; a .mdnote left behind
+    // would attach itself to the next patch that happened to take the name.
+    bool discard (const juce::File& patch, juce::String& error);
+
+    // --- the trail (see the note at the top of this file) ---------------------
+
+    struct Moment
+    {
+        std::vector<uint8_t> patch;
+        juce::String         name;      // the project's patch name at the time
+        juce::Time           at;
+        int                  differs = 0;   // bytes unlike the moment before it
+    };
+
+    // Oldest first; moments().back() is the most recent resting state.
+    const std::vector<Moment>& moments() const { return trail; }
+
+    // Offered the project's patch on the editor's tick. Returns true when a
+    // moment was actually recorded, which is rare -- see kSettleMs.
+    bool observe (const std::vector<uint8_t>& patch, const juce::String& name);
+
+    // Records one now, whatever the settle timer thinks: used where something
+    // deliberate is about to overwrite bytes that were worth keeping.
+    void mark (const std::vector<uint8_t>& patch, const juce::String& name);
+
+    static constexpr int kMoments  = 48;
+    static constexpr int kSettleMs = 4000;
+
     static juce::String sanitise (const juce::String& name);
     static constexpr const char* kExtension = ".mdpatch";
     static constexpr const char* kSidecarExtension = ".mdnote";
@@ -117,6 +206,12 @@ private:
 
     juce::File dir;
     juce::Array<Item> list;
+
+    // The trail, and the one candidate waiting to settle into it.
+    std::vector<Moment> trail;
+    std::vector<uint8_t> settling;
+    juce::String settlingName;
+    uint32_t settlingSince = 0;
 };
 
 } // namespace fm1

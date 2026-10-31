@@ -13,11 +13,13 @@
 // proves nothing whatsoever about the instrument.
 
 #include "../src/Fm1Layout.h"
+#include "../src/Fm1Loop.h"
 #include "../src/Fm1ParameterDirectory.h"
 #include "../src/Fm1Protocol.h"
 #include "../src/Fm1Telemetry.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -434,6 +436,322 @@ static void ctrlWithSet (std::vector<uint8_t>& s, int blk, int inst, int c, int 
  * a right Hz. The plugin links none of dsp/'s conversion tables and must
  * not; every number below arrives over the wire.
  */
+
+/* --- THE BIDIRECTIONAL LOOP ----------------------------------------------
+ *
+ * Lifted from artifacts/loop_sim_test.cpp, which proved the fix but lived in
+ * a gitignored tree no build ran -- so the worst bug of the session had no
+ * permanent guard.
+ *
+ * It models the loop (the per-parameter state, the pump, the device's 25 ms
+ * change scan, the inbox drain) and a LIVE-SHAPED HOST whose performEdit
+ * moves the base, which is what makes a modulation lane ratchet. It calls
+ * the REAL predicates out of Fm1Loop.h rather than restating them, so the
+ * test cannot pass by agreeing with a copy of the rule.
+ *
+ * Unguarded, the base walked 40 -> 126 and railed inside two seconds.
+ */
+namespace loopsim
+{
+
+constexpr int kMax        = 127;    // the control's max, as the descriptor gave it
+constexpr int kScanMs     = 25;     // the instrument's change scan (bridge.c)
+constexpr int kWireMs     = 5;      // a CHANGE's flight time
+constexpr int kPumpMs     = 5;      // a bridge cycle
+constexpr int kAutoMs     = 10;     // how often the host re-applies modulation
+constexpr int kDrainMs    = 40;     // how often the message thread drains the inbox
+
+// The clock starts here rather than at zero. `pluginWroteAt == 0` means "the
+// plugin has never written this control", the same sentinel deviceMoved uses,
+// and starting at t = 0 would make the first millisecond of every run look
+// like that. juce::Time::getMillisecondCounter() is the system uptime, so in
+// the plugin it is never 0 either.
+constexpr uint32_t kT0 = 1000;
+
+struct Sim
+{
+    bool withFix = true;
+
+    // --- the instrument ----------------------------------------------------
+    int knob         = 0;           // where the user's hand has the panel control
+    int instrument   = 0;           // the byte the device holds
+    int lastReported = 0;           // what its change scan last announced
+    int ceiling      = kMax;        // what its own setter will actually accept
+
+    // --- the plugin's loop state, for one parameter ------------------------
+    int      hostValue       = 0;   // Fm1Parameter::intValue()
+    int      deviceValue     = 0;   // the authority
+    bool     dirtyBit        = false;
+    uint32_t pluginWroteAtMs = 0;
+
+    // --- the host ----------------------------------------------------------
+    //
+    // Live, modulation mode. The parameter has a BASE; the modulator adds its
+    // depth on top; and a host-visible write from the plugin (performEdit)
+    // moves the BASE. That last sentence is the whole bug.
+    bool modulating = false;
+    int  base       = 0;
+    int  depthMax   = 0;
+
+    // --- the queues --------------------------------------------------------
+    struct InFlight { uint32_t dueMs; int value; };
+    struct Arrival  { int value; bool fromChange; };
+    std::vector<InFlight> wire;
+    std::vector<Arrival>  inbox;
+
+    // --- counters and trajectories -----------------------------------------
+    int writes = 0, echoes = 0, heldWhileWriting = 0, heldStale = 0, pushes = 0;
+    std::vector<int> baseTrack, hostTrack, instrumentTrack;
+
+    static int clamp (int v) { return std::max (0, std::min (kMax, v)); }
+
+    // A unipolar modulator, which is what Live's modulation mode is: the
+    // depth is added to the base, never subtracted. It is why the owner saw
+    // the point of origin walk UP and not wander.
+    int depthAt (uint32_t t) const
+    {
+        const double phase = 2.0 * 3.14159265358979 * 2.0 * (double) t / 1000.0;
+        return (int) std::lround ((double) depthMax * 0.5 * (1.0 + std::sin (phase)));
+    }
+
+    void step (uint32_t t)
+    {
+        // 1. the host re-applies its modulation on top of the base
+        if (modulating && t % kAutoMs == 0)
+        {
+            const int v = clamp (base + depthAt (t));
+            if (v != hostValue) { hostValue = v; dirtyBit = true; }
+        }
+
+        // 2. the bridge pump
+        if (t % kPumpMs == 0 && dirtyBit)
+        {
+            dirtyBit = false;
+            if (fm1::hostValueNeedsWriting (hostValue, deviceValue))
+            {
+                const int wanted = clamp (hostValue);
+                instrument      = std::min (wanted, ceiling);
+                deviceValue     = instrument;
+                pluginWroteAtMs = t;        // set on a real write and nowhere else
+                ++writes;
+
+                // THE CORRECTIONS PATH. The instrument refused the write and
+                // the host has to learn what it is actually holding. NOT a 45
+                // CHANGE, so neither the echo window nor the staleness test
+                // may touch it -- which is the invariant this fix most risks
+                // breaking, and why testClampStillReachesHost exists.
+                if (instrument != wanted)
+                    inbox.push_back ({ instrument, false });
+            }
+            else
+            {
+                ++echoes;
+            }
+        }
+
+        // 3. the instrument's change scan
+        if (t % kScanMs == 0 && instrument != lastReported)
+        {
+            wire.push_back ({ t + kWireMs, instrument });
+            lastReported = instrument;
+        }
+
+        // 4. a 45 CHANGE lands on the bridge thread (deviceValueArrived)
+        for (size_t k = 0; k < wire.size();)
+        {
+            if (wire[k].dueMs > t) { ++k; continue; }
+            const int v = wire[k].value;
+            wire.erase (wire.begin() + (std::ptrdiff_t) k);
+
+            deviceValue = v;                // the authority moves unconditionally
+
+            if (withFix && ! fm1::deviceChangeIsNews (t, pluginWroteAtMs))
+            {
+                ++heldWhileWriting;         // the tail of our own writing
+                continue;
+            }
+            inbox.push_back ({ v, true });
+        }
+
+        // 5. the message thread (handleAsyncUpdate)
+        if (t % kDrainMs == 0 && ! inbox.empty())
+        {
+            auto work = inbox;
+            inbox.clear();
+            for (const auto& w : work)
+            {
+                if (hostValue == w.value)
+                    continue;               // already there
+                if (withFix && w.fromChange
+                    && ! fm1::deviceValueStillCurrent (w.value, deviceValue))
+                {
+                    ++heldStale;            // the panel has moved past this one
+                    continue;
+                }
+                if (dirtyBit)
+                    continue;               // the host has moved on
+
+                // THE PUSH -- setValueNotifyingHost. In Live this is
+                // performEdit, which moves the base, and JUCE notifies our
+                // own listener synchronously, which raises the dirty bit.
+                hostValue = w.value;
+                base      = w.value;
+                dirtyBit  = true;
+                ++pushes;
+            }
+        }
+
+        baseTrack.push_back (base);
+        hostTrack.push_back (hostValue);
+        instrumentTrack.push_back (instrument);
+    }
+};
+
+int backwardsSteps (const std::vector<int>& v)
+{
+    int n = 0;
+    for (size_t i = 1; i < v.size(); ++i)
+        if (v[i] < v[i - 1])
+            ++n;
+    return n;
+}
+
+
+// ---------------------------------------------------------------------------
+// 1. THE RATCHET. An LFO in modulation mode on one parameter. Nobody touches
+//    the panel at all. The base must not move.
+// ---------------------------------------------------------------------------
+
+static void runRatchet (bool withFix, const char* label)
+{
+    Sim s;
+    s.withFix    = withFix;
+    s.modulating = true;
+    s.base = s.hostValue = s.deviceValue = s.instrument = s.lastReported = s.knob = 40;
+    s.depthMax   = 10;
+
+    for (uint32_t t = kT0; t < kT0 + 5000; ++t)
+        s.step (t);
+
+    std::printf ("  %-10s base 40 -> %-3d (peak %d)   pushes %-4d writes %-5d"
+                 "  held: writing %-4d stale %d\n",
+                 label, s.base,
+                 *std::max_element (s.baseTrack.begin(), s.baseTrack.end()),
+                 s.pushes, s.writes, s.heldWhileWriting, s.heldStale);
+
+    // Where it got to, a second at a time, so a climb is visible and not just
+    // asserted.
+    std::printf ("             base at 0..5 s:");
+    for (int sec = 0; sec <= 4; ++sec)
+        std::printf (" %d", s.baseTrack[(size_t) sec * 1000]);
+    std::printf (" %d\n", s.baseTrack.back());
+
+    // THE ASSERTION. The base is the point of origin the owner watched walk
+    // into the high frequencies. A modulator moves the value around it; it
+    // does not move IT.
+    CHECK (s.base == 40);
+    CHECK (*std::max_element (s.baseTrack.begin(), s.baseTrack.end()) == 40);
+
+    // And the bridge still did its job: the instrument followed the LFO.
+    const int lo = *std::min_element (s.instrumentTrack.begin(), s.instrumentTrack.end());
+    const int hi = *std::max_element (s.instrumentTrack.begin(), s.instrumentTrack.end());
+    CHECK (lo == 40 && hi == 50);       // base .. base + depth, and no further
+    CHECK (s.writes > 100);             // the host lane really is driving it
+}
+
+static void testRatchetUnderHostModulation()
+{
+    std::printf ("RATCHET -- Live, modulation-mode LFO, depth 10, base 40, 5 s\n");
+    runRatchet (true, "with fix");
+}
+
+// ---------------------------------------------------------------------------
+// 2. THE JITTER. A fast panel sweep and no host automation whatsoever. The
+//    host must end where the device ended, with no backwards step on either
+//    side of the cable, and the plugin must not have written anything.
+// ---------------------------------------------------------------------------
+
+static void runJitter (bool withFix, const char* label)
+{
+    Sim s;
+    s.withFix    = withFix;
+    s.modulating = false;
+    s.base = s.hostValue = s.deviceValue = s.instrument = s.lastReported = s.knob = 30;
+
+    for (uint32_t t = kT0; t < kT0 + 1500; ++t)
+    {
+        // The hand: 30 -> 80 at one detent every 8 ms, which is a fast sweep
+        // and well inside what the panel encoder can do.
+        if (t >= kT0 + 100 && t <= kT0 + 300 && (t - kT0 - 100) % 8 == 0 && s.knob < 80)
+        {
+            s.knob += 2;
+            s.instrument = s.knob;      // the panel sets the byte directly
+        }
+        s.step (t);
+    }
+
+    std::printf ("  %-10s host ends %-3d  device ends %-3d   backwards: host %-3d"
+                 " device %-3d   writes %-3d  held: writing %-3d stale %d\n",
+                 label, s.hostValue, s.instrument,
+                 backwardsSteps (s.hostTrack), backwardsSteps (s.instrumentTrack),
+                 s.writes, s.heldWhileWriting, s.heldStale);
+
+    CHECK (s.hostValue == 80);                      // the host learned the sweep
+    CHECK (s.instrument == 80);                     // and nothing dragged the panel
+    CHECK (backwardsSteps (s.hostTrack) == 0);      // no step back under the finger
+    CHECK (backwardsSteps (s.instrumentTrack) == 0);
+    CHECK (s.writes == 0);                          // a panel sweep writes nothing
+}
+
+static void testJitterUnderFastPanelSweep()
+{
+    std::printf ("JITTER -- panel sweep 30 -> 80, one detent per 8 ms, no automation\n");
+    runJitter (true, "with fix");
+}
+
+// ---------------------------------------------------------------------------
+// 3. THE CLAMP. A host lane drives the parameter past what the instrument's
+//    own setter will take, WHILE the echo window is wide open because the
+//    lane is writing continuously. The host must still learn the clamped
+//    value: that is the corrections path, and it is not an echo.
+// ---------------------------------------------------------------------------
+
+static void runClamp (bool withFix, const char* label)
+{
+    Sim s;
+    s.withFix    = withFix;
+    s.modulating = true;
+    s.base = s.hostValue = s.deviceValue = s.instrument = s.lastReported = s.knob = 95;
+    s.depthMax   = 20;          // asks for 95..115
+    s.ceiling    = 100;         // the instrument will take 100 and no more
+
+    for (uint32_t t = kT0; t < kT0 + 3000; ++t)
+        s.step (t);
+
+    const int hostPeak = *std::max_element (s.hostTrack.begin(), s.hostTrack.end());
+    std::printf ("  %-10s host peak %-3d  device peak %-3d   writes %-4d"
+                 "  held: writing %-4d stale %d\n",
+                 label, hostPeak,
+                 *std::max_element (s.instrumentTrack.begin(), s.instrumentTrack.end()),
+                 s.writes, s.heldWhileWriting, s.heldStale);
+
+    // The host was told about the refusal...
+    CHECK (std::find (s.hostTrack.begin(), s.hostTrack.end(), 100) != s.hostTrack.end());
+    // ...and the instrument never pretended to hold more than it can.
+    CHECK (*std::max_element (s.instrumentTrack.begin(), s.instrumentTrack.end()) == 100);
+}
+
+static void testClampStillReachesHost()
+{
+    std::printf ("CLAMP -- host lane asks for 115 on a control the device stops at 100\n");
+    runClamp (true, "with fix");
+}
+
+// ---------------------------------------------------------------------------
+} // namespace loopsim
+
+using namespace loopsim;
+
 static void testValueFormatting()
 {
     printf ("\nreal units, formatted from the device's scaled integers\n");
@@ -980,6 +1298,9 @@ int main()
     testDynamicMerge();
     testEnumLabels();
     testValueFormatting();
+    testRatchetUnderHostModulation();
+    testJitterUnderFastPanelSweep();
+    testClampStillReachesHost();
     testLayout();
     testNoFeedbackLoop();
     testChangeFrame();

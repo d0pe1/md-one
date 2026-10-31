@@ -105,11 +105,13 @@ void Fm1BridgeProcessor::buildParametersFromProfile()
     deviceValue = std::vector<std::atomic<int>> (owned.size());
     dirty = std::vector<std::atomic<char>> (owned.size());
     deviceMoved = std::vector<std::atomic<uint32_t>> (owned.size());
+    pluginWroteAt = std::vector<std::atomic<uint32_t>> (owned.size());
     for (size_t i = 0; i < owned.size(); ++i)
     {
         deviceValue[i].store (owned[i]->intValue());
         dirty[i].store (0);
         deviceMoved[i].store (0);       // nothing has arrived from the panel yet
+        pluginWroteAt[i].store (0);     // and nothing has been written to it
     }
 
     paramForOffset.assign (static_cast<size_t> (juce::jmax (1, profile.info.bytes)), -1);
@@ -269,15 +271,30 @@ int Fm1BridgeProcessor::pumpWrites (int budget)
         // THE LOOP BREAKER, and the only thing standing between a panel move
         // and an infinite round trip. No flag, no generation count: if the
         // instrument is already holding this value there is nothing to say.
-        if (wanted == deviceValue[static_cast<size_t> (i)].load())
+        if (! fm1::hostValueNeedsWriting (wanted, deviceValue[static_cast<size_t> (i)].load()))
         {
             echoes.fetch_add (1);
             continue;
         }
 
         uint8_t clamped = 0;
-        if (! br.writeParamNow (owned[static_cast<size_t> (i)]->address(),
-                                static_cast<uint8_t> (wanted), clamped))
+        const bool wrote = br.writeParamNow (owned[static_cast<size_t> (i)]->address(),
+                                             static_cast<uint8_t> (wanted), clamped);
+
+        // THE ECHO WINDOW OPENS HERE, and it opens whether or not the reply
+        // came back. A PARAM_SET that timed out is a frame that may still
+        // have landed -- writeParamNow says so itself, "a duplicate write is
+        // harmless" -- so the instrument may still report it, and a report of
+        // our own write is not news either way. Stamped after the call rather
+        // than before it so the window covers the change scan that follows the
+        // byte moving, not the round trip that preceded it.
+        //
+        // Reaching here at all means wanted != deviceValue, which means the
+        // HOST moved this control. That is what makes the stamp mean "the
+        // host is driving this one", with no second signal to keep in step.
+        pluginWroteAt[static_cast<size_t> (i)].store (juce::Time::getMillisecondCounter());
+
+        if (! wrote)
         {
             // The write failed. Put the bit back so it is retried rather than
             // silently dropped, and stop for this cycle.
@@ -293,9 +310,12 @@ int Fm1BridgeProcessor::pumpWrites (int budget)
 
     if (! corrections.empty())
     {
+        // NOT `fromChange`. The instrument refusing a write is the authority
+        // restating itself, not one byte of a moving panel, and the host has
+        // to learn it even if a CHANGE overtakes it on the way.
         const juce::ScopedLock sl (inboxLock);
         for (const auto& c : corrections)
-            inbox.push_back (c);
+            inbox.push_back ({ c.first, c.second, false });
         triggerAsyncUpdate();
     }
     return sent;
@@ -326,24 +346,50 @@ void Fm1BridgeProcessor::deviceValueArrived (const fm1::Address& a, uint8_t v, b
     if (it == addrToParam.end())
         return;
 
-    // THE AUTHORITY MOVES FIRST. By the time the host is told, the pump
-    // already knows the instrument holds this, so the dirty bit the host's
-    // own notification raises finds nothing to send.
-    deviceValue[static_cast<size_t> (it->second)].store (v);
+    const auto i = static_cast<size_t> (it->second);
+
+    // THE AUTHORITY MOVES FIRST, AND IT MOVES UNCONDITIONALLY. Whatever is
+    // decided below about telling the host, the instrument holds `v` and
+    // everything downstream -- the pump, the in-flight indicator, the
+    // staleness test in handleAsyncUpdate -- has to know it. This is also
+    // what keeps the suppression below from ever leaving the two sides
+    // diverged: a CHANGE the host is not told about still moves the
+    // authority, so the pump still sees the disagreement and still writes the
+    // host's value, and the two converge on the host's.
+    deviceValue[i].store (v);
+
+    const uint32_t now = juce::Time::getMillisecondCounter();
+
+    // IS THIS NEWS, OR THE TAIL OF OUR OWN WRITING? (Fm1Loop.h, and the
+    // Ableton ratchet it is there to stop.) While the plugin is still writing
+    // this control -- which only happens because the host moved it -- the
+    // instrument reporting it back is the plugin hearing its own voice, and
+    // pushing that into the host moves the base of every modulation sitting
+    // on top of the parameter. One push per round trip, for ever, climbing.
+    //
+    // Nothing is lost by refusing: the host already holds what it asked for,
+    // or it holds something newer and the pump is on its way with it.
+    if (! fm1::deviceChangeIsNews (now, pluginWroteAt[i].load()))
+    {
+        pushesWhileWriting.fetch_add (1);
+        return;
+    }
 
     // AND THE PROVENANCE WITH IT (§7). This is the ONE place a stamp is
-    // written, which is what makes a stamp mean exactly one thing: a 45
-    // CHANGE frame landed on this control. A dump or a LOAD is deliberately
-    // NOT stamped -- it moves every byte at once and flashing 494 controls
-    // would say "the panel moved all of these", which is not what happened.
-    {
-        const uint32_t now = juce::Time::getMillisecondCounter();
-        deviceMoved[static_cast<size_t> (it->second)].store (now);
-        lastDeviceMove.store (now);
-    }
+    // written, which is what makes a stamp mean exactly one thing: THE PANEL
+    // moved this control. A dump or a LOAD is deliberately NOT stamped -- it
+    // moves every byte at once and flashing 494 controls would say "the panel
+    // moved all of these", which is not what happened -- and neither is a
+    // CHANGE the plugin caused itself, which is the test just above: the
+    // cool-white flash says the device moved it, and lighting it up under a
+    // running automation lane would be saying something untrue (and would pin
+    // the editor at 30 Hz for as long as the lane ran).
+    deviceMoved[i].store (now);
+    lastDeviceMove.store (now);
+
     {
         const juce::ScopedLock sl (inboxLock);
-        inbox.emplace_back (it->second, static_cast<int> (v));
+        inbox.push_back ({ it->second, static_cast<int> (v), true });
     }
     triggerAsyncUpdate();
 }
@@ -363,18 +409,42 @@ void Fm1BridgeProcessor::handleAsyncUpdate()
                                .withParameterInfoChanged (true));
     }
 
-    std::vector<std::pair<int, int>> work;
+    std::vector<Arrival> work;
     {
         const juce::ScopedLock sl (inboxLock);
         work.swap (inbox);
     }
     for (const auto& w : work)
     {
-        if (w.first < 0 || w.first >= static_cast<int> (owned.size()))
+        if (w.index < 0 || w.index >= static_cast<int> (owned.size()))
             continue;
-        auto* p = owned[static_cast<size_t> (w.first)];
-        if (p->intValue() == w.second)
+        const auto i = static_cast<size_t> (w.index);
+        auto* p = owned[i];
+        if (p->intValue() == w.value)
             continue;                   // already there; do not wake the host for nothing
+
+        // THE PANEL HAS MOVED PAST THIS ONE. The instrument scans for changes
+        // every 25 ms, so a sweep puts several values in flight at once and
+        // this entry was queued on the bridge thread while a newer one was
+        // still on the wire. `deviceValue` is the authority and a newer CHANGE
+        // has already moved it, so pushing this one steps the host BACKWARDS
+        // -- and the dirty bit that push raises no longer agrees with the
+        // device, so the pump writes the stale value back and drags the
+        // instrument backwards under the hand that is turning it. That is the
+        // jitter.
+        //
+        // Nothing is dropped that is not already superseded: every move of
+        // `deviceValue` queued its own arrival, so the newer value is behind
+        // this one in the very list being walked.
+        //
+        // ONLY FOR A 45 CHANGE. A clamp correction and a whole-patch sync are
+        // the authority restating itself with nothing newer behind them; see
+        // the Arrival comment in the header.
+        if (w.fromChange && ! fm1::deviceValueStillCurrent (w.value, deviceValue[i].load()))
+        {
+            pushesStale.fetch_add (1);
+            continue;
+        }
 
         // A SET DIRTY BIT MEANS THE HOST HAS MOVED ON. The device scans for
         // changes every 25 ms, so while a knob is being dragged its reports
@@ -388,13 +458,13 @@ void Fm1BridgeProcessor::handleAsyncUpdate()
         // been updated by the caller, so the pump still sees the
         // disagreement and still sends 35 on the next cycle -- the value is
         // not dropped, only the backwards step is.
-        if (dirty[static_cast<size_t> (w.first)].load() != 0)
+        if (dirty[i].load() != 0)
             continue;
-        // setValueNotifyingHost, on the message thread, which is where a VST3
-        // host expects performEdit to come from. It calls our own listener
-        // back; that is fine and is the point -- the bit it raises finds
-        // host == device and costs one compare.
-        p->setValueNotifyingHost (p->convertTo0to1 (static_cast<float> (w.second)));
+        // THE SINGLE DOOR. setValueNotifyingHost, on the message thread,
+        // which is where a VST3 host expects performEdit to come from. It
+        // calls our own listener back; that is fine and is the point -- the
+        // bit it raises finds host == device and costs one compare.
+        p->setValueNotifyingHost (p->convertTo0to1 (static_cast<float> (w.value)));
     }
 }
 
@@ -435,9 +505,12 @@ void Fm1BridgeProcessor::syncParametersToPatch (const std::vector<uint8_t>& patc
     if (work.empty())
         return;
     {
+        // NOT `fromChange`. A dump, a LOAD or a project restore is the whole
+        // truth about the instrument arriving at once; there is no newer byte
+        // behind any of these, so the staleness test must not be applied.
         const juce::ScopedLock sl (inboxLock);
         for (const auto& w : work)
-            inbox.push_back (w);
+            inbox.push_back ({ w.first, w.second, false });
     }
     triggerAsyncUpdate();
 }
@@ -526,13 +599,34 @@ void Fm1BridgeProcessor::adoptPatch (const std::vector<uint8_t>& p, const juce::
     }
     // A recalled patch is not what the instrument is playing, so following
     // would immediately throw it away. The parameters take its values so the
-    // host shows what would be sent -- but deviceValue is left alone, because
-    // the instrument has NOT been given it and claiming otherwise would make
-    // the next panel move look like no change at all.
+    // host shows what WOULD be sent -- and deviceValue takes them too, which
+    // is the whole of how "held, not sent" is enforced.
     //
-    // The dirty bits this raises are cleared by the pump without a write only
-    // if the values happen to agree; where they do not, the user pressing
-    // Send is what puts them there. See sendProjectPatchToDevice.
+    // THE `true` IS LOAD-BEARING AND IT IS DELIBERATE. An earlier version of
+    // this comment said deviceValue was left alone "because the instrument
+    // has NOT been given it". That reads as the more honest thing to do and
+    // it is the opposite: leaving deviceValue at what the instrument holds
+    // puts the host at the recalled value and the authority at the played
+    // one, so the pump finds a disagreement on every control the patch moves
+    // and fires one PARAM_SET per byte -- turning a recall into a send, at an
+    // instrument the owner may be playing. That is the exact failure the
+    // policy at the top of PluginProcessor.h exists to prevent, and it is the
+    // same reason setStateInformation adopts the restored values.
+    //
+    // So after this the two sides agree on the recalled value, every dirty
+    // bit it raises is swallowed by the pump as an echo, and NOTHING goes to
+    // the instrument until sendProjectPatchToDevice is pressed.
+    //
+    // WHAT THAT COSTS, named rather than hidden: between the recall and the
+    // Send, deviceValue says the instrument holds the recalled patch and it
+    // does not. A control still sitting at its recalled value therefore
+    // cannot be nudged across on its own -- there is nothing to drag it to --
+    // and a host lane parked on exactly that value will not reach the
+    // instrument either. Both are the Hold policy doing its job, not a
+    // swallowed write: a control moved anywhere else, INCLUDING to the value
+    // the instrument actually holds, disagrees with deviceValue and is sent
+    // normally. The fiction ends at the Send, whose LOAD comes back through
+    // wholePatchArrived and makes it true.
     follow.store (false);
     held.store (true);
     syncParametersToPatch (p, true);

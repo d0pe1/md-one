@@ -457,6 +457,246 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SegmentedSwitch)
 };
 
+// ---------------------------------------------------------------------------
+// TAG PILLS -- the folder's own vocabulary, ON the page.
+//
+// It was behind a button marked "Tags", and a menu of tags is a menu you have
+// to remember to open -- which is the one thing a tag is for not having to do.
+// A few hundred personal drones carry maybe twenty words between them; twenty
+// pills fit two rows and are read without being clicked, so the vocabulary is
+// visible at rest and the filter box is left for the thing you half-remember
+// rather than the thing you named.
+//
+// SEVERAL AT ONCE, AND THEY AND TOGETHER, because "drone comb" out loud means
+// the ones that are both. Alphabetical rather than by count: a pill that
+// moves when a sidecar is edited is a pill you have to re-find.
+//
+// §6, never state in hue alone: a pill that is on is FILLED and its word is
+// text.primary; a pill that is off is a hairline and a dim word. The count
+// beside the word is monospaced, like every other number in this window.
+// ---------------------------------------------------------------------------
+
+class TagBar final : public Component
+{
+public:
+    TagBar() = default;
+
+    std::function<void()> onChange;
+
+    static constexpr int kRowHeight = 18;
+    static constexpr int kMaxRows   = 2;
+
+    // Keeps whatever of the current choice still exists: re-reading the folder
+    // must not silently widen the filter.
+    void setTags (const std::vector<std::pair<String, int>>& counts)
+    {
+        pills.clear();
+        for (const auto& c : counts)
+            pills.push_back ({ c.first, String (c.second), {} });
+
+        StringArray kept;
+        for (const auto& t : on)
+            for (const auto& p : pills)
+                if (p.text == t) { kept.add (t); break; }
+        on = kept;
+
+        layoutPills();
+        repaint();
+    }
+
+    const StringArray& chosen() const { return on; }
+
+    void clearChoice()
+    {
+        if (on.isEmpty())
+            return;
+        on.clear();
+        repaint();
+    }
+
+    // The height this wants at the width it has been given. Called from the
+    // page's resized() before it hands over the bounds, so a folder with two
+    // tags does not reserve the space a folder with twenty needs.
+    int heightForWidth (int w)
+    {
+        width = w;
+        return layoutPills();
+    }
+
+    void resized() override { width = getWidth(); layoutPills(); }
+
+    void paint (Graphics& g) override
+    {
+        for (size_t i = 0; i < pills.size(); ++i)
+        {
+            const auto& p = pills[i];
+            if (p.r.isEmpty())
+                continue;
+            const bool lit = on.contains (p.text);
+            auto r = p.r.toFloat();
+
+            g.setColour (lit ? fm1::colour::accent.withAlpha (0.28f)
+                             : fm1::colour::bgApp);
+            g.fillRoundedRectangle (r, (float) p.r.getHeight() * 0.5f);
+            g.setColour (lit ? fm1::colour::accent.withAlpha (0.85f) : fm1::colour::line);
+            g.drawRoundedRectangle (r.reduced (0.5f), (float) p.r.getHeight() * 0.5f, 1.0f);
+
+            auto text = p.r.reduced (8, 0);
+            g.setFont (fm1::monoFont (10.0f));
+            g.setColour (lit ? fm1::colour::accent : fm1::colour::textDim);
+            g.drawText (p.count, text.removeFromRight (countWidth (p.count)),
+                        Justification::centredRight, false);
+            g.setFont (fm1::sansFont (11.0f, lit));
+            g.setColour (lit ? fm1::colour::textPrimary : fm1::colour::textSecondary);
+            g.drawText (p.text, text, Justification::centredLeft, false);
+        }
+
+        if (! overflow.isEmpty())
+        {
+            auto r = overflow.toFloat();
+            g.setColour (fm1::colour::bgApp);
+            g.fillRoundedRectangle (r, (float) overflow.getHeight() * 0.5f);
+            g.setColour (fm1::colour::line);
+            g.drawRoundedRectangle (r.reduced (0.5f), (float) overflow.getHeight() * 0.5f, 1.0f);
+            g.setFont (fm1::sansFont (11.0f));
+            g.setColour (fm1::colour::textSecondary);
+            g.drawText ("+" + String (hidden) + " more", overflow.reduced (6, 0),
+                        Justification::centred, false);
+        }
+    }
+
+    void mouseDown (const MouseEvent& e) override
+    {
+        if (! overflow.isEmpty() && overflow.contains (e.getPosition()))
+        {
+            showTheRest();
+            return;
+        }
+        for (const auto& p : pills)
+            if (p.r.contains (e.getPosition()))
+            {
+                toggle (p.text);
+                return;
+            }
+    }
+
+    void toggle (const String& tag)
+    {
+        if (on.contains (tag))
+            on.removeString (tag);
+        else
+            on.add (tag);
+        repaint();
+        if (onChange != nullptr)
+            onChange();
+    }
+
+private:
+    struct Pill { String text, count; Rectangle<int> r; };
+
+    static int countWidth (const String& c)
+    {
+        return GlyphArrangement::getStringWidthInt (fm1::monoFont (10.0f), c) + 4;
+    }
+
+    int layoutPills()
+    {
+        overflow = {};
+        hidden = 0;
+        if (pills.empty() || width <= 20)
+        {
+            for (auto& p : pills)
+                p.r = {};
+            return 0;
+        }
+
+        const int gapX = 5, gapY = 4;
+        const int maxH = kMaxRows * kRowHeight + (kMaxRows - 1) * gapY;
+        int x = 0, y = 0;
+        bool full = false;
+
+        for (auto& p : pills)
+        {
+            const int w = jmin (width,
+                                GlyphArrangement::getStringWidthInt (fm1::sansFont (11.0f, true),
+                                                                     p.text)
+                                    + countWidth (p.count) + 20);
+            if (full)
+            {
+                p.r = {};
+                ++hidden;
+                continue;
+            }
+            if (x > 0 && x + w > width)
+            {
+                // Out of rows rather than out of room: everything left goes
+                // into the overflow pill, so no tag is ever unreachable.
+                if (y + gapY + 2 * kRowHeight > maxH)
+                {
+                    full = true;
+                    p.r = {};
+                    ++hidden;
+                    continue;
+                }
+                x = 0;
+                y += kRowHeight + gapY;
+            }
+            p.r = { x, y, w, kRowHeight };
+            x += w + gapX;
+        }
+
+        if (hidden > 0)
+        {
+            const int w = jmin (width,
+                                GlyphArrangement::getStringWidthInt (
+                                    fm1::sansFont (11.0f), "+" + String (hidden) + " more") + 14);
+            // Make room on the last row by taking pills back, newest-placed
+            // first; the count on the pill follows what it swallowed.
+            while (x + w > width)
+            {
+                int k = -1;
+                for (int i = (int) pills.size() - 1; i >= 0; --i)
+                    if (! pills[(size_t) i].r.isEmpty()) { k = i; break; }
+                if (k < 0)
+                {
+                    x = 0;
+                    break;
+                }
+                x = pills[(size_t) k].r.getX();
+                pills[(size_t) k].r = {};
+                ++hidden;
+            }
+            overflow = { x, y, w, kRowHeight };
+        }
+
+        return y + kRowHeight;
+    }
+
+    void showTheRest()
+    {
+        PopupMenu m;
+        m.addSectionHeader ("Every tag in this folder");
+        for (size_t i = 0; i < pills.size(); ++i)
+            m.addItem ((int) i + 1, pills[i].text + "   " + pills[i].count,
+                       true, on.contains (pills[i].text));
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (this)
+                             .withTargetScreenArea (localAreaToGlobal (overflow)),
+                         [this] (int r)
+                         {
+                             if (r >= 1 && r <= (int) pills.size())
+                                 toggle (pills[(size_t) r - 1].text);
+                         });
+    }
+
+    std::vector<Pill> pills;
+    StringArray on;
+    Rectangle<int> overflow;
+    int hidden = 0;
+    int width = 0;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TagBar)
+};
+
 } // namespace
 
 // ===========================================================================
@@ -595,7 +835,7 @@ private:
 };
 
 // ===========================================================================
-// Librarian -- a TAB, not a drawer page
+// LIBRARY -- a TAB, not a drawer page
 //
 // §3 put this in the drawer with Device, Telemetry and All on the argument
 // that they are plugin utilities rather than instrument pages. That argument
@@ -603,29 +843,89 @@ private:
 // real session said so: a patch library is not a setting you visit when
 // something is wrong, it is the place a twenty-minute drone goes when it is
 // finished and the place you come back to six months later looking for it.
-// Device, Telemetry and All stay where §3 put them.
 //
-// WHAT MAKES A PATCH FINDABLE SIX MONTHS LATER is the whole content of this
-// page, and it is four things:
+// --- WHAT THE SECOND SESSION SAID ------------------------------------------
 //
-//   tags     the vocabulary you invent for yourself. Stored in a sidecar --
-//            see Fm1Librarian.h; never inside the .mdpatch, which stays the
-//            bytes fm1_bridge.py dumped.
-//   a note   the one sentence you cannot predict and will not re-derive.
-//   a filter one box over name, tags and note at once. Without it the tags
-//            are decoration; with it they are the index.
-//   an order newest, for the thing you just made, or A-Z for browsing.
+// "when tryin to manage patches .. the ux is horrible. no 'new patch' the
+// interface is archaic". Both halves are fair and they are one complaint: the
+// page could FIND a patch and could not do anything with a patch's life. It
+// had store (which overwrote without asking), rename and recall; it had no
+// new, no save, no save-as, no duplicate, no delete, and no way back to the
+// sound you had four minutes ago. A list with a filter over it is the 1998
+// part; the missing verbs are why it felt like a dead end.
 //
-// And a rename, because the name IS the identity here -- the filename is the
-// patch's name, so renaming it in a file manager and losing its sidecar is
-// exactly the trap this page exists to close.
+// --- WHAT A NEW PATCH IS ON THIS INSTRUMENT --------------------------------
 //
-// WHAT IS NOT HERE, on purpose: no audition. Hearing a patch means writing it
-// into the instrument's RAM, which rewrites every parameter on an instrument
-// the owner may be playing; selecting a row must never do that, so a row is
-// selected, recalled into the project, and sent only from a button that says
-// so. No delete either -- "Show" opens the folder, and Explorer's delete has
-// an undo this would not.
+// NOT AN INIT PATCH, and that is the one design decision on this page worth
+// arguing for. "New" on a subtractive synth means "clear the desk and build
+// from silence" because that is how those are played. This instrument is
+// played by leaving a sound running for twenty minutes and sculpting it; the
+// useful origin is never silence, it is WHAT IS IN THE AIR RIGHT NOW. So:
+//
+//   New = a new NAME and a new identity over the sound that is already
+//         playing. The bytes do not move. No parameter is written, nothing
+//         is sent, nothing is on disk until Save.
+//
+// That is why the gesture is free of the thing the brief warns about -- a
+// burst of 498 parameter writes down the MIDI path. There is no burst,
+// because nothing changed except the word on the strip. The other two
+// starting points are "from the selected patch" (a recall under a free name,
+// which is adoptPatch -- held, not sent) and nothing else. There is
+// deliberately no blank slate: this plugin has no authoritative silence to
+// offer. The firmware's power-on defaults are not published over the wire,
+// 687 zero bytes is not a patch but a mute instrument, and a "New" that made
+// the owner's drone stop would be the worst button in the window.
+//
+// --- THE REST OF THE LIFECYCLE ----------------------------------------------
+//
+//   Save          writes <project name>.mdpatch. Over an existing file it
+//                 asks ONCE per file per session, and the bytes it is about
+//                 to replace go into the trail first, so a yes is reversible.
+//   Save as...    a free name is pre-filled; it refuses to overwrite.
+//   Duplicate     patch and sidecar together, under the next free name, and
+//                 the name field takes focus so the copy can be renamed by
+//                 typing.
+//   Rename        unchanged: the filename IS the patch's name.
+//   Replace...    on a row, for "put what I have now over that one".
+//   Delete        TO THE RECYCLE BIN. This page refused to delete at all and
+//                 the reason was that Explorer's delete has an undo; a trash
+//                 move has exactly that undo, so the objection is answered
+//                 instead of exported.
+//   Recall        unchanged, and still the one path: fills the project's copy
+//                 and stops. RECALL IS NOT SEND.
+//   SESSION       the trail -- the last resting states of the sound, in RAM.
+//                 See Fm1Librarian.h. Restore is a recall; Keep writes one.
+//
+// WHAT IS STILL NOT HERE, on purpose:
+//
+//   no audition. Hearing a patch means writing the instrument's RAM, which
+//   rewrites every parameter on an instrument the owner may be playing.
+//   Selecting a row must never do that, and no amount of browser polish is
+//   worth a drone stopping.
+//   no star / favourite. It would be a second tag system beside the tags,
+//   and "fav" is already a tag that costs nothing and filters the same.
+//   no folder tree beside the list. Tags are the organising axis here; a
+//   folder column would be a second one competing with it over a few hundred
+//   files that all live in one place.
+//   no rating. Nobody rates their own drones twice the same way.
+//
+// --- WHAT WAS TAKEN FROM WHERE ----------------------------------------------
+//
+//   Serum 2 / Vital   tag pills that toggle and AND together, and a search
+//                     that is one box over everything rather than a field
+//                     per column.
+//   u-he              the patch inspector as a COLUMN beside the list rather
+//                     than a form docked under it -- the thing that most
+//                     makes the old layout read as a dialog.
+//   Pigments          row hover, and actions that live on the row's own
+//                     context menu instead of a bank of buttons.
+//   Elektron Transfer the computer-versus-device distinction kept explicit:
+//                     the row that IS the project's patch is marked, and it
+//                     says whether what is playing matches what is on disk.
+//   Rejected          the factory-preset furniture -- banks, categories,
+//                     cover art, authors, ratings, a thousand-row virtual
+//                     list. That is for ten thousand presets somebody else
+//                     made. This is a few hundred the owner made.
 // ===========================================================================
 
 class Fm1BridgeEditor::LibraryPage : public Component, private ListBoxModel
@@ -634,124 +934,185 @@ public:
     explicit LibraryPage (Fm1BridgeProcessor& p) : proc (p)
     {
         list.setModel (this);
-        list.setRowHeight (30);
+        list.setRowHeight (42);
         list.setColour (ListBox::backgroundColourId, Colour (0xff17191c));
+        list.setOutlineThickness (0);
         addAndMakeVisible (list);
+        // The ListBox and its row components eat the mouse, so the page has to
+        // ask for their events to know which row is under the pointer.
+        list.addMouseListener (this, true);
+
+        // --- the lifecycle, on the toolbar -----------------------------------
+
+        newBtn.setButtonText ("New");
+        newBtn.setColour (TextButton::buttonColourId,
+                          fm1::colour::accent.withAlpha (0.28f));
+        newBtn.setTooltip ("Start a new patch over the sound that is playing now: it takes "
+                           "a free name and the sound is left exactly as it is.\n\n"
+                           "No parameter is written, nothing is sent to the instrument and "
+                           "nothing is on disk until you press Save.\n\n"
+                           "There is no \"init\" here on purpose -- this is a drone "
+                           "instrument and its useful starting point is what is already in "
+                           "the air, not silence.");
+        newBtn.onClick = [this] { newFromCurrent(); };
+        addAndMakeVisible (newBtn);
+
+        newCaret.onClick = [this] { showNewMenu(); };
+        newCaret.setTooltip ("The other place a new patch can start from.");
+        addAndMakeVisible (newCaret);
+
+        saveBtn.setButtonText ("Save");
+        saveBtn.setTooltip ("Write the project's patch to the library as "
+                            "<name>.mdpatch -- the same raw bytes fm1_bridge.py reads.\n"
+                            "Reads the instrument not at all and writes it not at all.");
+        saveBtn.onClick = [this] { save(); };
+        addAndMakeVisible (saveBtn);
+
+        saveAsBtn.setButtonText ("Save as...");
+        saveAsBtn.setTooltip ("Write it under a different name, and keep working under "
+                              "that name from here on.");
+        saveAsBtn.onClick = [this] { saveAs(); };
+        addAndMakeVisible (saveAsBtn);
+
+        standing.setFont (fm1::captionFont());
+        standing.setJustificationType (Justification::centredLeft);
+        standing.setTooltip ("Whether the sound the project is holding is already in the "
+                             "library under its own name.");
+        addAndMakeVisible (standing);
 
         // --- finding one -----------------------------------------------------
 
-        filterBox.setTextToShowWhenEmpty ("filter", fm1::colour::textDim);
+        filterBox.setTextToShowWhenEmpty ("search names, tags and notes",
+                                          fm1::colour::textDim);
         filterBox.setTooltip ("Type words. Every word has to appear somewhere in a patch's "
                               "name, its tags or its note -- so \"drone comb\" finds the "
-                              "ones that are both.");
+                              "ones that are both. Escape clears it.");
         filterBox.onTextChange = [this] { rebuildView(); };
         filterBox.onEscapeKey  = [this] { filterBox.setText ({}, false); rebuildView(); };
         addAndMakeVisible (filterBox);
 
-        tagsMenuBtn.setButtonText ("Tags");
-        tagsMenuBtn.setTooltip ("Every tag in this folder, with how many patches wear it. "
-                                "Six months on you will not remember your own vocabulary.");
-        tagsMenuBtn.onClick = [this] { showTagMenu(); };
-        addAndMakeVisible (tagsMenuBtn);
+        tagBar.onChange = [this] { rebuildView(); };
+        addAndMakeVisible (tagBar);
 
-        sortBtn.setTooltip ("Newest first, or by name. Newest is what you want after a dump; "
+        sortBtn.setTooltip ("Newest first, or by name. Newest is what you want after a save; "
                             "by name is what you want when you are browsing.");
         sortBtn.onClick = [this] { byName = ! byName; updateSortButton(); rebuildView(); };
         updateSortButton();
         addAndMakeVisible (sortBtn);
 
-        // --- the folder ------------------------------------------------------
+        moreBtn.setButtonText ("Folder");
+        moreBtn.setTooltip ("The folder this library is pointed at: change it, open it in "
+                            "Explorer, or re-read it.");
+        moreBtn.onClick = [this] { showFolderMenu(); };
+        addAndMakeVisible (moreBtn);
 
-        folderBtn.setButtonText ("Folder...");
-        folderBtn.setTooltip ("Point the library at another folder of .mdpatch files.");
-        revealBtn.setButtonText ("Show");
-        revealBtn.setTooltip ("Open the folder. This is also where you delete one.");
-        refreshBtn.setButtonText ("Refresh");
-        refreshBtn.setTooltip ("Re-read the folder, for when it was changed outside the plugin.");
-
-        for (auto* b : { &folderBtn, &revealBtn, &refreshBtn, &renameBtn, &recallBtn, &storeBtn })
-            addAndMakeVisible (b);
-
-        refreshBtn.onClick = [this] { proc.librarian().refresh(); rebuildView(); };
-        revealBtn.onClick = [this]
-        {
-            auto f = proc.librarian().folder();
-            if (! f.isDirectory())
-                f.createDirectory();
-            f.revealToUser();
-        };
-        folderBtn.onClick = [this] { chooseFolder(); };
-
-        // --- the selected patch ----------------------------------------------
-
-        caption.setFont (fm1::captionFont());
-        caption.setColour (Label::textColourId, fm1::colour::textSecondary);
-        addAndMakeVisible (caption);
-
-        auto field = [this] (TextEditor& e, Label& l, const String& text, const String& tip)
-        {
-            l.setText (text, dontSendNotification);
-            l.setFont (fm1::sansFont (12.0f));
-            l.setColour (Label::textColourId, fm1::colour::textSecondary);
-            l.setJustificationType (Justification::centredRight);
-            addAndMakeVisible (l);
-            e.setTooltip (tip);
-            addAndMakeVisible (e);
-        };
-
-        field (nameBox, nameLabel, "name",
-               "The filename IS the patch's name. Rename writes the .mdpatch and its "
-               "sidecar together.");
-        field (tagsBox, tagsLabel, "tags",
-               "Comma separated, lower-cased. Written to <name>.mdnote beside the patch, "
-               "never into the patch -- the .mdpatch stays byte-for-byte what "
-               "fm1_bridge.py dumped.");
-        field (noteBox, noteLabel, "note",
-               "One line about this sound, in the same sidecar. Saved when you press "
-               "Return or click away.");
-
-        renameBtn.setButtonText ("Rename");
-        renameBtn.onClick = [this] { renameSelected(); };
-        nameBox.onReturnKey = [this] { renameSelected(); };
-
-        tagsBox.onReturnKey  = [this] { flushInspector(); };
-        tagsBox.onFocusLost  = [this] { flushInspector(); };
-        noteBox.onReturnKey  = [this] { flushInspector(); };
-        noteBox.onFocusLost  = [this] { flushInspector(); };
-
-        recallBtn.setButtonText ("Recall into project");
-        recallBtn.setTooltip ("Make the selected file the project's patch. This does NOT "
-                              "touch the instrument -- the held bar's Send does, behind a "
-                              "confirmation.");
-        recallBtn.onClick = [this] { recall(); };
-
-        // --- storing the project's patch --------------------------------------
-
-        storeNameBox.setTextToShowWhenEmpty ("patch name", fm1::colour::textDim);
-        addAndMakeVisible (storeNameBox);
-        storeBtn.setButtonText ("Store");
-        storeBtn.setTooltip ("Write the project's current patch to the library folder as "
-                             "<name>.mdpatch -- the same 687 raw bytes fm1_bridge.py reads. "
-                             "Reads the instrument not at all and writes it not at all.");
-        storeBtn.onClick = [this] { store(); };
-        storeNameBox.onReturnKey = [this] { store(); };
-
-        storeLabel.setText ("store the project's patch as", dontSendNotification);
-        storeLabel.setFont (fm1::sansFont (12.0f));
-        storeLabel.setColour (Label::textColourId, fm1::colour::textSecondary);
-        storeLabel.setJustificationType (Justification::centredRight);
-        addAndMakeVisible (storeLabel);
-
-        folderLabel.setFont (monoFont (11.0f));
-        folderLabel.setColour (Label::textColourId, fm1::colour::textDim);
-        addAndMakeVisible (folderLabel);
         countLabel.setFont (monoFont (11.0f));
         countLabel.setColour (Label::textColourId, fm1::colour::textDim);
         countLabel.setJustificationType (Justification::centredRight);
         addAndMakeVisible (countLabel);
 
-        status.setFont (monoFont (12.0f));
+        // --- the inspector, as a column --------------------------------------
+
+        bigName.setFont (fm1::sansFont (17.0f, true));
+        bigName.setColour (Label::textColourId, fm1::colour::textPrimary);
+        addAndMakeVisible (bigName);
+
+        facts.setFont (monoFont (10.5f));
+        facts.setColour (Label::textColourId, fm1::colour::textDim);
+        addAndMakeVisible (facts);
+
+        auto field = [this] (TextEditor& e, Label& l, const String& text, const String& tip)
+        {
+            l.setText (text, dontSendNotification);
+            l.setFont (fm1::captionFont());
+            l.setColour (Label::textColourId, fm1::colour::textSecondary);
+            l.setJustificationType (Justification::bottomLeft);
+            addAndMakeVisible (l);
+            e.setTooltip (tip);
+            addAndMakeVisible (e);
+        };
+
+        field (nameBox, nameLabel, "NAME",
+               "The filename IS the patch's name. Return renames the .mdpatch and its "
+               "sidecar together.");
+        field (tagsBox, tagsLabel, "TAGS",
+               "Comma separated, lower-cased. Written to <name>.mdnote beside the patch, "
+               "never into the patch -- the .mdpatch stays byte-for-byte what "
+               "fm1_bridge.py dumped.");
+        field (noteBox, noteLabel, "NOTE",
+               "One line about this sound, in the same sidecar. Saved when you press "
+               "Return or click away.");
+
+        nameBox.onReturnKey = [this] { renameSelected(); };
+        nameBox.onEscapeKey = [this] { loadInspector(); };
+        tagsBox.onReturnKey  = [this] { flushInspector(); };
+        tagsBox.onFocusLost  = [this] { flushInspector(); };
+        noteBox.onReturnKey  = [this] { flushInspector(); };
+        noteBox.onFocusLost  = [this] { flushInspector(); };
+
+        recallBtn.setButtonText ("Recall into the project");
+        recallBtn.setColour (TextButton::buttonColourId,
+                             fm1::colour::accent.withAlpha (0.28f));
+        recallBtn.setTooltip ("Make the selected file the project's patch. This does NOT "
+                              "touch the instrument -- the held bar's Send does, behind a "
+                              "confirmation.");
+        recallBtn.onClick = [this] { recall(); };
+        addAndMakeVisible (recallBtn);
+
+        dupBtn.setButtonText ("Duplicate");
+        dupBtn.setTooltip ("Copy it, tags and note included, under the next free name.");
+        dupBtn.onClick = [this] { duplicateSelected(); };
+        addAndMakeVisible (dupBtn);
+
+        replaceBtn.setButtonText ("Replace");
+        replaceBtn.setTooltip ("Write the project's patch over the selected file, keeping "
+                               "its name, its tags and its note.");
+        replaceBtn.onClick = [this] { replaceSelected(); };
+        addAndMakeVisible (replaceBtn);
+
+        deleteBtn.setButtonText ("Delete");
+        deleteBtn.setTooltip ("Move the patch and its sidecar to the recycle bin, where "
+                              "Explorer can put them back.");
+        deleteBtn.onClick = [this] { deleteSelected(); };
+        addAndMakeVisible (deleteBtn);
+
+        // --- the trail --------------------------------------------------------
+
+        trailTitle.setText ("SESSION", dontSendNotification);
+        trailTitle.setFont (fm1::captionFont());
+        trailTitle.setColour (Label::textColourId, fm1::colour::textSecondary);
+        trailTitle.setTooltip ("Where the sound came to rest, since this plugin loaded. "
+                               "Kept in memory only -- nothing here is on disk until you "
+                               "press Keep, and nothing here was ever sent to the "
+                               "instrument.");
+        addAndMakeVisible (trailTitle);
+
+        trail.setModel (&trailModel);
+        trail.setRowHeight (24);
+        trail.setColour (ListBox::backgroundColourId, Colour (0xff17191c));
+        trail.setOutlineThickness (0);
+        addAndMakeVisible (trail);
+
+        restoreBtn.setButtonText ("Restore");
+        restoreBtn.setTooltip ("Put that state back into the project. The instrument is "
+                               "NOT written -- the held bar's Send does that.");
+        restoreBtn.onClick = [this] { restoreMoment(); };
+        addAndMakeVisible (restoreBtn);
+
+        keepBtn.setButtonText ("Keep as a patch...");
+        keepBtn.setTooltip ("Write that state into the library under a name of its own. "
+                            "This is how something in here stops being temporary.");
+        keepBtn.onClick = [this] { keepMoment(); };
+        addAndMakeVisible (keepBtn);
+
+        // --- the bottom line ---------------------------------------------------
+
+        status.setFont (monoFont (11.5f));
         addAndMakeVisible (status);
+        folderLabel.setFont (monoFont (10.5f));
+        folderLabel.setColour (Label::textColourId, fm1::colour::textDim);
+        folderLabel.setJustificationType (Justification::centredRight);
+        addAndMakeVisible (folderLabel);
 
         proc.librarian().refresh();
         rebuildView();
@@ -771,89 +1132,150 @@ public:
     void refresh()
     {
         folderLabel.setText (proc.librarian().folder().getFullPathName(), dontSendNotification);
+
         const int total = proc.librarian().items().size();
         const int shown = (int) visible.size();
         countLabel.setText (shown == total ? String (total) + " patches"
                                            : String (shown) + " of " + String (total),
                             dontSendNotification);
 
-        if (! storeNameBox.hasKeyboardFocus (false) && storeNameBox.getText().isEmpty())
-            storeNameBox.setText (proc.projectPatchName(), false);
-        storeBtn.setEnabled (! proc.projectPatch().empty());
+        updateStanding();
+
+        const bool haveProjectPatch = ! proc.projectPatch().empty();
+        newBtn.setEnabled (haveProjectPatch || selectedItem() != nullptr);
+        saveBtn.setEnabled (haveProjectPatch);
+        saveAsBtn.setEnabled (haveProjectPatch);
 
         const bool one = selectedItem() != nullptr;
         recallBtn.setEnabled (one);
-        renameBtn.setEnabled (one);
+        dupBtn.setEnabled (one);
+        deleteBtn.setEnabled (one);
+        replaceBtn.setEnabled (one && haveProjectPatch);
         nameBox.setEnabled (one);
         tagsBox.setEnabled (one);
         noteBox.setEnabled (one);
+
+        // The trail grows on the editor's tick whether this page is looked at
+        // or not, so the only thing to do here is notice that it has.
+        const int moments = (int) proc.librarian().moments().size();
+        if (moments != shownMoments)
+        {
+            shownMoments = moments;
+            trail.updateContent();
+            // Newest at the top: the thing you want back is almost always the
+            // thing you just left.
+            trail.repaint();
+        }
+        const bool pick = trail.getSelectedRow() >= 0;
+        restoreBtn.setEnabled (pick);
+        keepBtn.setEnabled (pick);
     }
 
     void paint (Graphics& g) override
     {
         g.setColour (fm1::colour::line);
-        g.drawHorizontalLine (inspectorTop, 8.0f, (float) getWidth() - 8.0f);
+        g.drawHorizontalLine (headerBottom, 8.0f, (float) getWidth() - 8.0f);
+        g.drawVerticalLine (columnX, (float) headerBottom + 6.0f,
+                            (float) getHeight() - 26.0f);
+        g.drawHorizontalLine (trailTop, (float) columnX + 12.0f, (float) getWidth() - 8.0f);
     }
 
     void resized() override
     {
         auto r = getLocalBounds().reduced (8);
 
+        // Row one: the verbs on the left, the search in the middle, the
+        // folder on the right. Nothing here is a word the owner has to learn.
         auto top = r.removeFromTop (26);
-        folderBtn.setBounds (top.removeFromRight (80));
-        top.removeFromRight (4);
-        revealBtn.setBounds (top.removeFromRight (60));
-        top.removeFromRight (4);
-        refreshBtn.setBounds (top.removeFromRight (74));
-        top.removeFromRight (16);
-        filterBox.setBounds (top.removeFromLeft (jmin (380, jmax (120, top.getWidth() - 200))));
+        newBtn.setBounds (top.removeFromLeft (52));
+        newCaret.setBounds (top.removeFromLeft (16));
         top.removeFromLeft (6);
-        tagsMenuBtn.setBounds (top.removeFromLeft (70));
-        top.removeFromLeft (6);
-        sortBtn.setBounds (top.removeFromLeft (118));
+        saveBtn.setBounds (top.removeFromLeft (54));
+        top.removeFromLeft (4);
+        saveAsBtn.setBounds (top.removeFromLeft (76));
+        top.removeFromLeft (8);
+        standing.setBounds (top.removeFromLeft (150));
 
-        auto sub = r.removeFromTop (16);
-        countLabel.setBounds (sub.removeFromRight (120));
-        folderLabel.setBounds (sub);
+        moreBtn.setBounds (top.removeFromRight (64));
+        top.removeFromRight (4);
+        sortBtn.setBounds (top.removeFromRight (110));
+        top.removeFromRight (12);
+        filterBox.setBounds (top.removeFromLeft (jmin (420, jmax (0, top.getWidth()))));
 
-        // The inspector and the store row sit at the bottom; the list takes
-        // everything that is left, which is most of a full-height tab.
-        status.setBounds (r.removeFromBottom (20));
-        r.removeFromBottom (2);
+        r.removeFromTop (6);
 
-        auto storeRow = r.removeFromBottom (24);
-        storeLabel.setBounds (storeRow.removeFromLeft (188));
-        storeRow.removeFromLeft (6);
-        storeNameBox.setBounds (storeRow.removeFromLeft (220));
-        storeRow.removeFromLeft (6);
-        storeBtn.setBounds (storeRow.removeFromLeft (80));
-        r.removeFromBottom (6);
-
-        auto row = [&r] (int h) { auto x = r.removeFromBottom (h); r.removeFromBottom (4); return x; };
-        auto noteRow = row (24);
-        auto tagRow  = row (24);
-        auto nameRow = row (24);
-        auto capRow  = row (18);
-
-        auto field = [] (Rectangle<int> line, Label& l, TextEditor& e)
+        // Row two: the vocabulary. It takes the height it needs and no more.
+        auto tagRow = r.removeFromTop (0);
+        const int tagW = jmax (40, r.getWidth() - 110);
+        const int tagH = tagBar.heightForWidth (tagW);
+        if (tagH > 0)
         {
-            l.setBounds (line.removeFromLeft (44));
-            line.removeFromLeft (6);
-            e.setBounds (line);
-        };
+            tagRow = r.removeFromTop (tagH);
+            countLabel.setBounds (tagRow.removeFromRight (110).withHeight (16));
+            tagBar.setBounds (tagRow.removeFromLeft (tagW));
+            tagBar.setVisible (true);
+            r.removeFromTop (6);
+        }
+        else
+        {
+            tagBar.setVisible (false);
+            countLabel.setBounds (r.removeFromTop (16).removeFromRight (110));
+            r.removeFromTop (2);
+        }
 
-        caption.setBounds (capRow.withTrimmedLeft (50));
+        headerBottom = r.getY();
+        r.removeFromTop (7);
 
-        recallBtn.setBounds (nameRow.removeFromRight (150));
-        nameRow.removeFromRight (8);
-        renameBtn.setBounds (nameRow.removeFromRight (80));
-        nameRow.removeFromRight (6);
-        field (nameRow, nameLabel, nameBox);
-        field (tagRow, tagsLabel, tagsBox);
-        field (noteRow, noteLabel, noteBox);
+        auto bottom = r.removeFromBottom (18);
+        status.setBounds (bottom.removeFromLeft (bottom.getWidth() * 55 / 100));
+        folderLabel.setBounds (bottom);
+        r.removeFromBottom (4);
 
-        inspectorTop = r.getBottom() + 2;
+        // The inspector is a COLUMN, not a form docked under the list. That
+        // one move is most of the difference between this and a dialog.
+        auto side = r.removeFromRight (jlimit (260, 360, r.getWidth() * 28 / 100));
+        columnX = side.getX() - 6;
+        r.removeFromRight (13);
         list.setBounds (r);
+
+        bigName.setBounds (side.removeFromTop (22));
+        facts.setBounds (side.removeFromTop (14));
+        side.removeFromTop (8);
+
+        auto field = [&side] (Label& l, TextEditor& e)
+        {
+            l.setBounds (side.removeFromTop (13));
+            e.setBounds (side.removeFromTop (22));
+            side.removeFromTop (6);
+        };
+        field (nameLabel, nameBox);
+        field (tagsLabel, tagsBox);
+        field (noteLabel, noteBox);
+
+        side.removeFromTop (2);
+        recallBtn.setBounds (side.removeFromTop (26));
+        side.removeFromTop (5);
+        {
+            auto row = side.removeFromTop (22);
+            const int w = (row.getWidth() - 8) / 3;
+            dupBtn.setBounds (row.removeFromLeft (w));
+            row.removeFromLeft (4);
+            replaceBtn.setBounds (row.removeFromLeft (w));
+            row.removeFromLeft (4);
+            deleteBtn.setBounds (row);
+        }
+
+        side.removeFromTop (10);
+        trailTop = side.getY();
+        side.removeFromTop (7);
+        trailTitle.setBounds (side.removeFromTop (14));
+        side.removeFromTop (4);
+        auto trailButtons = side.removeFromBottom (22);
+        restoreBtn.setBounds (trailButtons.removeFromLeft (76));
+        trailButtons.removeFromLeft (4);
+        keepBtn.setBounds (trailButtons.removeFromLeft (132));
+        side.removeFromBottom (5);
+        trail.setBounds (side);
     }
 
     // --- the list ------------------------------------------------------------
@@ -866,6 +1288,8 @@ public:
         if (it == nullptr)
             return;
 
+        const bool isProject = it->name == proc.projectPatchName();
+
         if (selected)
         {
             g.setColour (fm1::colour::accent.withAlpha (0.18f));
@@ -873,9 +1297,15 @@ public:
             g.setColour (fm1::colour::accent);
             g.fillRect (0, 0, 2, h);
         }
+        else if (row == hoverRow)
+        {
+            g.setColour (fm1::colour::line.withAlpha (0.45f));
+            g.fillRect (0, 0, w, h);
+        }
 
-        auto r = Rectangle<int> (0, 0, w, h).reduced (8, 2);
-        auto line1 = r.removeFromTop (15);
+        auto r = Rectangle<int> (0, 0, w, h).reduced (10, 5);
+        auto line1 = r.removeFromTop (17);
+        r.removeFromTop (1);
         auto line2 = r;
 
         // The right of the first line is the file's own facts: when it was
@@ -890,14 +1320,28 @@ public:
         g.drawText (broken ? String ("EMPTY") : String (it->bytes) + " B",
                     line1.removeFromRight (56), Justification::centredRight, false);
 
-        g.setFont (fm1::sansFont (13.0f));
+        // WHICH ROW THE PROJECT IS ON, and whether what is playing is already
+        // in it. Without this the library can tell you everything about a
+        // folder and nothing about where you are standing in it.
+        if (isProject)
+        {
+            auto chip = line1.removeFromLeft (chipWidth (standingWord()));
+            g.setColour (standingColour().withAlpha (0.20f));
+            g.fillRoundedRectangle (chip.reduced (0, 1).toFloat(), 7.0f);
+            g.setFont (fm1::captionFont());
+            g.setColour (standingColour());
+            g.drawText (standingWord(), chip, Justification::centred, false);
+            line1.removeFromLeft (6);
+        }
+
+        g.setFont (fm1::sansFont (13.5f, isProject));
         g.setColour (broken ? Colour (0xffe05c5c) : fm1::colour::textPrimary);
         g.drawText (it->name, line1, Justification::centredLeft, true);
 
         if (! it->tags.isEmpty())
         {
             const auto tagText = it->tags.joinIntoString ("  ");
-            const int tw = jmin (line2.getWidth(),
+            const int tw = jmin (line2.getWidth() / 2,
                                  GlyphArrangement::getStringWidthInt (fm1::monoFont (11.0f),
                                                                       tagText) + 10);
             g.setFont (fm1::monoFont (11.0f));
@@ -906,13 +1350,34 @@ public:
         }
         if (it->note.isNotEmpty())
         {
-            g.setFont (fm1::sansFont (11.0f));
+            g.setFont (fm1::sansFont (11.5f));
             g.setColour (fm1::colour::textDim);
             g.drawText (it->note, line2, Justification::centredLeft, true);
         }
     }
 
     void listBoxItemDoubleClicked (int, const MouseEvent&) override { recall(); }
+
+    void listBoxItemClicked (int row, const MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu())
+            showRowMenu (row);
+    }
+
+    void returnKeyPressed (int) override { recall(); }
+    void deleteKeyPressed (int) override { deleteSelected(); }
+
+    String getTooltipForRow (int row) override
+    {
+        const auto* it = itemAt (row);
+        if (it == nullptr)
+            return {};
+        String t = it->file.getFullPathName();
+        if (it->note.isNotEmpty())
+            t << "\n" << it->note;
+        t << "\nRight-click for what can be done with it.";
+        return t;
+    }
 
     void selectedRowsChanged (int) override
     {
@@ -933,28 +1398,35 @@ public:
         auto bytes = proc.librarian().read (f, err);
         if (bytes.empty())
             return fail (err);
-
-        // Checked before it becomes the project's patch, not after. The bridge
-        // checks again before a byte leaves -- these are the same two checks
-        // fm1_bridge.py makes and they are cheap enough to make twice.
-        const auto nfo = proc.bridge().snapshot().info;
-        if (nfo.valid && (int) bytes.size() != nfo.bytes)
-            return fail (name + " is " + String ((int) bytes.size())
-                             + " bytes; this firmware wants " + String (nfo.bytes));
-        if (nfo.valid && bytes[0] != (uint8_t) nfo.magic)
-            return fail (name + " was written by patch format 0x"
-                             + String::toHexString (bytes[0]).toUpperCase()
-                             + "; this firmware is 0x"
-                             + String::toHexString (nfo.magic).toUpperCase());
-
-        proc.adoptPatch (bytes, name);
-        storeNameBox.setText (name, false);
+        if (! adoptBytes (bytes, name))
+            return false;
         revealFile (f);
-        status.setColour (Label::textColourId, Colour (0xff5fb87a));
-        status.setText ("  \"" + name + "\" is now the project's patch -- "
-                                "not sent. Use Send on the held bar, or the Device page.",
-                        dontSendNotification);
+        ok ("\"" + name + "\" is now the project's patch -- not sent. "
+            "Use Send on the held bar, or the Device page.");
         return true;
+    }
+
+    // --- the gestures the strip can reach ------------------------------------
+
+    // A NEW PATCH IS A NEW NAME OVER THE SOUND THAT IS PLAYING. Read the long
+    // argument at the top of this class; the whole of the implementation is
+    // the point, because there is nothing in it. No bytes move, no parameter
+    // is written, no MIDI leaves, the follow/hold switch is not touched and
+    // no file is created. The instrument does not find out, because nothing
+    // happened to it.
+    void newFromCurrent()
+    {
+        if (proc.projectPatch().empty())
+        {
+            fail ("there is no sound to start from yet -- connect the instrument, or "
+                  "pick a patch below and use New > from the selected patch");
+            return;
+        }
+        const auto name = proc.librarian().nextName (proc.projectPatchName());
+        proc.setProjectPatchName (name);
+        rebuildView();
+        ok ("\"" + name + "\" is a new patch over the sound that is playing. Nothing was "
+            "written to the instrument and nothing is on disk until you Save.");
     }
 
 private:
@@ -971,12 +1443,17 @@ private:
 
     const fm1::Librarian::Item* selectedItem() const { return itemAt (list.getSelectedRow()); }
 
-    static bool matches (const fm1::Librarian::Item& it, const StringArray& words)
+    static bool matches (const fm1::Librarian::Item& it, const StringArray& words,
+                         const StringArray& tags)
     {
+        // The pills are an AND over the tag set proper; the words are an AND
+        // over everything at once, so a word can land in the name, a tag or
+        // the note and the user does not have to know which they remember.
+        for (const auto& t : tags)
+            if (! it.tags.contains (t))
+                return false;
         if (words.isEmpty())
             return true;
-        // One haystack, so a word can land in the name, a tag or the note and
-        // the user does not have to know which field they are remembering.
         const auto hay = (it.name + " " + it.tags.joinIntoString (" ") + " " + it.note)
                              .toLowerCase();
         for (const auto& w : words)
@@ -989,13 +1466,16 @@ private:
     {
         const auto keep = selectedItem() != nullptr ? selectedItem()->file : File();
 
+        tagBar.setTags (proc.librarian().tagCounts());
+
         auto words = StringArray::fromTokens (filterBox.getText().toLowerCase(), " ", {});
         words.removeEmptyStrings();
+        const auto tags = tagBar.chosen();
 
         const auto& items = proc.librarian().items();
         visible.clear();
         for (int i = 0; i < items.size(); ++i)
-            if (matches (items.getReference (i), words))
+            if (matches (items.getReference (i), words, tags))
                 visible.push_back (i);
 
         if (byName)
@@ -1013,6 +1493,7 @@ private:
         else
             list.deselectAllRows();
         loadInspector();
+        resized();          // the pill row may have changed height
         refresh();
         list.repaint();
     }
@@ -1034,9 +1515,10 @@ private:
     // plugin quietly doing something to a patch it is not showing.
     void revealFile (const File& f)
     {
-        if (selectFile (f) || filterBox.getText().isEmpty())
+        if (selectFile (f) || (filterBox.getText().isEmpty() && tagBar.chosen().isEmpty()))
             return;
         filterBox.setText ({}, false);
+        tagBar.clearChoice();
         rebuildView();
         selectFile (f);
     }
@@ -1046,48 +1528,65 @@ private:
         sortBtn.setButtonText (byName ? "Sort: by name" : "Sort: newest");
     }
 
-    void showTagMenu()
+    // --- is what is playing already on disk? ---------------------------------
+    //
+    // A text editor's modified dot, and it answers the question the old page
+    // could not: the folder knows everything about the files and nothing
+    // about where the owner is standing among them. Recomputed only when the
+    // bytes or the name actually move -- a 687-byte read, not a scan.
+
+    enum class Standing { nothing, unsaved, saved, differs };
+
+    void updateStanding()
     {
-        // Counted off the folder as it is now, not off a list kept somewhere:
-        // the tags live in the sidecars and this is a reading of them.
-        StringArray names;
-        std::vector<int> counts;
-        for (const auto& it : proc.librarian().items())
-            for (const auto& t : it.tags)
-            {
-                const int at = names.indexOf (t);
-                if (at < 0) { names.add (t); counts.push_back (1); }
-                else        { ++counts[(size_t) at]; }
-            }
+        const auto bytes = proc.projectPatch();
+        const auto name = proc.projectPatchName();
+        if (bytes == comparedBytes && name == comparedName)
+            return;
+        comparedBytes = bytes;
+        comparedName = name;
 
-        std::vector<int> order ((size_t) names.size());
-        for (size_t i = 0; i < order.size(); ++i)
-            order[i] = (int) i;
-        std::sort (order.begin(), order.end(),
-                   [&names] (int a, int b) { return names[a].compareNatural (names[b]) < 0; });
-
-        PopupMenu m;
-        m.addSectionHeader ("Filter by tag");
-        if (names.isEmpty())
-            m.addItem (1, "no tags in this folder yet", false, false);
+        if (bytes.empty())
+            stands = Standing::nothing;
+        else if (! proc.librarian().exists (name))
+            stands = Standing::unsaved;
         else
-            for (size_t k = 0; k < order.size(); ++k)
-                m.addItem ((int) k + 2,
-                           names[order[k]] + "   " + String (counts[(size_t) order[k]]));
-        m.addSeparator();
-        m.addItem (1000, "Clear the filter", filterBox.getText().isNotEmpty());
+        {
+            String err;
+            const auto f = proc.librarian().folder()
+                               .getChildFile (fm1::Librarian::sanitise (name)
+                                              + fm1::Librarian::kExtension);
+            stands = proc.librarian().read (f, err) == bytes ? Standing::saved
+                                                             : Standing::differs;
+        }
 
-        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&tagsMenuBtn),
-                         [this, names, order] (int result)
-                         {
-                             if (result == 1000)
-                                 filterBox.setText ({}, false);
-                             else if (result >= 2 && result - 2 < (int) order.size())
-                                 filterBox.setText (names[order[(size_t) (result - 2)]], false);
-                             else
-                                 return;
-                             rebuildView();
-                         });
+        standing.setColour (Label::textColourId, standingColour());
+        standing.setText (stands == Standing::nothing ? String()
+                          : stands == Standing::saved ? "SAVED"
+                          : stands == Standing::unsaved ? "NOT IN THE LIBRARY"
+                                                        : "UNSAVED CHANGES",
+                          dontSendNotification);
+        list.repaint();
+    }
+
+    String standingWord() const
+    {
+        return stands == Standing::saved ? "PROJECT"
+             : stands == Standing::differs ? "PROJECT \xe2\x80\xa2"
+                                           : "PROJECT";
+    }
+
+    Colour standingColour() const
+    {
+        return stands == Standing::saved   ? Colour (0xff5fb87a)
+             : stands == Standing::differs ? fm1::colour::inFlight
+             : stands == Standing::unsaved ? fm1::colour::textSecondary
+                                           : fm1::colour::textDim;
+    }
+
+    static int chipWidth (const String& word)
+    {
+        return GlyphArrangement::getStringWidthInt (fm1::captionFont(), word) + 12;
     }
 
     // --- the inspector --------------------------------------------------------
@@ -1106,12 +1605,15 @@ private:
         if (! noteBox.hasKeyboardFocus (false))
             noteBox.setText (loadedNote, false);
 
-        caption.setText (it == nullptr
-                             ? String ("SELECTED -- nothing")
-                             : "SELECTED -- " + it->file.getFileName()
-                                   + "   " + String (it->bytes) + " B   magic 0x"
-                                   + String::toHexString (it->magic).toUpperCase(),
-                         dontSendNotification);
+        bigName.setText (it == nullptr ? "nothing selected" : it->name, dontSendNotification);
+        bigName.setColour (Label::textColourId,
+                           it == nullptr ? fm1::colour::textDim : fm1::colour::textPrimary);
+        facts.setText (it == nullptr
+                           ? String()
+                           : String (it->bytes) + " B   magic 0x"
+                                 + String::toHexString (it->magic).toUpperCase() + "   "
+                                 + it->modified.formatted ("%Y-%m-%d %H:%M"),
+                       dontSendNotification);
     }
 
     // Writes the sidecar if, and only if, something was actually typed. Called
@@ -1134,10 +1636,8 @@ private:
             return;
         }
         const auto keep = inspected;
-        status.setColour (Label::textColourId, Colour (0xff5fb87a));
-        status.setText ("  saved " + fm1::Librarian::sidecarFor (keep).getFileName()
-                            + " -- the patch file itself was not touched",
-                        dontSendNotification);
+        ok ("saved " + fm1::Librarian::sidecarFor (keep).getFileName()
+            + " -- the patch file itself was not touched");
         rebuildView();
         selectFile (keep);
     }
@@ -1165,49 +1665,489 @@ private:
         // of the file it came from is a rename of it.
         if (proc.projectPatchName() == was)
             proc.setProjectPatchName (to.getFileNameWithoutExtension());
-        if (storeNameBox.getText() == was)
-            storeNameBox.setText (to.getFileNameWithoutExtension(), false);
 
-        status.setColour (Label::textColourId, err.isEmpty() ? Colour (0xff5fb87a)
-                                                             : fm1::colour::inFlight);
-        status.setText ("  " + (err.isEmpty() ? was + " is now " + to.getFileName() : err),
-                        dontSendNotification);
+        if (err.isEmpty())
+            ok (was + " is now " + to.getFileName());
+        else
+            warn (err);
         rebuildView();
         revealFile (to);
     }
 
-    bool fail (const String& message)
+    // --- new, save, save-as, duplicate, replace, delete -----------------------
+
+    void showNewMenu()
     {
-        status.setColour (Label::textColourId, Colour (0xffe05c5c));
-        status.setText ("  " + message, dontSendNotification);
-        return false;
+        const auto* it = selectedItem();
+        PopupMenu m;
+        m.addSectionHeader ("Start a new patch");
+        m.addItem (1, "From the sound that is playing now",
+                   ! proc.projectPatch().empty());
+        m.addItem (2, it != nullptr ? "From \"" + it->name + "\"" : String ("From the selected patch"),
+                   it != nullptr);
+        m.addSeparator();
+        m.addItem (3, "there is no \"init\" -- see the New button's tooltip", false, false);
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&newCaret),
+                         [this] (int r)
+                         {
+                             if (r == 1)
+                                 newFromCurrent();
+                             else if (r == 2)
+                                 newFromSelected();
+                         });
     }
 
-    void store()
+    // The other honest origin: somebody else's finished sound, under a name
+    // that is yours, so the thing you came from is not the thing you save
+    // over. Still a recall, so still held and still not sent.
+    void newFromSelected()
+    {
+        const auto* it = selectedItem();
+        if (it == nullptr)
+            return;
+        const auto name = proc.librarian().nextName (it->name);
+        if (! recallFile (it->file, name))
+            return;
+        ok ("\"" + name + "\" is a new patch starting from " + it->file.getFileName()
+            + " -- held, not sent, and not on disk until you Save.");
+    }
+
+    void save()
+    {
+        const auto bytes = proc.projectPatch();
+        if (bytes.empty())
+        {
+            fail ("there is no patch to save -- dump one from the device first");
+            return;
+        }
+        const auto name = proc.projectPatchName();
+        const auto target = proc.librarian().folder()
+                                .getChildFile (fm1::Librarian::sanitise (name)
+                                               + fm1::Librarian::kExtension);
+
+        if (! target.existsAsFile())
+        {
+            writePatch (name, bytes, false);
+            return;
+        }
+
+        String err;
+        const auto onDisk = proc.librarian().read (target, err);
+        if (onDisk == bytes)
+        {
+            ok ("\"" + name + "\" is already saved -- the file on disk is these exact bytes");
+            revealFile (target);
+            return;
+        }
+
+        // ONCE PER FILE PER SESSION. A save that silently replaces a patch is
+        // how people lose work, and a save that asks every single time while
+        // you are sculpting is how people stop saving. Asking the first time
+        // is the only answer that is neither.
+        if (confirmed.contains (target.getFullPathName()))
+        {
+            replaceWithProject (target, name, bytes);
+            return;
+        }
+        AlertWindow::showAsync (
+            MessageBoxOptions()
+                .withIconType (MessageBoxIconType::QuestionIcon)
+                .withTitle ("Replace \"" + name + "\"?")
+                .withMessage (target.getFileName() + " already holds a different sound.\n\n"
+                              "What it holds now goes into SESSION first, so this can be "
+                              "undone for as long as the plugin stays loaded. Saving again "
+                              "over this name will not ask.")
+                .withButton ("Replace")
+                .withButton ("Cancel"),
+            // A SAFE POINTER AND NOT `this`. The window can be closed while a
+            // confirmation is open -- the dialog outlives the page, and the
+            // answer arrives at whatever is left.
+            [safe = Component::SafePointer<LibraryPage> (this), target, name, bytes] (int r)
+            {
+                if (r != 1 || safe == nullptr)
+                    return;
+                safe->confirmed.add (target.getFullPathName());
+                safe->replaceWithProject (target, name, bytes);
+            });
+    }
+
+    // The bytes about to be lost go into the trail BEFORE they are replaced,
+    // which is what makes an overwrite something you can take back.
+    void replaceWithProject (const File& target, const String& name,
+                             const std::vector<uint8_t>& bytes)
     {
         String err;
-        const auto name = storeNameBox.getText().isNotEmpty() ? storeNameBox.getText()
-                                                              : proc.projectPatchName();
-        const auto f = proc.librarian().store (name, proc.projectPatch(), true, err);
+        const auto was = proc.librarian().read (target, err);
+        if (! was.empty() && was != bytes)
+            proc.librarian().mark (was, target.getFileNameWithoutExtension());
+        writePatch (name, bytes, true);
+    }
+
+    void writePatch (const String& name, const std::vector<uint8_t>& bytes, bool overwrite)
+    {
+        String err;
+        const auto f = proc.librarian().store (name, bytes, overwrite, err);
         if (f == File())
         {
             fail (err);
             return;
         }
+        confirmed.add (f.getFullPathName());
         proc.setProjectPatchName (f.getFileNameWithoutExtension());
-        status.setColour (Label::textColourId, Colour (0xff5fb87a));
-        status.setText ("  stored " + f.getFileName() + " ("
-                            + String ((int) proc.projectPatch().size())
-                            + " bytes) -- nothing was written to the instrument",
-                        dontSendNotification);
+        comparedName = {};          // force the standing to be re-read
+        ok ("saved " + f.getFileName() + " (" + String ((int) bytes.size())
+            + " bytes) -- nothing was written to the instrument");
         rebuildView();
         revealFile (f);
+    }
+
+    void saveAs()
+    {
+        const auto bytes = proc.projectPatch();
+        if (bytes.empty())
+        {
+            fail ("there is no patch to save -- dump one from the device first");
+            return;
+        }
+        askForName ("Save as", "A name for the project's patch. The .mdpatch holds the "
+                               "raw bytes and nothing else.",
+                    proc.librarian().nextName (proc.projectPatchName()),
+                    [this, bytes] (const String& name)
+                    {
+                        if (proc.librarian().exists (name))
+                        {
+                            fail (name + " already exists -- use Save to replace it, or "
+                                         "pick another name");
+                            return;
+                        }
+                        writePatch (name, bytes, false);
+                    });
+    }
+
+    void duplicateSelected()
+    {
+        const auto* it = selectedItem();
+        if (it == nullptr)
+            return;
+        String err;
+        const auto to = proc.librarian().duplicate (it->file,
+                                                    proc.librarian().nextName (it->name), err);
+        if (to == File())
+        {
+            fail (err);
+            return;
+        }
+        rebuildView();
+        revealFile (to);
+        // Straight into renaming it: a duplicate is almost never wanted under
+        // the name the machine picked.
+        nameBox.grabKeyboardFocus();
+        nameBox.selectAll();
+        if (err.isEmpty())
+            ok ("copied to " + to.getFileName() + " -- its tags and note came with it");
+        else
+            warn (err);
+    }
+
+    void replaceSelected()
+    {
+        const auto* it = selectedItem();
+        const auto bytes = proc.projectPatch();
+        if (it == nullptr || bytes.empty())
+            return;
+        const auto target = it->file;
+        const auto name = it->name;
+        AlertWindow::showAsync (
+            MessageBoxOptions()
+                .withIconType (MessageBoxIconType::QuestionIcon)
+                .withTitle ("Replace \"" + name + "\"?")
+                .withMessage ("The project's patch goes over " + target.getFileName()
+                              + ". Its name, its tags and its note stay as they are, and "
+                                "what it holds now goes into SESSION first.\n\n"
+                                "The instrument is not written either way.")
+                .withButton ("Replace")
+                .withButton ("Cancel"),
+            [safe = Component::SafePointer<LibraryPage> (this), target, name, bytes] (int r)
+            {
+                if (r != 1 || safe == nullptr)
+                    return;
+                safe->confirmed.add (target.getFullPathName());
+                safe->replaceWithProject (target, name, bytes);
+            });
+    }
+
+    void deleteSelected()
+    {
+        const auto* it = selectedItem();
+        if (it == nullptr)
+            return;
+        const auto target = it->file;
+        const auto name = it->name;
+        AlertWindow::showAsync (
+            MessageBoxOptions()
+                .withIconType (MessageBoxIconType::WarningIcon)
+                .withTitle ("Delete \"" + name + "\"?")
+                .withMessage (target.getFileName() + " and its .mdnote go to the RECYCLE "
+                              "BIN, where Explorer can put them back.\n\n"
+                              "Nothing on the instrument changes.")
+                .withButton ("Delete")
+                .withButton ("Cancel"),
+            [safe = Component::SafePointer<LibraryPage> (this), target, name] (int r)
+            {
+                if (r != 1 || safe == nullptr)
+                    return;
+                String err;
+                if (! safe->proc.librarian().discard (target, err))
+                {
+                    safe->fail (err);
+                    return;
+                }
+                safe->rebuildView();
+                if (err.isEmpty())
+                    safe->ok (name + " is in the recycle bin");
+                else
+                    safe->warn (err);
+            });
+    }
+
+    void showRowMenu (int row)
+    {
+        const auto* it = itemAt (row);
+        if (it == nullptr)
+            return;
+        list.selectRow (row);
+
+        const bool haveProjectPatch = ! proc.projectPatch().empty();
+        PopupMenu m;
+        m.addSectionHeader (it->name);
+        m.addItem (1, "Recall into the project");
+        m.addItem (2, "New patch from this one");
+        m.addSeparator();
+        m.addItem (3, "Duplicate");
+        m.addItem (4, "Rename...");
+        m.addItem (5, "Replace with the project's patch...", haveProjectPatch);
+        m.addSeparator();
+        m.addItem (6, "Show in Explorer");
+        m.addItem (7, "Delete...");
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&list),
+                         [this] (int r)
+                         {
+                             switch (r)
+                             {
+                                 case 1: recall(); break;
+                                 case 2: newFromSelected(); break;
+                                 case 3: duplicateSelected(); break;
+                                 case 4: nameBox.grabKeyboardFocus();
+                                         nameBox.selectAll();
+                                         break;
+                                 case 5: replaceSelected(); break;
+                                 case 6: if (const auto* s = selectedItem())
+                                             s->file.revealToUser();
+                                         break;
+                                 case 7: deleteSelected(); break;
+                                 default: break;
+                             }
+                         });
     }
 
     void recall()
     {
         if (const auto* it = selectedItem())
             recallFile (it->file, it->name);
+    }
+
+    // The size and the magic are checked before the bytes become the
+    // project's patch, not after -- the same two checks fm1_bridge.py makes,
+    // and cheap enough to make twice.
+    bool adoptBytes (const std::vector<uint8_t>& bytes, const String& name)
+    {
+        const auto nfo = proc.bridge().snapshot().info;
+        if (nfo.valid && (int) bytes.size() != nfo.bytes)
+            return fail (name + " is " + String ((int) bytes.size())
+                             + " bytes; this firmware wants " + String (nfo.bytes));
+        if (nfo.valid && bytes[0] != (uint8_t) nfo.magic)
+            return fail (name + " was written by patch format 0x"
+                             + String::toHexString (bytes[0]).toUpperCase()
+                             + "; this firmware is 0x"
+                             + String::toHexString (nfo.magic).toUpperCase());
+
+        proc.adoptPatch (bytes, name);
+        // So the trail does not record the restore as a fresh resting state a
+        // few seconds later, under the wrong name.
+        proc.librarian().mark (bytes, name);
+        shownMoments = -1;
+        return true;
+    }
+
+    // --- the trail ------------------------------------------------------------
+
+    const fm1::Librarian::Moment* momentAt (int row) const
+    {
+        // Newest at the top: the state you want back is almost always the one
+        // you just left, and a list you have to scroll to the bottom of to
+        // find "a minute ago" is a list that gets used once.
+        const auto& ms = proc.librarian().moments();
+        const int i = (int) ms.size() - 1 - row;
+        return i >= 0 && i < (int) ms.size() ? &ms[(size_t) i] : nullptr;
+    }
+
+    void restoreMoment()
+    {
+        const auto* m = momentAt (trail.getSelectedRow());
+        if (m == nullptr)
+            return;
+        // EVERYTHING IS COPIED OUT FIRST. adoptBytes marks the trail, which
+        // can push -- and therefore reallocate -- the vector `m` points into.
+        const auto bytes = m->patch;
+        const auto name = m->name;
+        const auto when = m->at;
+        if (! adoptBytes (bytes, name))
+            return;
+        trail.updateContent();
+        refresh();
+        ok ("the project is back on \"" + name + "\" as it was "
+            + ago (when) + " -- held, not sent");
+    }
+
+    void keepMoment()
+    {
+        const auto* m = momentAt (trail.getSelectedRow());
+        if (m == nullptr)
+            return;
+        const auto bytes = m->patch;
+        askForName ("Keep this state as a patch",
+                    "It becomes a real .mdpatch in the library folder.",
+                    proc.librarian().nextName (m->name),
+                    [this, bytes] (const String& name)
+                    {
+                        if (proc.librarian().exists (name))
+                        {
+                            fail (name + " already exists -- pick another name");
+                            return;
+                        }
+                        String err;
+                        const auto f = proc.librarian().store (name, bytes, false, err);
+                        if (f == File())
+                        {
+                            fail (err);
+                            return;
+                        }
+                        rebuildView();
+                        revealFile (f);
+                        ok ("kept " + f.getFileName() + " -- the project's own patch and "
+                            "the instrument are both untouched");
+                    });
+    }
+
+    static String ago (Time t)
+    {
+        const auto secs = (int) ((Time::getCurrentTime() - t).inSeconds());
+        if (secs < 10)
+            return "just now";
+        if (secs < 90)
+            return String (secs) + " s ago";
+        if (secs < 5400)
+            return String ((secs + 30) / 60) + " min ago";
+        return t.formatted ("%H:%M");
+    }
+
+    // The trail's own list. A separate model rather than a second branch in
+    // this one: two things on a page that are both lists are not one list.
+    struct TrailModel final : public ListBoxModel
+    {
+        explicit TrailModel (LibraryPage& o) : owner (o) {}
+
+        int getNumRows() override
+        {
+            return (int) owner.proc.librarian().moments().size();
+        }
+
+        void paintListBoxItem (int row, Graphics& g, int w, int h, bool selected) override
+        {
+            const auto* m = owner.momentAt (row);
+            if (m == nullptr)
+                return;
+            if (selected)
+            {
+                g.setColour (fm1::colour::accent.withAlpha (0.18f));
+                g.fillRect (0, 0, w, h);
+                g.setColour (fm1::colour::accent);
+                g.fillRect (0, 0, 2, h);
+            }
+
+            auto r = Rectangle<int> (0, 0, w, h).reduced (8, 0);
+            const bool newest = row == 0;
+
+            g.setFont (monoFont (10.5f));
+            g.setColour (newest ? fm1::colour::accent : fm1::colour::textDim);
+            g.drawText (newest ? "now" : ago (m->at), r.removeFromLeft (62),
+                        Justification::centredLeft, false);
+
+            if (m->differs > 0)
+            {
+                g.setColour (fm1::colour::textDim);
+                g.drawText (String (m->differs) + " B", r.removeFromRight (40),
+                            Justification::centredRight, false);
+            }
+
+            g.setFont (fm1::sansFont (11.5f));
+            g.setColour (newest ? fm1::colour::textPrimary : fm1::colour::textSecondary);
+            g.drawText (m->name, r, Justification::centredLeft, true);
+        }
+
+        void listBoxItemDoubleClicked (int, const MouseEvent&) override
+        {
+            owner.restoreMoment();
+        }
+
+        void selectedRowsChanged (int) override { owner.refresh(); }
+
+        String getTooltipForRow (int row) override
+        {
+            const auto* m = owner.momentAt (row);
+            if (m == nullptr)
+                return {};
+            return m->name + "   " + m->at.formatted ("%H:%M:%S")
+                 + (m->differs > 0 ? "\n" + String (m->differs)
+                                         + " of its bytes are unlike the state before it"
+                                   : String())
+                 + "\nRestore puts it back into the project. It is not sent.";
+        }
+
+        LibraryPage& owner;
+    };
+
+    // --- the folder, and the small print --------------------------------------
+
+    void showFolderMenu()
+    {
+        PopupMenu m;
+        m.addSectionHeader (proc.librarian().folder().getFileName());
+        m.addItem (1, "Show in Explorer");
+        m.addItem (2, "Re-read this folder");
+        m.addSeparator();
+        m.addItem (3, "Point the library somewhere else...");
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&moreBtn),
+                         [this] (int r)
+                         {
+                             if (r == 1)
+                             {
+                                 auto f = proc.librarian().folder();
+                                 if (! f.isDirectory())
+                                     f.createDirectory();
+                                 f.revealToUser();
+                             }
+                             else if (r == 2)
+                             {
+                                 proc.librarian().refresh();
+                                 rebuildView();
+                                 ok ("re-read " + proc.librarian().folder().getFullPathName());
+                             }
+                             else if (r == 3)
+                             {
+                                 chooseFolder();
+                             }
+                         });
     }
 
     void chooseFolder()
@@ -1222,9 +2162,88 @@ private:
                                   if (f.isDirectory())
                                   {
                                       proc.librarian().setFolder (f);
+                                      comparedName = {};
                                       rebuildView();
                                   }
                               });
+    }
+
+    void askForName (const String& title, const String& message, const String& initial,
+                     std::function<void (const String&)> then)
+    {
+        // One at a time: replacing a window that is currently modal would
+        // delete it out from under the modal manager.
+        if (prompt != nullptr && prompt->isCurrentlyModal())
+            return;
+
+        prompt = std::make_unique<AlertWindow> (title, message,
+                                                MessageBoxIconType::NoIcon, this);
+        prompt->addTextEditor ("name", initial, {});
+        prompt->addButton ("OK", 1, KeyPress (KeyPress::returnKey));
+        prompt->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+        prompt->enterModalState (
+            true,
+            ModalCallbackFunction::create (
+                [safe = Component::SafePointer<LibraryPage> (this), then] (int r)
+                {
+                    if (safe == nullptr || safe->prompt == nullptr)
+                        return;
+                    const auto typed = safe->prompt->getTextEditorContents ("name").trim();
+                    safe->prompt->setVisible (false);
+                    if (r == 1 && typed.isNotEmpty())
+                        then (typed);
+                }),
+            false);
+    }
+
+    // --- the status line ------------------------------------------------------
+
+    bool fail (const String& message)
+    {
+        status.setColour (Label::textColourId, Colour (0xffe05c5c));
+        status.setText (message, dontSendNotification);
+        return false;
+    }
+
+    void warn (const String& message)
+    {
+        status.setColour (Label::textColourId, fm1::colour::inFlight);
+        status.setText (message, dontSendNotification);
+    }
+
+    void ok (const String& message)
+    {
+        status.setColour (Label::textColourId, Colour (0xff5fb87a));
+        status.setText (message, dontSendNotification);
+    }
+
+    // --- hover, which is most of what makes a list feel alive ------------------
+
+    void mouseMove (const MouseEvent&) override { updateHover(); }
+    void mouseDrag (const MouseEvent&) override { updateHover(); }
+    // Row to row counts as an exit from the row component, so this re-asks
+    // rather than clearing: clearing would flicker the highlight off between
+    // every pair of rows.
+    void mouseExit (const MouseEvent&) override { updateHover(); }
+
+    void updateHover()
+    {
+        const auto here = getMouseXYRelative();
+        if (! list.getBounds().contains (here))
+        {
+            setHover (-1);
+            return;
+        }
+        const auto p = list.getLocalPoint (this, here);
+        setHover (list.getRowContainingPosition (p.x, p.y));
+    }
+
+    void setHover (int row)
+    {
+        if (row == hoverRow)
+            return;
+        hoverRow = row;
+        list.repaint();
     }
 
     Fm1BridgeProcessor& proc;
@@ -1232,24 +2251,40 @@ private:
     ListBox list;
     std::vector<int> visible;       // rows -> indices into Librarian::items()
     bool byName = false;
+    int hoverRow = -1;
 
+    TextButton newBtn, saveBtn, saveAsBtn;
+    IconButton newCaret { IconButton::Icon::caret };
     TextEditor filterBox;
-    TextButton tagsMenuBtn, sortBtn;
-    TextButton folderBtn, revealBtn, refreshBtn;
+    TagBar tagBar;
+    TextButton sortBtn, moreBtn;
+    Label standing, countLabel;
 
-    Label caption, nameLabel, tagsLabel, noteLabel, storeLabel;
+    Label bigName, facts, nameLabel, tagsLabel, noteLabel;
     TextEditor nameBox, tagsBox, noteBox;
-    TextButton renameBtn { "Rename" }, recallBtn;
+    TextButton recallBtn, dupBtn, replaceBtn, deleteBtn;
 
-    TextEditor storeNameBox;
-    TextButton storeBtn;
+    Label trailTitle;
+    TrailModel trailModel { *this };
+    ListBox trail;
+    TextButton restoreBtn, keepBtn;
+    int shownMoments = -1;
 
-    Label folderLabel, countLabel, status;
+    Label folderLabel, status;
     std::unique_ptr<FileChooser> chooser;
+    std::unique_ptr<AlertWindow> prompt;
 
     File inspected;                 // what the three boxes currently describe
     String loadedTags, loadedNote;  // ... and what was in them when they loaded
-    int inspectorTop = 0;
+
+    // What updateStanding() last compared, so it reads a file only when
+    // something it depends on has actually moved.
+    std::vector<uint8_t> comparedBytes;
+    String comparedName;
+    Standing stands = Standing::nothing;
+    StringArray confirmed;          // files this session has already agreed to replace
+
+    int headerBottom = 0, columnX = 0, trailTop = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (LibraryPage)
 };
@@ -1425,6 +2460,8 @@ public:
                 + "   clamped " + String (s.paramClamps)
                 + "   failed " + String (s.paramErrors)
                 + "      ECHOES SUPPRESSED " + String (proc.echoesSuppressed())
+                + "   pushes held (writing) " + String (proc.pushesSuppressedWhileWriting())
+                + "   (stale) " + String (proc.pushesSuppressedAsStale())
                 + "   |   walks " + String (s.describeWalks)
                 + "   label refreshes " + String (s.describeRefreshes),
             dontSendNotification);
@@ -1624,8 +2661,8 @@ public:
         addAndMakeVisible (name);
 
         caret.onClick = [this] { showLibraryMenu(); };
-        caret.setTooltip ("Recall a patch from the library into the project, or open the "
-                          "LIBRARY tab. Does NOT touch the instrument.");
+        caret.setTooltip ("Start a new patch, recall one from the library into the project, "
+                          "or open the LIBRARY tab. Does NOT touch the instrument.");
         addAndMakeVisible (caret);
 
         follow.onChange = [this] (bool toDevice) { proc.setFollowDevice (toDevice); };
@@ -1647,7 +2684,7 @@ public:
         addChildComponent (unplaced);   // only when there is something to say
     }
 
-    std::function<void()> onDrawer, onTelemetry, onUnplaced, onLibrary;
+    std::function<void()> onDrawer, onTelemetry, onUnplaced, onLibrary, onNewPatch;
     std::function<void (const File&)> onRecall;
 
     void refresh (const fm1::Fm1Bridge::Snapshot& s, int pending, int unplacedCount)
@@ -1842,6 +2879,14 @@ private:
                    { return a.modified > b.modified; });
 
         PopupMenu m;
+        // THE PATCH NAME IS WHERE THE OWNER LOOKED FOR "NEW" AND DID NOT FIND
+        // IT, which is reasonable -- this caret is the one place on the face
+        // that is about the patch's identity. It is the LIBRARY page's own
+        // gesture called from here, not a second copy of it.
+        m.addSectionHeader ("This patch");
+        m.addItem (200, "New patch from the sound that is playing",
+                   ! proc.projectPatch().empty());
+        m.addSeparator();
         m.addSectionHeader ("Recall into the project");
         if (items.isEmpty())
         {
@@ -1863,6 +2908,12 @@ private:
         m.showMenuAsync (PopupMenu::Options().withTargetComponent (&caret),
                          [this, items] (int result)
                          {
+                             if (result == 200)
+                             {
+                                 if (onNewPatch)
+                                     onNewPatch();
+                                 return;
+                             }
                              if (result == 100)
                              {
                                  if (onLibrary)
@@ -2203,6 +3254,16 @@ Fm1BridgeEditor::Fm1BridgeEditor (Fm1BridgeProcessor& p)
     strip->onTelemetry = [this] { openDrawer (kTelemetryPage); };
     strip->onUnplaced = [this] { showUnplaced(); };
     strip->onLibrary = [this] { showLibrary(); };
+    // One implementation, two doors. The page is shown as well as told,
+    // because a gesture whose only feedback is a line on a tab you are not
+    // looking at is a gesture that reads as having done nothing.
+    strip->onNewPatch = [this]
+    {
+        if (libraryPage == nullptr)
+            return;
+        libraryPage->newFromCurrent();
+        showLibrary();
+    };
     strip->onRecall = [this] (const File& f) { recallFromLibrary (f); };
     addAndMakeVisible (*strip);
 
@@ -2449,9 +3510,19 @@ void Fm1BridgeEditor::refresh()
         parameterPage->refresh (s);
     }
 
-    // The Librarian is a tab now, so what gates it is whether it is the tab
+    // THE TRAIL IS KEPT WHETHER THE LIBRARY IS LOOKED AT OR NOT, and that is
+    // the whole point of it: the sculpting happens on VOICE and MOD, and a
+    // record of where the sound came to rest is worthless if it only exists
+    // while you are standing on the page that shows it. See Fm1Librarian.h.
+    //
+    // Costs one 687-byte copy and one compare per tick. It touches no disk,
+    // no device and no parameter -- it is a reading of the patch the project
+    // already holds.
+    proc.librarian().observe (proc.projectPatch(), proc.projectPatchName());
+
+    // The page itself is a tab now, so what gates it is whether it is the tab
     // you are looking at. It reads no device state -- this only keeps the
-    // Store button's enablement and the folder line honest.
+    // buttons' enablement, the saved/unsaved word and the folder line honest.
     if (libraryPage != nullptr && libraryPage->isShowing())
         libraryPage->refresh();
 

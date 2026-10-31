@@ -26,6 +26,31 @@
 // an echo" state -- all of which are fragile precisely because the host may
 // call back on a thread of its own choosing at a time of its own choosing.
 //
+// THAT LINE IS NECESSARY AND IT IS NOT SUFFICIENT, which is what Ableton
+// found. It guards the WRITE side only, and it stops the loop only where the
+// two sides are allowed to converge on one number. Under a modulation-mode
+// LFO they never converge -- Live applies the LFO's depth on top of the
+// parameter's BASE, and every push moves the base, so each round trip asks
+// for one more depth and the point of origin climbs into the top of the
+// range. And during a fast panel sweep a queued CHANGE can reach the message
+// thread after a newer one has moved the authority, so the stale value is
+// pushed, raises a dirty bit that no longer agrees with the device, and is
+// WRITTEN BACK -- dragging the instrument backwards under the user's hand.
+//
+// Both are the same root cause: a device-originated value re-entering the
+// write path as though the host had moved it. The two guards that close it
+// are in Fm1Loop.h, with the full argument; they are named here because this
+// is where the loop is described:
+//
+//   deviceChangeIsNews        while the plugin is still writing a control,
+//                             the instrument's reports of that control are
+//                             the tail of that writing, not news. Kills the
+//                             ratchet, and costs: a panel move on a control
+//                             the host is driving loses to the host.
+//   deviceValueStillCurrent   a queued device value is pushed only while it
+//                             is still what the device holds. Kills the
+//                             backwards step and the stale write-back.
+//
 //   deviceValue[i]  is the authority on what the instrument holds. It moves
 //                   when the device says so (a CHANGE, a dump, or the clamped
 //                   reply to our own write) and NEVER when the host says so.
@@ -64,6 +89,7 @@
 #include "Fm1Bridge.h"
 #include "Fm1DeviceProfile.h"
 #include "Fm1Librarian.h"
+#include "Fm1Loop.h"
 #include "Fm1Parameter.h"
 
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -144,6 +170,19 @@ public:
     // Proof, not assertion. See the loop argument at the top of this file.
     int echoesSuppressed() const { return echoes.load(); }
     int hostWritesRequested() const { return writesRequested.load(); }
+
+    // The push side's two refusals, counted for the same reason the write
+    // side's are: a number on the face is how a loop that has started to run
+    // away gets noticed before it rails a parameter.
+    //
+    //   ...WhileWriting  a 45 CHANGE that arrived inside the echo window, so
+    //                    it was the tail of the plugin's own writing. Climbs
+    //                    steadily whenever a host lane or an LFO is driving,
+    //                    and sits still otherwise.
+    //   ...AsStale       a queued device value the panel had already moved
+    //                    past. Climbs only during a fast panel sweep.
+    int pushesSuppressedWhileWriting() const { return pushesWhileWriting.load(); }
+    int pushesSuppressedAsStale() const { return pushesStale.load(); }
 
     // --- provenance: which side of the cable moved it (docs §7, §8.3) -------
     //
@@ -248,14 +287,37 @@ private:
     std::vector<std::atomic<uint32_t>> deviceMoved;
     std::atomic<uint32_t> lastDeviceMove { 0 };
 
+    // THE ECHO WINDOW'S ONE PIECE OF STORAGE: when the plugin last wrote each
+    // control to the instrument. Written in pumpWrites and nowhere else, on
+    // the bridge thread, so it costs the audio thread nothing at all -- and a
+    // write only ever happens because the host moved that control, which is
+    // what makes this a faithful "the host is driving this one right now".
+    // Read in deviceValueArrived through fm1::deviceChangeIsNews.
+    std::vector<std::atomic<uint32_t>> pluginWroteAt;
+
     std::atomic<int> echoes { 0 };
     std::atomic<int> writesRequested { 0 };
+    std::atomic<int> pushesWhileWriting { 0 };
+    std::atomic<int> pushesStale { 0 };
     int pumpCursor = 0;                             // bridge thread only
 
     // Device -> host, applied on the message thread because that is where a
     // VST3 host expects performEdit to come from.
+    //
+    // `fromChange` separates the one kind of arrival the staleness test may
+    // be applied to. A 45 CHANGE is one byte of a moving panel and a newer
+    // one may already have overtaken it. A clamp correction or a whole-patch
+    // sync is not: it is the authority being restated, there is no newer one
+    // behind it in the queue, and dropping it would leave the host holding a
+    // value the instrument refused.
+    struct Arrival
+    {
+        int  index;
+        int  value;
+        bool fromChange;
+    };
     juce::CriticalSection inboxLock;
-    std::vector<std::pair<int, int>> inbox;         // (parameter index, value)
+    std::vector<Arrival> inbox;
 
     mutable juce::CriticalSection patchLock;
     std::vector<uint8_t> patchForProject;
