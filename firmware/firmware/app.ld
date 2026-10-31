@@ -71,7 +71,12 @@ SECTIONS
         /* Boot-only code from the engine object, kept in flash although
          * everything else in that object runs from RAM: it is called from
          * fm1_cstart, which is here, and a direct jump from XIP down to
-         * RAMTEXT is 4 MB -- past what the relocation can encode. */
+         * RAMTEXT is 4 MB -- past what the relocation can encode.
+         *
+         * The wildcard covers both of the engine's bind-once seams --
+         * fm1_par_bind (the second core) and fm1_clock_bind (the timer the
+         * engine places notes by). Anything else bound at boot belongs in
+         * a .text.fm1par_* section for the same reason. */
         *fm1_drone.o(.text.fm1par*)
         *(EXCLUDE_FILE(*fm1_drone.o *fm1_drone_c.o *fm1_braids.o
                        *macro_oscillator.o *analog_oscillator.o) .text*)

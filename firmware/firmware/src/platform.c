@@ -34,6 +34,7 @@ enum { ENC_SELECT = 0, ENC_ALGORITHM = 1, ENC_KNOB1 = 2, ENC_KNOB2 = 3, ENC_KNOB
 #include "fm1_guard.h"
 #include "fm1_cpu1.h"                           /* the second core (hal/) */
 #include "../../../dsp/shared/fm1_par.h"   /* the engine's worker seam (MIT) */
+#include "../../../dsp/shared/fm1_clock.h" /* and its clock seam (MIT) */
 #include "fm1_input.h"
 #include "fm1_timer.h"
 #include "fm1_lcd_hw.h"
@@ -250,17 +251,26 @@ static int settings_save(const void *p, uint32_t n)   /* p in RAM, n <= SETTINGS
 }
 
 /* ---- MIDI over USB: 4-byte USB-MIDI packets, cable 0 */
-static int midi_get(uint8_t *st, uint8_t *d1, uint8_t *d2)   /* 1: a message (status, data 1, data 2) */
+/* `when` is the 24 MHz tick the packet was RECEIVED at, or 0 if the caller
+ * does not care. It is what lets the engine put a note at the sample it was
+ * played on rather than at the next block boundary; see midi_in_t in usb.c
+ * for why the stamp is taken in the poll and not here. */
+static int midi_get_at(uint8_t *st, uint8_t *d1, uint8_t *d2, uint32_t *when)
 {
     uint32_t pk;
     if (mi_r == mi_w)
         return 0;
     pk = midi_in_q[mi_r % MQ];
+    if (when) *when = midi_in_t[mi_r % MQ];
     mi_r++;
     *st = (uint8_t)(pk >> 8);
     *d1 = (uint8_t)(pk >> 16);
     *d2 = (uint8_t)(pk >> 24);
     return 1;
+}
+static int midi_get(uint8_t *st, uint8_t *d1, uint8_t *d2)   /* 1: a message (status, data 1, data 2) */
+{
+    return midi_get_at(st, d1, d2, 0);
 }
 static void midi_send(uint32_t st, uint32_t d1, uint32_t d2)   /* from the main loop only */
 {
@@ -691,6 +701,16 @@ void fm1_cstart(void)
      * live. Registers only, so it is safe when it has never run. */
     fm1_cpu1_halt();
     fm1_time_init();
+    /* AND HAND THE TIMER TO THE ENGINE, the moment it is running.
+     *
+     * The engine stamps every note event it is given and turns the stamp
+     * into a sample offset inside the block (dsp/shared/fm1_clock.h), which
+     * is what makes a note land where it was played rather than at the next
+     * block boundary. Bound HERE and not in app_main, so that anything
+     * enqueued during boot -- the patch load's notes and gates -- is
+     * stamped by the same clock as a key press. Unbound the engine simply
+     * applies everything at the block boundary, as it always did. */
+    fm1_clock_bind(fm1_ticks);
     fm1_reset_reason();
     p3 = fm1_boot.p3_rst;
     fm1_wdt_arm(0x0D);

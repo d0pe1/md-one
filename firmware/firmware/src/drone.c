@@ -458,14 +458,23 @@ static int voice_releases(uint8_t v)
     return v < NV && fm1_drone_get_param(v, FD_P_ENV_MODE) != FD_ENV_M_DRONE;
 }
 
-static void apply_gates(void)
+/* `when` is the tick the gesture arrived at, or 0 for "now".
+ *
+ * It matters because this is on the note path: a key press reaches the
+ * engine as note_on + apply_gates, and the two halves must be dated the
+ * same or the gate lands at a different sample from the note that raised
+ * it. Everything that is not a played note -- a mute, a solo, a patch load
+ * -- passes 0 and is stamped at the call, which is when it happened. */
+static void apply_gates_at(uint32_t when)
 {
     uint8_t v;
     for (v = 0; v < NV; v++) {
         uint8_t audible = st.on[v] && (st.solo == SOLO_NONE || st.solo == v);
-        fm1_drone_set_gate(v, audible);
+        fm1_drone_set_gate_at(v, audible, when);
     }
 }
+
+static void apply_gates(void) { apply_gates_at(0); }
 
 /* What survives a power-off: the whole patch.
  *
@@ -812,7 +821,12 @@ static void ui_touched(void)
 static void midi_service(void)
 {
     uint8_t stt, d1, d2, v;
-    uint32_t t_in, n = 0;
+    /* t_in times THIS CALL for the telemetry; t_rx is when the event in hand
+     * actually arrived at the USB poll, which is what a note is placed by.
+     * Two clocks for two questions -- "how long did the drain take" and
+     * "when was this played" -- and conflating them is what put every note
+     * on a block boundary. */
+    uint32_t t_in, t_rx = 0, n = 0;
 
     /* How long the queue went undrained. Taken on ENTRY, before anything is
      * read, because the question is how long a message that was already
@@ -828,7 +842,7 @@ static void midi_service(void)
         t_in = now;                 /* the same read serves both: no extra timer hit */
     }
 
-    while (midi_get(&stt, &d1, &d2)) {
+    while (midi_get_at(&stt, &d1, &d2, &t_rx)) {
         n++;
         uint8_t ch = stt & 0x0Fu, msg = stt & 0xF0u;
         if (msg == 0xB0u && d1 == 123u) {
@@ -847,8 +861,8 @@ static void midi_service(void)
              * the thing that was missing on the other end of it. The branch
              * condition above already guarantees d2 != 0 -- a zero-velocity
              * note-on is a note-off and leaves through the branch below. */
-            fm1_drone_note_on(ch, d1, d2);
-            apply_gates();
+            fm1_drone_note_on_at(ch, d1, d2, t_rx);
+            apply_gates_at(t_rx);
             /* Only the pages that DRAW a note pay for one. See
              * ui_page_shows_note: it is HOME and PITCH now, and it is asked
              * of the body rather than of the menu. */
@@ -859,7 +873,7 @@ static void midi_service(void)
              * instrument is played, and MUTE or CC 123 is how you stop it. */
             if (voice_releases(ch) && st.note[ch] == d1) {
                 st.on[ch] = 0;
-                apply_gates();
+                apply_gates_at(t_rx);
                 if (ui_page_shows_note()) midi_dirty = 1;
             }
         }

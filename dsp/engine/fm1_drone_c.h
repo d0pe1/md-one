@@ -352,6 +352,25 @@ void fm1_drone_note_on(uint8_t voice, uint8_t note, uint8_t vel);
 void fm1_drone_note_off(uint8_t voice);
 void fm1_drone_strike(uint8_t voice);
 
+/* THE SAME, WITH THE TICK THE EVENT WAS RECEIVED AT.
+ *
+ * Everything above takes the clock AT THE CALL, which is right for a gesture
+ * that is handed over the moment it happens -- a panel key, a patch load, a
+ * bridge frame. USB MIDI is not one of those: it arrives in the 10 kHz poll
+ * and waits in a ring until the main loop gets to it, so the call is as late
+ * as the longest repaint. These take the real arrival instead, and the
+ * engine turns it into a sample offset inside the block
+ * (dsp/shared/fm1_clock.h). `when` of 0 means "now", so passing 0 is exactly
+ * the call above.
+ *
+ * Only the two kinds a played note needs. A strike and a note-off have no
+ * stamped source on this instrument today; when one appears it gets a
+ * variant here rather than a sticky "the next call is at T", which would be
+ * a mode and modes get left switched on. */
+void fm1_drone_note_on_at(uint8_t voice, uint8_t note, uint8_t vel,
+                          uint32_t when);
+void fm1_drone_set_gate_at(uint8_t voice, uint8_t on, uint32_t when);
+
 /* Metering and the SUM page's trace. */
 uint8_t fm1_drone_mix_meter(uint8_t ch);    /* a mixer channel, 0..127 */
 uint8_t fm1_drone_sum_meter(void);

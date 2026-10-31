@@ -120,6 +120,13 @@ $(BUILD)/test_par: tests/test_par.cc tests/par_double.cc shared/fm1_par.h $(ENG_
 $(BUILD)/test_par_tsan: tests/test_par.cc tests/par_double.cc shared/fm1_par.h $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
 	$(CXX) -O1 -g -fsanitize=thread -fno-exceptions -fno-rtti $(MI_INC) -pthread 	    -o $@ tests/test_par.cc $(ENG_SRC) $(MI_SRC)
 
+# WHERE A NOTE LANDS INSIDE THE BLOCK. Links the whole engine for the reason
+# test_mix does: the claim is about rendered audio -- the onsets in the
+# output, not a number in a queue -- and nothing short of Drone::Render can
+# produce one. -lm for the millisecond reporting; the engine stays integer.
+$(BUILD)/test_jitter: tests/test_jitter.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ tests/test_jitter.cc $(ENG_SRC) $(MI_SRC) $(LDLIBS)
+
 # The render split: the same scene, every worker mode, byte-identical or it
 # is wrong. This is the test the split is allowed to ship on.
 $(BUILD)/test_split: tests/test_split.cc tests/par_double.cc shared/fm1_par.h $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
@@ -134,7 +141,7 @@ test-race: $(BUILD)/test_par_tsan $(BUILD)/test_split_tsan
 	@echo
 	./$(BUILD)/test_split_tsan
 
-test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_env $(BUILD)/test_mix $(BUILD)/test_level $(BUILD)/test_pages $(BUILD)/test_ccmap $(BUILD)/test_blocks $(BUILD)/test_par $(BUILD)/test_split
+test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_env $(BUILD)/test_mix $(BUILD)/test_level $(BUILD)/test_pages $(BUILD)/test_ccmap $(BUILD)/test_blocks $(BUILD)/test_jitter $(BUILD)/test_par $(BUILD)/test_split
 	./$(BUILD)/test_osc
 	@echo
 	./$(BUILD)/test_comb
@@ -150,6 +157,8 @@ test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_env $(BUILD)/test_mix $
 	./$(BUILD)/test_ccmap
 	@echo
 	./$(BUILD)/test_blocks
+	@echo
+	./$(BUILD)/test_jitter
 	@echo
 	./$(BUILD)/test_par
 	@echo

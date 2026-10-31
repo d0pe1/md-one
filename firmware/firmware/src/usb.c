@@ -158,6 +158,24 @@ static volatile uint32_t so_w, so_r;
 /* MIDI rings: 4-byte USB-MIDI event packets */
 #define MQ 64u
 static uint32_t midi_in_q[MQ], midi_out_q[MQ];
+/* WHEN EACH IN-EVENT ARRIVED, in 24 MHz ticks, one per in-ring slot.
+ *
+ * The engine places a note at a sample offset inside the block from the tick
+ * it was received at (dsp/shared/fm1_clock.h), and RECEIVED means here --
+ * inside usb_poll, which runs from the 10 kHz timer interrupt. Stamping
+ * later, when midi_service hands the event over, would measure when the MAIN
+ * LOOP got round to it: that gap is a whole screen repaint at its worst
+ * (midi_gap_peak on the BENCH page), and feeding it in as a sub-block offset
+ * would reproduce the main loop's jitter in the audio instead of removing
+ * the block's.
+ *
+ * The honest resolution of this stamp is therefore the POLL, 100 us, not the
+ * tick: a packet that arrived between two polls is dated at the second one.
+ * 100 us is 4.4 frames against the 256 the block quantised to.
+ *
+ * 256 bytes, parallel to the ring rather than packed into the event, because
+ * the event is a fixed 4-byte USB-MIDI packet with no spare bits. */
+static uint32_t midi_in_t[MQ];
 static volatile uint32_t mi_w, mi_r, mo_w, mo_r;
 
 /* WHAT WENT IN, AND WHAT DID NOT. The in-ring had no way of saying it had
@@ -191,6 +209,9 @@ static void midi_in_push(uint32_t pkt)
         return;
     }
     midi_in_q[mi_w % MQ] = pkt;
+    /* Before the publish, like the packet itself: the reader takes the
+     * index first and then both words, so neither can be stale. */
+    midi_in_t[mi_w % MQ] = fm1_ticks();
     RING_PUBLISH();
     mi_w++;
     midi_rx_cnt++;

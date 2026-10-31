@@ -124,9 +124,36 @@
 #ifndef MENV_ON
 #define MENV_ON FM1_MOD_ENVS
 #endif
+/* HOW MANY NOTE EVENTS LAND INSIDE EACH BLOCK, each at its own sample.
+ *
+ * Zero by default, which is the common case by an enormous margin: the
+ * owner's "full sixteenths at 145 BPM" is 9.7 notes a second across three
+ * voices, or 0.06 events a block. Zero therefore has to stay free, and it is
+ * the row every earlier figure in docs/ is comparable with.
+ *
+ * Above zero this prices the SPLIT: each event cuts the voice render in two,
+ * so a block with N events pays N extra loop set-ups per affected voice plus
+ * the enqueue and the drain. The offsets are spread with a stride coprime
+ * with the block so no two events share a sample -- sharing one would merge
+ * two cuts into one and undercount.
+ *
+ * The enqueue is included in the figure and is main-loop work on the device,
+ * not interrupt work: this row is therefore slightly pessimistic about what
+ * the audio ISR itself costs. */
+#ifndef EVENTS
+#define EVENTS 0
+#endif
 
 static fm1::Drone drone;
 static int16_t out[FM1_BLOCK * 2];      /* stereo */
+
+/* A fake 24 MHz counter the probe drives by hand, so an event can be placed
+ * at an exact sample without a real timer. Bound only when EVENTS is set:
+ * with no clock bound the engine stamps everything zero and places
+ * everything at the block boundary, which is what every row measured before
+ * sub-block timing existed. */
+static uint32_t g_tk;
+static uint32_t probe_clock(void) { return g_tk; }
 
 extern "C" {
 void *__dso_handle = 0;
@@ -272,7 +299,30 @@ extern "C" int main(void)
     drone.SnapParams();
 
     int32_t acc = 0;
+#if EVENTS
+    /* Ticks from the start of a block to each event's sample, worked out
+     * ONCE -- the divisions must not land inside the timed loop or the
+     * probe would charge the engine for its own arithmetic. */
+    uint32_t ev_at[EVENTS];
+    uint32_t base = 1u << 20;           /* not zero: block 0 has no previous */
+    for (int e = 0; e < EVENTS; e++) {
+        uint32_t frame = (uint32_t)(23 + e * 61) % FM1_BLOCK;
+        ev_at[e] = (frame * FM1_TS_DEN + (FM1_TS_NUM - 1u)) / FM1_TS_NUM;
+    }
+    fm1_clock_bind(probe_clock);
+    g_tk = base;
+#endif
     for (int b = 0; b < BLOCKS; b++) {
+#if EVENTS
+        for (int e = 0; e < EVENTS; e++) {
+            g_tk = base + ev_at[e];
+            drone.NoteOn((uint8_t)(e % VOICES_ON),
+                         (uint8_t)(40 + e), 100, g_tk);
+        }
+        /* 256 frames of ticks, to the nearest tick. */
+        base += (FM1_BLOCK * FM1_TS_DEN + (FM1_TS_NUM - 1u)) / FM1_TS_NUM;
+        g_tk = base;
+#endif
         for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) out[i] = 0;
         drone.Render(out, FM1_BLOCK);
         for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) acc += out[i];

@@ -28,6 +28,7 @@
 #include "fm1_params.h"
 #include "fm1_lfo.h"
 #include "fm1_rack.h"
+#include "../shared/fm1_clock.h"
 
 /* THREE, not four.
  *
@@ -183,6 +184,41 @@ struct DroneVoice {
      * is inequality, never ordering. */
     uint8_t      strikes;
 
+    /* --- THE AUDIO-RATE HALF OF A NOTE, WAITING FOR ITS SAMPLE -----------
+     *
+     * A note event has two halves and they belong at different rates.
+     *
+     * The CONTROL half -- pitch, velocity, the gate level, the strike
+     * counter, the note's random draws -- is read by the block prologue:
+     * ModBlock, the modulation envelopes and the LFO retriggers all run
+     * once a block, before any voice, and they must see a note on exactly
+     * the block it is applied to. That half still lands in the prologue,
+     * unchanged, in queue order.
+     *
+     * The AUDIO half is the envelope gate and the oscillator strike -- the
+     * two things that decide WHEN the note is heard. Those are deferred to
+     * the sample the player actually hit, and this is where they wait:
+     * one entry is (offset << 3) | action, action being the NA_* bits in
+     * fm1_drone.cc.
+     *
+     * PER VOICE, not one shared list, and that is what makes the second
+     * core safe: a voice job touches no state outside [lo, hi), so the
+     * events it applies have to live inside the voice like everything else
+     * it reads. A shared cursor would be a write race on every note.
+     *
+     * FOUR, and what happens at five. Four note events to ONE voice inside
+     * 5.8 ms is 690 notes a second on a single voice; the owner's "full
+     * sixteenths at 145" is 0.06 events a block across all three. If a
+     * fifth arrives the OLDEST is applied immediately -- at offset 0, in
+     * the prologue, which is exactly where every event landed before this
+     * existed. So the degradation is monotone (never worse than the old
+     * behaviour), it never drops an event, and it never reorders one: the
+     * entries still pending all have offsets at or after the one that was
+     * forced out. */
+#define FM1_NEV 4
+    uint16_t     ev[FM1_NEV];
+    uint8_t      nev;
+
     /* WHAT THE MATRIX IS DELIVERING TO THIS VOICE, Q15 bipolar, one entry
      * per MD_* destination. Rewritten once a block by ModBlock().
      *
@@ -210,9 +246,27 @@ class Drone {
     /* ALL FOUR OF THESE ONLY ENQUEUE. See the PENDING NOTE EVENTS block
      * below: the apply happens at the top of the next Render, inside the
      * audio interrupt, and nothing here writes a structure the renderer
-     * reads. The visible consequence is that a note takes effect at the next
-     * block boundary -- up to 5.805 ms -- rather than at the instant the
-     * main loop asked for it. */
+     * reads. The visible consequence is that a note takes effect ONE BLOCK
+     * after it was enqueued -- 5.805 ms -- rather than at the instant the
+     * main loop asked for it.
+     *
+     * ONE BLOCK, NOT "UP TO" ONE BLOCK, and the difference is the whole of
+     * dsp/shared/fm1_clock.h. Each of these takes a `stamp` -- the bound
+     * clock's tick when the event was RECEIVED -- and the drain turns it
+     * into a sample offset inside the block it lands in, so a note played
+     * 37% of the way through one block is heard 37% of the way through the
+     * next. The delay is a constant and constants are inaudible; it was the
+     * VARIANCE that sounded loose.
+     *
+     * `stamp` defaults to 0, which means "take the bound clock now". That
+     * is right for anything enqueued the moment it happened -- a panel key,
+     * a patch load, a bridge frame. A source whose receipt is earlier than
+     * its enqueue -- USB MIDI arrives in the 10 kHz poll and is handed over
+     * by the main loop, which may be repainting a screen -- passes the tick
+     * it was really received at. With NO CLOCK BOUND every stamp is zero,
+     * every offset is zero, and these behave exactly as they did before
+     * sub-block timing existed. That is the degradation a source that
+     * cannot be stamped gets: offset 0, and no invented position. */
 
     /* MIDI note on: sets pitch, strikes, opens the gate. 14 of Braids' shapes
      * are silent without the strike. */
@@ -224,8 +278,9 @@ class Drone {
      * making each of them say `100` would be fifty edits that assert
      * nothing. 100 is what drone.c transmits for its own keys, so "an
      * internal strike" is one velocity everywhere. */
-    void NoteOn(uint8_t voice, uint8_t note, uint8_t vel = 100);
-    void NoteOff(uint8_t voice);
+    void NoteOn(uint8_t voice, uint8_t note, uint8_t vel = 100,
+                uint32_t stamp = 0);
+    void NoteOff(uint8_t voice, uint32_t stamp = 0);
 
     /* Silence or restore a voice WITHOUT re-striking it. NoteOn re-excites the
      * shape, which is wrong for mute/solo: un-soloing a bowed voice should
@@ -234,7 +289,7 @@ class Drone {
      * The "only on an edge" test that used to live here moved into the
      * drain, where the gate it has to compare against now lives. It is the
      * same test against the same byte; see ApplyNote. */
-    void SetGate(uint8_t voice, uint8_t on);
+    void SetGate(uint8_t voice, uint8_t on, uint32_t stamp = 0);
 
     /* HOW MANY NOTE EVENTS WERE REFUSED BECAUSE THE QUEUE WAS FULL.
      *
@@ -283,7 +338,7 @@ class Drone {
     uint8_t PipeLive() const { return pipe_live_; }
 
     /* Re-excite without changing pitch -- a re-bow rather than a new note. */
-    void Strike(uint8_t voice);
+    void Strike(uint8_t voice, uint32_t stamp = 0);
 
     /* Set a per-voice parameter (index from fm1_params.h, value 0..max). */
     void SetParam(uint8_t voice, uint8_t param, uint8_t value);
@@ -498,9 +553,22 @@ class Drone {
      * applied in order.
      *
      * ONE ENTRY IS ONE WORD: kind in bits 12..10, voice in 9..7, note or
-     * gate in 6..0, VELOCITY in 19..13. Twenty bits, so the whole event is
-     * still a single aligned store -- the producer never publishes a
+     * gate in 6..0, VELOCITY in 19..13, and the ARRIVAL STAMP in 31..20.
+     * Still a single aligned store -- the producer never publishes a
      * half-written event, whatever the interrupt does.
+     *
+     * THE STAMP TOOK THE TWELVE BITS THAT WERE LEFT, which is the whole
+     * reason sub-block timing cost no memory and no second store. It is the
+     * bound clock's tick shifted right by FM1_STAMP_SHIFT; the drain
+     * subtracts the previous block's start stamp and converts the
+     * difference to a frame index. See dsp/shared/fm1_clock.h for the
+     * arithmetic and what it resolves to -- a quarter of a frame, against
+     * an arrival time the 10 kHz USB poll only knows to 4.4 frames.
+     *
+     * A parallel array of full 32-bit stamps would have been 4 KiB of .bss
+     * and, worse, a SECOND STORE to publish one event. The ordering
+     * argument at the bottom of this block rests on the entry being one
+     * word; twelve bits that were already there keeps it that way.
      *
      * IT WAS A HALFWORD, and velocity is why it is not. Thirteen bits left
      * three spare and a velocity is seven, so the choices were to widen the
@@ -601,9 +669,16 @@ class Drone {
     uint16_t   nq_r_;
     uint16_t   nq_drop_;
 
-    void PushNote(uint8_t kind, uint8_t voice, uint8_t arg, uint8_t vel = 0)
+    void PushNote(uint8_t kind, uint8_t voice, uint8_t arg, uint8_t vel = 0,
+                  uint32_t stamp = 0)
     {
         uint16_t w = nq_w_;
+        /* STAMPED HERE, in the producer, because here is where the event
+         * arrived. Taking the clock in the drain would measure when the
+         * interrupt got round to it, which is the quantisation being
+         * removed. A caller with a better answer -- one that was handed the
+         * event by an earlier interrupt -- passes it in. */
+        if (!stamp) stamp = fm1_clock_now();
         if ((uint16_t)(w - nq_r_) >= FM1_NQ) {
             /* Unreachable by the arithmetic above. If it ever happens the
              * NEWEST is what goes: dropping the oldest instead would
@@ -612,7 +687,9 @@ class Drone {
             if (nq_drop_ != 0xFFFFu) nq_drop_++;
             return;
         }
-        nq_[w & FM1_NQ_MASK] = ((uint32_t)vel   << 13) |
+        nq_[w & FM1_NQ_MASK] = (((stamp >> FM1_STAMP_SHIFT)
+                                 & FM1_STAMP_MASK)       << 20) |
+                               ((uint32_t)vel   << 13) |
                                ((uint32_t)kind  << 10) |
                                ((uint32_t)voice <<  7) |
                                 (uint32_t)arg;
@@ -620,13 +697,36 @@ class Drone {
         nq_w_ = (uint16_t)(w + 1u);
     }
 
-    /* Put one queued event into force. The ISR side, and the only place a
-     * note reaches a DSP structure. */
-    void ApplyNote(uint32_t e);
+    /* Put the CONTROL half of one queued event into force, and return the
+     * AUDIO half as NA_* bits for the renderer to apply at its sample. The
+     * ISR side, and the only place a note reaches a DSP structure. */
+    uint8_t ApplyNoteCtl(uint32_t e);
 
-    /* Apply everything queued since the last block, in order. Called at the
-     * top of Render, before DrainPending. */
-    void DrainNotes();
+    /* The audio half: the envelope gate and the oscillator strike. Called
+     * from the voice render at the event's own sample -- and from the drain
+     * itself for an event whose offset is zero, where the two halves
+     * together are byte-for-byte the single ApplyNote this replaced. */
+    void ApplyNoteAud(uint8_t voice, uint8_t act);
+
+    /* Apply everything queued since the last block, in order, and leave
+     * each event's audio half parked on its voice at its sample offset.
+     * Called at the top of Render, before DrainPending. `chunk` is this
+     * block's length: an offset is clamped inside it, so no event can be
+     * left stranded past the end of the render. */
+    void DrainNotes(uint32_t chunk);
+
+    /* WHEN THE PREVIOUS BLOCK BEGAN, as a stored stamp.
+     *
+     * The PREVIOUS one, because an event drained now arrived during it --
+     * that is the whole timeline: stamped in block N, drained at the top of
+     * block N+1, applied at the same fraction through N+1 that it arrived
+     * at through N. Written once per block at the top of Render, read only
+     * by the drain, both inside the audio interrupt: no seam, no barrier.
+     *
+     * Zero when no clock is bound, which makes every difference zero and
+     * every offset zero. */
+    uint32_t   blk_stamp_;
+    uint32_t   blk_stamp_prev_;
 
     /* --- PENDING APPLIES: how a knob reaches the engine ------------------
      *

@@ -143,6 +143,48 @@ static int first_diff_delayed(int16_t (*g)[FM1_BLOCK * 2])
     return -1;
 }
 
+/* --- NOTES THAT LAND INSIDE THE BLOCK ------------------------------------
+ *
+ * The split's contract is "byte-identical to the single-core render", and
+ * sub-block note timing is the first thing that could have made that
+ * meaningless: a note now takes effect at a sample rather than at a block
+ * boundary, and the voices it takes effect on are split across two cores.
+ *
+ * So the contract is RESTATED HERE, stronger rather than weaker: identical
+ * INCLUDING where in the block each note landed. That is a claim worth
+ * making because it is the one a shared cursor would break. The deferred
+ * events live on the voice (DroneVoice::ev), so a voice job reads only its
+ * own, and `which core rendered this voice` cannot move a note by a sample.
+ * If a future change parks them anywhere shared, this is what says so.
+ *
+ * Every block gets one note per voice, each at a DIFFERENT offset, chosen
+ * coprime with the block so no two blocks repeat a pattern -- including
+ * offset 0 and the last frame, which are the two edges of the seam.
+ */
+static uint32_t g_tk;
+static uint32_t split_clock(void) { return g_tk; }
+
+static uint32_t tick_of_frame(uint32_t f)
+{
+    return (f * FM1_TS_DEN + (FM1_TS_NUM - 1u)) / FM1_TS_NUM;
+}
+
+static void render_played(fm1::Drone &d, int16_t (*dst)[FM1_BLOCK * 2])
+{
+    for (int b = 0; b < BLOCKS; b++) {
+        /* Stamped inside block b; drained by the render below, which IS
+         * block b + 1 as far as the clock is concerned. */
+        for (uint8_t v = 0; v < FM1_VOICES; v++) {
+            uint32_t off = ((uint32_t)b * 53u + v * 79u) % FM1_BLOCK;
+            g_tk = tick_of_frame((uint32_t)b * FM1_BLOCK + off);
+            d.NoteOn(v, (uint8_t)(36 + (((uint32_t)b + v * 5u) % 24u)), 100, g_tk);
+        }
+        g_tk = tick_of_frame((uint32_t)(b + 1) * FM1_BLOCK);
+        for (uint32_t i = 0; i < FM1_BLOCK * 2u; i++) dst[b][i] = 0;
+        d.Render(dst[b], FM1_BLOCK);
+    }
+}
+
 static int silent(int16_t (*g)[FM1_BLOCK * 2])
 {
     for (int b = 0; b < BLOCKS; b++)
@@ -205,6 +247,49 @@ int main(void)
         ok(bad < 0, "a lost job still renders identically",
            "the fallback does not reproduce what the worker would have done");
         end();
+    }
+
+    /* --- THE SAME, WITH NOTES INSIDE THE BLOCK ---------------------------
+     *
+     * See render_played above. Every worker mode again, including a lost
+     * job, because a note parked on a voice is state the fallback has to
+     * find exactly where the worker would have. */
+    {
+        printf("\n  notes landing inside the block\n");
+        fm1_clock_bind(split_clock);
+        fm1_par_bind(0);
+        scene(d, FM1_VOICES);
+        render_played(d, ref);
+
+        for (m = 0; m < (int)(sizeof modes / sizeof modes[0]); m++) {
+            int bad;
+            begin(modes[m], -1, 0xC0DEu + (uint32_t)m);
+            scene(d, (uint8_t)(FM1_VOICES - 1));
+            render_played(d, got);
+            bad = first_diff();
+            printf("    %-7s jobs %3ld ran-by-worker %3ld\n",
+                   name(modes[m]), jobs(), ran());
+            if (bad >= 0) printf("      first differing block: %d\n", bad);
+            ok(bad < 0, "identical to the single-core render, notes included",
+               "where a note lands depends on which core rendered its voice");
+            end();
+        }
+        {
+            int bad;
+            begin(PAR_LOSE, 7);
+            scene(d, (uint8_t)(FM1_VOICES - 1));
+            render_played(d, got);
+            bad = first_diff();
+            if (bad >= 0) printf("      first differing block: %d\n", bad);
+            ok(lost() == 1, "one job was lost, as asked", 0);
+            ok(bad < 0, "a lost job re-strikes at the same samples",
+               "the deferred events were consumed by the job that was lost");
+            end();
+        }
+        /* And put the clock back: everything after this is a block-rate
+         * scene, and leaving a clock bound would quietly change what the
+         * pipelined assertions below are measuring. */
+        fm1_clock_bind(0);
     }
 
     /* --- THE RACK, PIPELINED ---------------------------------------------

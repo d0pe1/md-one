@@ -330,6 +330,15 @@ void Drone::Init(uint32_t seed)
     nq_r_    = 0;
     nq_drop_ = 0;
 
+    /* And the per-voice deferred events, for the same reason the pending
+     * mask above is cleared: `nev` decides whether a voice is woken
+     * mid-block, and stack garbage there would strike a voice nobody
+     * played. The entries themselves are not cleared -- nev == 0 means
+     * none of them is readable. */
+    for (uint8_t v = 0; v < FM1_VOICES; v++) v_[v].nev = 0;
+    blk_stamp_      = 0;
+    blk_stamp_prev_ = 0;
+
     /* A different seed each, or four S&H modes would step in lockstep and
      * read as one modulator wired four ways. */
     for (uint8_t n = 0; n < FM1_LFOS; n++) {
@@ -538,7 +547,7 @@ void Drone::ApplyPitch(uint8_t v)
  * The voice bound check stays HERE rather than in the drain: a bad index is
  * the caller's mistake and there is no reason to carry it across the seam.
  */
-void Drone::NoteOn(uint8_t voice, uint8_t note, uint8_t vel)
+void Drone::NoteOn(uint8_t voice, uint8_t note, uint8_t vel, uint32_t stamp)
 {
     if (voice >= FM1_VOICES) return;
     /* CLAMPED, not dropped and not masked. The entry carries seven bits, so
@@ -556,25 +565,25 @@ void Drone::NoteOn(uint8_t voice, uint8_t note, uint8_t vel)
      * this far is a caller that meant a silent strike, and silently turning
      * it into a release would be the engine second-guessing the panel. */
     if (vel > 127u) vel = 127u;
-    PushNote(NEV_NOTE_ON, voice, note, vel);
+    PushNote(NEV_NOTE_ON, voice, note, vel, stamp);
 }
 
-void Drone::NoteOff(uint8_t voice)
+void Drone::NoteOff(uint8_t voice, uint32_t stamp)
 {
     if (voice >= FM1_VOICES) return;
-    PushNote(NEV_NOTE_OFF, voice, 0);
+    PushNote(NEV_NOTE_OFF, voice, 0, 0, stamp);
 }
 
-void Drone::SetGate(uint8_t voice, uint8_t on)
+void Drone::SetGate(uint8_t voice, uint8_t on, uint32_t stamp)
 {
     if (voice >= FM1_VOICES) return;
-    PushNote(NEV_GATE, voice, on ? 1u : 0u);
+    PushNote(NEV_GATE, voice, on ? 1u : 0u, 0, stamp);
 }
 
-void Drone::Strike(uint8_t voice)
+void Drone::Strike(uint8_t voice, uint32_t stamp)
 {
     if (voice >= FM1_VOICES) return;
-    PushNote(NEV_STRIKE, voice, 0);
+    PushNote(NEV_STRIKE, voice, 0, 0, stamp);
 }
 
 /* --- notes: the interrupt's half -------------------------------------------
@@ -584,7 +593,23 @@ void Drone::Strike(uint8_t voice)
  * than staying behind is SetGate's edge test, which has to be here now: it
  * compares against v_[].gate, and v_[].gate is on this side of the seam.
  */
-void Drone::ApplyNote(uint32_t e)
+/* The audio-rate half of a note event, as bits.
+ *
+ * Three of them, because there are exactly three things in ApplyNote that
+ * decide WHEN a note is heard rather than WHAT it is: open the envelope
+ * gate, close it, and excite the oscillator. Everything else a note does --
+ * pitch, velocity, the strike counter, the random draws -- is read by the
+ * block prologue and has to stay there. */
+enum { NA_NONE = 0u, NA_GATE = 1u, NA_GATEV = 2u, NA_STRIKE = 4u };
+
+void Drone::ApplyNoteAud(uint8_t voice, uint8_t act)
+{
+    DroneVoice &d = v_[voice];
+    if (act & NA_GATE)   fm1_env_gate(&d.env, (uint8_t)((act & NA_GATEV) ? 1u : 0u));
+    if (act & NA_STRIKE) d.osc.Strike();
+}
+
+uint8_t Drone::ApplyNoteCtl(uint32_t e)
 {
     uint8_t kind  = (uint8_t)((e >> 10) & 7u);
     uint8_t voice = (uint8_t)((e >>  7) & 7u);
@@ -633,15 +658,17 @@ void Drone::ApplyNote(uint32_t e)
          * sliding up from note 0 on the first keypress is not portamento,
          * it is a swoop nobody asked for. */
         if (!d.pitch_now) d.pitch_now = d.pitch_base;
-        fm1_env_gate(&d.env, 1);
+        /* ApplyPitch where fm1_env_gate used to be, and the swap is safe
+         * because the two share no state: ApplyPitch writes pitch_base, the
+         * oscillator's pitch, the filter keys and the slot keys, and
+         * touches the envelope at no point. The gate and the strike leave
+         * here as NA_* bits so the renderer can place them. */
         ApplyPitch(voice);
-        d.osc.Strike();
-        break;
+        return (uint8_t)(NA_GATE | NA_GATEV | NA_STRIKE);
 
     case NEV_NOTE_OFF:
         d.gate = 0;
-        fm1_env_gate(&d.env, 0);
-        break;
+        return NA_GATE;
 
     case NEV_GATE:
         /* ONLY ON AN EDGE.
@@ -668,14 +695,12 @@ void Drone::ApplyNote(uint32_t e)
          * already raised the gate by the time this runs, so the SetGate is
          * the no-op it has always been -- where a producer-side test would
          * have had to guess at state it could not see. */
-        if (d.gate == arg) break;
+        if (d.gate == arg) return NA_NONE;
         d.gate = arg;
-        fm1_env_gate(&d.env, arg);
-        break;
+        return (uint8_t)(NA_GATE | (arg ? NA_GATEV : 0u));
 
     default:    /* NEV_STRIKE */
-        d.osc.Strike();
-        break;
+        return NA_STRIKE;
     }
 }
 
@@ -684,16 +709,66 @@ void Drone::ApplyNote(uint32_t e)
  * Five instructions against a block of 1,393,152. There is no scan, nothing
  * proportional to FM1_NQ and nothing proportional to the voice count -- an
  * empty queue is nq_r_ == nq_w_ and that is the whole test. */
-void Drone::DrainNotes()
+void Drone::DrainNotes(uint32_t chunk)
 {
     while (nq_r_ != nq_w_) {
+        uint32_t e, off;
+        uint8_t  act, voice;
+
         /* THE INDEX, THEN WHAT IT NAMES -- the matching half of PushNote's
          * publish. Without it the compiler may hoist the nq_[] load above
          * the nq_w_ load and apply a halfword the main loop had not
          * finished storing. */
         FM1_PUBLISH();
-        ApplyNote(nq_[nq_r_ & FM1_NQ_MASK]);
+        e = nq_[nq_r_ & FM1_NQ_MASK];
         nq_r_ = (uint16_t)(nq_r_ + 1u);
+
+        act = ApplyNoteCtl(e);
+        if (!act) continue;                 /* a gate that was already there */
+
+        voice = (uint8_t)((e >> 7) & 7u);
+        {
+            DroneVoice &d = v_[voice];
+
+            /* WHERE IN THE BLOCK. The event's stamp minus the stamp the
+             * PREVIOUS block started at, which is the block it arrived
+             * during -- see fm1_clock.h for why that difference is the same
+             * fraction of THIS block.
+             *
+             * A difference at or past the block is an event that is already
+             * more than a block old: the main loop was held up, by a
+             * repaint or by a flash write, and the note is late rather than
+             * early. Those go to ZERO -- applied as soon as possible --
+             * because delaying a late note further is the one thing nobody
+             * could want. It is also what every event got before this
+             * existed, so the stalled case degrades to the old behaviour
+             * exactly. */
+            off = fm1_stamp_frames(e >> 20, blk_stamp_prev_ >> FM1_STAMP_SHIFT);
+            if (off >= chunk) off = 0;
+
+            if (off == 0) { ApplyNoteAud(voice, act); continue; }
+
+            /* NEVER BACKWARDS. Two stamps can land out of order -- a 10 kHz
+             * poll and a main-loop enqueue are different clocks' worth of
+             * jitter on the same timeline -- and the one thing this must not
+             * do is reorder what the player did. An offset behind the last
+             * one recorded is pulled forward to it: the pair then lands on
+             * the same sample, in queue order, which is the old behaviour
+             * for that pair and nothing worse. */
+            if (d.nev && (uint32_t)(d.ev[d.nev - 1] >> 3) > off)
+                off = (uint32_t)(d.ev[d.nev - 1] >> 3);
+
+            /* Full: the oldest gives up its offset so this one can keep
+             * its own. See FM1_NEV in fm1_drone.h -- nothing is dropped and
+             * nothing is reordered, the forced-out event merely lands where
+             * every event used to. */
+            if (d.nev >= FM1_NEV) {
+                ApplyNoteAud(voice, (uint8_t)(d.ev[0] & 7u));
+                for (uint8_t k = 1; k < FM1_NEV; k++) d.ev[k - 1] = d.ev[k];
+                d.nev--;
+            }
+            d.ev[d.nev++] = (uint16_t)((off << 3) | act);
+        }
     }
 }
 
@@ -1928,11 +2003,47 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
 
     for (uint8_t vi = lo; vi < hi; vi++) {
             DroneVoice &d = v_[vi];
+
+            /* WHERE THIS VOICE STARTS IN THE BLOCK, and which of its
+             * deferred events it has already spent getting there.
+             *
+             * Zero and none for a voice that is already sounding: it
+             * renders the whole block and its events land inside the loop
+             * below, at their own samples. */
+            uint32_t vstart = 0;
+            uint8_t  ei = 0;
+
             /* NOT `if (!gate) continue`. That stopped a voice mid-waveform
              * -- a step straight to zero, which is a click on every mute.
              * A closed voice keeps rendering until its RELEASE has run out,
              * and only then costs nothing. */
-            if (fm1_env_idle(&d.env)) continue;
+            if (fm1_env_idle(&d.env)) {
+                /* AN IDLE VOICE WITH A NOTE COMING IS NOT IDLE, and it must
+                 * not be skipped -- that is the whole of "wake it at the
+                 * right sample, not at the top".
+                 *
+                 * It starts at the sample that opens its gate, and not one
+                 * earlier. An idle envelope returns zero for every frame
+                 * before that, so the frames [0, vstart) are silence that
+                 * would cost a full voice render to produce: the filters,
+                 * the slots, the oscillator and the pan, 256 times, for a
+                 * bus contribution of exactly nothing. Skipping them also
+                 * keeps the filter and slot state frozen across the gap,
+                 * which is what an idle voice has always done -- the old
+                 * `continue` did not tick them either.
+                 *
+                 * Events BEFORE that sample still happen. A strike on a
+                 * silent voice is inaudible but it is the oscillator's
+                 * state, and dropping it would lose the excitation that
+                 * fourteen of Braids' shapes need. */
+                while (ei < d.nev &&
+                       (d.ev[ei] & (NA_GATE | NA_GATEV)) != (NA_GATE | NA_GATEV)) {
+                    ApplyNoteAud(vi, (uint8_t)(d.ev[ei] & 7u));
+                    ei++;
+                }
+                if (ei >= d.nev) continue;      /* nothing opens it: still idle */
+                vstart = (uint32_t)(d.ev[ei] >> 3);
+            }
 
             /* --- block-rate control -------------------------------------
              * Timbre and pitch move once per block. At 5.8 ms that is far
@@ -2279,10 +2390,13 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
              * Both are needed and they fix different things.
              *
              * Analog shapes never draw, so this costs them a store and a
-             * load per block and nothing else. */
-            stmlib::Random::Seed(d.rng);
-            d.osc.Render(d.scratch, chunk);
-            d.rng = stmlib::Random::state();
+             * load per block and nothing else.
+             *
+             * The swap WRAPS THE WHOLE SEGMENT LOOP below rather than one
+             * Render call, because the render is now split at every event
+             * -- and the block-rate code between here and there draws from
+             * nothing, so where the seed lands relative to it cannot be
+             * heard. */
 
             /* --- per-sample: F1, VCA, F2, pan ---------------------------- */
             int32_t lvl = d.p[P_LEVEL];                 /* 0..127 */
@@ -2392,7 +2506,56 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
                 sl_on[si] = !fm1_slot_idle(&d.sl[si]);
 
             int32_t pk = 0;                             /* post-fader peak */
-            for (uint32_t i = 0; i < chunk; i++) {
+
+            /* --- THE SUB-BLOCK SEAM -------------------------------------
+             *
+             * The block is cut at every sample a note is due on this voice,
+             * and the gate or the strike is applied between the pieces. The
+             * envelope and the oscillator then do the rest themselves: the
+             * VCA opens at exactly that frame because the envelope is
+             * ticked per sample anyway, and the oscillator restarts there
+             * because the strike lands between two of its renders.
+             *
+             * WHAT IS *NOT* SPLIT, and deliberately. Everything above this
+             * line is block rate and stays block rate: the matrix, the
+             * LFOs, the modulation envelopes, the slew, the pending-apply
+             * drain, the filter and slot setters, the timbre and the pitch.
+             * Running those per sub-block would buy nothing -- they are
+             * slewed, so 172 Hz is already finer than anything audible on
+             * them -- and would cost the whole fixed per-block overhead
+             * again for every note. ModBlock in particular runs before any
+             * voice BY DESIGN: that ordering is what makes a cycle in the
+             * matrix a 172 Hz recurrence rather than an algebraic loop, and
+             * splitting the voice render does not touch it.
+             *
+             * WHAT IT COSTS WITH NO EVENT, which is every block but a
+             * handful: one compare against d.nev, one branch, one loop
+             * iteration. The inner loop below is not touched at all -- no
+             * per-sample test was added to it, which is why a note costs an
+             * extra loop set-up rather than 256 extra compares.
+             *
+             * d.osc.Render buffers across calls (dsp/mi/fm1_braids.cc), so
+             * rendering a block as two pieces gives the SAME SAMPLES as
+             * rendering it as one. The one residual is the strike itself:
+             * up to eleven samples of already-generated oscillator output
+             * may be waiting in that buffer, so an excitation can be up to
+             * 0.25 ms late. That is the strike flag, not the gate -- the
+             * VCA still opens on the exact frame -- and 0.25 ms against the
+             * 5.8 ms this removes is where it should sit. */
+            uint32_t s0 = vstart;
+
+            stmlib::Random::Seed(d.rng);
+            while (s0 < chunk) {
+              uint32_t s1;
+              /* everything due at or before this frame, in queue order */
+              while (ei < d.nev && (uint32_t)(d.ev[ei] >> 3) <= s0) {
+                  ApplyNoteAud(vi, (uint8_t)(d.ev[ei] & 7u));
+                  ei++;
+              }
+              s1 = ei < d.nev ? (uint32_t)(d.ev[ei] >> 3) : chunk;
+              if (s1 > chunk) s1 = chunk;
+              d.osc.Render(d.scratch + s0, (size_t)(s1 - s0));
+              for (uint32_t i = s0; i < s1; i++) {
                 /* OSC -> F1 -> VCA -> F2. The VCA sits BETWEEN the filters by
                  * design (SIGNAL_PATH.md OPEN-2): F2 in a resonant mode rings
                  * on after the voice stops, like a struck string. The cost is
@@ -2430,7 +2593,10 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
                  * end is the whole point. */
                 a_vout[2 * i]     = (s * gl_q12) >> Q12_BITS;
                 a_vout[2 * i + 1] = (s * gr_q12) >> Q12_BITS;
+              }
+              s0 = s1;
             }
+            d.rng = stmlib::Random::state();
 
             /* --- the cables -----------------------------------------
              *
@@ -2449,11 +2615,17 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
                 if      (DEST_IS_FX(dst))  sink = a_fxin[DEST_FX_IDX(dst)];
                 else if (DEST_IS_MIX(dst)) sink = a_mixin[DEST_MIX_IDX(dst)];
 
+                /* FROM vstart, NOT FROM ZERO. A voice woken mid-block never
+                 * wrote a_vout before its first sample -- those frames hold
+                 * the PREVIOUS voice's output, and adding them would smear
+                 * one voice into another's cable. Starting here is also
+                 * what makes the skipped frames free rather than merely
+                 * silent: nothing is cleared and nothing is summed. */
                 if (g >= 127)
-                    for (uint32_t i = 0; i < chunk * 2u; i++)
+                    for (uint32_t i = vstart * 2u; i < chunk * 2u; i++)
                         sink[i] += a_vout[i];
                 else
-                    for (uint32_t i = 0; i < chunk * 2u; i++)
+                    for (uint32_t i = vstart * 2u; i < chunk * 2u; i++)
                         sink[i] += (a_vout[i] * g) >> 7;
             }
 
@@ -2816,7 +2988,16 @@ void Drone::Render(int16_t *out, uint32_t n)
          * It also has to run before the modulation envelopes below, which
          * read DroneVoice::strikes -- a note applied after them would be
          * heard this block and seen by its envelopes the next one. */
-        DrainNotes();
+        /* WHEN THIS BLOCK BEGAN, before anything is drained out of it. The
+         * previous reading is kept because that is the block the events
+         * about to be drained arrived during, and the difference between an
+         * event's stamp and it is the event's position inside this block.
+         * Two words and one clock read a block; with no clock bound it is
+         * two stores of zero. */
+        blk_stamp_prev_ = blk_stamp_;
+        blk_stamp_ = fm1_clock_now();
+
+        DrainNotes(chunk);
 
         DrainPending();
 
@@ -3103,6 +3284,19 @@ void Drone::Render(int16_t *out, uint32_t n)
                 }
             }
         }
+        /* THE EVENTS ARE SPENT, and they are cleared HERE rather than
+         * inside RenderVoiceRange.
+         *
+         * fm1_par.h's contract is that a voice job may be run twice -- the
+         * worker can decline or be lost and this core takes it back -- so a
+         * job must not CONSUME anything it needs on the second pass. The
+         * deferred events are an INPUT to the job, exactly like the voice's
+         * parameters: leave them in place and a re-run strikes at the same
+         * samples, clear them inside and a re-run renders the block with
+         * the notes missing. They are released once the voice stage as a
+         * whole is finished, on this core, with nothing outstanding. */
+        for (uint8_t v = 0; v < FM1_VOICES; v++) v_[v].nev = 0;
+
         pipe_live_ = (uint8_t)piped;
 
         /* --- the FX patchbay ----------------------------------------------
@@ -3181,7 +3375,32 @@ void Drone::Render(int16_t *out, uint32_t n)
 __thread uint32_t fm1_host_core_id;
 #endif
 
+/* --- the clock seam -------------------------------------------------------
+ *
+ * Here for the same reason the worker seam below is: the firmware links this
+ * object already, so binding a clock needs no build change anywhere, and the
+ * GPL-3.0 timer on the other side of the pointer never meets a C++ symbol
+ * from this MIT tree.
+ *
+ * The ratio the conversion is written in is checked here rather than in the
+ * header, because a static assertion belongs where it is compiled once. If
+ * the tick or the frame rate is ever redefined and the fraction is not, this
+ * fails to build instead of mis-placing every note by a few percent. */
+static_assert(FM1_TICK_HZ / FM1_TS_DEN == FM1_SAMPLE_HZ / FM1_TS_NUM &&
+              FM1_TICK_HZ % FM1_TS_DEN == 0u &&
+              FM1_SAMPLE_HZ % FM1_TS_NUM == 0u,
+              "FM1_TS_NUM/FM1_TS_DEN is not FM1_SAMPLE_HZ/FM1_TICK_HZ");
+
 extern "C" {
+
+uint32_t (*fm1_clock)(void) = 0;
+
+/* IN FLASH, for the reason fm1_par_bind below is: called once, from boot
+ * code that runs from XIP, and a direct call into RAMTEXT does not reach. */
+void __attribute__((section(".text.fm1par_clock"))) fm1_clock_bind(uint32_t (*ticks)(void))
+{
+    fm1_clock = ticks;
+}
 
 static int fm1__par_off_on(void) { return 0; }
 static int fm1__par_off_run(void (*fn)(uint32_t), uint32_t arg)

@@ -167,10 +167,21 @@ void fm1_drone_init(void)
 
 /* THE FOUR NOTE CALLS ONLY ENQUEUE, as of the pending-note-event change.
  *
- * What drone.c sees: a note, a gate or a strike takes effect at the start of
- * the next audio block rather than on the spot -- up to 5.805 ms later, and
- * never in the middle of a block the interrupt is already rendering. Nothing
- * on the firmware side has to change for that:
+ * What drone.c sees: a note, a gate or a strike takes effect ONE BLOCK after
+ * it was handed over -- 5.805 ms, and never in the middle of a block the
+ * interrupt is already rendering. Nothing on the firmware side has to change
+ * for that:
+ *
+ * IT USED TO READ "UP TO 5.805 ms", and the "up to" was the problem. An
+ * event applied at the next block boundary waits for however much of the
+ * block was left when it arrived, which is a different number every time;
+ * what a player hears from that is not latency but LOOSENESS. The engine
+ * now places each event at the sample it was received at, inside the block
+ * it lands in (dsp/shared/fm1_clock.h), so the delay is a constant. The two
+ * stamped entry points below are for the one source whose arrival is
+ * earlier than its hand-over -- USB MIDI waits in a ring for the main
+ * loop -- and everything else is stamped at the call, which is when it
+ * happened.
  *
  *   - apply_gates() reaches exactly the same state. It loops every voice and
  *     calls set_gate unconditionally, and the "only on an edge" test that
@@ -201,6 +212,10 @@ int32_t fm1_drone_env_value(uint8_t n)       { return g_drone.EnvValue(n); }
 uint8_t fm1_drone_env_stage_mod(uint8_t n)   { return g_drone.ModEnvStage(n); }
 uint8_t fm1_drone_scope(uint8_t i)           { return g_drone.Scope(i); }
 void fm1_drone_set_gate(uint8_t v, uint8_t on) { g_drone.SetGate(v, on); }
+void fm1_drone_note_on_at(uint8_t v, uint8_t n, uint8_t vel, uint32_t when)
+{ g_drone.NoteOn(v, n, vel, when); }
+void fm1_drone_set_gate_at(uint8_t v, uint8_t on, uint32_t when)
+{ g_drone.SetGate(v, on, when); }
 
 void fm1_drone_set_param(uint8_t v, uint8_t p, uint8_t val) { g_drone.SetParam(v, p, val); }
 uint8_t fm1_drone_get_param(uint8_t v, uint8_t p)           { return g_drone.GetParam(v, p); }
