@@ -390,7 +390,11 @@ screen are now one lookup rather than two that agree today. The rule is
 through `K_MODTGT` and deliberately leaves out `K_ROOM`, `K_FXPOLE`,
 `K_DMODE`, `K_BITS`, `K_SRATE` and `K_CURVE`: those are 128-step controls
 that happen to print a word, and handing a host 128 labels for a reverb's
-`DECAY` would be a lie about what the control is.
+`DECAY` would be a lie about what the control is. Three of those six —
+`K_BITS`, `K_SRATE` and `K_CURVE` — are 128-step *quantities* and get a
+**value** set instead, below; `K_ROOM`, `K_FXPOLE` and `K_DMODE` get
+neither, and `test_blocks.cc` names exactly those three so a fourth cannot
+appear by accident.
 
 **No new name table exists anywhere.** The sets point at `FM1_FMODE_NAME`,
 `FM1_FXNAME`, `FM1_DESTNAME`, `FM1_LFO_MODE_NAME`, `FM1_MODSRC_NAME`,
@@ -465,6 +469,125 @@ that not one of the kinds an FX slot resolves to through `FM1_FX_PKIND` is
 an enumeration, so a label set and the dynamic contract cannot collide. The
 day a slot's kind becomes one, that assertion fires.
 
+### The other half: what a position is WORTH
+
+The label sets answer *"what is step 4 of SOURCE called"*. They do not touch
+the complaint behind them, which the owner put plainly: **the interface is
+0–127 almost everywhere, and `072` is the knob reading its own position
+back.** A plugin that showed `F1 CUT 72` was showing the same nothing the
+panel showed before `ui_fmt` learned units.
+
+**The panel has always known.** It prints `1.2 kHz`, `540 ms`, `0.21 Hz`,
+`-12 cents`. What it could not do was say so to anybody else: the maps behind
+those are `fm1_lfo_mhz[]`, `fm1_crush_hz[]`, `fm1_fx_delay_tab[]` and
+`fm1_rv_rt60_cs()` — generated tables in `dsp/`, which a plugin does not link
+and must not copy. A mirrored table is exactly what this protocol exists to
+delete, and a wrong number is worse than no number: *"540 ms" that is really
+118 ms is a lie with a unit on it.*
+
+```
+05 VSET   set, flags, kind, dec, fmt, total, first, n, unitlen, unit..., value x n
+```
+
+and every `02` CTRL gains a **second** appended byte, after the label-set
+one, naming the value set its numbers come from (0 = none). Same append-only
+rule, one byte further on: a host written before this reads the name and the
+label byte, reaches `LEN`, and stops.
+
+**Numbers, not strings, because the numbers are exact.** Each value is a
+scaled integer in a canonical unit and `dec` says how scaled —
+`shown = value / 10^dec`, then `unit`. `K_HZ` ships milli-hertz with `dec` 3,
+so 1,046,500 is 1046.500 Hz, and whether the host draws that `1.0 kHz` or
+`1046 Hz` is a printf choice rather than data. 128 integers is fewer bytes
+than 128 four-character strings *and* more use: a number can be drawn as a
+curve, compared and automated. `fmt` carries the field width in bytes in its
+low nibble and bit 7 for signed; values follow little-endian, two's
+complement. **The width is scanned off the real table** by
+`fm1_quant_width()` rather than declared, so a regenerated sweep widens its
+own field instead of truncating into a plausible wrong number.
+
+**One function, asked by both.** `dsp/engine/fm1_quant.h` is MIT and is what
+`ui_fmt` now formats from — five formatters in `ui.c`, each carrying its own
+knob-to-quantity map, became five calls. This is the same move the thirteen
+name-array cases made when the label sets arrived, and for the same reason: a
+number on the wire and a number on the panel are one lookup, not two that
+agree today. `dsp/tests/test_blocks.cc` holds the claims.
+
+**The scale is chosen so that interpolating in it is the panel's own
+arithmetic**, which is why the units are not the obvious ones. Envelope times
+are *micro*-milliseconds because `fm1_env_ms[]` is whole milliseconds and the
+Q8 fine layer moves a reading between two of them — a host handed whole
+milliseconds could not reproduce `1.133ms`. Cutoffs are milli-hertz because
+the accumulator resolves 1/128 of a semitone, half a hertz at 1 kHz. Six of
+the kinds carry that fine layer and their sets are flagged `FINE`
+(`FM1_QF_INTERP`): between two published entries the reading moves linearly,
+**in the set's own unit**, which is literally `fm1_quant_q8()`.
+
+Measured on the device — 13 sets, 1,518 numbers, referenced by 195 of the 498
+controls (a patch with a DELAY and a CRUSH loaded; a REVERB adds two more):
+
+| set | kind | unit | steps | | 0 … mid … max |
+|---|---|---|---|---|---|
+| 1 | PCT | % | 128 | | 0% … 49% … 100% |
+| 2 | BIP | — | 128 | FINE | −64.0 … −1.0 … 63.0 |
+| 3 | CENTS | C | 101 | FINE | −50.0C … 0.0C … 50.0C |
+| 4 | OCT | oct | 9 | | −4oct … 0oct … 4oct |
+| 5 | HZ | Hz | 128 | FINE | 12.956Hz … 493.710Hz … 19889.344Hz |
+| 6 | MS | ms | 128 | FINE | 1.000ms … 122.000ms … 32407.000ms |
+| 7 | MS (HOLD) | ms | 128 | FINE | 0.000ms … 26.439ms … 7045.102ms |
+| 8 | RATE | Hz | 128 | FINE | 0.010Hz … 0.434Hz … 20.000Hz |
+| 9 | SRATE | Hz | 128 | | 200Hz … 2908Hz … 44100Hz |
+| 10 | BITS | bit | 128 | | 2bit … 8bit … 16bit |
+| 11 | DMS | ms | 128 | FINE | 10.000ms … 119.501ms … 1485.351ms |
+| 12 | RVMS | ms | 128 | | 0ms … 91ms … 185ms |
+| 13 | CURVE | — | 128 | | −127 … −1 … 127 |
+| 14 | SLEW | % | 128 | | 0.000% … 24.608% … 100.000% |
+| 15–18 | RVSEC | s | 128 | **SNAP** | one per FX channel |
+
+**Two millisecond sets, because HOLD is not timed like the other four.**
+`fm1_env_ms[]` is a *settle* time, about 4.6 time constants; HOLD is a plain
+sample counter exactly **one** time constant long, and printing it from the
+settle table makes the knob lie by that factor. `ui_fmt` caught that for the
+VCA envelope by testing `id == P_HOLD` — a **voice** index, so it was false
+for all four *modulation* envelopes' HOLD knobs, and the MENV page has been
+printing their hold 4.6× too long for as long as those envelopes have
+existed. The question is asked by scope and index now
+(`fm1_quant_ms_ctx()`), once, for both; the panel bug fell out of the fix.
+At knob 64: **28.843 ms held** against **133.000 ms** settling.
+
+### Which of them are context-dependent
+
+**One, and the test says so.** `test_blocks.cc` asserts that exactly one kind
+carries `FM1_QF_DYNAMIC`, so a second one cannot be added without saying so.
+
+**`K_RVSEC` — the reverb's DECAY — is a time only once you know the ROOM.**
+The four rooms' loops differ by 2.7× and their RT60s by sixteen, so the same
+knob is 17.8 s in ROOM and 54.9 in HALL. It is therefore **one set per FX
+channel**, computed from that channel's own ROOM knob through the same
+`ui_fx_room()` the FX page and the matrix target already read, and the set
+carries `BR_VF_DYNAMIC` — the contract `BR_EF_DYNAMIC` and `BR_CF_DYNAMIC`
+already state. Driven on the device, `DESCRIBE FX 0` with a REVERB loaded:
+
+```
+  ROOM knob  16 -> set 15 ROOM     SNAP  DECAY 0 0.56s   64 1.74s   127 17.81s
+  ROOM knob  48 -> set 15 PLATE    SNAP  DECAY 0 0.84s   64 3.94s   127 41.47s
+  ROOM knob  80 -> set 15 HALL     SNAP  DECAY 0 1.10s   64 5.67s   127 54.88s
+  ROOM knob 120 -> set 15 SHIMMER  SNAP  DECAY 0 0.71s   64 1.86s   127  2.91s
+```
+
+**The FX slot kinds are context-dependent in a different way and were already
+covered.** Whether a slot *is* a `K_DMS` or a `K_SRATE` follows the channel's
+loaded TYPE, which is `BR_CF_DYNAMIC` on the control record — and the value
+reference is on that record, beside the kind, so it is inside the same
+snapshot. The *tables* for those kinds are constants: `fm1_crush_hz[]` does
+not change when a type does. So a host re-reads `DESCRIBE FX <channel>` when
+a TYPE or a ROOM moves, which it already does for the name, and it gets the
+new value reference and (for a reverb) the new decay table in the same 25
+records.
+
+**Everything else is a pure function of its own knob** and may be cached
+against the descriptor revision like any other part of the walk.
+
 ### The descriptor revision
 
 **Closed.** A plugin caches the walk to disk and could not tell whether the
@@ -503,6 +626,21 @@ Both halves measured on the device:
 | as shipped | `072F` |
 | `FX1 TYPE` driven through REVERB, DELAY, CHORUS, OFF | `072F` at every one |
 | one control renamed (`SPREAD` → `SPRED`), nothing else, reflashed | **`2605`** |
+| before the value sets (read off the device) | `3CC0` |
+| after them, nothing else changed | **`7C62`** |
+
+The value sets are in the digest the same way the label sets are, and the
+dynamic one is excluded the same way: `br_desc_vset` emits a `BR_VF_DYNAMIC`
+set's header — id, flags, kind, scale, unit, count — without its numbers, so
+turning the ROOM knob cannot move the revision while a regenerated
+`FM1_RV_RT60CS` still would.
+
+**The digest reaches further than any one reply, and only here.** A reply
+ships the crusher's rate table only while a CRUSH is loaded; the digest marks
+it from `FM1_FX_PKIND` whatever is loaded, because a regenerated
+`fm1_crush_hz[]` invalidates a cached profile whether or not the instrument
+happens to have a crusher in it today. One branch in the walk's collection
+pass does it, and it depends on the firmware alone.
 
 Every count in INFO is identical across that rename — 3 voices, 62, 312, 691
 bytes, 10 blocks, magic `0xE7`. The thing the counts cannot see, the
@@ -520,6 +658,43 @@ MIDI gap means something (with nothing arriving it reports idle time):
 | `FX` block, before / after | 1,885 / 2,103 | 17 / 19 | 0.031 / 0.034 s | |
 | `FX 1` — the TYPE-change refresh | 524 / **667** | 5 / 6 | 0.009 / 0.012 s | |
 | `MD` block — the 140 targets | 2,341 / **3,937** | 21 / 36 | 0.038 / 0.065 s | |
+
+### What the units cost
+
+Measured the same way, on the same instrument, either side of one flash —
+and with the idle floor taken first, because a gap figure is only a claim
+about the walk if you know what the gap is *without* one:
+
+| | bytes | frames | wall | worst MIDI gap |
+|---|---|---|---|---|
+| CC flowing, **no** DESCRIBE at all | — | — | — | 1.402 ms |
+| whole instrument, before | 13,019 | 117 | 0.233 s | 3.511 ms |
+| whole instrument, after | **17,561** | **157** | **0.256 s** | **2.601–2.609 ms** |
+| `FX` block, before / after | 2,096 / **3,235** | 19 / 29 | 0.039 / 0.049 s | |
+| `FX 1` — the TYPE-change refresh | 663 / **1,291** | 6 / 12 | 0.012 / 0.020 s | |
+| `MD` block | 4,605 / **5,022** | 42 / 45 | 0.085 / 0.077 s | |
+
+**The walk grew 35% and the worst MIDI gap did not, for the same reason it
+did not last time**: `br_desc_flush` drains MIDI once per frame, so the gap
+is bounded by a *single* send and not by the length of the walk. Forty more
+frames is forty more drains, not a longer one — and the measurement says so
+directly, because the walk adds about 1.2 ms over a 1.4 ms idle floor, which
+is one frame and not 157. 0 dropped events, 0 held, 0 late audio blocks
+throughout. (The 3.5 ms "before" reading was taken with a second host
+active on the port; the three "after" readings are 2.601, 2.604, 2.605,
+2.607 and 2.609 ms. Either way nothing grew.)
+
+Of the 4,542 added bytes, **498 are the one value-reference byte on each
+control** and the rest are the thirteen tables, each sent once: 512 for
+`HZ`, 512 for `MS`, 384 each for `MS (HOLD)`, `DMS` and `SLEW`, 256 each for
+`BIP`, `RATE` and `SRATE`, 202 for `CENTS`, 128 each for `PCT`, `BITS` and
+`CURVE`, 9 for `OCT`, plus ~12 bytes of header per chunk. A reverb adds 128
+for `RVMS` and 256 per channel for `RVSEC`.
+
+**The flash cost is 1,928 bytes** — 227,540 → 229,468 of 581,564 — and none
+of it is a table: `fm1_quant.h` reads the tables that were already linked
+(`fm1_env_ms[]`, `fm1_lfo_mhz[]`, `fm1_crush_hz[]`, `fm1_fx_delay_tab[]`,
+`FM1_RV_RT60CS[][]`) and the five formatters it replaced in `ui.c` went away.
 
 The target map has since gone **140 → 203** (the modulators as destinations).
 The `MODTGT` set's own cost, counted off the packer rather than measured on
@@ -628,13 +803,15 @@ original surface changed, and bumping it would make a host that checks
 `proto == 1` refuse a device it can still talk to. The capability is announced
 by INFO byte 8 instead.
 
-Measured on the device: a whole-instrument DESCRIBE is **12,270 record bytes
-over 110 DESC frames, 0.20 s** with the label sets in it (9,371 over 84,
-0.15 s without — see "What the labels cost" below). One FX channel — the
-refresh a TYPE change costs — is **667 bytes over 6 frames**. The whole `FX`
-block is 2,103 bytes over 19; `MD`, the largest now that it carries the
-140-member target list, is 3,937 over 36. Nothing of this is in the live
-path: it is read once when a plugin opens, and per channel when a TYPE moves.
+Measured on the device: a whole-instrument DESCRIBE is **17,561 record bytes
+over 157 DESC frames, 0.26 s** with the label sets *and* the value sets in
+it — 13,019 over 117 before the value sets, 9,371 over 84 before either (see
+"What the labels cost" and "What the units cost" below). One FX channel —
+the refresh a TYPE or ROOM change costs — is **1,291 bytes over 12 frames**.
+The whole `FX` block is 3,235 bytes over 29; `MD`, which carries the
+207-member target list, is 5,022 over 45. Nothing of this is in the live
+path: it is read once when a plugin opens, and per channel when a TYPE or a
+ROOM moves.
 
 ~~**The patch field order is not reported either.**~~ **Closed.** It used to
 read: *INFO gives enough to compute the offsets of `p[]`, `g[]` and `fine[]`

@@ -34,6 +34,8 @@
  *   6. Every enumeration a host is shown has exactly `max + 1` NAMED
  *      members. A max that lags its name table is recurring bug family 12,
  *      and it has already cost five unreachable modulation sources.
+ *   7. Every NUMERIC kind is worth a real number in a real unit, and that
+ *      number is the panel's own -- one lookup, not two that agree today.
  */
 #include <stdio.h>
 #include <string.h>
@@ -43,6 +45,7 @@
 #include "../engine/fm1_lfo.h"     /* FM1_LFOS, to check FM1_NLFO */
 #include "../engine/fm1_route.h"   /* FM1_FX_PN / FM1_FX_PKIND, fm1_fx_pname */
 #include "../engine/fm1_enum.h"   /* the label sets: which kinds are enumerations */
+#include "../engine/fm1_quant.h"  /* the value sets: what a numeric kind is worth */
 #include "../engine/fm1_drone_c.h"
 
 static int failures = 0;
@@ -654,6 +657,329 @@ static void test_enum_sets(void)
     printf("\n");
 }
 
+/* --- 7. the VALUE sets: a knob position as a number with a unit -----------
+ *
+ * The label sets above answer "what is step 4 of SOURCE called". This answers
+ * the other half of the same complaint: what is step 72 of F1 CUT WORTH. The
+ * panel has always known -- `ui_fmt` prints 1.2 kHz, 540 ms, 0.21 Hz -- and a
+ * host could not reproduce it without a copy of `fm1_lfo_mhz`, `fm1_crush_hz`,
+ * `fm1_fx_delay_q8` and `fm1_rv_rt60_cs`, which is the mirrored table this
+ * whole protocol exists to delete.
+ *
+ * `fm1_quant.h` is the one answer, asked by the panel and by the descriptor
+ * dump, exactly as `fm1_enum.h` is for the names. What is checked here is
+ * everything a mirrored copy would get wrong:
+ *
+ *   - a kind that is NEITHER an enumeration NOR a quantity is a control a
+ *     host can only show as a bare integer. The three that are deliberately
+ *     neither are named; a fourth is a failure, not a quiet regression.
+ *   - no kind is BOTH, or a host would have two answers for one step.
+ *   - the two kinds whose number is measured from the control's own DEFAULT
+ *     (CENTS, OCT) must have exactly one default between them, because the
+ *     wire sends one table per kind and not one per control.
+ *   - every value fits the width the wire declares for it, signed or not.
+ *     A table that outgrew its field would truncate silently.
+ *   - the endpoints are the range the generators claim in their own headers.
+ *   - and the Q8 interpolator lands exactly on the anchor at a whole step,
+ *     which is what makes "the panel and the wire are one lookup" true
+ *     rather than nearly true.
+ */
+static const char *KIND_NAME(uint8_t k)
+{
+    switch (k) {
+    case K_PCT: return "PCT"; case K_BIP: return "BIP";
+    case K_CENTS: return "CENTS"; case K_OCT: return "OCT";
+    case K_HZ: return "HZ"; case K_MS: return "MS";
+    case K_RATE: return "RATE"; case K_SRATE: return "SRATE";
+    case K_BITS: return "BITS"; case K_DMS: return "DMS";
+    case K_RVMS: return "RVMS"; case K_CURVE: return "CURVE";
+    case K_RVSEC: return "RVSEC"; case K_SLEW: return "SLEW";
+    default: return "?";
+    }
+}
+
+/* The claims the generated tables make in their own headers, restated here
+ * as the ends of the published range. If a table is regenerated with a
+ * different sweep, this is where the wire finds out. */
+struct q_range {
+    uint8_t kind, ctx, max;
+    int32_t lo, hi;         /* the value at 0 and at max */
+    int rising;             /* must never go down */
+};
+
+static const struct q_range Q_RANGE[] = {
+    { K_PCT,   0,   127,        0,       100, 1 },
+    { K_BIP,   0,   127,     -640,       630, 1 },
+    { K_CENTS, 50,  100,     -500,       500, 1 },
+    { K_OCT,   4,     8,       -4,         4, 1 },
+    /* Knob position plus FM1_TPT_CUT_OFFSET, through the Q12 semitone table:
+     * 12.956 Hz to 19.889 kHz, which is fm1_tpt.h's "13.0 Hz" and "19912 Hz"
+     * as the integer arithmetic actually lands them. */
+    { K_HZ,    0,   127,    12956,  19889344, 1 },
+    /* fm1_env_ms[] in microseconds: 1 ms to 32.407 s. */
+    { K_MS,    0,   127,     1000,  32407000, 1 },
+    /* HOLD is ONE time constant, not 4.6 of them: 0 to 7.045 s. */
+    { K_MS,    1,   127,        0,   7045102, 1 },
+    { K_RATE,  0,   127,       10,     20000, 1 },
+    { K_SRATE, 0,   127,      200,     44100, 1 },
+    { K_BITS,  0,   127,        2,        16, 1 },
+    /* fm1_fx_delay_tab[] in microseconds: 10.0 ms to 1.485 s. */
+    { K_DMS,   0,   127,    10000,   1485351, 1 },
+    { K_RVMS,  0,   127,        0,       185, 1 },
+    { K_CURVE, 0,   127,     -127,       127, 1 },
+    { K_SLEW,  0,   127,        0,    100000, 1 },
+};
+
+static void test_value_sets(void)
+{
+    int blk, i, v, bad, quantified = 0;
+    int cents_def = -1, oct_def = -1, defs_disagree = 0;
+    fm1_quant_t q;
+
+    printf("every numeric kind is worth a number, and the number is the "
+           "panel's\n");
+
+    /* --- a kind a host can only show as an integer ------------------------ */
+    bad = 0;
+    msg[0] = 0;
+    for (blk = 0; blk < FM1_NBLOCK; blk++) {
+        const fm1_block_t *b = &FM1_BLOCK[blk];
+        int inst, ctl, t;
+        for (inst = 0; inst < b->ninst; inst++)
+            for (ctl = 0; ctl < b->nctl; ctl++) {
+                uint8_t voice, kinds[FX_NTYPES + 1];
+                uint16_t idx;
+                const fm1_pdef_t *d;
+                int nk = 0, j;
+
+                if (!fm1_block_addr((uint8_t)blk, (uint8_t)inst, (uint8_t)ctl,
+                                    &voice, &idx)) continue;
+                d = FM1_BLOCK_IS_VOICE(blk) ? &FM1_PDEF[idx] : &FM1_GDEF[idx];
+                kinds[nk++] = d->kind;
+                /* Plus every kind this position could resolve to once a type
+                 * is loaded -- the declared K_NUM is a placeholder there. */
+                if (blk == FM1_B_FX && ctl >= G_FX_P1)
+                    for (t = 0; t < FX_NTYPES; t++)
+                        kinds[nk++] = FM1_FX_PKIND[t][ctl - G_FX_P1];
+
+                for (j = 0; j < nk; j++) {
+                    uint8_t k = kinds[j];
+                    if (k == K_NUM) continue;
+                    if (fm1_enum_count(k)) continue;
+                    /* The three that are deliberately neither: a continuous
+                     * 0..127 knob printing one of a handful of words. A host
+                     * shows the number, which is what the control is. */
+                    if (k == K_ROOM || k == K_FXPOLE || k == K_DMODE) continue;
+                    if (fm1_quant_of(k, &q)) { quantified++; continue; }
+                    bad++;
+                    if (!msg[0])
+                        sprintf(msg, "(%s,%d,%d) %s: kind %d is neither named "
+                                     "nor measured", b->name, inst, ctl,
+                                d->name, k);
+                }
+
+                if (d->kind == K_CENTS) {
+                    if (cents_def < 0) cents_def = d->def;
+                    else if (cents_def != d->def) defs_disagree++;
+                }
+                if (d->kind == K_OCT) {
+                    if (oct_def < 0) oct_def = d->def;
+                    else if (oct_def != d->def) defs_disagree++;
+                }
+            }
+    }
+    if (!msg[0]) sprintf(msg, "%d control/kind pairs carry a real quantity",
+                         quantified);
+    ok("every kind is a name, a number, or deliberately neither",
+       bad == 0, msg);
+    printf("  %-56s    %s\n", "", msg);
+
+    sprintf(msg, "CENTS centres on %d, OCT on %d; %d controls disagree",
+            cents_def, oct_def, defs_disagree);
+    ok("the centred kinds have one centre between them",
+       defs_disagree == 0, msg);
+
+    /* --- a kind cannot be both a name and a number ------------------------ */
+    {
+        int both = 0;
+        for (i = 0; i < 256; i++)
+            if (fm1_enum_count((uint8_t)i) && fm1_quant_of((uint8_t)i, &q))
+                both++;
+        sprintf(msg, "%d kinds claim both a label set and a value set", both);
+        ok("no kind is both an enumeration and a quantity", both == 0, msg);
+    }
+
+    /* --- the published range ---------------------------------------------- */
+    bad = 0;
+    msg[0] = 0;
+    for (i = 0; i < (int)(sizeof Q_RANGE / sizeof Q_RANGE[0]); i++) {
+        const struct q_range *r = &Q_RANGE[i];
+        int32_t lo = fm1_quant_at(r->kind, r->ctx, 0);
+        int32_t hi = fm1_quant_at(r->kind, r->ctx, r->max);
+        int32_t prev = lo;
+        if (lo != r->lo || hi != r->hi) {
+            bad++;
+            if (!msg[0])
+                sprintf(msg, "%s[%d] runs %ld..%ld, the header says %ld..%ld",
+                        KIND_NAME(r->kind), r->ctx, (long)lo, (long)hi,
+                        (long)r->lo, (long)r->hi);
+            continue;
+        }
+        for (v = 1; v <= r->max; v++) {
+            int32_t x = fm1_quant_at(r->kind, r->ctx, (uint8_t)v);
+            if (r->rising && x < prev) {
+                bad++;
+                if (!msg[0])
+                    sprintf(msg, "%s falls at step %d: %ld after %ld",
+                            KIND_NAME(r->kind), v, (long)x, (long)prev);
+                break;
+            }
+            prev = x;
+        }
+    }
+    if (!msg[0]) sprintf(msg, "%d value sets run end to end without turning back",
+                         (int)(sizeof Q_RANGE / sizeof Q_RANGE[0]));
+    ok("every value set spans the range its generator claims", bad == 0, msg);
+    printf("  %-56s    %s\n", "", msg);
+
+    /* --- the reverb's decay, which depends on the ROOM -------------------- */
+    {
+        int room, wrong = 0;
+        for (room = 0; room < RV_NROOM; room++) {
+            if (fm1_quant_at(K_RVSEC, (uint8_t)room, 127)
+                != (int32_t)FM1_RV_RT60CS[room][16]) wrong++;
+            if (fm1_quant_at(K_RVSEC, (uint8_t)room, 0)
+                != (int32_t)FM1_RV_RT60CS[room][0]) wrong++;
+        }
+        sprintf(msg, "ROOM %d cs, PLATE %d, HALL %d, SHIMMER %d at DECAY 127",
+                (int)fm1_quant_at(K_RVSEC, 0, 127),
+                (int)fm1_quant_at(K_RVSEC, 1, 127),
+                (int)fm1_quant_at(K_RVSEC, 2, 127),
+                (int)fm1_quant_at(K_RVSEC, 3, 127));
+        ok("the reverb's decay is four tables, one per room", wrong == 0, msg);
+        printf("  %-56s    %s\n", "", msg);
+        /* It is the only one of the fifteen that reads a sibling knob, so it
+         * is the only one the wire must mark as a snapshot. */
+        bad = 0;
+        for (i = 0; i < 256; i++)
+            if (fm1_quant_of((uint8_t)i, &q)
+                && (q.flags & FM1_QF_DYNAMIC) && i != K_RVSEC) bad++;
+        if (!fm1_quant_of(K_RVSEC, &q) || !(q.flags & FM1_QF_DYNAMIC)) bad++;
+        sprintf(msg, "%d kinds are marked a snapshot other than RVSEC", bad);
+        ok("exactly one value set depends on the patch", bad == 0, msg);
+    }
+
+    /* --- every value fits the field the wire declares ---------------------- */
+    bad = 0;
+    msg[0] = 0;
+    for (i = 0; i < (int)(sizeof Q_RANGE / sizeof Q_RANGE[0]); i++) {
+        const struct q_range *r = &Q_RANGE[i];
+        uint8_t w = fm1_quant_width(r->kind, r->ctx, r->max);
+        fm1_quant_of(r->kind, &q);
+        for (v = 0; v <= r->max; v++) {
+            int32_t x = fm1_quant_at(r->kind, r->ctx, (uint8_t)v), back;
+            uint32_t u = (uint32_t)x, mask;
+            mask = (w >= 4u) ? 0xFFFFFFFFu : ((1u << (8u * w)) - 1u);
+            u &= mask;
+            if ((q.flags & FM1_QF_SIGNED) && w < 4u
+                && (u & (1u << (8u * w - 1u))))
+                u |= ~mask;
+            back = (int32_t)u;
+            if (back != x) {
+                bad++;
+                if (!msg[0])
+                    sprintf(msg, "%s step %d is %ld, which does not survive "
+                                 "%d byte(s)", KIND_NAME(r->kind), v,
+                            (long)x, (int)w);
+                break;
+            }
+        }
+    }
+    if (!msg[0]) sprintf(msg, "every value round-trips its declared width");
+    ok("no value is truncated by the field it ships in", bad == 0, msg);
+
+    /* --- the panel's number IS the wire's number --------------------------- */
+    bad = 0;
+    msg[0] = 0;
+    for (i = 0; i < (int)(sizeof Q_RANGE / sizeof Q_RANGE[0]); i++) {
+        const struct q_range *r = &Q_RANGE[i];
+        for (v = 0; v <= r->max; v++) {
+            int32_t a = fm1_quant_at(r->kind, r->ctx, (uint8_t)v);
+            int32_t b = fm1_quant_q8(r->kind, r->ctx, r->max,
+                                     (int32_t)v << 8);
+            if (a != b) {
+                bad++;
+                if (!msg[0])
+                    sprintf(msg, "%s step %d: anchor %ld, Q8 %ld",
+                            KIND_NAME(r->kind), v, (long)a, (long)b);
+                break;
+            }
+        }
+        /* And past either end it holds rather than wrapping. */
+        if (fm1_quant_q8(r->kind, r->ctx, r->max, -1 << 8)
+            != fm1_quant_at(r->kind, r->ctx, 0)) bad++;
+        if (fm1_quant_q8(r->kind, r->ctx, r->max, (r->max + 9) << 8)
+            != fm1_quant_at(r->kind, r->ctx, (uint8_t)r->max)) bad++;
+    }
+    if (!msg[0]) sprintf(msg, "the Q8 reading lands on the anchor at every "
+                              "whole step, and clamps at both ends");
+    ok("the fine layer interpolates between the published values",
+       bad == 0, msg);
+
+    /* --- HOLD is not timed like the other four ----------------------------
+     *
+     * fm1_env_ms[] is a SETTLE time, about 4.6 time constants; HOLD is a
+     * plain sample counter one time constant long. Printing it from the
+     * settle table made the knob lie by a factor of 4.6, and `ui_fmt` caught
+     * that for the VCA's HOLD by testing `id == P_HOLD` -- a VOICE index,
+     * which is false for all four modulation envelopes' HOLD knobs. So the
+     * question is asked by scope and index here, once, for both. */
+    {
+        int wrong = 0, n;
+        if (!fm1_quant_ms_ctx(1, (uint16_t)P_HOLD)) wrong++;
+        if (fm1_quant_ms_ctx(1, (uint16_t)P_ATTACK)) wrong++;
+        if (fm1_quant_ms_ctx(1, (uint16_t)P_DECAY)) wrong++;
+        if (fm1_quant_ms_ctx(1, (uint16_t)P_RELEASE)) wrong++;
+        for (n = 0; n < FM1_MOD_ENVS; n++) {
+            if (!fm1_quant_ms_ctx(0, (uint16_t)G_EN(n, G_EN_HOLD))) wrong++;
+            if (fm1_quant_ms_ctx(0, (uint16_t)G_EN(n, G_EN_ATK))) wrong++;
+            if (fm1_quant_ms_ctx(0, (uint16_t)G_EN(n, G_EN_DEC))) wrong++;
+            if (fm1_quant_ms_ctx(0, (uint16_t)G_EN(n, G_EN_REL))) wrong++;
+        }
+        for (n = 0; n < FM1_NLFO; n++)
+            if (fm1_quant_ms_ctx(0, (uint16_t)G_LFO(n, G_LFO_RATE))) wrong++;
+        sprintf(msg, "%d HOLD knobs answered as a settle time", wrong);
+        ok("every HOLD is timed as a hold, voice or modulation envelope",
+           wrong == 0, msg);
+        sprintf(msg, "VCA HOLD 64 holds %ld us, the settle table says %ld",
+                (long)fm1_quant_at(K_MS, 1, 64),
+                (long)fm1_quant_at(K_MS, 0, 64));
+        printf("  %-56s    %s\n", "", msg);
+    }
+
+    /* WHAT EACH SET COSTS AND WHAT IT SAYS. Printed rather than asserted:
+     * the widths are scanned off the tables, so this is the measurement a
+     * report quotes instead of a number somebody wrote down once. */
+    printf("\n  %-7s %-6s %-4s %-6s %-6s %s\n",
+           "kind", "unit", "dec", "values", "bytes", "range");
+    for (i = 0; i < (int)(sizeof Q_RANGE / sizeof Q_RANGE[0]); i++) {
+        const struct q_range *r = &Q_RANGE[i];
+        uint8_t w = fm1_quant_width(r->kind, r->ctx, r->max);
+        fm1_quant_of(r->kind, &q);
+        printf("  %-7s %-6s %-4d %-6d %-6d %ld .. %ld\n",
+               r->kind == K_MS && r->ctx ? "MS/hold" : KIND_NAME(r->kind),
+               q.unit[0] ? q.unit : "-", q.dec, r->max + 1,
+               (r->max + 1) * w, (long)r->lo, (long)r->hi);
+    }
+    printf("  %-7s %-6s %-4d %-6d %-6d %ld .. %ld   (per room, a snapshot)\n",
+           "RVSEC", "s", 2, 128,
+           128 * fm1_quant_width(K_RVSEC, RV_HALL, 127),
+           (long)fm1_quant_at(K_RVSEC, RV_HALL, 0),
+           (long)fm1_quant_at(K_RVSEC, RV_HALL, 127));
+
+    printf("\n");
+}
+
 /* --- the patch byte each triple names ------------------------------------- */
 
 /* A descriptor that named a control and could not say WHICH BYTE of the patch
@@ -756,6 +1082,7 @@ int main(void)
     test_stride_history();
     test_descriptor_walk();
     test_enum_sets();
+    test_value_sets();
     test_patch_offsets();
 
     printf("%d failures\n", failures);

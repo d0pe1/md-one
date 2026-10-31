@@ -50,6 +50,7 @@ T_CLEAR = 0x01                   # zero the peaks AFTER sampling them
 
 FEAT_PARAM = 0x01                # DESCRIBE / PARAM_GET / PARAM_SET are there
 FEAT_ENUM = 0x02                 # 04 ESET label sets, and a descriptor revision
+FEAT_UNIT = 0x04                 # 05 VSET value sets: what a position is WORTH
 
 ACK = {
     0: "ok",
@@ -64,12 +65,16 @@ ACK = {
 CHUNK = 112
 
 # Descriptor record tags -- br_desc_block / br_desc_ctrl / br_desc_field.
-D_BLOCK, D_CTRL, D_FIELD, D_ESET = 0x01, 0x02, 0x03, 0x04
+D_BLOCK, D_CTRL, D_FIELD, D_ESET, D_VSET = 0x01, 0x02, 0x03, 0x04, 0x05
 
 BF_VOICE = 0x01                  # instances are voice-major: voice = inst/per
 CF_DYNAMIC = 0x01                # the name follows the channel's loaded TYPE
 CF_INERT = 0x02                  # ... and this type does not use the slot
 EF_DYNAMIC = 0x01                # a label set whose members follow the TYPEs
+VF_DYNAMIC = 0x01                # a value set computed from the patch (the
+                                 # reverb's decay needs the channel's ROOM)
+VF_INTERP = 0x02                 # the Q8 fine layer interpolates linearly
+                                 # between two published values
 
 def load_kinds():
     """How a value is SHOWN -- the K_* enum in dsp/engine/fm1_params.h.
@@ -142,7 +147,8 @@ def crc16(data):
 
 
 def parse_desc(stream):
-    """A record stream -> (blocks by id, controls, patch fields, label sets).
+    """A record stream -> (blocks by id, controls, patch fields, label sets,
+    value sets).
 
     TAG, LENGTH, payload, and every name is length-prefixed. Between the two
     an old tool skips a record type a newer instrument invented AND a field
@@ -158,11 +164,17 @@ def parse_desc(stream):
     Braids' 48 shapes and the matrix's 203 targets both overflow it -- so
     each carries `first`, the member index it starts at, and `total`, the
     whole size. Reassembled here, checked for holes by the caller.
+
+    `vsets` is the same shape one level on: {id: {"flags", "kind", "dec",
+    "fmt", "unit", "total", "values": {step: number}}}. Where a label set
+    says what step 4 of SOURCE is CALLED, a value set says what step 72 of
+    F1 CUT is WORTH -- 1,046,500 milli-hertz, which is 1046.500 Hz. Chunked
+    and rejoined by `first` for the same reason.
     """
     def name_at(p, i):
         return p[i + 1:i + 1 + p[i]].decode("ascii", "replace")
 
-    blocks, controls, fields, sets, i = {}, [], {}, {}, 0
+    blocks, controls, fields, sets, vsets, i = {}, [], {}, {}, {}, 0
     while i + 2 <= len(stream):
         tag, n = stream[i], stream[i + 1]
         p = stream[i + 2:i + 2 + n]
@@ -186,6 +198,12 @@ def parse_desc(stream):
                 # end -- an instrument that predates label sets simply
                 # reports none.
                 "set": (p[10 + p[9]] if len(p) > 10 + p[9] else 0),
+                # AND ONE MORE, appended after that one: which VALUE set
+                # this control's numbers come from, 0 for a control that is
+                # a plain step count or an enumeration. Same rule, one byte
+                # further on -- an instrument that predates value sets
+                # reports none and a host shows the raw 0..127.
+                "vset": (p[11 + p[9]] if len(p) > 11 + p[9] else 0),
             })
         elif tag == D_ESET:
             # A MEMBER NAME LIST -- what a host shows instead of "SOURCE = 4".
@@ -200,6 +218,33 @@ def parse_desc(stream):
             for m in range(k):
                 e["names"][p[3] + m] = name_at(p, j)
                 j += 1 + p[j]
+        elif tag == D_VSET:
+            # WHAT A KNOB POSITION IS WORTH, as a scaled integer in a real
+            # unit. The device's own arithmetic, because nothing else is
+            # exact: the knob-to-hertz map is a generated table in dsp/, and
+            # a host that re-derived it would print a number the instrument
+            # does not produce.
+            #
+            #   set, flags, kind, dec, fmt, total, first, n, unit, values
+            #
+            # `fmt` is the field width in bytes (low nibble) with bit 7 set
+            # for signed; values are little-endian two's complement. Sent
+            # once per reply however many controls point at it -- sixty-two
+            # controls are K_PCT and eleven are K_HZ.
+            e = vsets.setdefault(p[0], {"flags": p[1], "kind": p[2],
+                                        "dec": p[3], "fmt": p[4],
+                                        "total": p[5], "unit": "",
+                                        "values": {}})
+            e["flags"], e["kind"], e["dec"] = p[1], p[2], p[3]
+            e["fmt"], e["total"] = p[4], p[5]
+            e["unit"] = name_at(p, 8)
+            w = p[4] & 0x0F
+            signed = bool(p[4] & 0x80)
+            j = 9 + p[8]
+            for m in range(p[7]):
+                raw = int.from_bytes(p[j:j + w], "little", signed=signed)
+                e["values"][p[6] + m] = raw
+                j += w
         elif tag == D_FIELD:
             # WHERE THE PATCH IMAGE KEEPS THINGS, taken off the real struct
             # by the device. This is what joins a 45 CHANGE offset to a
@@ -209,7 +254,7 @@ def parse_desc(stream):
                                      "len": p[2] | (p[3] << 8)}
         # Any other tag is from a newer instrument and is skipped by its
         # length, which is the whole reason the records carry one.
-    return blocks, controls, fields, sets
+    return blocks, controls, fields, sets, vsets
 
 
 def member_name(sets, ctrl, value):
@@ -223,6 +268,57 @@ def member_name(sets, ctrl, value):
     """
     e = sets.get(ctrl.get("set", 0)) if ctrl else None
     return e["names"].get(value) if e else None
+
+
+def value_raw(vsets, ctrl, value, fine=0):
+    """The device's own number for `value` (+ a Q8 fraction), or None.
+
+    THE JOIN THE VSET RECORDS EXIST FOR, and the reference a plugin is
+    checked against. None means the control is a plain step count, or an
+    enumeration (which has a label set instead), or the instrument predates
+    value sets -- all three are "show the 0..127", which is what every host
+    did for every control before.
+
+    THE FINE LAYER IS ONE DECLARED RULE and this is it: between two published
+    entries the reading moves linearly in the set's own unit, which is the
+    SAME interpolation the panel runs (fm1_quant_q8) in the SAME unit. That
+    is why the units are micro-milliseconds and milli-hertz rather than the
+    obvious ones -- interpolating whole milliseconds would not reproduce
+    "1.133ms". A set without VF_INTERP has no fine layer behind it and the
+    fraction is ignored.
+    """
+    e = vsets.get(ctrl.get("vset", 0)) if ctrl else None
+    if not e:
+        return None
+    a = e["values"].get(value)
+    if a is None:
+        return None
+    if not fine or not (e["flags"] & VF_INTERP):
+        return a
+    b = e["values"].get(value + 1, a)
+    return a + ((b - a) * fine >> 8)
+
+
+def value_fmt(e, step):
+    """One step of a value set, spelled -- the set itself, not a control."""
+    raw = e["values"].get(step)
+    if raw is None:
+        return "-"
+    return "%.*f%s" % (e["dec"], raw / (10.0 ** e["dec"]), e["unit"])
+
+
+def value_text(vsets, ctrl, value, fine=0):
+    """...spelled, as `dec` says to spell it: raw / 10^dec, then the unit.
+
+    Deliberately literal. "540 ms" against "0.54 s" is a presentation
+    choice and belongs to whoever is drawing the knob; what the device
+    promises is the number and the unit it is in.
+    """
+    e = vsets.get(ctrl.get("vset", 0)) if ctrl else None
+    raw = value_raw(vsets, ctrl, value, fine)
+    if raw is None:
+        return None
+    return "%.*f%s" % (e["dec"], raw / (10.0 ** e["dec"]), e["unit"])
 
 
 class Bridge:
@@ -315,14 +411,17 @@ class Bridge:
         }
 
     def describe(self, block=None, inst=None):
-        """The device's own descriptors, as (blocks, controls, fields, sets).
+        """The device's descriptors: (blocks, controls, fields, sets, vsets).
 
         `blocks`   dicts keyed by id: name, flags, per, ninst, nctl
         `controls` dicts in walk order: block, inst, ctl, max, def, kind,
-                   flags, off, name, set
+                   flags, off, name, set, vset
         `fields`   the patch image's own layout, keyed by field name
         `sets`     label sets keyed by id: the member names a host shows
                    instead of a bare integer
+        `vsets`    value sets keyed by id: what each of a control's 0..127
+                   positions is WORTH, in a real unit, as the device
+                   computes it
 
         The stream is a sequence of TAG, LEN, payload records so a host can
         skip a record type it does not know; the CRC at the end covers the
@@ -1106,7 +1205,7 @@ def desc_selftest():
     back = b"".join(unpack7(f) for f in frames)[:len(stream)]
     assert back == stream, "a descriptor stream did not survive the packing"
 
-    blocks, controls, fields, sets = parse_desc(back)
+    blocks, controls, fields, sets, vsets = parse_desc(back)
     assert set(blocks) == {5, 9}, blocks
     assert blocks[5]["name"] == "FX" and blocks[5]["nctl"] == 25
     assert blocks[9]["name"] == "MD" and blocks[9]["ninst"] == 32
@@ -1152,6 +1251,11 @@ def desc_selftest():
              + nm(name) + bytes([st]))
         return bytes([D_CTRL, len(p)]) + p
 
+    def ctrl_v(i, inst, c, mx, df, kind, flags, off, name, st, vt):
+        p = (bytes([i, inst, c, mx, df, kind, flags, off & 0xFF, off >> 8])
+             + nm(name) + bytes([st, vt]))
+        return bytes([D_CTRL, len(p)]) + p
+
     # A set delivered in TWO records, which is what a long one does: the LEN
     # byte caps a record at 255 and FM1_SHAPE_NAME is 48 names of up to 15
     # characters. `first` is what joins the pieces.
@@ -1160,7 +1264,7 @@ def desc_selftest():
            + eset(14, EF_DYNAMIC, 3, 0, ["---", "V1 PITCH", "FX1 DECAY"])
            + ctrl_s(5, 0, 0, 3, 0, 12, 0, 193, "FX1 TYPE", 5)
            + ctrl_s(9, 0, 1, 2, 0, 24, 0, 372, "TARGET", 14))
-    _, lc, _, ls = parse_desc(lab)
+    _, lc, _, ls, _lv = parse_desc(lab)
     assert set(ls) == {5, 14}, ls
     assert ls[5]["total"] == 4 and len(ls[5]["names"]) == 4, ls[5]
     assert ls[5]["names"][3] == "DRIVE", ls[5]
@@ -1175,6 +1279,57 @@ def desc_selftest():
     print("    label sets: %d sets reassembled from %d records, a value "
           "resolved to a word" % (len(ls), 3))
 
+    # --- the value sets ----------------------------------------------------
+    # The append-only rule, a THIRD time and one byte further on: `05` VSET
+    # is a record type neither of this tool's predecessors saw, and the value
+    # reference is a byte appended after the LABEL reference, which was
+    # itself appended after the name. The records above carry neither, and
+    # parse back reporting none -- the claim that an instrument built before
+    # any of this is still readable.
+    assert all(c["vset"] == 0 for c in controls), (
+        "a record with no value byte should report no value set")
+    assert all(c["vset"] == 0 for c in lc), (
+        "a record with a label byte and no value byte should report none")
+
+    def vset(i, flags, kind, dec, fmt, total, first, unit, vals):
+        w, signed = fmt & 0x0F, bool(fmt & 0x80)
+        p = bytes([i, flags, kind, dec, fmt, total, first, len(vals)]) + nm(unit)
+        for x in vals:
+            p += int(x).to_bytes(w, "little", signed=signed)
+        return bytes([D_VSET, len(p)]) + p
+
+    # Four numbers of a 0..3 control, split across two records, in
+    # milli-hertz with dec 3 -- K_HZ's own shape. Plus a SIGNED set with a
+    # three-byte field, which is what catches a decoder that forgot either.
+    val = (vset(5, VF_INTERP, 7, 3, 4, 4, 0, "Hz", [12956, 13730])
+           + vset(5, VF_INTERP, 7, 3, 4, 4, 2, "Hz", [14549, 19889344])
+           + vset(9, VF_DYNAMIC, 32, 2, 0x82, 3, 0, "s", [-110, 0, 5488])
+           + ctrl_v(0, 0, 10, 3, 2, 7, 0, 17, "F1 CUT", 0, 5)
+           + ctrl_v(5, 0, 11, 2, 1, 32, CF_DYNAMIC, 204, "DECAY", 0, 9))
+    _, vc, _, _, vs = parse_desc(val)
+    assert set(vs) == {5, 9}, vs
+    assert vs[5]["total"] == 4 and len(vs[5]["values"]) == 4, vs[5]
+    assert vs[5]["values"][3] == 19889344, vs[5]
+    assert vs[5]["unit"] == "Hz" and vs[5]["dec"] == 3
+    assert vs[9]["values"][0] == -110, "a signed field did not sign-extend"
+    assert vs[9]["flags"] & VF_DYNAMIC
+    assert vc[0]["vset"] == 5 and vc[1]["vset"] == 9
+    # THE JOIN A PLUGIN MAKES: a 0..127 position, through its control's value
+    # set, to a number in a unit. This is what the record type is for.
+    assert value_raw(vs, vc[0], 1) == 13730
+    assert value_text(vs, vc[0], 3) == "19889.344Hz"
+    assert value_text(vs, vc[1], 2) == "54.88s"
+    # And the fine layer, which is one declared rule: halfway between two
+    # published numbers is halfway in the set's own unit.
+    assert value_raw(vs, vc[0], 0, 128) == 12956 + (13730 - 12956) // 2
+    # A set without VF_INTERP ignores the fraction rather than inventing a
+    # resolution the instrument does not have.
+    assert value_raw(vs, vc[1], 1, 128) == 0
+    assert value_raw(vs, vc[0], 9) is None, "a position past the set has none"
+    assert value_raw(vs, controls[0], 0) is None, "vset 0 measures nothing"
+    print("    value sets: %d sets reassembled from %d records, a position "
+          "resolved to %s" % (len(vs), 3, value_text(vs, vc[0], 3)))
+
     print("  DESCRIPTORS -- %d bytes of synthetic records, %d frames, parsed "
           "back:\n    %d patch fields, %d blocks, %d controls, one unknown "
           "record type skipped"
@@ -1183,7 +1338,12 @@ def desc_selftest():
           % (40, len(split)))
     print("    %d label sets from 3 records -- one split in two and rejoined "
           "by `first` --\n    and FX1 TYPE = 1 resolved to CHORUS; records "
-          "with no set byte report none\n" % len(ls))
+          "with no set byte report none" % len(ls))
+    print("    %d value sets from 3 records -- one split, one signed and "
+          "three bytes wide --\n    and F1 CUT = 3 resolved to %s, DECAY = 2 "
+          "to %s;\n    the fine layer interpolates, a set without it ignores "
+          "the fraction\n"
+          % (len(vs), value_text(vs, vc[0], 3), value_text(vs, vc[1], 2)))
 
 
 def selftest():
@@ -1312,8 +1472,13 @@ def describe(br, nfo, block=None, inst=None, full=False):
     Together those say the walk reaches every parameter once: no gaps, no
     duplicates. dsp/tests/test_blocks.cc makes the stronger claim on the
     device side -- that each triple lands on its own flat index.
+
+    And the two SET kinds are checked the same way, because a half-arrived
+    set is silent: a label set says what a step is CALLED, a value set says
+    what it is WORTH, and a host that reads either must find every member
+    present and the count equal to the control's `max + 1`.
     """
-    blocks, controls, fields, sets = br.describe(block, inst)
+    blocks, controls, fields, sets, vsets = br.describe(block, inst)
     whole = block is None
 
     # THE PATCH IMAGE'S OWN SHAPE, reported rather than assumed. A host whose
@@ -1451,6 +1616,77 @@ def describe(br, nfo, block=None, inst=None, full=False):
             print("        re-read the block when a TYPE moves rather than "
                   "trusting a cached copy.")
 
+    # --- THE VALUE SETS ----------------------------------------------------
+    #
+    # The other half of the same answer: not what step 4 is CALLED but what
+    # step 72 is WORTH. Checked the same way and for the same two silent
+    # failures -- a set with a hole leaves a position unreadable, and a set
+    # whose size is not the control's max + 1 means the host runs off the end
+    # of the table on the positions the device will happily accept.
+    if vsets:
+        for i, e in sorted(vsets.items()):
+            miss = [m for m in range(e["total"]) if m not in e["values"]]
+            if miss:
+                raise SystemExit("  value set %d is missing steps %s -- a "
+                                 "record was dropped" % (i, miss[:8]))
+        bad = [(c, vsets[c["vset"]]) for c in controls
+               if c["vset"] and c["vset"] in vsets
+               and vsets[c["vset"]]["total"] != c["max"] + 1]
+        if bad:
+            c, e = bad[0]
+            raise SystemExit(
+                "  (%d,%d,%d) %s has max %d -- %d steps -- but its value set "
+                "holds %d numbers. A host would run off the end of the table "
+                "on a position the device accepts."
+                % (c["block"], c["inst"], c["ctl"], c["name"], c["max"],
+                   c["max"] + 1, e["total"]))
+        unknown = sorted({c["vset"] for c in controls
+                          if c["vset"] and c["vset"] not in vsets})
+        if unknown:
+            raise SystemExit("  controls reference value sets %s that the "
+                             "reply never sent" % unknown)
+        # A control cannot be both: a step with a name has no number and a
+        # step with a number has no name. The device asserts it too
+        # (test_blocks.cc, "no kind is both an enumeration and a quantity");
+        # this is the wire agreeing.
+        both = [c for c in controls if c["set"] and c["vset"]]
+        if both:
+            c = both[0]
+            raise SystemExit("  (%d,%d,%d) %s claims a label set AND a value "
+                             "set" % (c["block"], c["inst"], c["ctl"],
+                                      c["name"]))
+
+        used = sum(1 for c in controls if c["vset"])
+        print()
+        print("  %d value sets, %d numbers, referenced by %d of the %d "
+              "controls"
+              % (len(vsets), sum(len(e["values"]) for e in vsets.values()),
+                 used, len(controls)))
+        print("  every set's size is its control's max + 1, and no control "
+              "is both named and measured")
+        print()
+        print("  %-4s %-8s %-6s %-5s %-5s %s"
+              % ("set", "kind", "unit", "steps", "", "0 .. max, as the device "
+                 "computes them"))
+        for i, e in sorted(vsets.items()):
+            lo = value_fmt(e, 0)
+            hi = value_fmt(e, e["total"] - 1)
+            mid = value_fmt(e, (e["total"] - 1) // 2)
+            tag = ("SNAP " if e["flags"] & VF_DYNAMIC else "") + \
+                  ("FINE" if e["flags"] & VF_INTERP else "")
+            print("  %-4d %-8s %-6s %-5d %-5s %s .. %s .. %s"
+                  % (i, kind_name(e["kind"]), e["unit"] or "-", e["total"],
+                     tag, lo, mid, hi))
+        print("  FINE: the Q8 fraction interpolates linearly between two "
+              "published numbers,")
+        print("        which is the same arithmetic the panel runs, in the "
+              "same unit.")
+        if any(e["flags"] & VF_DYNAMIC for e in vsets.values()):
+            print("  SNAP: computed from the patch -- the reverb's decay in "
+                  "seconds needs the channel's")
+            print("        own ROOM, and the four rooms differ by sixteen. "
+                  "Re-read when ROOM or TYPE moves.")
+
     # Instance 0 of each block is the readable summary of a WHOLE walk. A
     # narrow describe was asked for by instance, so list what it returned --
     # `describe MD 31` showing nothing was the first version of this.
@@ -1458,7 +1694,7 @@ def describe(br, nfo, block=None, inst=None, full=False):
         [c for c in controls if c["inst"] == 0]
     print("\n  %-14s %-8s %-12s %-4s %-4s %-8s %s"
           % ("triple", "block", "name", "max", "def", "kind",
-             "patch byte / default, by name"))
+             "patch byte / default, by name or in its unit"))
     for c in rows:
         b = blocks[c["block"]]
         tag = ""
@@ -1470,6 +1706,12 @@ def describe(br, nfo, block=None, inst=None, full=False):
         # visible at a glance, and the reference a plugin checks itself
         # against: "FX1 TYPE def 0" beside "FX1 TYPE def 0  OFF".
         lbl = member_name(sets, c, c["def"])
+        # ... or MEASURED, where the control is a quantity rather than a
+        # choice: "F1 CUT def 64" beside "F1 CUT def 64  1046.500Hz". This
+        # is the whole point of the value sets and the only place in this
+        # tool where it is visible control by control.
+        if lbl is None:
+            lbl = value_text(vsets, c, c["def"])
         if lbl and tag:   tag = "%s   %s" % (lbl, tag)
         elif lbl:         tag = lbl
         elif tag:         tag = "   " + tag
@@ -1495,7 +1737,7 @@ def offset_map(br, nfo):
     """
     if not nfo["feat"] & FEAT_PARAM:
         return None
-    blocks, controls, fields, _ = br.describe()
+    blocks, controls, fields, _, _ = br.describe()
     out = {}
     for c in controls:
         b = blocks[c["block"]]
@@ -1606,8 +1848,10 @@ def main():
             # remember to bump and no way for it to agree with a profile it
             # no longer describes. Store it beside the cache; walk again when
             # it moves.
-            print("  enumeration labels, descriptor revision %04X"
-                  % nfo["rev"])
+            print("  %s, descriptor revision %04X"
+                  % ("enumeration labels and real units"
+                     if nfo["feat"] & FEAT_UNIT else "enumeration labels",
+                     nfo["rev"]))
         if a.action == "info":
             return
 
@@ -1644,13 +1888,18 @@ def main():
                 v = br.param_set(blk, inst, ctl, int(rest[3], 0))
             # Named from the device's own descriptor for that one control,
             # which for an FX slot means the label its loaded TYPE gives it.
-            _, one, _, sets = br.describe(blk, inst)
+            _, one, _, sets, vsets = br.describe(blk, inst)
             c = next((c for c in one if c["ctl"] == ctl), None)
             nm = c["name"] if c else "?"
             # AND THE VALUE BY NAME WHERE IT HAS ONE. "FX1 TYPE = 9" is a
             # number the player has to look up; the device already knows the
             # word, so print the word and keep the number beside it.
+            # ... and BY VALUE where it has one of those instead. "F1 CUT =
+            # 72" is the knob repeating its own position back; the device
+            # already knows it is 1046.500 Hz.
             lbl = member_name(sets, c, v) if c else None
+            if lbl is None and c:
+                lbl = value_text(vsets, c, v)
             print("  (%s, %d, %d) %-12s = %d%s"
                   % (blocks[blk]["name"], inst, ctl, nm, v,
                      "  %s" % lbl if lbl else ""))

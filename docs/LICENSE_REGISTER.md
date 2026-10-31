@@ -64,6 +64,23 @@ the GPL following it. Keeping that boundary clean is worth some discipline:
 > **Rule:** nothing copied or adapted from a GPL source may enter `dsp/`. If we
 > port a Plaits algorithm from hortator, it goes in `firmware/`, not `dsp/`.
 
+**The rule is about THIRD-PARTY GPL source, and that distinction has been
+exercised once.** `dsp/engine/fm1_quant.h` (MIT, 2026-10-31) contains two
+functions that previously lived in `firmware/firmware/src/ui.c`, which is
+GPL-3.0-only: `ui_hz_milli` → `fm1_note_mhz` (twelve-tone equal temperament
+from a Q12 semitone table) and `ui_samples_um` → `fm1_samples_um` (samples to
+micro-milliseconds without a 64-bit divide). Both are **our own code**, written
+for this project by the MD-One authors, and `ui.c` carries no third-party
+copyright: nothing of Dinghy, Felucca or SLOOP is in either function. A
+copyright holder may license their own work under a second, more permissive
+licence, and that is what this is — not a GPL source entering `dsp/`.
+
+The move was necessary rather than tidy: the descriptor protocol publishes the
+numbers the panel prints, and the alternative was a second copy of the
+conversion in `bridge.c`, which is the one failure mode that protocol exists to
+prevent. A copy of an MIT file may stay in GPL code; the reverse never
+happens, and nothing here asks it to.
+
 ## Provenance discipline
 
 Three distinct things, to be labelled distinctly in commit messages:

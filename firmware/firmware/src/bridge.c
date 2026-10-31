@@ -133,7 +133,12 @@
  * every 02 CTRL, and a descriptor revision in INFO bytes 10-11. A host that
  * reads nine bytes of INFO and stops sees exactly what it saw before. */
 #define BR_FEAT_ENUM    0x02u
-#define BR_FEAT         (BR_FEAT_PARAM | BR_FEAT_ENUM)
+/* 05 VSET records in the descriptor stream, and a value-set reference
+ * appended to every 02 CTRL after the label-set one. A host that reads the
+ * name and the first appended byte and stops sees exactly what it saw
+ * before -- the same append-only rule, one byte further on. */
+#define BR_FEAT_UNIT    0x04u
+#define BR_FEAT         (BR_FEAT_PARAM | BR_FEAT_ENUM | BR_FEAT_UNIT)
 
 /* ACK codes. Everything that can go wrong says WHICH thing went wrong --
  * a bridge that only answers "no" is a bridge nobody can debug from the
@@ -418,6 +423,9 @@ static void br_save(void)
  *   01 BLOCK  id, flags, per, ninst, nctl, namelen, name...
  *   02 CTRL   id, inst, ctl, max, def, kind, cflags, off16, namelen, name...
  *   03 FIELD  off16, len16, namelen, name...
+ *   04 ESET   set, flags, total, first, n, (namelen, name...) x n
+ *   05 VSET   set, flags, kind, dec, fmt, total, first, n,
+ *             unitlen, unit..., value x n
  *
  * THE BYTE OFFSET, AND WHY IT IS IN HERE. A host's model of this instrument
  * is the 687-byte patch image: DUMP returns it, LOAD takes it, and 45 CHANGE
@@ -545,18 +553,94 @@ static void br_save(void)
  * it: not one of the kinds an FX slot resolves to through FM1_FX_PKIND is an
  * enumeration, so a label set and the dynamic contract cannot collide. The
  * day a slot's kind becomes one, that assertion fires.
+ *
+ * --- THE NUMERIC VALUES, record type 05 ------------------------------------
+ *
+ * The label sets answered "what is step 4 of SOURCE called". This is the
+ * other half of the same complaint and the owner's own words for it: the
+ * interface is 0..127 almost everywhere, and `072` is the knob reading its
+ * own position back. The panel has always shown 1.2 kHz, 540 ms, 0.21 Hz,
+ * -12 cents; a host could not, because the maps behind those are
+ * `fm1_lfo_mhz[]`, `fm1_crush_hz[]`, `fm1_fx_delay_tab[]` and
+ * `fm1_rv_rt60_cs()` -- tables in dsp/, which a plugin does not link and must
+ * not copy. A mirrored table is exactly what this protocol exists to delete,
+ * and a wrong number is worse than no number: "540 ms" that is really 118 ms
+ * is a lie with a unit on it.
+ *
+ *   05 VSET   set, flags, kind, dec, fmt, total, first, n,
+ *             unitlen, unit..., value x n
+ *
+ * and every 02 CTRL gains a SECOND appended byte, after the label-set one,
+ * naming the value set its numbers come from (0 = none).
+ *
+ * NUMBERS, NOT STRINGS, and the test is whether the number is exact. It is:
+ * each value is a scaled integer in a canonical unit, and `dec` says how
+ * scaled -- `shown = value / 10^dec` followed by `unit`. K_HZ ships
+ * milli-hertz with dec 3, so 1,046,500 is 1046.500 Hz and whether the host
+ * draws that "1.0 kHz" or "1046 Hz" is a printf choice rather than data.
+ * 128 integers is fewer bytes than 128 four-character strings AND more use:
+ * a number can be drawn as a curve, compared, and automated.
+ *
+ * `fmt` is the field width in bytes in its low nibble and bit 7 set when the
+ * values are signed; values follow little-endian, two's complement. The width
+ * is SCANNED off the real table by `fm1_quant_width` rather than declared, so
+ * a regenerated sweep widens its own field instead of truncating into a
+ * plausible wrong number.
+ *
+ * ONE SET PER KIND, NOT PER CONTROL, for the reason the label sets are:
+ * sixty-two controls are K_PCT and eleven are K_HZ. Chunked on `first` /
+ * `total` the same way, because a record's LEN is one byte and 128 values of
+ * four bytes is not.
+ *
+ * THE DEVICE'S OWN ARITHMETIC, not a formula the host re-derives, including
+ * where the formula looks trivial: K_PCT is `v * 100 / 127` TRUNCATED, which
+ * is 0, 0, 1, 2 ... and not the rounded sweep a host would naturally write.
+ *
+ * FOURTEEN SETS AND ONE RULE FOR THE FRACTION. Six of the kinds carry a Q8
+ * fine layer, and for those the reading between two published entries is a
+ * straight linear interpolation -- `FM1_QF_INTERP`, flagged on the set, and
+ * it is the SAME interpolation the panel runs, in the same unit, which is why
+ * the canonical units are micro-milliseconds and milli-hertz rather than the
+ * obvious ones. See dsp/engine/fm1_quant.h.
+ *
+ * AND ONE OF THE FOURTEEN IS A SNAPSHOT. The reverb's DECAY is a time only
+ * once you know the ROOM -- the four rooms' loops differ by 2.7x and their
+ * RT60s by sixteen, so the same knob is 17.8 s in ROOM and 54.9 in HALL. So
+ * K_RVSEC is one set PER FX CHANNEL, computed from that channel's own ROOM
+ * knob, and it carries `BR_VF_DYNAMIC`: the same contract `BR_EF_DYNAMIC` and
+ * `BR_CF_DYNAMIC` already state. Re-read `DESCRIBE FX <channel>` when ROOM or
+ * TYPE moves -- which a subscribed host already sees as a CHANGE byte --
+ * rather than trusting the cache. Nothing else here depends on the patch, and
+ * test_blocks.cc asserts that: exactly one kind carries the flag.
+ *
+ * WHICH SETS A REPLY CARRIES still follows from what its controls resolve to,
+ * so a reply with no CRUSH loaded does not ship the crusher's rate table.
  */
 #define BR_D_BLOCK   0x01u
 #define BR_D_CTRL    0x02u
 #define BR_D_FIELD   0x03u
 #define BR_D_ESET    0x04u
+#define BR_D_VSET    0x05u
 
 #define BR_CF_DYNAMIC 0x01u     /* the name and kind follow the loaded TYPE */
 #define BR_CF_INERT   0x02u     /* ... and this type does not use the slot */
 
 #define BR_EF_DYNAMIC 0x01u     /* the member names follow the loaded TYPEs */
 
+/* The value set's flags ARE fm1_quant.h's, passed through unchanged rather
+ * than translated into a second vocabulary: FM1_QF_DYNAMIC is bit 0 and
+ * FM1_QF_INTERP bit 1, which is what BR_EF_DYNAMIC already is. FM1_QF_SIGNED
+ * is deliberately NOT here -- it belongs with the field width, in `fmt`,
+ * because that is the question it answers. */
+#define BR_VF_DYNAMIC FM1_QF_DYNAMIC
+#define BR_VF_INTERP  FM1_QF_INTERP
+#define BR_VF_MASK    (BR_VF_DYNAMIC | BR_VF_INTERP)
+
 #define BR_NAME_MAX  16u
+/* The most value bytes one VSET record carries, chosen to match the ESET
+ * record's own member budget so neither can be the thing that overflows a
+ * LEN byte: 112 + a ten-byte header + a unit is comfortably inside 255. */
+#define BR_VAL_MAX   112u
 
 /* THE LABEL SET IDS.
  *
@@ -587,6 +671,29 @@ enum {
  * emitted, so a set is sent once however many controls point at it. 32 is
  * plenty and is checked rather than assumed. */
 typedef char br_eset_ids_fit_a_word[BR_ES_N <= 32 ? 1 : -1];
+
+/* THE VALUE SET IDS, opaque to a host for exactly the reason the label set
+ * ids are: a set id is meaningful only inside a reply, beside the descriptor
+ * REVISION the same INFO carries, and nobody stores one.
+ *
+ * TWO MILLISECOND SETS, because HOLD is not timed like ATTACK, DECAY and
+ * RELEASE: those settle exponentially over about 4.6 time constants, HOLD is
+ * a sample counter one time constant long, and they differ by that factor.
+ * One table each.
+ *
+ * AND ONE DECAY SET PER FX CHANNEL, because a reverb's decay in seconds
+ * needs the channel's own ROOM. That is the only one of the fourteen that
+ * reads anything but its own knob. */
+enum {
+    BR_VS_NONE = 0,
+    BR_VS_PCT, BR_VS_BIP, BR_VS_CENTS, BR_VS_OCT, BR_VS_HZ,
+    BR_VS_MS, BR_VS_HOLD, BR_VS_RATE, BR_VS_SRATE, BR_VS_BITS,
+    BR_VS_DMS, BR_VS_RVMS, BR_VS_CURVE, BR_VS_SLEW,
+    BR_VS_RVSEC,                        /* + the channel: one table each */
+    BR_VS_N = BR_VS_RVSEC + FM1_FX_CHANS
+};
+
+typedef char br_vset_ids_fit_a_word[BR_VS_N <= 32 ? 1 : -1];
 
 static uint32_t br_dn;          /* descriptor bytes pending in br_body + 2 */
 static uint8_t  br_dseq;
@@ -789,6 +896,135 @@ static void br_desc_eset(uint8_t s, uint8_t kind)
  * those added the modulators as destinations and left 53 of headroom. */
 typedef char br_eset_members_fit_a_byte[MT_NTARGET <= 255 ? 1 : -1];
 
+/* --- the value sets -------------------------------------------------------
+ *
+ * WHICH SET A CONTROL'S NUMBERS COME FROM, and the CONTEXT that set is
+ * computed in. The mapping, and nothing else: what the numbers ARE is
+ * fm1_quant.h's answer and the panel's, asked below.
+ *
+ * `ctx` is three different things and each is named where it is read:
+ * the centre for the two centred kinds, which half of the envelope table for
+ * K_MS, and the ROOM for the reverb's decay. Every other kind ignores it.
+ *
+ * THE FX CHANNEL'S ROOM IS READ LIVE, the same ui_fx_room the FX page and the
+ * matrix target already use, so a decay published here and a decay drawn on
+ * the panel cannot disagree about which room is loaded. While DIGESTING it
+ * reads 0 instead: the revision must be a property of the firmware and not of
+ * where somebody left a knob, and a dynamic set contributes only its header
+ * to the digest anyway. */
+static uint8_t br_vset_of(uint8_t blk, uint8_t inst, uint8_t kind,
+                          uint16_t idx, const fm1_pdef_t *d, uint8_t *ctx)
+{
+    *ctx = 0;
+    switch (kind) {
+    case K_PCT:   return BR_VS_PCT;
+    case K_BIP:   return BR_VS_BIP;
+    case K_CENTS: *ctx = d->def; return BR_VS_CENTS;
+    case K_OCT:   *ctx = d->def; return BR_VS_OCT;
+    case K_HZ:    return BR_VS_HZ;
+    case K_MS:
+        *ctx = fm1_quant_ms_ctx(FM1_BLOCK_IS_VOICE(blk), idx);
+        return (uint8_t)(*ctx ? BR_VS_HOLD : BR_VS_MS);
+    case K_RATE:  return BR_VS_RATE;
+    case K_SRATE: return BR_VS_SRATE;
+    case K_BITS:  return BR_VS_BITS;
+    case K_DMS:   return BR_VS_DMS;
+    case K_RVMS:  return BR_VS_RVMS;
+    case K_CURVE: return BR_VS_CURVE;
+    case K_SLEW:  return BR_VS_SLEW;
+    case K_RVSEC:
+        *ctx = br_digging ? 0u : fm1_fx_room(ui_fx_room(inst));
+        return (uint8_t)(BR_VS_RVSEC + (inst % (uint8_t)FM1_FX_CHANS));
+    default:      return BR_VS_NONE;
+    }
+}
+
+static void br_desc_vset(uint8_t s, uint8_t kind, uint8_t ctx, uint8_t max)
+{
+    fm1_quant_t q;
+    uint16_t total = (uint16_t)max + 1u;
+    uint16_t first = 0;
+    uint8_t  flags, width, fmt;
+
+    if (!fm1_quant_of(kind, &q)) return;
+    flags = (uint8_t)(q.flags & BR_VF_MASK);
+    width = fm1_quant_width(kind, ctx, max);
+    fmt   = (uint8_t)(width | ((q.flags & FM1_QF_SIGNED) ? 0x80u : 0u));
+
+    /* THE DIGEST TAKES THE HEADER AND NOT THE VALUES of a dynamic set, for
+     * the same reason br_desc_eset skips a dynamic set's member names: the
+     * revision has to be a property of the firmware, not of which room the
+     * reverb happens to be in, or a host would throw away a cache that was
+     * perfectly good every time somebody turned a knob. The unit, the scale
+     * and the count are still in it, so a set that changes shape still moves
+     * the revision. */
+    if (br_digging && (flags & BR_VF_DYNAMIC)) {
+        uint8_t h[6u + BR_NAME_MAX];
+        uint32_t w = 2;
+        h[w++] = s;
+        h[w++] = flags;
+        h[w++] = kind;
+        h[w++] = q.dec;
+        h[w++] = (uint8_t)total;
+        w = br_desc_name(h, w, q.unit);
+        h[0] = BR_D_VSET;
+        h[1] = (uint8_t)(w - 2u);
+        br_desc_put(h, w);
+        return;
+    }
+
+    while (first < total) {
+        /* One record, as many values as fit. */
+        uint8_t r[12u + BR_VAL_MAX + BR_NAME_MAX];
+        uint32_t w = 2, nslot;
+        uint16_t n = 0;
+
+        r[w++] = s;
+        r[w++] = flags;
+        r[w++] = kind;
+        r[w++] = q.dec;
+        r[w++] = fmt;
+        r[w++] = (uint8_t)total;
+        r[w++] = (uint8_t)first;
+        nslot = w++;                    /* n, filled in below */
+        /* THE UNIT RIDES EVERY CHUNK, as `total` and `flags` already do, so
+         * a record is readable on its own and a host that joins the pieces
+         * by `first` needs no state between them. Three bytes a chunk. */
+        w = br_desc_name(r, w, q.unit);
+
+        while (first + n < total && (uint32_t)(n + 1) * width <= BR_VAL_MAX) {
+            uint32_t u = (uint32_t)fm1_quant_at(kind, ctx,
+                                                (uint8_t)(first + n));
+            uint8_t k;
+            for (k = 0; k < width; k++)
+                r[w++] = (uint8_t)(u >> (8u * k));
+            n++;
+        }
+        r[nslot] = (uint8_t)n;
+        r[0] = BR_D_VSET;
+        r[1] = (uint8_t)(w - 2u);
+        br_desc_put(r, w);
+        first = (uint16_t)(first + n);
+        if (!n) break;                  /* a width past the record, which
+                                         * cannot happen while BR_VAL_MAX is
+                                         * 112 and the widest field is 4 */
+    }
+}
+
+/* A RECORD'S LEN IS ONE BYTE, and this record is the longest kind the stream
+ * carries: ten fixed bytes, a unit, and BR_VAL_MAX of values. Raising either
+ * budget past 255 together would write a length that wraps, and a host would
+ * parse the rest of the walk out of step rather than fail -- so the two are
+ * checked against the field rather than eyeballed.
+ *
+ * `total` and `first` are bytes as well, as they are in an ESET. A value set
+ * is indexed by a parameter's 0..max and the widest control on the instrument
+ * is 127, so the 255 ceiling is distant; the day a max reaches it, those two
+ * fields have to widen before it ships, because a `total` of 256 writes as 0
+ * and a host would read an empty set rather than a broken one. */
+typedef char br_vset_record_fits_a_len
+    [8u + 1u + BR_NAME_MAX + BR_VAL_MAX <= 255u ? 1 : -1];
+
 /* WHERE A FIELD OF THE PATCH IMAGE SITS, measured off the real struct rather
  * than recomputed from the counts. A reordering of patch_t moves these and
  * cannot move a host's assumption, which is the failure the size check
@@ -887,6 +1123,25 @@ static uint8_t br_ctrl_eset(uint8_t id, uint8_t inst, uint8_t ctl)
     return br_eset_of(br_ctrl_kind(id, inst, ctl, d, &cf, &nm), sub);
 }
 
+/* AND THE VALUE SET ITS NUMBERS COME FROM, 0 for a control with no canonical
+ * quantity -- a plain step count, or an enumeration, which has a label set
+ * instead. Resolved through the same br_ctrl_kind the record's own `kind`
+ * byte comes from, so an FX slot's table follows its loaded TYPE exactly as
+ * its name and kind do. That makes this byte part of the BR_CF_DYNAMIC
+ * snapshot, which is why it sits on the record beside them. */
+static uint8_t br_ctrl_vset(uint8_t id, uint8_t inst, uint8_t ctl)
+{
+    const fm1_pdef_t *d;
+    const char *nm;
+    uint8_t voice, cf, ctx;
+    uint16_t idx;
+
+    if (!fm1_block_addr(id, inst, ctl, &voice, &idx)) return BR_VS_NONE;
+    d = FM1_BLOCK_IS_VOICE(id) ? &FM1_PDEF[idx] : &FM1_GDEF[idx];
+    return br_vset_of(id, inst, br_ctrl_kind(id, inst, ctl, d, &cf, &nm),
+                      idx, d, &ctx);
+}
+
 static void br_desc_ctrl(uint8_t id, uint8_t inst, uint8_t ctl)
 {
     const fm1_pdef_t *d;
@@ -918,6 +1173,9 @@ static void br_desc_ctrl(uint8_t id, uint8_t inst, uint8_t ctl)
      * for: a host written before label sets reads the name, hits the
      * record's LEN and skips this byte without knowing it was there. */
     r[w++] = br_ctrl_eset(id, inst, ctl);
+    /* And one more, the same way: the VALUE set. A host written before this
+     * reads the name and the label-set byte, reaches LEN and stops. */
+    r[w++] = br_ctrl_vset(id, inst, ctl);
     r[0] = BR_D_CTRL;
     r[1] = (uint8_t)(w - 2u);
     br_desc_put(r, w);
@@ -940,9 +1198,11 @@ static void br_desc_ctrl(uint8_t id, uint8_t inst, uint8_t ctl)
 static void br_desc_walk(uint32_t blk0, uint32_t blk1,
                          uint32_t i0, uint32_t i1)
 {
-    uint32_t blk, sets = 0, s;
+    uint32_t blk, sets = 0, vsets = 0, s;
     uint8_t  skind[BR_ES_N];        /* which kind produced each marked set */
+    uint8_t  vkind[BR_VS_N], vctx[BR_VS_N], vmax[BR_VS_N];
     for (s = 0; s < (uint32_t)BR_ES_N; s++) skind[s] = 0;
+    for (s = 0; s < (uint32_t)BR_VS_N; s++) vkind[s] = vctx[s] = vmax[s] = 0;
 
     for (blk = blk0; blk < blk1; blk++) {
         const fm1_block_t *bd = &FM1_BLOCK[blk];
@@ -950,7 +1210,7 @@ static void br_desc_walk(uint32_t blk0, uint32_t blk1,
         uint32_t inst, ctl;
         for (inst = i0; inst < hi; inst++)
             for (ctl = 0; ctl < bd->nctl; ctl++) {
-                uint8_t voice, cf, e, k, sub;
+                uint8_t voice, cf, e, k, sub, vs, vc;
                 uint16_t idx;
                 const fm1_pdef_t *d;
                 const char *nm;
@@ -963,6 +1223,32 @@ static void br_desc_walk(uint32_t blk0, uint32_t blk1,
                                 ? inst % bd->per : inst);
                 e = br_eset_of(k, sub);
                 if (e) { sets |= 1u << e; skind[e] = k; }
+                vs = br_vset_of((uint8_t)blk, (uint8_t)inst, k, idx, d, &vc);
+                if (vs) {
+                    vsets |= 1u << vs;
+                    vkind[vs] = k; vctx[vs] = vc; vmax[vs] = d->max;
+                }
+                /* DIGESTING, the FX slots resolve to their DECLARED K_NUM
+                 * above (br_ctrl_kind skips the live lookup so a knob turn
+                 * cannot move the revision), which would leave the crusher's
+                 * rate table, the delay's time table and the reverb's
+                 * pre-delay out of the digest entirely -- a host would cache
+                 * them and never be told they had changed. Marked from
+                 * FM1_FX_PKIND instead: every kind the slot could resolve to,
+                 * which depends on the firmware and not on the patch. */
+                if (br_digging && blk == (uint32_t)FM1_B_FX
+                    && ctl >= (uint32_t)G_FX_P1) {
+                    uint8_t t;
+                    for (t = 0; t < (uint8_t)FX_NTYPES; t++) {
+                        uint8_t fk = FM1_FX_PKIND[t][ctl - G_FX_P1];
+                        vs = br_vset_of((uint8_t)blk, (uint8_t)inst, fk,
+                                        idx, d, &vc);
+                        if (vs) {
+                            vsets |= 1u << vs;
+                            vkind[vs] = fk; vctx[vs] = vc; vmax[vs] = d->max;
+                        }
+                    }
+                }
             }
     }
 
@@ -973,6 +1259,10 @@ static void br_desc_walk(uint32_t blk0, uint32_t blk1,
 
     for (s = 1; s < (uint32_t)BR_ES_N && !br_dgone; s++)
         if (sets & (1u << s)) br_desc_eset((uint8_t)s, skind[s]);
+
+    for (s = 1; s < (uint32_t)BR_VS_N && !br_dgone; s++)
+        if (vsets & (1u << s))
+            br_desc_vset((uint8_t)s, vkind[s], vctx[s], vmax[s]);
 
     for (blk = blk0; blk < blk1 && !br_dgone; blk++) {
         const fm1_block_t *bd = &FM1_BLOCK[blk];
@@ -998,10 +1288,18 @@ static void br_desc_walk(uint32_t blk0, uint32_t blk1,
  * br_desc_put's frame buffer for the CRC and runs the real emitters over the
  * whole instrument, so the revision is a function of every byte a host could
  * cache: the six field records, each block's id/flags/per/counts/name, each
- * control's triple, max, default, kind, flags, offset, name and set
- * reference, and every label set with every member name in it. There is no
- * second declaration anywhere, which is the entire argument -- a revision
- * that can go stale silently is worse than none, because a host trusts it.
+ * control's triple, max, default, kind, flags, offset, name and both set
+ * references, every label set with every member name in it, and every VALUE
+ * set with every number in it. There is no second declaration anywhere,
+ * which is the entire argument -- a revision that can go stale silently is
+ * worse than none, because a host trusts it.
+ *
+ * THE DIGEST REACHES FURTHER THAN ANY ONE REPLY, and only for the value
+ * sets. A reply ships the crusher's rate table only while a CRUSH is loaded;
+ * the digest marks it from FM1_FX_PKIND whatever is loaded, because a
+ * regenerated fm1_crush_hz[] invalidates a cached profile whether or not the
+ * instrument happens to have a crusher in it today. The walk's collection
+ * pass has the one branch that does it.
  *
  * SEEDED with the four things INFO states that the stream does not: the
  * protocol number, PATCH_MAGIC, the image size and the block count. A magic

@@ -58,9 +58,11 @@ docs/dsp/HOST_CONTROL.md §2 has the full write-up.
 What CC still cannot do, and what SysEx is therefore for: a patch dump or
 load (691 bytes, and it needs to be atomic), the sub-step `fine[]` fraction
 that 7 bits cannot carry, and a **descriptor dump** — the device reporting
-its own parameter table so a host never hardcodes an index. Parameter
-indices are positional, so any firmware change that alters a stride moves
-them all — including every page address, which is computed from the index.
+its own parameter table so a host never hardcodes an index, what each step of
+an enumeration is *called*, and what each position of a numeric control is
+*worth* in a real unit. Parameter indices are positional, so any firmware
+change that alters a stride moves them all — including every page address,
+which is computed from the index.
 
 Voice-per-channel rather than one channel with offsets, because in Ableton each
 voice then becomes an ordinary MIDI track with its own clip, envelopes and

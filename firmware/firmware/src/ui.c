@@ -39,6 +39,16 @@
  * it. A label on the wire and a label on the screen are now the same lookup,
  * not two that happen to agree today. */
 #include "fm1_enum.h"
+/* AND WHAT THE NUMERIC ONES ARE WORTH, for exactly the same reason one level
+ * on. The label sets settled "what is step 4 of SOURCE called"; the knob-to-
+ * hertz, knob-to-millisecond and knob-to-RT60 maps settle "what is step 72 of
+ * F1 CUT worth", and a host has no way to reach them -- they are tables in
+ * dsp/, which a plugin does not link and must not copy. So the conversions
+ * that used to live in the five formatters below moved into
+ * dsp/engine/fm1_quant.h, bridge.c ships their values as 05 VSET records, and
+ * everything here formats from the same call a host reads. A number on the
+ * wire and a number on this screen are one lookup. */
+#include "fm1_quant.h"
 
 /* THE MODULATION SOURCE LIST AND THE KNOB THAT HAS TO REACH ALL OF IT.
  *
@@ -340,66 +350,24 @@ static void ui_sig1_signed(int32_t tenths, const char *unit, char *s)
     s[i] = 0;
 }
 
-/* The filter knob is a MIDI note PLUS FM1_TPT_CUT_OFFSET -- fm1_tpt_table.h
- * is indexed by knob position and tuned eight semitones above the note that
- * position used to mean, so that a fully open lowpass is genuinely open.
- * Same arithmetic the engine uses for the comb (fm1_drone.cc), in tenths of
- * a hertz so the bottom octave keeps a decimal: position 0 is 13.0 Hz and
- * position 127 is 19.9 kHz.
+/* --- every one of these is now a CALL, not a conversion -------------------
  *
- * The offset is added HERE and nowhere in the signal path: the table
- * carries it, so this is only the screen agreeing with the filter. Every
- * K_HZ parameter is tuned through fm1_tpt -- the two voice cutoffs, the
- * three EQ bands and the rack's filters -- so they all shift together and
- * none of them needs a special case. */
-/* MILLI-HERTZ AT A WHOLE SEMITONE. Split out so the Q8 form below can read
- * it twice and interpolate; the arithmetic is the one that was here. */
-static uint32_t ui_hz_milli(int32_t note)
-{
-    static const uint16_t kSemi[12] = {        /* 2^(n/12) in Q12 */
-        4096, 4339, 4596, 4868, 5157, 5462,
-        5786, 6129, 6492, 6877, 7286, 7719
-    };
-    int32_t  semis = note - 69;
-    int32_t  oct = semis / 12, rem = semis % 12;
-    uint32_t hzm;
-
-    if (rem < 0) { rem += 12; oct -= 1; }
-    hzm = (440000u * (uint32_t)kSemi[rem]) >> 12;    /* milli-Hz at 2^0 */
-    if (oct >= 0) { if (oct > 6)   oct = 6;   hzm <<= (uint32_t)oct; }
-    else          { if (oct < -12) oct = -12; hzm >>= (uint32_t)(-oct); }
-    return hzm;
-}
-
-/* A CUTOFF, FROM ITS Q8 ACCUMULATOR RATHER THAN ITS BYTE.
+ * There used to be five formatters here, each with the knob-to-quantity map
+ * for its own kind written into it: a note-to-hertz table, an interpolation
+ * over fm1_env_ms[], a second one over fm1_env_a[], a third over
+ * fm1_lfo_mhz[] and a read of fm1_fx_delay_q8 -- five quantities, five
+ * units, five interpolators. The screen was the only thing on the instrument
+ * that could reach any of them.
  *
- * This took a uint8_t and so could only ever name a whole semitone -- which
- * made the screen quantise a control the ENGINE does not. fm1_tpt_g
- * interpolates within the semitone and the filter reads `acc >> 1`, so the
- * real resolution is 1/128 of a semitone, 0.78 cents. Measured against the
- * shipped table, that interpolation is accurate to 0.72 cents over the
- * whole musical range (worse only above 13 kHz, where it reaches 7 cents
- * and nobody is hearing pitch). So the stepping a player sees was never in
- * the filter; it was in this function throwing the fraction away and in the
- * knob moving a whole semitone a detent.
- *
- * Interpolating hertz where the engine interpolates tan is a different
- * curve by about 0.7 cents, which is four orders of magnitude below what
- * this column can show. */
-static void ui_hz(int32_t q8, char *s)
-{
-    int32_t  pos = q8 >> 8, fr = q8 & 255;
-    uint32_t a, b, hzm;
-
-    if (pos < 0)   { pos = 0;   fr = 0; }
-    if (pos > 127) { pos = 127; fr = 0; }
-    a = ui_hz_milli(pos + FM1_TPT_CUT_OFFSET);
-    b = ui_hz_milli((pos < 127 ? pos + 1 : 127) + FM1_TPT_CUT_OFFSET);
-    hzm = a + (((b - a) * (uint32_t)fr) >> 8);
-
-    if (hzm >= 10000000u) ui_sig4(hzm / 1000u, "k", s);   /* 10 kHz and up */
-    else                  ui_sig4(hzm, "Hz", s);
-}
+ * They are one function in dsp/engine/fm1_quant.h now, because the DESCRIPTOR
+ * has to publish the same numbers and a second copy of a conversion is a
+ * second number: "540 ms" on a plugin that is really 118 ms on the device is
+ * a lie with a unit on it. What is left below is formatting -- where the
+ * decimal point goes, whether to say seconds or milliseconds, four
+ * significant figures in seven characters -- which is the panel's business
+ * and nobody else's. See fm1_quant.h for why the canonical units are
+ * micro-milliseconds and milli-hertz rather than the obvious ones.
+ */
 
 /* A TIME, in MICRO-milliseconds -- thousandths of a millisecond, which is
  * what ui_sig4 wants and what lets a fine edit move a digit. */
@@ -409,54 +377,26 @@ static void ui_ms_val(uint32_t um, char *s)
     else                ui_sig4(um, "ms", s);
 }
 
-/* An envelope segment, from the time the table actually delivers --
- * interpolated between entries, because fm1_env_ms[] is 128 points across
- * 0.4 ms to 32 s and the engine reads the Q8 accumulator between them. One
- * click near the top of that range moves a swell by seconds, which is
- * exactly why these carry a fine layer at all. */
-static void ui_ms(int32_t q8, char *s)
+/* A CUTOFF, FROM ITS Q8 ACCUMULATOR RATHER THAN ITS BYTE.
+ *
+ * The byte can only name a whole semitone, which made the screen quantise a
+ * control the ENGINE does not: fm1_tpt_g interpolates within the semitone
+ * and the filter reads `acc >> 1`, so the real resolution is 1/128 of a
+ * semitone, 0.78 cents. */
+static void ui_hz(int32_t q8, char *s)
 {
-    int32_t  i = q8 >> 8, fr = q8 & 255;
-    uint32_t a, b;
+    uint32_t hzm = (uint32_t)fm1_quant_q8(K_HZ, 0, 127, q8);
 
-    if (i < 0)   { i = 0;   fr = 0; }
-    if (i > 127) { i = 127; fr = 0; }
-    a = fm1_env_ms[i];
-    b = fm1_env_ms[i < 127 ? i + 1 : 127];
-    ui_ms_val(a * 1000u + (((b - a) * 1000u * (uint32_t)fr) >> 8), s);
+    if (hzm >= 10000000u) ui_sig4(hzm / 1000u, "k", s);   /* 10 kHz and up */
+    else                  ui_sig4(hzm, "Hz", s);
 }
 
-/* HOLD is not timed like the other four, and printing it from the same table
- * made the knob lie by a factor of 4.6.
- *
- * fm1_env_ms[] is a SETTLE time -- about 4.6 time constants, which is what
- * attack, decay and release take to arrive. HOLD is not an exponential at
- * all: it is a plain sample counter, and fm1_env_set_hold sets its length to
- * FM1_ENV_ONE / fm1_env_a[v], which is exactly ONE time constant. So the
- * screen said 32.4 s where the envelope held for 7.0, and said 2 ms where it
- * held for 0.43.
- *
- * Derived from the same fm1_env_a[] the engine counts with, so the two cannot
- * drift -- the discipline the generated tables already follow. */
-/* SAMPLES TO MICRO-MILLISECONDS without overflowing and without a 64-bit
- * divide: um = samples * 1e6 / 44100 = samples * 10000 / 441, split so the
- * product never leaves uint32 (32 s is 1.4 M samples, and 1.4e6 * 10000
- * would not fit). */
-static uint32_t ui_samples_um(uint32_t samples)
+/* An envelope segment. `hold` picks the HOLD table rather than the settle
+ * one -- see fm1_quant.h: they differ by a factor of 4.6 and the panel used
+ * to get it right for one of the five knobs that ask. */
+static void ui_ms(int32_t q8, uint8_t hold, char *s)
 {
-    return (samples / 441u) * 10000u + ((samples % 441u) * 10000u) / 441u;
-}
-
-static void ui_hold(int32_t q8, char *s)
-{
-    int32_t  i = q8 >> 8, fr = q8 & 255;
-    uint32_t a, b;
-
-    if (i < 0)   { i = 0;   fr = 0; }
-    if (i > 127) { i = 127; fr = 0; }
-    a = i ? (uint32_t)FM1_ENV_ONE / fm1_env_a[i] : 0u;
-    b = (i < 127) ? (uint32_t)FM1_ENV_ONE / fm1_env_a[i + 1] : a;
-    ui_ms_val(ui_samples_um(a + (((b - a) * (uint32_t)fr) >> 8)), s);
+    ui_ms_val((uint32_t)fm1_quant_q8(K_MS, hold, 127, q8), s);
 }
 
 /* An LFO rate. Below 1 Hz it is shown as the CYCLE LENGTH, because that is
@@ -464,27 +404,19 @@ static void ui_hold(int32_t q8, char *s)
  * "0.1 Hz" is a thing they then have to divide. */
 static void ui_rate(int32_t q8, char *s)
 {
-    int32_t  i = q8 >> 8, fr = q8 & 255;
-    uint32_t a, b, mhz;
-
-    if (i < 0)   { i = 0;   fr = 0; }
-    if (i > 127) { i = 127; fr = 0; }
-    a = fm1_lfo_mhz[i];
-    b = fm1_lfo_mhz[i < 127 ? i + 1 : 127];
-    mhz = a + (((b - a) * (uint32_t)fr) >> 8);
+    uint32_t mhz = (uint32_t)fm1_quant_q8(K_RATE, 0, 127, q8);
 
     /* milli-hertz IS thousandths of a hertz, so ui_sig4 takes it directly. */
     if (mhz >= 1000u) ui_sig4(mhz, "Hz", s);
     else              ui_sig4(1000000u / (mhz ? mhz : 1u), "s", s);
 }
 
-/* A DELAY time, computed with the same fm1_fx_delay_q8 the engine reads its
- * taps with -- not a second copy of the mapping that could drift from it.
- * It always took Q8; it was only ever handed a byte shifted up. */
+/* A DELAY time. The anchors are fm1_fx_delay_tab[], the table the engine's
+ * own fm1_fx_delay_q8 interpolates between, so the tap and the number are
+ * one mapping. */
 static void ui_dms(int32_t q8, char *s)
 {
-    uint32_t samples = (uint32_t)(fm1_fx_delay_q8(q8) >> 8);
-    ui_ms_val(ui_samples_um(samples), s);
+    ui_ms_val((uint32_t)fm1_quant_q8(K_DMS, 0, 127, q8), s);
 }
 
 /* THE DELAY'S SPREAD, as the division of TIME the right tap lands on:
@@ -689,19 +621,17 @@ static void ui_modtgt(uint8_t t, char *s)
  * with so the screen cannot claim a rate the effect does not run at. */
 static void ui_srate(uint8_t knob, char *s)
 {
-    uint32_t hz = fm1_crush_hz[knob & 127u];
+    uint32_t hz = (uint32_t)fm1_quant_at(K_SRATE, 0, knob);
     /* hz IS thousandths of a kHz, so the k branch needs no rescaling. */
     if (hz >= 10000u) ui_sig4(hz, "k", s);
     else              ui_sig4(hz * 1000u, "Hz", s);
 }
 
 /* A CRUSH word length. The same expression the engine quantises with --
- * fm1_crush_step() turns this count into the step -- rather than a second
- * copy of the arithmetic that could drift from it. */
+ * fm1_crush_step() turns this count into the step. */
 static void ui_bits(uint8_t knob, char *s)
 {
-    ui_sig4((uint32_t)(2 + ((uint32_t)(knob & 127u) * 14u) / 127u) * 1000u,
-            "b", s);
+    ui_sig4((uint32_t)fm1_quant_at(K_BITS, 0, knob) * 1000u, "b", s);
 }
 
 static const char *const UI_NOTE[12] = {
@@ -938,14 +868,16 @@ static void ui_fmt(int id, char *out)
      * everywhere else as well. One decimal, and only where a fraction can
      * exist at all, so an ordinary control is unchanged. */
     case K_BIP:
-        if (ui_has_fine(id)) ui_sig1_signed(((q8 - (64 << 8)) * 10) >> 8, "", out);
-        else                 ui_i16((int32_t)v - 64, out);
+        if (ui_has_fine(id))
+            ui_sig1_signed(fm1_quant_q8(K_BIP, 0, d->max, q8), "", out);
+        else
+            ui_i16(fm1_quant_at(K_BIP, 0, v) / 10, out);
         break;
     /* The shape of a segment, by name: LIN in the middle, LOG below it and
      * EXP above. Through the engine's own mapping so the word on the screen
      * and the curve in the audio change at the same knob position. */
     case K_CURVE: {
-        int32_t s = fm1_env_curve_signed(v), m;
+        int32_t s = fm1_quant_at(K_CURVE, 0, v), m;
         if (!s) { ui_str(out, &i, "LIN"); out[i] = 0; break; }
         ui_str(out, &i, s > 0 ? "EXP " : "LOG ");
         m = s > 0 ? s : -s;
@@ -965,9 +897,9 @@ static void ui_fmt(int id, char *out)
      * produces is now drawn on the PITCH page beside it. */
     case K_CENTS:
         if (ui_has_fine(id)) {
-            ui_sig1_signed(((q8 - ((int32_t)d->def << 8)) * 10) >> 8, "C", out);
+            ui_sig1_signed(fm1_quant_q8(K_CENTS, d->def, d->max, q8), "C", out);
         } else {
-            ui_i16((int32_t)v - (int32_t)d->def, out);
+            ui_i16(fm1_quant_at(K_CENTS, d->def, v) / 10, out);
             i = 0;
             while (out[i]) i++;
             out[i++] = 'C';
@@ -975,16 +907,20 @@ static void ui_fmt(int id, char *out)
         }
         break;
     case K_OCT:
-        ui_i16((int32_t)v - (int32_t)d->def, out);
+        ui_i16(fm1_quant_at(K_OCT, d->def, v), out);
         break;
     case K_HZ:
         ui_hz(q8, out);
         break;
+    /* HOLD counts samples where the others settle exponentially, so it is
+     * timed from a different quantity -- and the question is asked by SCOPE
+     * AND INDEX, not `id == P_HOLD`. That compare was a VOICE index, so it
+     * was false for all four MODULATION envelopes' HOLD knobs and the MENV
+     * page printed their hold as a settle time: 4.6x too long, on every one
+     * of them, for as long as those envelopes have existed. */
     case K_MS:
-        /* HOLD counts samples where the others settle exponentially, so it
-         * is timed from a different quantity. See ui_hold. */
-        if (id == P_HOLD) ui_hold(q8, out);
-        else              ui_ms(q8, out);
+        ui_ms(q8, fm1_quant_ms_ctx(fm1_page_scope(&ui_nav) == SCOPE_VOICE,
+                                   (uint16_t)id), out);
         break;
     case K_RATE:
         ui_rate(q8, out);
@@ -1034,7 +970,7 @@ static void ui_fmt(int id, char *out)
         return;
     }
     case K_PCT:
-        ui_u8((uint8_t)(((uint32_t)v * 100u) / 127u), out);
+        ui_u8((uint8_t)fm1_quant_at(K_PCT, 0, v), out);
         out[3] = '%';
         out[4] = 0;
         break;
@@ -1053,7 +989,7 @@ static void ui_fmt(int id, char *out)
      * edge, and it is bit-identical to S&H. */
     case K_SLEW:
         if (!v) { ui_str(out, &i, "STEP"); out[i] = 0; }
-        else    ui_sig4(FM1_LFO_SLEW_MPCT(v), "%", out);
+        else    ui_sig4((uint32_t)fm1_quant_at(K_SLEW, 0, v), "%", out);
         break;
     case K_MODTGT:
         ui_modtgt(v, out);
@@ -1070,7 +1006,7 @@ static void ui_fmt(int id, char *out)
         out[i] = 0;
         break;
     case K_RVMS:
-        ui_ms_val(FM1_RV_PRE_MS(v) * 1000u, out);
+        ui_ms_val((uint32_t)fm1_quant_at(K_RVMS, 0, v) * 1000u, out);
         break;
     /* DECAY, AS A TIME. The one slot on the panel whose value depends on
      * ANOTHER slot: a room is a loop length, and the same krt in a 127 ms
@@ -1083,8 +1019,9 @@ static void ui_fmt(int id, char *out)
      * Both moved when the loop stopped losing an LSB a write and the
      * tails got longer -- see FM1_RV_RT60CS. */
     case K_RVSEC:
-        ui_ms_val(fm1_rv_rt60_cs(fm1_fx_room(ui_fx_room_of(id)), v) * 10000u,
-                  out);
+        ui_ms_val((uint32_t)fm1_quant_at(K_RVSEC,
+                                         fm1_fx_room(ui_fx_room_of(id)), v)
+                  * 10000u, out);
         break;
     case K_DMODE:
         ui_spread(v, out);
