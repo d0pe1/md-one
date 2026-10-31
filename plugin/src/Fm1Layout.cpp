@@ -20,37 +20,61 @@ namespace
 //
 //   was                        is            why
 //   -------------------------  ------------  ----------------------------
-//   EDIT + ENV                 VOICE         the device separates the
-//                                            amplitude envelope from the
-//                                            modulation ones because a menu
-//                                            key had to choose. 8 controls
-//                                            x 3 voices do not earn a tab;
-//                                            the amp contour belongs beside
-//                                            the amp.
+//   EDIT + ENV                 VOICE         the device separates the VCA
+//                                            envelope from the modulation
+//                                            ones because a menu key had to
+//                                            choose. 8 controls x 3 voices
+//                                            do not earn a tab; the contour
+//                                            belongs beside the amp it is
+//                                            wired to.
 //   LFO + MENV                 MOD           two keys because a key selects
 //                                            a PAGE. The plugin shows all
 //                                            eight modulators at once, which
 //                                            is how a drone's movement
 //                                            actually gets set up.
-//   LFO + MENV + MTX           MOD           AND THE MATRIX JOINS THEM, which
-//                                            is step 6 and the bigger of the
-//                                            two merges. A modulator and the
-//                                            rows it drives are one object;
-//                                            splitting them across two tabs
-//                                            is menu diving performed with a
-//                                            mouse, which is the exact
-//                                            weakness the device is being
-//                                            redesigned to remove. MATRIX is
-//                                            gone as a tab -- the table is
-//                                            the top half of MOD, above a
-//                                            draggable splitter.
-//   FX                         FX            unchanged.
+//   MTX                        MATRIX        ITS OWN TAB AGAIN. Step 6
+//                                            merged it onto MOD; this is the
+//                                            reversal, and the reason is the
+//                                            screen rather than the
+//                                            argument. A 32-row table, a
+//                                            14-chip strip and a full
+//                                            modulator editor stacked on one
+//                                            page left all three cramped --
+//                                            the matrix lost the width its
+//                                            rows need and the editor lost
+//                                            the height its drawing needs.
+//                                            What the merge was actually for
+//                                            -- click a row's source and
+//                                            land on that modulator -- is a
+//                                            navigation gesture and does not
+//                                            need the two to share a tab.
+//   FX                         FX            unchanged as a tab; its routing
+//                                            is four CABLE boxes now rather
+//                                            than one nine-control box that
+//                                            wrapped each TO/SEND pair
+//                                            across a row break.
 //   MIX + GLO                  MIX           SPREAD and HAAS are stereo
 //                                            image controls and belong in
 //                                            the master strip beside MASTER
 //                                            and OUT GAIN. A tab for two
 //                                            controls is a tab that teaches
 //                                            people to ignore the tab bar.
+//
+// A GROUP IS A SET, AND A SET THAT REPEATS IS NAMED. The first version of
+// this table made a group out of a device PAGE, which was right for the
+// pages that are one set of controls and wrong for every block whose
+// instances repeat: three EQ bands, four mixer channels, four output cables,
+// four FX cables. Those arrived as one box of 15, 8, 8 and 9, flowed into a
+// grid four wide, and the set boundaries fell wherever four happened to land
+// -- so the EQ read MODE FREQ GAIN RES | MIX MODE FREQ GAIN, and MIX read
+// LVL PAN LVL PAN with nothing saying which channel was which, because the
+// caption strips the instance prefix the device's own label carries.
+//
+// So: ONE BOX PER SET, AND THE BOX CARRIES THE NUMBER. Where the set is an
+// INSTANCE of a block, `splitByInstance` does it from the descriptor (EQ,
+// MIX, the voice's output cables). Where the set is a RUN OF CONTROL INDICES
+// inside one instance, ordinary rules do it (an FX channel's four cables).
+// Either way the rules still key only on block name and control index.
 //
 // PATCH (Section 5.1) is step 10 and has no rules here yet: it is a digest
 // of pages that have to exist first. Device, Librarian, Telemetry and All
@@ -80,53 +104,107 @@ constexpr LayoutRule kRules[] =
     { "VOICE", "SLOTS",      "SL",    -1, -1, sec::fx },
     { "VOICE", "FILTER 2",   "VOICE", 13, 16, sec::filter },
     { "VOICE", "FILTER 2",   "VOICE", 27, 27, sec::filter },
-    { "VOICE", "EQ",         "EQ",    -1, -1, sec::filter },
+
+    // THE EQ, ONE BOX PER BAND. This single line is the fix for the worst
+    // group on the page. The block is voice-major with three bands per voice,
+    // so `sub` IS the band; splitByInstance turns the one box of fifteen into
+    // EQ BAND 1 / 2 / 3, five controls each -- MODE FREQ GAIN RES MIX, one
+    // set per box, in the device's own order. Nothing here says "three".
+    { "VOICE", "EQ BAND",    "EQ",    -1, -1, sec::filter, Widget::automatic, true },
+
+    // THE VCA, WHICH IS WHAT THIS ENVELOPE IS CALLED EVERYWHERE ELSE.
+    //
+    // It was "AMP ENV" here while the device, the matrix target list and the
+    // modulator source list all call it the VCA -- a matrix row reads
+    // "VCA2 ATK" and there was no box anywhere in the plugin with VCA
+    // written on it to go and find. The source chip on MOD made that worse
+    // by implying the VCA is a global modulator like an LFO, which it is
+    // not: there is one per voice and its five controls are VOICE controls
+    // 18..22, right here. One word closes the loop -- the chip is a SOURCE,
+    // and this is where the thing it is a source for is edited.
+    //
+    // TWO GROUPS, NOT ONE, and the split is the same disease as the EQ's in
+    // miniature: eight controls four wide put RELEASE in a row with MODE,
+    // ACRV and RCRV, so the contour's own five broke across the row boundary
+    // and three advanced controls joined them. The contour is one set; the
+    // curve controls Section 5.2 puts behind "advanced" are another.
+    //
+    // The envelope leads the amp because that is the order Section 5.2 draws
+    // the strip in: the contour, its curves, then DRIVE / LEVEL / PAN / MONO
+    // under it.
+    { "VOICE", "VCA ENV",    "VOICE", 18, 22, sec::amp },     // A H D S R
+    { "VOICE", "VCA CURVE",  "VOICE", 28, 30, sec::amp },     // MODE ACRV RCRV
     { "VOICE", "AMP",        "VOICE", 17, 17, sec::amp },     // DRIVE
     { "VOICE", "AMP",        "VOICE", 23, 25, sec::amp },     // LEVEL, PAN, MONO
-    // THE ENV TAB, FOLDED IN. Two rules rather than one because they are two
-    // device pages: the contour itself and the three shape controls that
-    // Section 5.2 puts behind "advanced". Keeping them one group keeps them
-    // one box of eight, which is two rows of four.
-    { "VOICE", "AMP ENV",    "VOICE", 18, 22, sec::amp },     // A H D S R
-    { "VOICE", "AMP ENV",    "VOICE", 28, 30, sec::amp },     // MODE ACRV RCRV
-    { "VOICE", "ROUTE",      "OUT",   -1, -1, sec::mix },
 
-    // --- MOD: the LFO and MENV menus AND the matrix, one page -------------
+    // THE VOICE'S FOUR OUTPUT CABLES, one box each. Two controls per cable
+    // and the device labels them "OUT3 TO" / "OUT3 SEND", so the caption --
+    // which drops the instance prefix -- read TO SEND TO SEND TO SEND TO
+    // SEND down one box with no cable numbers anywhere. One box per cable
+    // puts the number back, once.
+    { "VOICE", "CABLE",      "OUT",   -1, -1, sec::mix, Widget::automatic, true },
+
+    // --- MOD: the LFO and MENV menus, one page ----------------------------
     //
-    // The LFO and EN rules come first and so set the tab's hue: MOD is the
-    // modulators' violet, because the chips are the thing the page is
-    // navigated by. The table keeps the matrix magenta inside it.
+    // The matrix is NOT here any more; it is the MATRIX tab below. What is
+    // here is the eight editable modulators, which the device split across
+    // two keys because a key selects a page.
     //
-    // Three groups and three blocks, so no tab-wide selector can exist here
-    // and none is wanted -- ModPage navigates by the 14-chip modulator strip,
-    // which the device's own SOURCE enumeration supplies, and by the 32 rows.
+    // Two groups and two blocks, so no tab-wide selector can exist here and
+    // none is wanted -- "instance 2" means LFO2 in one group and EN2 in the
+    // other, and a shared selector would silently tie them together.
     { "MOD",   "LFO",        "LFO",   -1, -1, sec::mod },
     { "MOD",   "MOD ENV",    "EN",    -1, -1, sec::mod },
 
-    // THE MATRIX, on the same tab. SOURCE, TARGET and CURVE are enumerations
-    // and are forced to drop-downs: TARGET has 140 members, so the range
-    // alone would make it a knob and a knob is useless for choosing one of a
-    // hundred and forty things. (ModPage draws its own widgets for all four
-    // -- a chip, a hierarchical popup, a curve thumbnail and a centre-origin
-    // bar -- but the Widget here is still what the rule says a generic page
-    // would do with them, and OTHER would use it if a rule ever stopped
-    // matching.)
+    // --- MATRIX: the 32 routing slots, on their own tab again -------------
     //
-    // The group name is empty, which is what puts all 128 entries in ONE
-    // group: the page splits them into rows by slot, and a group per slot
-    // would be 32 boxes of four knobs, which is the wall of knobs the table
-    // exists instead of.
-    { "MOD",   "",           "MD",     0,  0, sec::matrix, Widget::combo },
-    { "MOD",   "",           "MD",     1,  1, sec::matrix, Widget::combo },
-    { "MOD",   "",           "MD",     2,  2, sec::matrix, Widget::combo },
-    { "MOD",   "",           "MD",     3,  3, sec::matrix, Widget::slider },
+    // SOURCE, TARGET and CURVE are enumerations and are forced to drop-downs:
+    // TARGET has a hundred and forty members, so the range alone would make
+    // it a knob and a knob is useless for choosing one of that many things.
+    // (The matrix page draws its own widgets for all four -- a chip, a
+    // hierarchical popup, a curve thumbnail and a centre-origin bar -- but
+    // the Widget here is still what the rule says a generic page would do
+    // with them, and OTHER would use it if a rule ever stopped matching.)
+    //
+    // The group name is empty, which is what puts every entry in ONE group:
+    // the page splits them into rows by slot, and a group per slot would be
+    // 32 boxes of four knobs, which is the wall of knobs the table exists
+    // instead of. This is the one place splitByInstance would be exactly the
+    // wrong answer, and the reason is worth stating: a matrix slot is not a
+    // repeating SET OF CONTROLS a player reads as a unit, it is a ROW in a
+    // table whose whole value is that you can scan down a column.
+    { "MATRIX", "",          "MD",     0,  0, sec::matrix, Widget::combo },
+    { "MATRIX", "",          "MD",     1,  1, sec::matrix, Widget::combo },
+    { "MATRIX", "",          "MD",     2,  2, sec::matrix, Widget::combo },
+    { "MATRIX", "",          "MD",     3,  3, sec::matrix, Widget::slider },
 
     // --- FX ----------------------------------------------------------------
-    { "FX",    "ROUTING",    "FX",     0,  8, sec::fx },      // TYPE + four cables
+    //
+    // TYPE ON ITS OWN, because it is the control that renames sixteen others
+    // and Section 5.4 wants it large and prominent rather than filing in
+    // ahead of a cable as whichever knob the grid gave it.
+    //
+    // THEN ONE BOX PER CABLE. These are control INDICES within one FX
+    // channel, not instances -- an instance here is a channel -- so they are
+    // four ordinary rules rather than splitByInstance. Nine controls four
+    // wide put TYPE, O1 TO, O1 SEND and O2 TO in the first row and O2 SEND
+    // at the start of the second, so every TO/SEND pair after the first
+    // broke across a row break. A cable is a destination and an amount and
+    // is unreadable split up.
+    { "FX",    "EFFECT",     "FX",     0,  0, sec::fx },      // TYPE
+    { "FX",    "CABLE 1",    "FX",     1,  2, sec::fx },      // O1 TO, O1 SEND
+    { "FX",    "CABLE 2",    "FX",     3,  4, sec::fx },
+    { "FX",    "CABLE 3",    "FX",     5,  6, sec::fx },
+    { "FX",    "CABLE 4",    "FX",     7,  8, sec::fx },
     { "FX",    "PARAMETERS", "FX",     9, 24, sec::fx },      // the 16 dynamic slots
 
     // --- MIX: four buses and the master strip GLOBAL dissolved into --------
-    { "MIX",   "CHANNELS",   "MIX",   -1, -1, sec::mix },
+    //
+    // ONE BOX PER CHANNEL. Two controls each and the device labels them
+    // "MIX1 LVL" / "MIX1 PAN", so a single box of eight read LVL PAN LVL PAN
+    // LVL PAN LVL PAN -- four channels with no channel numbers on screen at
+    // all. You could not tell MIX1 from MIX3.
+    { "MIX",   "MIX",        "MIX",   -1, -1, sec::mix, Widget::automatic, true },
     // THE WHOLE GLOBAL BLOCK, in the order the master strip reads rather than
     // the order the block is in: the two level controls, then the stereo
     // image pair. Three rules into one group, because control 3 was appended
@@ -142,17 +220,16 @@ constexpr LayoutRule kRules[] =
     { "MIX",   "SUM",        "GLOBAL", 1,  2, sec::mix },     // SPREAD, HAAS
 };
 
-// The order tabs appear in. Section 3's five, minus the one that is not this
-// file's to make: PATCH has no rules yet, and the utilities are the editor's.
+// The order tabs appear in. PATCH has no rules yet and the utilities are the
+// editor's, so neither appears below until it earns one.
 //
-// MATRIX IS GONE FROM THIS LIST because it is gone as a tab -- step 6 moved
-// the table onto MOD, under the modulator strip and above a splitter. It is
-// left out rather than left in and unused, so that a rule accidentally
-// naming it would sort to the end and be visible rather than quietly
-// re-creating the tab the merge removed.
+// MATRIX IS BACK, and it sits NEXT TO MOD rather than at the end. What the
+// merge was right about is that a modulator and the rows it drives are one
+// object; what it was wrong about is that one object has to be one tab. Two
+// adjacent tabs cost one click and give each half the screen it needs.
 //
 // OTHER is last and is usually not there at all.
-const char* const kTabOrder[] = { "PATCH", "VOICE", "MOD",
+const char* const kTabOrder[] = { "PATCH", "VOICE", "MOD", "MATRIX",
                                   "FX", "MIX", "OTHER" };
 
 bool matches (const LayoutRule& r, const ParameterEntry& e)
@@ -240,21 +317,36 @@ void Layout::build (const ParameterDirectory& dir)
     // The section is the OPENING rule's: a group named twice is one group,
     // and two rules that disagreed about its hue would make the second one
     // silently useless. One box, one family.
+    //
+    // RETURNS AN INDEX, NOT A REFERENCE, and that is not style. A
+    // splitByInstance rule calls this once per matching control, so a new
+    // group can be pushed in the middle of the walk -- and a reference held
+    // across that push points into a vector that has moved. An index cannot.
     auto slotFor = [&] (const std::string& tab, const std::string& group,
-                        Section section) -> Slot&
+                        Section section) -> size_t
     {
-        for (auto& s : slots)
-            if (s.tab == tab && s.group == group)
+        for (size_t s = 0; s < slots.size(); ++s)
+            if (slots[s].tab == tab && slots[s].group == group)
                 return s;
         slots.push_back ({ tab, group, {}, {}, section });
-        return slots.back();
+        return slots.size() - 1;
     };
 
     std::vector<char> placed (static_cast<size_t> (dir.size()), 0);
 
     for (const auto& r : kRules)
     {
-        auto& s = slotFor (r.tab, r.group, r.section);
+        const std::string stem = r.group;
+
+        // A PLAIN RULE OPENS ITS GROUP BEFORE THE WALK, so the group takes
+        // its place in the tab's order from where the RULE is written rather
+        // than from which control happened to match first. A splitting rule
+        // cannot: its groups do not exist until the instances that name them
+        // do, and they come out in walk order, which is instance-major and
+        // so is already band 1, band 2, band 3.
+        if (! r.splitByInstance)
+            slotFor (r.tab, stem, r.section);
+
         for (int i = 0; i < dir.size(); ++i)
         {
             // FIRST MATCH WINS, unless the rule said out loud that it wants a
@@ -265,9 +357,20 @@ void Layout::build (const ParameterDirectory& dir)
                 continue;
             if (! matches (r, dir[i]))
                 continue;
-            s.entries.push_back (i);
-            s.widgets.push_back (r.widget == Widget::automatic
-                                     ? automaticWidget (dir[i]) : r.widget);
+
+            // THE GROUP'S NAME, and the only use this file makes of the
+            // third byte of the address. `sub` is the instance within the
+            // voice on a voice-major block and the plain instance otherwise,
+            // so an EQ rule numbers bands and a MIX rule numbers channels
+            // with the same line and neither is written down here.
+            const size_t si = r.splitByInstance
+                ? slotFor (r.tab, stem + " " + std::to_string (dir[i].sub + 1),
+                           r.section)
+                : slotFor (r.tab, stem, r.section);
+
+            slots[si].entries.push_back (i);
+            slots[si].widgets.push_back (r.widget == Widget::automatic
+                                             ? automaticWidget (dir[i]) : r.widget);
             placed[static_cast<size_t> (i)] = 1;
         }
     }
@@ -280,10 +383,11 @@ void Layout::build (const ParameterDirectory& dir)
         if (placed[static_cast<size_t> (i)])
             continue;
         ++unplaced;
-        auto& s = slotFor ("OTHER", dir[i].blockName.empty() ? "?" : dir[i].blockName,
-                           sec::none);
-        s.entries.push_back (i);
-        s.widgets.push_back (automaticWidget (dir[i]));
+        const size_t si = slotFor ("OTHER",
+                                   dir[i].blockName.empty() ? "?" : dir[i].blockName,
+                                   sec::none);
+        slots[si].entries.push_back (i);
+        slots[si].widgets.push_back (automaticWidget (dir[i]));
     }
 
     // Pass two: slots into tabs.
@@ -310,7 +414,12 @@ void Layout::build (const ParameterDirectory& dir)
         g.entries = s.entries;
         g.widgets = s.widgets;
         g.section = s.section;
-        int maxSub = 0;
+        // HOW MANY INSTANCES, counted rather than inferred from the highest
+        // one seen. `max(sub) + 1` was the same answer only while every
+        // group held a dense run from zero; a group that holds EQ band three
+        // alone holds ONE instance and must say so, or a page would offer it
+        // a three-way selector for a box with one band in it.
+        std::vector<int> subs;
         bool one = true;
         for (int i : s.entries)
         {
@@ -318,11 +427,12 @@ void Layout::build (const ParameterDirectory& dir)
                 g.blockName = dir[i].blockName;
             else if (g.blockName != dir[i].blockName)
                 one = false;
-            maxSub = std::max (maxSub, dir[i].sub);
+            if (std::find (subs.begin(), subs.end(), dir[i].sub) == subs.end())
+                subs.push_back (dir[i].sub);
         }
         if (! one)
             g.blockName.clear();
-        g.instances = maxSub + 1;
+        g.instances = std::max (1, static_cast<int> (subs.size()));
         t->groups.push_back (std::move (g));
     }
 

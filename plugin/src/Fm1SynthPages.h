@@ -27,11 +27,23 @@
 namespace fm1
 {
 
-// `ParameterLookup` lives in Fm1ModPage.h now, because that header cannot
-// include this one -- see the alias at the bottom of this file.
+// `ParameterLookup` lives in Fm1ModPage.h, which this header includes for it.
 
-// A titled box of controls, four to a row -- which is FM1_KNOBS, so a row
-// here is a row of the instrument's own knobs.
+// A titled box of controls.
+//
+// A GROUP IS SIZED BY WHAT IS IN IT. Four to a row was FM1_KNOBS -- a row here
+// was a row of the instrument's own knobs -- and it is still the default a
+// group falls back to, but it is a default and not a law: a group of three
+// controls that takes a four-wide box wastes a quarter of a row, and a group
+// of fifteen that takes a four-wide box wraps into four rows the last of which
+// is three-quarters empty. `chooseColumns` picks the grid that leaves the
+// fewest empty cells while staying near four, so PITCH is 3x1, EQ is 5x3 and
+// SLOTS is still 4x2. The page then caps that against the width it has.
+//
+// INERT CONTROLS ARE DEMOTED, NOT HIDDEN. An FX slot the loaded effect does
+// not use is still a published, automatable VST3 parameter, so it is still
+// drawn -- but at a fraction of the footprint, in a compact tail under the
+// grid, rather than as a full-size knob that says `S14 (unused)`.
 //
 // IT WEARS ITS SECTION'S HUE (Section 6): an 8 % wash over bg.group, a 2 px
 // fully saturated top edge, the caption at 70 % and the value arcs of the
@@ -44,24 +56,50 @@ public:
     GroupBox (const juce::String& title, Section, bool withSelector,
               int instanceCount, const juce::String& noun);
 
-    void setContent (std::vector<std::unique_ptr<ParamControl>> controls);
+    // `demoted` is parallel to `controls` and true where the device declared
+    // the control INERT. An empty vector means none of them are.
+    void setContent (std::vector<std::unique_ptr<ParamControl>> controls,
+                     std::vector<bool> demoted = {});
+
+    // The PAGE owns the cell size and the width budget -- it is the only thing
+    // that can see the window -- and the GROUP owns how many columns its own
+    // contents want inside that budget.
+    void setCellSize (int w, int h);
+    void setWidthLimit (int px);
+
     int  selectedInstance() const { return selector != nullptr ? selector->getSelectedId() - 1 : 0; }
     std::function<void()> onInstanceChanged;
 
-    int preferredWidth() const;
-    int preferredHeight() const;
+    int preferredWidth() const { return wantW; }
+    int preferredHeight() const { return wantH; }
 
     void paint (juce::Graphics&) override;
     void resized() override;
     void refreshCaptions();
 
+    // The grid a count of controls wants: as few empty cells as possible,
+    // as near four wide as that allows, and the shorter of two equals.
+    // Exposed because it is the one piece of this file worth testing.
+    static int chooseColumns (int count, int cap);
+
 private:
+    void regrid();
+
     const Section section;
     juce::Label titleLabel;
     std::unique_ptr<juce::ComboBox> selector;
-    std::vector<std::unique_ptr<ParamControl>> cells;
-    int columns = 4;
-    int cellHeight = 84;
+
+    std::vector<std::unique_ptr<ParamControl>> cells;    // the grid, in order
+    std::vector<std::unique_ptr<ParamControl>> demotedCells;  // the compact tail
+
+    bool anyRotary = true;
+    int cellW = 76, cellH = 72;         // what the page asked for
+    int widthLimit = 1000;
+    int gridW = 76, gridH = 72;         // what a cell is actually drawn at
+    int tinyW = 57, tinyH = 40;
+    int columns = 4, gridRows = 1;
+    int tinyColumns = 4, tinyRows = 0;
+    int wantW = 110, wantH = 110;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (GroupBox)
 };
@@ -84,6 +122,19 @@ private:
     void layOutGroups();
     void buildControls();
 
+    // Packs every group at the given cell size into the given width, reports
+    // the bounding box the result occupies, and returns the area the groups
+    // themselves cover -- so the caller can tell a tight arrangement from a
+    // loose one. Called once per rung of the two ladders, and once more to
+    // place the arrangement that won.
+    //
+    // `place` false MEASURES AND TOUCHES NOTHING. Twenty trial packs that each
+    // moved sixty-two controls would be four thousand setBounds calls per
+    // mouse-move while a window is being dragged; a trial is integer
+    // arithmetic over the group metrics and that is all it needs to be.
+    long packGroups (int cellW, int cellH, int width, bool place,
+                     int& outW, int& outH);
+
     Tab tab;
     ParameterDirectory dir;
     ParameterLookup lookup;
@@ -99,19 +150,10 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SynthPage)
 };
 
-// THE MODULATION MATRIX USED TO BE A PAGE OF ITS OWN and is not one any
-// more: step 6 merged it with the modulators into `MOD`, which is ModPage in
-// Fm1ModPage.{h,cpp}. The table itself did not change -- run-collapse, source
-// chips, hierarchical target popup, typeahead, curve thumbnails, centre-origin
-// amount -- it moved, and the modulator strip and its inline editor moved in
-// underneath it.
-//
-// THE ALIAS SURVIVES BECAUSE THE EDITOR STILL SPELLS THE TYPE. PluginEditor
-// builds this class for whichever tab the Layout marks `isMatrix`, and that
-// tab is `MOD` now. Renaming the member in PluginEditor.h is a one-line
-// follow-up for whoever owns that file next; it is not worth a cross-file
-// edit from here, and the name is accurate either way -- the page IS the
-// matrix, with the modulators that drive it in the same frame.
-using MatrixPage = ModPage;
+// `using MatrixPage = ModPage;` WAS HERE AND IS GONE. It existed for one
+// round, because the editor spelled the type while the matrix and the
+// modulators shared a tab. The editor now builds `fm1::ModPage` by name for
+// both modulation tabs, nothing anywhere spells the old name, and a second
+// name for one class is a thing to keep in step for no return.
 
 } // namespace fm1

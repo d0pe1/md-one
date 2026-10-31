@@ -24,10 +24,18 @@ constexpr int kSrc = 0, kTgt = 1, kCrv = 2, kAmt = 3, kSlotControls = 4;
 
 constexpr int kRowH = 28, kSpacerH = 20, kCrumbH = 18;
 constexpr int kHeaderH = 22, kSplitH = 8;
-constexpr int kChipH = 26, kChipGap = 4, kChipW = 86, kChipSep = 10;
+constexpr int kChipH = 26, kChipGap = 4, kChipW = 86;
 constexpr int kCellW = 82, kCellH = 84;
 constexpr int kMinTableH = kRowH * 2;
-constexpr int kMinEditorH = 120;
+
+// The modulator pane's floor. It used to be 120 -- a title, a postage-stamp
+// drawing and nothing else -- which is what let the table take everything and
+// leave the editor a strip. The drawing is the most informative thing on this
+// page and it gets a real minimum.
+constexpr int kMinEditorH = 220;
+
+// The sub-tab bar: one tab per modulator that has an editor.
+constexpr int kTabH = 30, kTabGap = 6, kTabMinW = 78, kTabMaxW = 150;
 
 // A block of 16 instances or more is the matrix. The SAME shape test
 // Layout::build uses to decide Tab::isMatrix, rather than a second one that
@@ -1139,6 +1147,9 @@ public:
             shape->refresh();
     }
 
+    // The LEAST this editor can be drawn in. It is a floor and not a target:
+    // ModPage hands it the whole of whatever pane it has, and `resized` below
+    // spends every pixel of that on the drawing.
     int preferredHeight (int width) const
     {
         const int cols = columnsFor (width);
@@ -1147,6 +1158,19 @@ public:
         return 24 + jmax (kShapeH, gridRows * kCellH) + 8;
     }
 
+    // TWO ARRANGEMENTS, PICKED BY HOW MUCH PAGE THERE IS.
+    //
+    // Tall -- the matrix has its own tab, or the splitter has been pushed up:
+    // the drawing spans the full width with the controls in a band under it,
+    // which is section 5.3's own picture of this editor and the one that makes
+    // the shape worth looking at.
+    //
+    // Short -- the table is taking most of the page: the drawing takes the
+    // left and the controls stack on the right, which is what fits.
+    //
+    // In BOTH the drawing takes every pixel it is given. It used to be clamped
+    // to 150 px tall whatever the pane was, which is how a 900 px window ended
+    // up showing a postage stamp in an empty field.
     void resized() override
     {
         auto r = getLocalBounds().reduced (8, 4);
@@ -1155,25 +1179,57 @@ public:
         count.setBounds (top);
         r.removeFromTop (4);
 
+        const int n = static_cast<int> (cells.size());
+        if (n == 0)
+        {
+            shape->setBounds (r);
+            return;
+        }
+
+        if (r.getHeight() >= kStackedFrom)
+        {
+            // As many controls to a row as the width holds, so nine LFO
+            // controls are one band and not a column.
+            const int cols = jlimit (1, n, jmax (1, r.getWidth() / kCellW));
+            const int gridRows = (n + cols - 1) / cols;
+            const int cellH = jlimit (kCellH, 150, r.getHeight() / (gridRows + 2));
+            const int cellW = jlimit (kCellW, 140, r.getWidth() / cols);
+
+            // The drawing keeps 140 px whatever the grid wants, because a
+            // controls band that ate the picture would be the old bug with
+            // the proportions reversed.
+            const int gridH = jmin (gridRows * cellH, jmax (0, r.getHeight() - 140));
+            auto grid = r.removeFromBottom (gridH);
+            r.removeFromBottom (6);
+            shape->setBounds (r);
+
+            const int rowH = jmax (1, gridH / jmax (1, gridRows));
+            const int inset = jmax (0, (grid.getWidth() - cols * cellW) / 2);
+            for (int i = 0; i < n; ++i)
+                cells[static_cast<size_t> (i)]->setBounds (
+                    grid.getX() + inset + (i % cols) * cellW,
+                    grid.getY() + (i / cols) * rowH, cellW, rowH);
+            return;
+        }
+
         const int cols = columnsFor (getWidth());
         const int gridW = cols * kCellW;
         auto grid = r.removeFromRight (jmin (gridW, jmax (0, r.getWidth() - 180)));
         r.removeFromRight (10);
-        shape->setBounds (r.withHeight (jmin (kShapeH, r.getHeight())));
+        shape->setBounds (r);
 
-        int i = 0;
-        for (auto& c : cells)
-        {
-            const int col = i % cols;
-            const int row = i / cols;
-            c->setBounds (grid.getX() + col * kCellW, grid.getY() + row * kCellH,
-                          kCellW, kCellH);
-            ++i;
-        }
+        for (int i = 0; i < n; ++i)
+            cells[static_cast<size_t> (i)]->setBounds (
+                grid.getX() + (i % cols) * kCellW,
+                grid.getY() + (i / cols) * kCellH, kCellW, kCellH);
     }
 
 private:
     static constexpr int kShapeH = 150;
+
+    // Above this much pane the drawing goes full width with the controls
+    // under it. Below it they sit side by side.
+    static constexpr int kStackedFrom = 300;
 
     // A component may not listen to its own events, so this forwards them.
     struct Watcher final : public MouseListener
@@ -1253,16 +1309,45 @@ public:
 
     void setThumb (Path p) { thumb = std::move (p); repaint(); }
 
+    // A SUB-TAB RATHER THAN A CHIP. Same hue, same name, same thumbnail, same
+    // row count -- what changes is that it is drawn as a tab: square-shouldered
+    // on the bottom, with a saturated bar under the one you are on, so the
+    // eight editable modulators read as eight places you can be rather than as
+    // eight buttons you have to try.
+    void setTabStyle (bool t) { tabbed = t; repaint(); }
+
+    // Where this source's controls actually are, when they are not here.
+    void setHome (const String& where)
+    {
+        home = where;
+        setTooltip (name + " -- the number is how many matrix rows it drives."
+                           "\nIts controls are on  " + where);
+        repaint();
+    }
+
 protected:
     void paintButton (Graphics& g, bool over, bool down) override
     {
         auto r = getLocalBounds().toFloat().reduced (1.0f);
         const float alpha = chosen ? 0.34f : down ? 0.30f : over ? 0.22f : 0.13f;
 
-        g.setColour (hue.withAlpha (editable ? alpha : alpha * 0.6f));
-        g.fillRoundedRectangle (r, 4.0f);
-        g.setColour (hue.withAlpha (chosen ? 0.95f : editable ? 0.65f : 0.35f));
-        g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, chosen ? 1.4f : 1.0f);
+        if (tabbed)
+        {
+            // The bar is the selection and the wash is the hover, so which tab
+            // you are on survives both a greyscale screenshot and a hue that
+            // sits beside its neighbour's (Section 6: never state alone).
+            g.setColour (hue.withAlpha (alpha));
+            g.fillRect (r.withTrimmedBottom (3.0f));
+            g.setColour (chosen ? hue : hue.withAlpha (over ? 0.45f : 0.22f));
+            g.fillRect (r.removeFromBottom (chosen ? 3.0f : 1.0f));
+        }
+        else
+        {
+            g.setColour (hue.withAlpha (editable ? alpha : alpha * 0.6f));
+            g.fillRoundedRectangle (r, 4.0f);
+            g.setColour (hue.withAlpha (chosen ? 0.95f : editable ? 0.65f : 0.35f));
+            g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, chosen ? 1.4f : 1.0f);
+        }
 
         auto body = r.reduced (6.0f, 3.0f);
         auto numberCell = body.removeFromRight (16.0f);
@@ -1277,9 +1362,21 @@ protected:
             g.strokePath (placed, PathStrokeType (1.0f));
         }
 
-        g.setColour (editable ? hue.brighter (0.45f) : hue.withAlpha (0.75f));
-        g.setFont (sansFont (11.0f, chosen));
+        g.setColour (editable ? hue.brighter (chosen ? 0.55f : 0.45f)
+                              : hue.withAlpha (home.isEmpty() ? 0.75f : 0.95f));
+        g.setFont (sansFont (tabbed ? 12.0f : 11.0f, chosen));
         g.drawText (name, body.toNearestInt(), Justification::centredLeft, false);
+
+        // A SOURCE WHOSE CONTROLS ARE ON ANOTHER PAGE says so with a mark
+        // rather than by looking identical to one the device has no controls
+        // for at all. VEL and KEY are played; VCA is edited on VOICE, and
+        // those are different facts.
+        if (! home.isEmpty())
+        {
+            g.setColour (hue.withAlpha (0.6f));
+            g.setFont (sansFont (9.0f));
+            g.drawText (">", body.toNearestInt(), Justification::centredRight, false);
+        }
 
         // NEVER ENCODE STATE IN HUE ALONE (section 6): the count is a number,
         // and a modulator that drives nothing is dim rather than absent.
@@ -1294,8 +1391,10 @@ private:
     const bool editable;
     const Colour hue;
     Path thumb;
+    String home;
     int rows = 0;
     bool chosen = false;
+    bool tabbed = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Chip)
 };
@@ -1382,6 +1481,7 @@ ModPage::ModPage (const Tab& t, const ParameterDirectory& d, ParameterLookup lk)
     splitter = std::make_unique<Splitter> (*this);
     addAndMakeVisible (splitter.get());
 
+    addAndMakeVisible (tabBar);
     addAndMakeVisible (strip);
 
     editorView.setViewedComponent (nullptr, false);
@@ -1393,11 +1493,13 @@ ModPage::ModPage (const Tab& t, const ParameterDirectory& d, ParameterLookup lk)
 
 ModPage::~ModPage() = default;
 
+
 void ModPage::build()
 {
     rows.clear();
     tableCanvas.removeAllChildren();
     chips.clear();
+    tabBar.removeAllChildren();
     strip.removeAllChildren();
     modulators.clear();
     editor.reset();
@@ -1450,6 +1552,37 @@ void ModPage::build()
         rows.push_back (std::move (row));
     }
 
+    // ONE LAYOUT OVER THIS SAME DIRECTORY, read twice.
+    //
+    // WHERE A TARGET LIVES, for the breadcrumb, so it names the page and group
+    // the plugin would actually put that control on rather than a sentence
+    // typed in here -- and WHERE A SOURCE IS EDITED, for the chips of the
+    // sources this page has no editor for. Both are the Layout's answer and
+    // neither is a table here that could go stale.
+    std::map<String, String> trails;
+    modHomes.clear();
+    {
+        Layout trailLayout;
+        trailLayout.build (dir);
+        for (const auto& t : trailLayout.tabs())
+            for (const auto& g : t.groups)
+            {
+                const String where = g.name.empty()
+                                         ? String (t.name)
+                                         : String (t.name) + "  >  " + String (g.name);
+                for (int idx : g.entries)
+                {
+                    const auto& e = dir[idx];
+                    trails.emplace (squash (String (e.displayName())),
+                                    where + "  >  "
+                                        + String (e.name.empty() ? e.displayName() : e.name));
+                    if (! g.name.empty())
+                        if (const auto unit = unitOf (e); unit.isNotEmpty())
+                            modHomes.emplace (unit, where);
+                }
+            }
+    }
+
     const int n = static_cast<int> (rows.size());
 
     if (n > 0)
@@ -1466,28 +1599,9 @@ void ModPage::build()
         rows.push_back (std::make_unique<Row> (Row::Kind::breadcrumb));
         tableCanvas.addAndMakeVisible (rows.back().get());
 
-        // WHERE A TARGET LIVES. Built once, out of a Layout over this same
-        // directory, so the breadcrumb names the page and group the plugin
-        // would actually put that control on rather than a sentence typed in
-        // here. A target no page carries -- "ALL PITCH" is three controls, not
-        // one -- says so instead of guessing.
-        {
-            Layout trailLayout;
-            trailLayout.build (dir);
-            std::map<String, String> trails;
-            for (const auto& t : trailLayout.tabs())
-                for (const auto& g : t.groups)
-                    for (int idx : g.entries)
-                    {
-                        const auto& e = dir[idx];
-                        String trail (t.name);
-                        if (! g.name.empty())
-                            trail += "  >  " + String (g.name);
-                        trail += "  >  " + String (e.name.empty() ? e.displayName() : e.name);
-                        trails.emplace (squash (String (e.displayName())), trail);
-                    }
-            rows.back()->setTrails (std::move (trails));
-        }
+        // The trails built above. A target no page carries -- "ALL PITCH" is
+        // three controls, not one -- says so instead of guessing.
+        rows.back()->setTrails (std::move (trails));
 
         // Wired once and never reassigned: a callback that rebuilt itself
         // while it was running would be destroying the lambda mid-call.
@@ -1549,14 +1663,21 @@ void ModPage::buildStrip()
 {
     std::vector<String> names;
 
+    // THE WHOLE DIRECTORY, NOT THIS TAB. The enumeration lives on the matrix's
+    // SOURCE control, and the matrix has a tab of its own again -- so a page
+    // that only looked at its own Tab would, standing on MOD, see no
+    // enumeration and fall back to the four LFO and four EN blocks. That would
+    // publish a shorter list of sources than the instrument has: DRIFT, VCA,
+    // VEL, KEY, RND and RNDQ would stop existing in the plugin because the
+    // table that names them happens to be on the next tab. The directory is
+    // the device's whole answer and is the right thing to ask.
     const ParameterEntry* sourceEntry = nullptr;
-    for (const auto& g : tab.groups)
-        for (int idx : g.entries)
-        {
-            const auto& e = dir[idx];
-            if (isMatrixEntry (e) && e.addr.control == kSrc && e.hasLabels())
-            { sourceEntry = &e; break; }
-        }
+    for (int i = 0; i < static_cast<int> (dir.size()) && sourceEntry == nullptr; ++i)
+    {
+        const auto& e = dir[i];
+        if (isMatrixEntry (e) && e.addr.control == kSrc && e.hasLabels())
+            sourceEntry = &e;
+    }
 
     if (sourceEntry != nullptr)
     {
@@ -1577,6 +1698,15 @@ void ModPage::buildStrip()
     {
         const bool editable = modulators.find (label) != modulators.end();
         auto chip = std::make_unique<Chip> (label, editable);
+
+        // NOT EDITABLE HERE IS NOT THE SAME AS NOT EDITABLE. VCA is a source
+        // in the device's own enumeration whose five controls are VOICE
+        // controls, and LFO1 is a source whose nine controls are on MOD when
+        // you are standing on MATRIX. Either way the chip says where, from the
+        // Layout rather than from a list here.
+        if (! editable)
+            if (const auto it = modHomes.find (label); it != modHomes.end())
+                chip->setHome (it->second);
 
         // The thumbnail is the modulator's own shape, drawn from its own
         // parameters, so a chip is never a picture of something the device is
@@ -1622,7 +1752,12 @@ void ModPage::buildStrip()
 
         auto* raw = chip.get();
         chip->onClick = [this, raw] { selectModulator (raw->modulator()); };
-        strip.addAndMakeVisible (raw);
+        // A source with an editor is a sub-tab; a source without one stays a
+        // chip. Which it is comes from the DEVICE -- whether it described any
+        // controls under that name -- and not from a list here, so a firmware
+        // that starts publishing controls for DRIFT gets a sub-tab for it.
+        raw->setTabStyle (editable);
+        (editable ? tabBar : strip).addAndMakeVisible (raw);
         chips.push_back (std::move (chip));
     }
 
@@ -1665,9 +1800,36 @@ void ModPage::selectModulator (const String& name)
 // WHAT A CHIP SAYS, and the only thing it says that moves: how many of the 32
 // slots name that source. A fact, counted off the parameters the plugin holds,
 // and the thing section 9 puts in the place of an indicator ring.
-void ModPage::updateRowCounts()
+// WHAT EVERY SOURCE DRIVES, counted off the 32 SOURCE parameters in the
+// directory rather than off the table's own rows. The table is only on one of
+// the two modulation tabs; the FACT is true on both, and it is the single
+// fact section 9 put in the place of an indicator ring. A page that dropped it
+// the moment the table moved would have told you every modulator drives
+// nothing, which is a different claim and usually a false one.
+std::map<String, int> ModPage::countBySource() const
 {
     std::map<String, int> counts;
+    for (int i = 0; i < static_cast<int> (dir.size()); ++i)
+    {
+        const auto& e = dir[i];
+        if (! isMatrixEntry (e) || e.addr.control != kSrc || ! e.hasLabels())
+            continue;
+        if (auto* p = lookup (e.addr))
+        {
+            const String label (e.labelFor (p->intValue()));
+            if (! isNoneLabel (label))
+                ++counts[label];
+        }
+    }
+    return counts;
+}
+
+void ModPage::updateRowCounts()
+{
+    // When the rows are here they are the authority, because they carry an
+    // edit that is in progress; when they are not, the parameters are.
+    std::map<String, int> counts = rows.empty() ? countBySource()
+                                                : std::map<String, int> {};
     const int n = rows.empty() ? 0 : (static_cast<int> (rows.size()) - 1) / 2;
     for (int i = 0; i < n; ++i)
     {
@@ -1704,9 +1866,23 @@ int ModPage::layOutTable (int w)
 
     if (n == 0)
     {
+        // THE MATRIX IS NOT ON THIS PAGE. Saying "ROUTING 0 of 0 in use" would
+        // be a claim that the patch routes nothing, which is a different thing
+        // and a false one. The header names what IS here instead.
+        int editable = 0;
+        for (const auto& c : chips)
+            editable += c->isEditable() ? 1 : 0;
+        header.setColour (Label::textColourId, sectionCaption (Section::mod));
+        header.setText (editable == 0
+                            ? String ("MODULATORS")
+                            : "MODULATORS      " + String (editable)
+                                  + " with controls the device describes",
+                        dontSendNotification);
         tableCanvas.setSize (w, 1);
         return 1;
     }
+
+    header.setColour (Label::textColourId, sectionCaption (Section::matrix));
 
     int y = 0, spacersUsed = 0, i = 0;
     while (i < n)
@@ -1749,16 +1925,56 @@ int ModPage::layOutTable (int w)
     return h;
 }
 
+// THE SUB-TAB BAR. Every modulator that has an editor, in the device's own
+// source order, on as few lines as the width allows -- one line at any window
+// this plugin supports, which is the point: `LFO1..LFO4` and `EN1..EN4` are
+// one click each and the one you are on is the one with the bar under it.
+int ModPage::layOutTabs (int width, bool place)
+{
+    std::vector<Chip*> tabs;
+    for (auto& c : chips)
+        if (c->isEditable())
+            tabs.push_back (c.get());
+
+    if (tabs.empty())
+        return 0;
+
+    const int avail = jmax (kTabMinW, width);
+    const int n = static_cast<int> (tabs.size());
+    const int perRow = jmax (1, (avail + kTabGap) / (kTabMinW + kTabGap));
+    const int lines = (n + perRow - 1) / perRow;
+    const int across = (n + lines - 1) / lines;     // evened out over the lines
+    const int w = jlimit (kTabMinW, kTabMaxW,
+                          (avail - (across - 1) * kTabGap) / jmax (1, across));
+
+    if (place)
+        for (int i = 0; i < n; ++i)
+            tabs[static_cast<size_t> (i)]->setBounds ((i % across) * (w + kTabGap),
+                                                      (i / across) * (kTabH + kTabGap),
+                                                      w, kTabH);
+
+    return lines * kTabH + (lines - 1) * kTabGap;
+}
+
+// THE CHIPS THAT ARE LEFT: the sources the device publishes no controls for.
+// There is nothing to open, so there is no tab -- but each still carries its
+// hue and the count of matrix rows it drives, which is the whole of what a
+// chip was ever for.
 int ModPage::flowChips (int width, bool place)
 {
+    std::vector<Chip*> bare;
+    for (auto& c : chips)
+        if (! c->isEditable())
+            bare.push_back (c.get());
+
+    if (bare.empty())
+        return 0;
+
     const int avail = jmax (kChipW, width);
     int x = 0, y = 0;
-    bool first = true, prevEditable = false;
 
-    for (auto& c : chips)
+    for (auto* c : bare)
     {
-        if (! first && c->isEditable() != prevEditable)
-            x += kChipSep;
         if (x > 0 && x + kChipW > avail)
         {
             x = 0;
@@ -1767,8 +1983,6 @@ int ModPage::flowChips (int width, bool place)
         if (place)
             c->setBounds (x, y, kChipW, kChipH);
         x += kChipW + kChipGap;
-        prevEditable = c->isEditable();
-        first = false;
     }
     return y + kChipH + kChipGap;
 }
@@ -1778,8 +1992,12 @@ void ModPage::resized()
     auto r = getLocalBounds().reduced (8);
 
     auto top = r.removeFromTop (kHeaderH);
-    focusButton->setBounds (top.removeFromRight (140).reduced (0, 1));
-    top.removeFromRight (8);
+    focusButton->setVisible (hasTable());
+    if (hasTable())
+    {
+        focusButton->setBounds (top.removeFromRight (140).reduced (0, 1));
+        top.removeFromRight (8);
+    }
     header.setBounds (top);
     r.removeFromTop (4);
 
@@ -1787,36 +2005,100 @@ void ModPage::resized()
     const int content = layOutTable (w);
     const int available = r.getHeight();
 
+    // The sub-tabs and the leftover chips are measured before anything is
+    // positioned, because how many lines they take decides how much page is
+    // left above and below them.
+    const int tabsH = layOutTabs (jmax (200, r.getWidth()), false);
+    const int stripH = flowChips (jmax (200, r.getWidth()), false);
+    const int navH = tabsH + (tabsH > 0 && stripH > 0 ? 6 : 0) + stripH;
+
+    auto layOutModulators = [&] (Rectangle<int> pane)
+    {
+        if (tabsH > 0)
+        {
+            tabBar.setBounds (pane.removeFromTop (tabsH));
+            layOutTabs (tabBar.getWidth(), true);
+            if (stripH > 0)
+                pane.removeFromTop (6);
+        }
+        if (stripH > 0)
+        {
+            strip.setBounds (pane.removeFromTop (stripH));
+            flowChips (strip.getWidth(), true);
+        }
+
+        editorView.setBounds (pane);
+        if (editor != nullptr)
+        {
+            const int ew = jmax (520, editorView.getWidth() - 16);
+            // THE EDITOR IS GIVEN THE PANE, NOT ITS OWN MINIMUM. preferredHeight
+            // is a floor; past it the drawing spends the difference.
+            editor->setSize (ew, jmax (editorView.getHeight(),
+                                       editor->preferredHeight (ew)));
+        }
+    };
+
+    tabBar.setVisible (tabsH > 0);
+    strip.setVisible (stripH > 0);
+
+    // NO TABLE ON THIS PAGE. The Layout put the matrix on a tab of its own, so
+    // there is nothing to split against and no focus toggle to offer: the
+    // modulators take the whole page, which is what they wanted all along.
+    if (! hasTable())
+    {
+        splitter->setVisible (false);
+        tableView.setVisible (false);
+        editorView.setVisible (true);
+        layOutModulators (r);
+        return;
+    }
+
+    tableView.setVisible (true);
+
     if (stripFocusOff || chips.empty())
     {
         splitter->setVisible (false);
+        tabBar.setVisible (false);
         strip.setVisible (false);
         editorView.setVisible (false);
         tableView.setBounds (r);
         return;
     }
 
-    splitter->setVisible (true);
-    strip.setVisible (true);
-    editorView.setVisible (true);
+    // THE MATRIX TAB. The table is here and no modulator on this page has an
+    // editor, so there is nothing to split against: the table takes the page
+    // and the source chips sit under it, doing the two jobs they do there --
+    // lighting up the rows a source drives, and saying where that source is
+    // edited. No splitter, because a splitter with nothing on the far side of
+    // it is a handle that does nothing.
+    if (editor == nullptr && tabsH == 0)
+    {
+        splitter->setVisible (false);
+        editorView.setVisible (false);
+        auto below = r.removeFromBottom (stripH + 6);
+        below.removeFromTop (6);
+        strip.setBounds (below);
+        flowChips (strip.getWidth(), true);
+        tableView.setBounds (r);
+        return;
+    }
 
-    // The chips, flowing, with a gap wherever the device's own source order
-    // crosses from one that has an editor to one that does not. The ORDER is
-    // the device's and is not rearranged: a list the firmware owns is a list
-    // this file reads.
-    //
-    // Flowed before anything is positioned, because how many lines of chips
-    // there are decides how much page is left for the table above them.
-    const int stripH = flowChips (jmax (200, r.getWidth()), false);
+    splitter->setVisible (true);
+    editorView.setVisible (true);
 
     // THE TABLE IS SIZED SO THAT A TYPICAL PATCH NEVER SCROLLS (section 5.3).
     // Run-collapse is what makes that affordable: six routings are ~210 px
     // whichever six slots they are in, and twelve are ~390. Past that the
     // splitter and the focus toggle are the answer, not a smaller row.
-    const int editorWanted = editor != nullptr
-                                 ? editor->preferredHeight (r.getWidth() - 16)
-                                 : kMinEditorH;
-    const int below = kSplitH + stripH + jmin (editorWanted, 360);
+    //
+    // WHAT CHANGED: the editor's claim on the page. It used to be capped at
+    // its own preferred height, which is the height of a 150 px drawing and a
+    // grid of knobs -- so a table with eight routings in it took the rest and
+    // the editor kept the postage stamp. The modulator pane now claims at
+    // least two fifths of whatever is under the header, and the table takes
+    // what is left. The splitter still overrides both.
+    const int modulatorShare = jmax (navH + kMinEditorH, (available * 2) / 5);
+    const int below = kSplitH + modulatorShare;
     const int roomForTable = jmax (kMinTableH, available - below);
 
     // tableHeight IS ZERO UNTIL SOMEBODY DRAGS THE SPLITTER, and zero means
@@ -1827,21 +2109,12 @@ void ModPage::resized()
     const int wanted = tableHeight > 0 ? tableHeight : jmin (content, roomForTable);
     const int height = jlimit (kMinTableH,
                                jmax (kMinTableH,
-                                     available - kSplitH - stripH - kMinEditorH),
+                                     available - kSplitH - navH - kMinEditorH),
                                wanted);
 
     tableView.setBounds (r.removeFromTop (height));
     splitter->setBounds (r.removeFromTop (kSplitH));
-
-    strip.setBounds (r.removeFromTop (stripH));
-    flowChips (strip.getWidth(), true);
-
-    editorView.setBounds (r);
-    if (editor != nullptr)
-    {
-        const int ew = jmax (520, editorView.getWidth() - 16);
-        editor->setSize (ew, jmax (kMinEditorH, editor->preferredHeight (ew)));
-    }
+    layOutModulators (r);
 }
 
 void ModPage::refreshCaptions()
@@ -1856,7 +2129,10 @@ void ModPage::refreshCaptions()
         sourcesMoved = row.refresh() || sourcesMoved;
         shapeMoved = shapeMoved || before != row.wantsOwnLine();
     }
-    if (sourcesMoved)
+    // With no table on this page there is no row to notice a SOURCE moving,
+    // so the counts are re-read from the parameters on the editor's own 8 Hz
+    // tick. Thirty-two integer reads; the chips repaint only on a change.
+    if (sourcesMoved || rows.empty())
         updateRowCounts();
     if (shapeMoved)
         resized();
@@ -1874,6 +2150,7 @@ void ModPage::rebuild (const ParameterDirectory& d)
     editor.reset();
     editorView.setViewedComponent (nullptr, false);
     tableCanvas.removeAllChildren();
+    tabBar.removeAllChildren();
     strip.removeAllChildren();
     dir = d;
     build();

@@ -15,13 +15,21 @@
 // page in the device's order, and the tabs are now the plugin's own:
 //
 //   PATCH   a digest (Section 10 step 10 -- it has no rules here yet)
-//   VOICE   the EDIT menu plus the amplitude envelope folded back in
-//   MOD     the four LFOs, the four modulation envelopes AND the 32 matrix
-//           slots, one page: the table on top, the modulator strip and the
-//           selected modulator's editor under a splitter beneath it
+//   VOICE   the EDIT menu plus the VCA envelope folded back in
+//   MOD     the four LFOs and the four modulation envelopes
+//   MATRIX  the 32 routing slots, on a tab of their own again
 //   FX      four channels, routing and 16 slots
 //   MIX     the four mixer buses and the master strip GLOBAL dissolved into
 //   OTHER   the safety net, and it exists only when it has something in it
+//
+// MATRIX CAME BACK, and that reverses what step 6 did. The merge put the
+// table on MOD on the argument that a modulator and the rows it drives are
+// one object. The argument survives the reversal -- what did not survive is
+// the screen: the table, a 14-chip strip and a full modulator editor on one
+// page left all three cramped, and the half of the merge that was actually
+// worth having (click a row's source chip, land on that modulator) is a
+// navigation gesture, not a shared tab. So the matrix is its own page again
+// and MOD is the modulators'. See docs/PLUGIN_DESIGN.md Section 3.
 //
 // WHAT THIS IS KEYED ON, and why that is not a mirrored table. A rule matches
 // a control by its BLOCK NAME and its CONTROL INDEX -- which is two thirds of
@@ -29,6 +37,13 @@
 // across stride and table changes. Keying layout on the published address is
 // keying on the contract. It is not the same thing as copying FM1_PDEF's
 // contents here, which would go stale the first time a parameter was added.
+//
+// THE THIRD BYTE -- THE INSTANCE -- IS NOT A KEY AND MUST NOT BECOME ONE, but
+// it IS allowed to name a group. `splitByInstance` below is the whole of
+// that: a rule says "one group per instance of this block" and the groups are
+// numbered from the instance the descriptor already carries. No rule anywhere
+// says "instance 2"; a firmware that grows a fourth EQ band gets a fourth
+// band group with no edit here.
 //
 // WHAT HAPPENS WHEN IT DOES GO STALE ANYWAY. A control that matches no rule
 // is not dropped and is not guessed at: it lands in an "OTHER" tab under its
@@ -83,6 +98,36 @@ struct LayoutRule
     Section     section = sec::none;    // the group's hue family
     Widget      widget  = Widget::automatic;
 
+    // ONE GROUP PER INSTANCE, NAMED FROM THE INSTANCE.
+    //
+    // THE BUG THIS FIXES IS STRUCTURAL AND THE EQ IS WHERE IT SHOWED. Three
+    // bands of five controls were ONE group of fifteen flowing into a grid
+    // four wide, so a band boundary fell mid-row:
+    //
+    //     MODE FREQ GAIN RES | MIX MODE FREQ GAIN | RES MIX MODE FREQ
+    //
+    // Nothing in that is readable, and no amount of rendering rescues it,
+    // because the thing that is wrong is the grouping. With this set, the
+    // rule makes one group per band instead and each is five controls, which
+    // is one set per box.
+    //
+    // THE NUMBER COMES FROM THE DESCRIPTOR, NOT FROM A TABLE. `group` is a
+    // stem and the instance supplies the rest -- "EQ BAND" becomes "EQ
+    // BAND 1", "EQ BAND 2", "EQ BAND 3" -- using ParameterEntry::sub, which
+    // for a voice-major block is the instance WITHIN the voice (the band)
+    // and for a global block is the plain instance (the mixer channel, the
+    // output cable). So this file never names a band and a firmware that
+    // adds one needs no edit here.
+    //
+    // IT IS ALSO WHAT PUTS THE NUMBER BACK ON THE CONTROL. The device's own
+    // labels do carry it -- "EQ3 FREQ", "MIX1 LVL", "OUT2 SEND" -- but a
+    // caption strips the instance prefix, on purpose, because the same
+    // prefix repeated down every cell is noise. Strip it with the set
+    // unnamed and MIX1 LVL and MIX3 LVL both read "LVL" and nothing on the
+    // page tells them apart. The group carries the number exactly once,
+    // which is where it belongs.
+    bool        splitByInstance = false;
+
     // ONE PARAMETER, TWO WIDGETS. Placement is first-match-wins -- a control
     // an earlier rule claimed is skipped by every later one -- which is what
     // keeps a control from appearing twice by accident. A rule that WANTS the
@@ -116,7 +161,14 @@ struct Group
     std::string name;
     std::vector<int> entries;       // indices into ParameterDirectory
     std::string blockName;          // when every entry shares one
-    int instances = 1;              // distinct `sub` values among the entries
+
+    // HOW MANY INSTANCES THIS BOX IS CARRYING -- the count of distinct `sub`
+    // values among its entries, which for a splitByInstance group is one.
+    // It used to be computed as `max(sub) + 1`, which said the same thing
+    // only because every group held a dense run starting at zero. A group
+    // that holds band three alone holds ONE instance, not three, and the
+    // page decides whether to draw a selector from this number.
+    int instances = 1;
     std::vector<Widget> widgets;    // parallel to entries; the rule's choice
     Section section = sec::none;    // from the first rule that opened the group
 };

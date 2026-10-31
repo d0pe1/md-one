@@ -1,20 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// `MOD` -- THE MATRIX AND THE MODULATORS, ONE SCREEN.
+// `MOD` AND `MATRIX` -- THE MODULATORS, AND THE ROWS THEY DRIVE.
 //
-// docs/PLUGIN_DESIGN.md section 5.3, and it is step 6 of section 10: the
-// routing table on top, a draggable splitter, the modulator chip strip under
-// it, and the selected modulator's FULL editor inline beneath that. You pick
-// the modulator, edit it, and can still see the row you are assigning it
-// into. Splitting those two across two tabs is menu diving performed with a
-// mouse, which is the exact weakness the instrument's own panel is being
-// redesigned to remove -- so the plugin must not reproduce it in a window
-// four times the size.
+// docs/PLUGIN_DESIGN.md section 5.3. One class builds both tabs, because they
+// are two views of one object and the components each needs are a subset of
+// the same set. Which it is draws itself out of the Tab it is handed:
 //
-// THE TAB THIS IS. `MATRIX` is gone as a tab (section 3's net: five tabs,
-// PATCH / VOICE / MOD / FX / MIX). Fm1Layout.cpp's MD rules now name `MOD`,
-// so the LFO block, the EN block and the 32 matrix slots arrive here as one
-// Tab and this page is what the editor builds for it.
+//   MATRIX   the MD block arrives, so `rows` is populated: the routing table
+//            takes the page and the source chips sit under it, lighting up
+//            the rows a source drives and saying where that source is edited.
+//
+//   MOD      the LFO and EN blocks arrive, so `rows` is empty and nothing is
+//            drawn for it: the modulator SUB-TABS take the top -- LFO1..LFO4,
+//            EN1..EN4, one click each -- the chips for the sources that have
+//            no editor sit under them, and the selected modulator's full
+//            editor takes the whole of the rest of the page.
+//
+// THE SUB-TABS ARE WHY THE CHIPS ARE NOT THE NAVIGATION ANY MORE. The strip
+// was both the legend and the only way in, so reaching LFO3 meant finding its
+// chip among fourteen. Eight of the fourteen now have a tab with their hue,
+// their name, their shape and their row count on it, and the strip keeps the
+// other six -- which is the half of the strip's job that was never navigation.
+//
+// When both halves were one tab the table took the page and the editor kept a
+// 150 px strip. They are two tabs now, and the drawing gets the room.
 //
 // WHAT IS NOT NEGOTIABLE, and everything below is subordinate to it:
 //
@@ -58,9 +67,8 @@ namespace fm1
 
 // Looks a parameter up by address. The page does not own the parameters.
 //
-// IT LIVES HERE rather than in Fm1SynthPages.h because that header now
-// includes this one -- it carries the `using MatrixPage = ModPage;` alias
-// PluginEditor still spells -- and the two cannot include each other.
+// IT LIVES HERE rather than in Fm1SynthPages.h because that header includes
+// this one and the two cannot include each other.
 using ParameterLookup = std::function<Fm1Parameter* (const Address&)>;
 
 class ModPage final : public juce::Component
@@ -68,6 +76,16 @@ class ModPage final : public juce::Component
 public:
     ModPage (const Tab&, const ParameterDirectory&, ParameterLookup);
     ~ModPage() override;
+
+    // ONE CLASS, TWO TABS, now that the matrix has its own again. They are
+    // the same class because they are two halves of one object: a modulator
+    // and the rows it drives. `MATRIX` arrives with the MD block in its Tab
+    // and gets the table plus the source chips that select into it; `MOD`
+    // arrives with the LFO and EN blocks and gets the sub-tabs, the chips and
+    // the inline editor. Each half simply finds the other half's component
+    // list empty and does not draw it -- `hasTable()` below is the whole of
+    // the branch. The editor decides which tab is which; this class does not
+    // need to be told.
 
     void resized() override;
 
@@ -93,8 +111,16 @@ private:
     void buildStrip();
     void selectModulator (const juce::String& name);
     void updateRowCounts();
+    std::map<juce::String, int> countBySource() const;
     int  layOutTable (int width);       // returns the canvas height
     int  flowChips (int width, bool place);  // returns the strip's height
+    int  layOutTabs (int width, bool place); // returns the sub-tab bar's height
+
+    // Is the routing table on this page at all? It is when the Layout put the
+    // matrix block on this tab, and it is not when the matrix has a tab of its
+    // own -- in which case everything below the header is the modulators and
+    // the splitter, the focus toggle and the table are not drawn.
+    bool hasTable() const { return ! rows.empty(); }
 
     Tab tab;
     ParameterDirectory dir;
@@ -109,6 +135,18 @@ private:
 
     std::unique_ptr<Splitter> splitter;
 
+    // THE MODULATOR SUB-TABS, and the chip strip they took the navigation
+    // from. Every source that HAS an editor -- LFO1..LFO4, EN1..EN4 -- is a
+    // sub-tab across the top of the modulator pane, one click each, with the
+    // one you are on visibly held down. Every source that has NO editor --
+    // DRIFT, VCA, VEL, KEY, RND, RNDQ -- stays a chip in the strip under
+    // them, because there is nothing to open and the only thing it has to say
+    // is its hue and its row count.
+    //
+    // That count did not go anywhere: a sub-tab carries it exactly as a chip
+    // did, which was the chip's real job. What the chips have stopped being is
+    // the ONLY way to reach a modulator.
+    juce::Component tabBar;
     juce::Component strip;
     std::vector<std::unique_ptr<Chip>> chips;
 
@@ -125,6 +163,18 @@ private:
         std::vector<Widget> widgets;        // the Layout's choice, parallel
     };
     std::map<juce::String, ModControls> modulators;
+
+    // WHERE A SOURCE WITHOUT AN EDITOR HERE IS EDITED. "VCA" -> "VOICE > VCA
+    // ENV", found by running a Layout over this same directory rather than by
+    // a sentence typed in here.
+    //
+    // THE VCA CHIP STAYS IN THE STRIP. It is a member of the device's own
+    // MODSRC enumeration and the strip is built from that enumeration; a
+    // plugin that dropped it because its controls live on another page would
+    // be publishing a shorter list of sources than the instrument has, which
+    // is the exact failure the descriptor protocol exists to prevent. So it
+    // keeps its chip, its hue and its row count, and says where to go.
+    std::map<juce::String, juce::String> modHomes;
 
     juce::String selected;
     int tableHeight = 0;        // 0 until the first layout sizes it to fit

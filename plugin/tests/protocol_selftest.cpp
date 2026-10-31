@@ -568,7 +568,7 @@ static void testLayout()
     // navigation moved: ENV folded into VOICE, LFO and MENV merged into MOD,
     // GLOBAL dissolved into MIX's sum strip.
     const std::vector<std::string> want {
-        "VOICE", "MOD", "FX", "MIX" };
+        "VOICE", "MOD", "MATRIX", "FX", "MIX" };
     CHECK (names == want);
 
     auto tabNamed = [&] (const char* n) -> const fm1::Tab*
@@ -583,18 +583,37 @@ static void testLayout()
     // records rather than being told.
     const auto* voice = tabNamed ("VOICE");
     CHECK (voice != nullptr && voice->perVoice && voice->voices == 3);
-    // Nine, not the device's eight EDIT pages: AMP ENV folded in from what
-    // was its own tab. The order is still the device's, which is the half of
-    // the mirror that was kept.
-    CHECK (voice != nullptr && voice->groups.size() == 9);
+    // FIFTEEN, because a group that holds a repeating SET now says which set
+    // you are in. The EQ was one box of fifteen controls flowing into a
+    // four-wide grid, so a band boundary fell mid-row -- MODE FREQ GAIN RES |
+    // MIX MODE FREQ GAIN -- and nobody could read it. The caption strips the
+    // instance prefix the device sends (EQ3 FREQ becomes FREQ), which is
+    // right, because repeating it down every cell is noise; but it is only
+    // right if the GROUP carries it instead. Now it does, once.
+    //
+    // Same mechanism gives ROUTE its four CABLE boxes and MIX its channel
+    // numbers, which is what makes LVL PAN LVL PAN readable.
+    CHECK (voice != nullptr && voice->groups.size() == 15);
     CHECK (voice != nullptr && voice->groups[0].name == "OSC");
     CHECK (voice != nullptr && voice->groups[4].name == "FILTER 2");
-    CHECK (voice != nullptr && voice->groups[7].name == "AMP ENV");
+    CHECK (voice != nullptr && voice->groups[5].name == "EQ BAND 1");
+    CHECK (voice != nullptr && voice->groups[7].name == "EQ BAND 3");
+    // A box holding band 3 alone holds ONE instance. Group::instances counts
+    // DISTINCT sub values now, which is what its comment always claimed;
+    // max(sub)+1 would have said 1, 2 and 3 for the three bands.
+    CHECK (voice != nullptr && voice->groups[5].instances == 1);
+    // The VCA's envelope lives with the voice it belongs to, not among the
+    // global modulators -- and its three advanced controls are their own box.
+    CHECK (voice != nullptr && voice->groups[8].name == "VCA ENV");
 
     // One selector for the whole FX tab: a channel is one channel whether you
     // are looking at its routing or its sixteen slots.
     const auto* fx = tabNamed ("FX");
     CHECK (fx != nullptr && fx->sharedInstance && fx->instances == 4);
+    // Six boxes, not two: EFFECT, four numbered CABLEs, PARAMETERS. The one
+    // routing box wrapped TYPE O1 TO O1 SEND O2 TO / O2 SEND O3 TO ... so
+    // every pair after the first broke across a row.
+    CHECK (fx != nullptr && fx->groups.size() == 6);
     CHECK (! fx->perVoice);
 
     // The four matrix rules share one (empty) group name, so they land in one
@@ -611,13 +630,19 @@ static void testLayout()
     // way one commit ago: CHECK records a failure and KEEPS GOING, so an
     // unguarded `mtx->` after a tab stops existing takes the whole binary
     // down and hides the other seven hundred assertions behind it.
-    const auto* mtx = tabNamed ("MOD");
+    // AND IT IS ITS OWN TAB AGAIN. Step 6 merged it onto MOD; the owner used
+    // that for a day and reversed it. The matrix is deliberately NOT split by
+    // instance the way the EQ and the mix channels are -- a slot is a row in
+    // a table, not a set a player reads as a unit.
+    const auto* mtx = tabNamed ("MATRIX");
     CHECK (mtx != nullptr && mtx->isMatrix);
-    CHECK (mtx != nullptr && mtx->groups.size() == 3);
-    CHECK (mtx != nullptr && mtx->groups[2].entries.size() == 128);
-    CHECK (mtx != nullptr && mtx->groups[2].instances == 32);
-    CHECK (mtx != nullptr && mtx->groups[2].name == "");
-    CHECK (tabNamed ("MATRIX") == nullptr);
+    CHECK (mtx != nullptr && mtx->groups.size() == 1);
+    CHECK (mtx != nullptr && mtx->groups[0].entries.size() == 128);
+    CHECK (mtx != nullptr && mtx->groups[0].instances == 32);
+    CHECK (mtx != nullptr && mtx->groups[0].name == "");
+    // And MOD is no longer the one carrying the table, which is what the page
+    // dispatch in PluginEditor keys off.
+    CHECK (tabNamed ("MOD") != nullptr && ! tabNamed ("MOD")->isMatrix);
 
     // THE MODULATORS ARE TWO TABS NOW, and splitting them gave each one a
     // selector it could not have had before.
@@ -650,9 +675,12 @@ static void testLayout()
     // them together. Each group carries its own.
     const auto* mod = tabNamed ("MOD");
     CHECK (mod != nullptr && ! mod->sharedInstance && ! mod->perVoice);
-    // Three groups now, not two: LFO, MOD ENV, and the matrix's own unnamed
-    // group of 128 that step 6 moved onto this tab.
-    CHECK (mod != nullptr && mod->groups.size() == 3);
+    // Two again: LFO and MOD ENV. The matrix moved back off this tab, and the
+    // VCA moved to VOICE -- though the VCA CHIP stays in the modulator strip,
+    // because it is a member of the device's own MODSRC enumeration and the
+    // strip is built from that list. Publishing a shorter list than the
+    // instrument has is exactly what the descriptor protocol exists to stop.
+    CHECK (mod != nullptr && mod->groups.size() == 2);
     CHECK (mod != nullptr && mod->groups[0].instances == 4);
     CHECK (mod != nullptr && mod->groups[1].instances == 4);
     CHECK (mod != nullptr && mod->groups[0].name == "LFO");
@@ -663,7 +691,11 @@ static void testLayout()
     // where MIX claimed MASTER first and the GLOBAL tab silently never
     // received it.
     const auto* mix = tabNamed ("MIX");
-    CHECK (mix != nullptr && mix->groups.size() == 2);
+    // Five: four numbered channels plus the sum. It was two boxes, and the
+    // channel one read LVL PAN LVL PAN LVL PAN LVL PAN with nothing saying
+    // which channel was which.
+    CHECK (mix != nullptr && mix->groups.size() == 5);
+    CHECK (mix != nullptr && mix->groups[0].name == "MIX 1");
     CHECK (tabNamed ("GLOBAL") == nullptr);
     CHECK (tabNamed ("LFO")    == nullptr);
     CHECK (tabNamed ("MENV")   == nullptr);

@@ -23,9 +23,19 @@
 //     are knowingly telling two different stories;
 //   * one health dot, and never a graph that moves on its own (§12.11).
 //
-// Device, Librarian, Telemetry and All-parameters are plugin utilities rather
-// than instrument pages, so §3 moves them off the tab bar into a drawer that
-// the strip's gear opens. The health dot opens it on Telemetry.
+// Device, Telemetry and All-parameters are plugin utilities rather than
+// instrument pages, so §3 moves them off the tab bar into a drawer that the
+// strip's gear opens. The health dot opens it on Telemetry.
+//
+// THE LIBRARIAN IS NOT ONE OF THEM AND IS A TAB. §3 swept it into the drawer
+// with the other three; the first real session with the plugin reversed that
+// for this one page, and the reason it is right is that the other three are
+// things you open when you want to know how the plugin is doing, and the
+// library is where the work goes. A patch you made in March is not a setting.
+// It sits after the instrument's own pages on the same bar -- see the comment
+// over LibraryPage for what it holds and, more importantly, what it refuses
+// to hold (there is no audition: hearing a patch would mean writing the
+// instrument's RAM, and selecting a row must never do that).
 //
 // --- PROVENANCE (§7) --------------------------------------------------------
 //
@@ -70,12 +80,14 @@ public:
     void resized() override;
 
 private:
-    // The drawer's four pages -- plugin utilities, not instrument pages.
+    // The drawer's pages -- plugin utilities, not instrument pages.
     class DevicePage;
-    class LibraryPage;
     class TelemetryPage;
     class ParameterPage;
     class NoParametersPage;
+
+    // On the tab bar, with the instrument's own pages.
+    class LibraryPage;
 
     // The face.
     class ConnectionStrip;
@@ -92,6 +104,7 @@ private:
     void closeDrawer();
     void toggleDrawer();
     void showUnplaced();                // the OTHER tab, which must never hide
+    void showLibrary();                 // the LIBRARY tab, on the bar since §3 was reversed
     void recallFromLibrary (const juce::File&);
 
     Fm1BridgeProcessor& proc;
@@ -105,7 +118,15 @@ private:
 
     fm1::Layout layout;
     std::vector<fm1::SynthPage*> synthPages;    // owned by the TabbedComponent
-    std::vector<fm1::MatrixPage*> matrixPages;
+
+    // BOTH modulation tabs: MATRIX, which is the routing table, and MOD,
+    // which is the modulator strip and its inline editor. One class draws
+    // both and decides which from the Tab it is handed. This was spelled
+    // `matrixPages` of `fm1::MatrixPage*` -- an alias for the same class --
+    // back when MOD carried the table and "the matrix page" named the only
+    // page that existed; with MATRIX a tab again that name said the wrong
+    // one of the two.
+    std::vector<fm1::ModPage*> modPages;
     int builtForParameterCount = -1;
     int seenDescriptorGeneration = 0;
 
