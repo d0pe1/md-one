@@ -750,6 +750,149 @@ static void testClampStillReachesHost()
 // ---------------------------------------------------------------------------
 } // namespace loopsim
 
+
+/* --- A RECALL MUST NOT REWRITE THE INSTRUMENT ----------------------------
+ *
+ * adoptPatch's comment used to say deviceValue was left alone "because the
+ * instrument has NOT been given it", while the code adopted it. Two agents
+ * flagged the disagreement and predicted a swallowed write. The prediction
+ * was BACKWARDS, and this is the test that settled it.
+ *
+ * Adopting points the fiction at the RECALLED value, not at what the
+ * instrument plays -- so moving a control to the instrument's own value is a
+ * disagreement and still writes. What the other branch would do is fire one
+ * PARAM_SET per differing control at an instrument somebody may be playing,
+ * which is verbatim the failure the Hold policy exists to prevent.
+ *
+ * The adopt=false column is asserted deliberately, so that anyone who later
+ * "fixes" the call to match the old comment fails here loudly.
+ */
+namespace loopsim {
+// ---------------------------------------------------------------------------
+
+struct Recall
+{
+    static constexpr int kN = 8;
+
+    int instrument[kN] {};          // what the device really holds
+    int hostValue[kN] {};
+    int deviceValue[kN] {};
+    bool dirtyBit[kN] {};
+    int writes = 0, echoes = 0;
+
+    void startInSync (const int (&d)[kN])
+    {
+        for (int i = 0; i < kN; ++i)
+            instrument[i] = hostValue[i] = deviceValue[i] = d[i];
+    }
+
+    // syncParametersToPatch + the message thread's push, as one step.
+    void recall (const int (&patch)[kN], bool alsoAdoptAsDeviceValue)
+    {
+        for (int i = 0; i < kN; ++i)
+        {
+            if (alsoAdoptAsDeviceValue)
+                deviceValue[i] = patch[i];
+            if (hostValue[i] != patch[i])
+            {
+                hostValue[i] = patch[i];    // setValueNotifyingHost...
+                dirtyBit[i]  = true;        // ...and the listener it calls back
+            }
+        }
+    }
+
+    void moveHostControl (int i, int v)
+    {
+        if (hostValue[i] != v) { hostValue[i] = v; dirtyBit[i] = true; }
+    }
+
+    void pump()
+    {
+        for (int i = 0; i < kN; ++i)
+        {
+            if (! dirtyBit[i])
+                continue;
+            dirtyBit[i] = false;
+            if (fm1::hostValueNeedsWriting (hostValue[i], deviceValue[i]))
+            {
+                instrument[i]  = hostValue[i];
+                deviceValue[i] = hostValue[i];
+                ++writes;
+            }
+            else
+            {
+                ++echoes;
+            }
+        }
+    }
+};
+
+static void testRecallHoldsAndDoesNotSend()
+{
+    const int onDevice[Recall::kN] = { 10, 20, 30, 40, 50, 60, 70, 80 };
+    const int recalled[Recall::kN] = { 11, 20, 33, 40, 55, 60, 77, 80 };
+    int differing = 0;
+    for (int i = 0; i < Recall::kN; ++i)
+        differing += (onDevice[i] != recalled[i]) ? 1 : 0;
+
+    std::printf ("RECALL -- 8 controls, %d of them differ from what the device holds\n",
+                 differing);
+
+    // --- the code as it is: syncParametersToPatch (p, TRUE) ----------------
+    {
+        Recall r;
+        r.startInSync (onDevice);
+        r.recall (recalled, true);
+        for (int c = 0; c < 4; ++c)
+            r.pump();
+
+        std::printf ("  adopt=true   writes %-2d  echoes %-2d   (the Hold policy: "
+                     "a recall sends nothing)\n", r.writes, r.echoes);
+        CHECK (r.writes == 0);              // NOT ONE byte went to the instrument
+        CHECK (r.echoes == differing);      // and every raised bit was swallowed
+        for (int i = 0; i < Recall::kN; ++i)
+            CHECK (r.instrument[i] == onDevice[i]);     // the device is untouched
+
+        // THE PREDICTION, tested. "Moving a control to the value the
+        // instrument actually holds would send nothing." It does send: after
+        // the recall deviceValue holds the RECALLED number, so asking for the
+        // instrument's own number is a disagreement, not an echo.
+        r.moveHostControl (0, onDevice[0]);             // 11 -> back to 10
+        r.pump();
+        CHECK (r.writes == 1);
+        CHECK (r.instrument[0] == onDevice[0]);
+
+        // What IS true, and is the policy rather than a bug: a control still
+        // sitting at its recalled value has nothing to be dragged to, so it
+        // cannot reach the instrument until Send does it.
+        r.moveHostControl (2, recalled[2]);             // already 33
+        r.pump();
+        CHECK (r.writes == 1);                          // still one. Nothing new.
+        CHECK (r.instrument[2] == onDevice[2]);         // 30, not 33
+    }
+
+    // --- what the comment describes: syncParametersToPatch (p, FALSE) ------
+    {
+        Recall r;
+        r.startInSync (onDevice);
+        r.recall (recalled, false);
+        for (int c = 0; c < 4; ++c)
+            r.pump();
+
+        std::printf ("  adopt=false  writes %-2d  echoes %-2d   (a recall would rewrite "
+                     "the instrument unasked)\n", r.writes, r.echoes);
+
+        // THIS IS THE REGRESSION the comment would introduce: a recall becomes
+        // a send. Asserted so the test fails loudly if anyone "fixes" the call
+        // to match the comment.
+        CHECK (r.writes == differing);
+        CHECK (r.instrument[0] == recalled[0]);         // the device moved. Nobody asked.
+    }
+}
+
+// ---------------------------------------------------------------------------
+} // namespace loopsim
+
 using namespace loopsim;
 
 static void testValueFormatting()
@@ -1301,6 +1444,7 @@ int main()
     testRatchetUnderHostModulation();
     testJitterUnderFastPanelSweep();
     testClampStillReachesHost();
+    testRecallHoldsAndDoesNotSend();
     testLayout();
     testNoFeedbackLoop();
     testChangeFrame();

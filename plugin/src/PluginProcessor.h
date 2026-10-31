@@ -258,7 +258,15 @@ private:
     void deviceValueArrived (const fm1::Address&, uint8_t value, bool isFine);
     void wholePatchArrived (const std::vector<uint8_t>&, bool wholeImage);
     void descriptorsChanged (bool namesChanged);
-    void syncParametersToPatch (const std::vector<uint8_t>& patch, bool alsoAdoptAsDeviceValue);
+    // A whole patch image -- a dump, a LOAD's echo, or a recalled patch --
+    // into both the parameters and the authority. ALWAYS BOTH: there is no
+    // flag to take one without the other, because taking only the parameters
+    // puts the host at the patch's value and deviceValue at the played one,
+    // and the pump then sends a PARAM_SET for every byte that moved. See the
+    // argument in adoptPatch. It is also what lets handleAsyncUpdate exempt
+    // these arrivals from the staleness test: deviceValue is guaranteed to
+    // have been set to the value being pushed.
+    void syncParametersToPatch (const std::vector<uint8_t>& patch);
 
     fm1::Fm1Bridge br;
     fm1::Librarian lib;

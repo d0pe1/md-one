@@ -468,8 +468,7 @@ void Fm1BridgeProcessor::handleAsyncUpdate()
     }
 }
 
-void Fm1BridgeProcessor::syncParametersToPatch (const std::vector<uint8_t>& patch,
-                                                bool alsoAdoptAsDeviceValue)
+void Fm1BridgeProcessor::syncParametersToPatch (const std::vector<uint8_t>& patch)
 {
     if (owned.empty() || patch.size() != paramForOffset.size())
         return;
@@ -497,8 +496,11 @@ void Fm1BridgeProcessor::syncParametersToPatch (const std::vector<uint8_t>& patc
         // thing that goes away is a write that was never needed.
         const int v = juce::jlimit (0, owned[static_cast<size_t> (i)]->maxValue(),
                                     static_cast<int> (patch[off]));
-        if (alsoAdoptAsDeviceValue)
-            deviceValue[static_cast<size_t> (i)].store (v);
+        // THE AUTHORITY FIRST, UNCONDITIONALLY. There used to be a flag here
+        // to skip this, and nothing ever passed false; what it would have
+        // done is described in adoptPatch, and it is a PARAM_SET per moved
+        // byte at an instrument nobody asked to change.
+        deviceValue[static_cast<size_t> (i)].store (v);
         if (owned[static_cast<size_t> (i)]->intValue() != v)
             work.emplace_back (i, v);
     }
@@ -545,7 +547,7 @@ void Fm1BridgeProcessor::wholePatchArrived (const std::vector<uint8_t>& p, bool 
     // parameters and the authority both take it. A CHANGE frame is handled
     // byte by byte in deviceValueArrived and must not re-walk 494 entries.
     if (wholeImage)
-        syncParametersToPatch (p, true);
+        syncParametersToPatch (p);
 
     if (! follow.load())
         return;
@@ -584,7 +586,7 @@ void Fm1BridgeProcessor::setFollowDevice (bool shouldFollow)
                 const juce::ScopedLock sl (patchLock);
                 patchForProject = snap.patch;
             }
-            syncParametersToPatch (snap.patch, true);
+            syncParametersToPatch (snap.patch);
         }
         held.store (false);
     }
@@ -629,7 +631,7 @@ void Fm1BridgeProcessor::adoptPatch (const std::vector<uint8_t>& p, const juce::
     // wholePatchArrived and makes it true.
     follow.store (false);
     held.store (true);
-    syncParametersToPatch (p, true);
+    syncParametersToPatch (p);
 }
 
 void Fm1BridgeProcessor::sendProjectPatchToDevice()
