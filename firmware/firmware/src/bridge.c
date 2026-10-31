@@ -1423,7 +1423,36 @@ static void br_param(const uint8_t *b, uint32_t n, int write)
         if (write) fm1_drone_set_global(idx, value);
         value = fm1_drone_get_global(idx);
     }
-    if (write) midi_dirty = 1;
+    if (write) {
+        /* AND THE SHADOW MOVES WITH IT, so br_scan does not sell this byte
+         * back to the host that just wrote it.
+         *
+         * Without this, every PARAM_SET produced a 45 CHANGE within 25 ms
+         * carrying the value the host had supplied and already received in
+         * this very reply. Harmless one at a time; under automation it
+         * doubles the traffic, and the reply to the NEXT write queues behind
+         * the echo. Measured: restoring 691 bytes left 9 of them unwritten,
+         * with "no answer in 150 ms" against six different triples, on an
+         * instrument whose worst MIDI gap was 1.4 ms and whose worst paint
+         * was 6 -- so it was never a busy device, only a talkative one.
+         *
+         * The device is the right place to stop it. The plugin already
+         * suppresses the echo on its own side, but it can only do so by
+         * discarding a frame the instrument spent main-loop time building
+         * and sending -- and a second host would still receive it.
+         *
+         * `value` is what the SETTER left, read back two lines above, so a
+         * clamp enters the shadow as the clamp rather than as the host's
+         * request. A genuine panel move still differs from this and is still
+         * reported. */
+        uint8_t *sh = (uint8_t *)&br_shadow;
+        uint32_t off = FM1_BLOCK_IS_VOICE(blk)
+                     ? BR_OFF_OF(br_shadow.p[0][0])
+                       + (uint32_t)voice * FD_NPARAM + idx
+                     : BR_OFF_OF(br_shadow.g[0]) + idx;
+        sh[off] = value;
+        midi_dirty = 1;
+    }
 
     br_body[0] = blk;
     br_body[1] = inst;
