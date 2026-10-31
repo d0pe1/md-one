@@ -35,7 +35,9 @@ constexpr uint8_t kTagBlock = 0x01;
 constexpr uint8_t kTagCtrl  = 0x02;
 constexpr uint8_t kTagField = 0x03;
 constexpr uint8_t kTagEset  = 0x04;     // a label set, possibly over several records
+constexpr uint8_t kTagVset  = 0x05;     // a VALUE set, the same way
 constexpr uint8_t kEsetNone = 0x00;
+constexpr uint8_t kVsetNone = 0x00;
 
 struct Record
 {
@@ -154,6 +156,8 @@ void ParameterDirectory::clear()
     blockList.clear();
     fieldMap.clear();
     esets.clear();
+    vsets.clear();
+    badVsets = 0;
     addrToIndex.clear();
     offsetToIndex.clear();
     offsetIsFine.clear();
@@ -223,12 +227,24 @@ bool ParameterDirectory::buildFromDescriptors (const DeviceInfo& info,
             // set" rather than as a parse failure.
             const size_t afterName = 9 + 1 + p[9];
             e.enumSet = afterName < p.size() ? p[afterName] : kEsetNone;
+            // AND THE VALUE SET ID AFTER THAT, by the same rule: a firmware
+            // older than value sets ends the record one byte earlier and this
+            // reads as "no values", not as a parse failure. A firmware older
+            // than label sets ends it two bytes earlier and both read as none.
+            e.valueSet = afterName + 1 < p.size() ? p[afterName + 1] : kVsetNone;
             entries.push_back (std::move (e));
         }
         else if (r.tag == kTagEset)
         {
             if (! takeEset (p))
                 return false;
+        }
+        else if (r.tag == kTagVset)
+        {
+            // NOT A FAILURE WHEN IT WILL NOT PARSE. See the version-byte
+            // argument in Fm1Value.h: a value record this host cannot read
+            // must cost the player a unit, never a parameter set.
+            takeVset (p);
         }
         // Any other tag is from a newer instrument and is skipped by its own
         // length, which is the whole reason the records carry one.
@@ -286,6 +302,7 @@ bool ParameterDirectory::buildFromDescriptors (const DeviceInfo& info,
     }
 
     joinLabels();
+    joinValues();
 
     raw = stream;
     built = true;
@@ -315,8 +332,18 @@ int ParameterDirectory::mergeDescriptors (const std::vector<uint8_t>& stream, bo
 
     int renamed = 0;
     bool labelsMoved = false;
+    bool valuesMoved = false;
     for (const auto& r : recs)
     {
+        // A VALUE SET MOVES WITHOUT A SINGLE NAME MOVING. A reverb's DECAY is
+        // called DECAY under every ROOM; what a ROOM change moves is all 128
+        // of its seconds readings. So this is reported separately from
+        // `renamed` below and the count it adds is what makes a host rebuild.
+        if (r.tag == kTagVset)
+        {
+            takeVset (r.payload, &valuesMoved);
+            continue;
+        }
         // A LABEL SET CAN MOVE EVEN THOUGH A RANGE CANNOT. 64 of the matrix
         // target map's 140 members name an FX slot, so an effect TYPE change
         // renames them -- the device flags that set BR_EF_DYNAMIC for exactly
@@ -372,12 +399,25 @@ int ParameterDirectory::mergeDescriptors (const std::vector<uint8_t>& stream, bo
         const size_t afterName = 9 + 1 + p[9];
         if (afterName < p.size())
             e.enumSet = p[afterName];
+        if (afterName + 1 < p.size())
+            e.valueSet = p[afterName + 1];
     }
 
     if (labelsMoved)
     {
         joinLabels();
         ++renamed;      // at least one member name really moved
+    }
+    if (valuesMoved)
+    {
+        joinValues();
+        ++renamed;      // a reading really moved, which a host has to be told
+    }
+    else if (labelsMoved)
+    {
+        // The set ids on the CTRL records may have been restated even when no
+        // number moved; re-joining is cheap and keeps the pointers in step.
+        joinValues();
     }
     return renamed;
 }
@@ -482,6 +522,165 @@ bool ParameterDirectory::takeEset (const std::vector<uint8_t>& p, bool* changed)
         at += 1 + p[at];
     }
     return true;
+}
+
+bool ParameterDirectory::takeVset (const std::vector<uint8_t>& p, bool* changed)
+{
+    // THE WHOLE RECORD IS CHECKED BEFORE A SINGLE NUMBER IS BELIEVED, and a
+    // record that fails any check is DROPPED rather than partly taken. The
+    // firmware half of this protocol was written in a different session from
+    // this half; if the two ever disagree about the layout, the only
+    // acceptable outcome is "the control still reads 0..127". A half-read
+    // record would instead put a confident wrong frequency on a knob, which
+    // is exactly the class of lie the mirrored-table refusal was about.
+    //
+    //   width   1..4, scanned off the real table by the firmware rather than
+    //           declared, so this host never has to know which kinds are wide
+    //   exact   the declared fields must account for EVERY byte present and
+    //           no more. A layout disagreement almost never survives this.
+    //
+    // The `kind` byte at p[2] is read past and not used. It is the K_* number
+    // and the K_* table lives in dsp/; a host that switched on it would be
+    // mirroring the one table this protocol exists to delete. The unit, the
+    // scale and the values say everything that is needed.
+    if (p.size() < 9)
+    {
+        ++badVsets;
+        return false;
+    }
+
+    const int id       = p[0];
+    const int flags    = p[1];
+    const int decimals = p[3];
+    const int fmt      = p[4];
+    const int total    = p[5];
+    const int first    = p[6];
+    const int n        = p[7];
+    const size_t unitLen = p[8];
+
+    const int width = fmt & kVsetWidthMask;
+    const bool isSigned = (fmt & kVsetSigned) != 0;
+
+    const size_t need = 9 + unitLen + static_cast<size_t> (n) * static_cast<size_t> (width);
+    if (id == kVsetNone || width < 1 || width > 4 || decimals > 9
+        || total <= 0 || first < 0 || n < 0 || first + n > total
+        || need != p.size())
+    {
+        ++badVsets;
+        return false;
+    }
+
+    const std::string unit (p.begin() + 9, p.begin() + 9 + static_cast<long> (unitLen));
+
+    // THE UNIT AND THE SCALE BELONG TO THE SET, NOT TO THE RECORD, and are
+    // restated on every one of its records because a host may receive them in
+    // any order. A later record that disagrees would silently reinterpret the
+    // values already decoded -- 128 hertz readings becoming 128 millisecond
+    // readings -- so it is refused rather than applied.
+    auto existing = vsets.find (id);
+    if (existing != vsets.end() && ! existing->second.empty()
+        && (existing->second.unit != unit || existing->second.decimals != decimals))
+    {
+        ++badVsets;
+        return false;
+    }
+
+    auto& set = vsets[id];
+    set.unit = unit;
+    set.decimals = decimals;
+    set.dynamic = (flags & kVsetDynamic) != 0;
+    set.interp = (flags & kVsetInterp) != 0;
+    set.signedValues = isSigned;
+    if (set.size() < total)
+    {
+        set.values.resize (static_cast<size_t> (total), 0);
+        set.known.resize (static_cast<size_t> (total), 0);
+    }
+
+    size_t at = 9 + unitLen;
+    for (int k = 0; k < n; ++k)
+    {
+        // Little-endian, and sign-extended only when the record SAID the
+        // values are signed. Doing it by width instead would turn a perfectly
+        // good unsigned 3-gigahertz sample rate into a negative number.
+        uint32_t u = 0;
+        for (int b = 0; b < width; ++b)
+            u |= static_cast<uint32_t> (p[at + static_cast<size_t> (b)]) << (8 * b);
+        int32_t v;
+        if (isSigned && width < 4)
+        {
+            const uint32_t signBit = 1u << (8 * width - 1);
+            v = (u & signBit) != 0
+                    ? static_cast<int32_t> (u) - static_cast<int32_t> (signBit << 1)
+                    : static_cast<int32_t> (u);
+        }
+        else
+        {
+            v = static_cast<int32_t> (u);
+        }
+        at += static_cast<size_t> (width);
+
+        const size_t idx = static_cast<size_t> (first + k);
+        // Reported rather than assumed, exactly as a label set is: a dynamic
+        // set is re-read every time a TYPE or a ROOM moves and most of those
+        // re-reads find the same numbers. Telling a host to rebuild when
+        // nothing moved is noise a host acts on.
+        if (changed != nullptr && (set.known[idx] == 0 || set.values[idx] != v))
+            *changed = true;
+        set.values[idx] = v;
+        set.known[idx] = 1;
+    }
+    return true;
+}
+
+void ParameterDirectory::joinValues()
+{
+    // ONE SHARED POINTER PER SET, MADE FRESH HERE. A directory is copied --
+    // the bridge hands out snapshots and every page keeps its own -- so a set
+    // mutated in place would be mutated under every copy. Publishing a new
+    // pointer means an old copy keeps the numbers it was built with until it
+    // is rebuilt, which is what a snapshot is.
+    std::map<int, std::shared_ptr<const ValueSet>> published;
+    for (const auto& kv : vsets)
+        published[kv.first] = std::make_shared<const ValueSet> (kv.second);
+
+    for (auto& e : entries)
+    {
+        if (e.valueSet == kVsetNone)
+        {
+            e.values.reset();
+            continue;
+        }
+        const auto it = published.find (e.valueSet);
+        e.values = it == published.end() ? nullptr : it->second;
+    }
+
+    // Precomputed per block, because the change handler asks this question
+    // once per changed patch byte and a knob sweep is a lot of bytes.
+    for (auto& b : blockList)
+        b.hasDynamicValues = usesDynamicValues (b.id);
+}
+
+bool ParameterDirectory::usesDynamicValues (int blockId) const
+{
+    for (const auto& e : entries)
+    {
+        if (e.addr.block != blockId || e.valueSet == kVsetNone)
+            continue;
+        const auto it = vsets.find (e.valueSet);
+        if (it != vsets.end() && it->second.dynamic)
+            return true;
+    }
+    return false;
+}
+
+int ParameterDirectory::valuedControlCount() const
+{
+    int n = 0;
+    for (const auto& e : entries)
+        if (e.hasValues())
+            ++n;
+    return n;
 }
 
 void ParameterDirectory::joinLabels()

@@ -91,6 +91,12 @@ void Fm1BridgeProcessor::buildParametersFromProfile()
     {
         auto* p = new fm1::Fm1Parameter (e.addr, e.maxValue, e.defValue, e.kind,
                                          juce::String (e.displayName()));
+        // What the host should SAY about this parameter, as the device
+        // described it: the enumeration's words where there are words, the
+        // real value of each knob position where there are numbers. Neither
+        // touches the range or the ParamID -- see the header.
+        p->setEnumLabels (e.enumLabels);
+        p->setValueSet (e.values);
         addParameter (p);               // the processor takes ownership
         addrToParam[e.addr.toInt()] = static_cast<int> (owned.size());
         owned.push_back (p);
@@ -161,13 +167,27 @@ void Fm1BridgeProcessor::descriptorsChanged (bool namesChanged)
         return;
     }
 
-    if (! namesChanged)
-        return;
+    // `namesChanged` is the bridge saying this was a NARROW re-walk, which it
+    // only reports at all when the merge found something that really moved;
+    // a FULL walk arrives with it false and has rebuilt the directory from
+    // scratch, so both want the same thing from here. There is no refresh
+    // that reaches this point having changed nothing, which is what keeps the
+    // generation bump below from rebuilding every page on every knob move.
+    juce::ignoreUnused (namesChanged);
 
-    // A LABEL MOVED. Only the label: mergeDescriptors refuses a record that
-    // moves an offset or a range, so the address a host automates is exactly
-    // where it was.
-    bool any = false;
+    // SOMETHING MOVED. Only a label or a reading: mergeDescriptors refuses a
+    // record that moves an offset or a range, so the address a host automates
+    // is exactly where it was.
+    //
+    // The two move independently and the second one is the trap. An FX TYPE
+    // change renames the slots under it -- a NAME move, which a host has to be
+    // told about. A reverb ROOM change renames nothing at all and moves every
+    // one of DECAY's 128 seconds readings; a refresh that only looked for
+    // renames would leave "4.2 s" on a knob that now means 1.1 s, which is
+    // worse than the bare 0..127 this replaced. So the value sets are pushed
+    // unconditionally and the generation is bumped whenever either moved.
+    bool nameChanged = false;
+    bool wordsChanged = false;
     for (int i = 0; i < live.size(); ++i)
     {
         const auto it = addrToParam.find (live[i].addr.toInt());
@@ -178,17 +198,34 @@ void Fm1BridgeProcessor::descriptorsChanged (bool namesChanged)
         if (p->getName (256) != nm)
         {
             p->setDisplayName (nm);
-            any = true;
+            nameChanged = true;
         }
+        if (live[i].hasLabels() && p->setEnumLabels (live[i].enumLabels))
+            wordsChanged = true;
+        p->setValueSet (live[i].values);    // a pointer swap, including to null
     }
-    if (! any)
-        return;
 
+    // THE TWO ARE TOLD DIFFERENTLY, AND THAT IS THE POINT.
+    //
+    // A WORD moving means a drop-down is wrong, and a juce::ComboBox is
+    // filled when it is built, so the pages have to be rebuilt -- which is
+    // what the generation counter does.
+    //
+    // A NUMBER moving means only that a value box should read differently,
+    // and it already does: getText reads the set that was just swapped in,
+    // on whatever thread the host asks. Bumping the generation for that
+    // would rebuild every widget on the page -- INCLUDING the ROOM knob
+    // under the hand that is turning it, because turning ROOM is precisely
+    // what moves the reverb's seconds. So a value-only move is silent here
+    // and arrives through the parameter, which is where it belongs.
+    //
     // Told to the host from the message thread, through the same AsyncUpdater
     // the device values use -- which the destructor cancels, so a rename
     // landing as the plugin closes cannot reach a dead processor.
-    namesMoved.store (true);
-    descriptorGen.fetch_add (1);
+    if (nameChanged)
+        namesMoved.store (true);
+    if (nameChanged || wordsChanged)
+        descriptorGen.fetch_add (1);
     triggerAsyncUpdate();
 }
 

@@ -421,6 +421,68 @@ static void ctrlWithSet (std::vector<uint8_t>& s, int blk, int inst, int c, int 
     s.insert (s.end(), p.begin(), p.end());
 }
 
+/* --- REAL UNITS, FROM THE DEVICE'S OWN NUMBERS ---------------------------
+ *
+ * The instrument sends each kind's 128 positions as a scaled integer plus a
+ * unit and a decimal count, so the host does arithmetic on a number it was
+ * given and never a conversion it invented. These assertions are the part
+ * that is pure function: does a scaled integer render as the right string,
+ * and does that string parse back to the same integer.
+ *
+ * They matter because the alternative to getting this right is not an ugly
+ * reading, it is a CONFIDENT WRONG ONE -- and a wrong Hz looks exactly like
+ * a right Hz. The plugin links none of dsp/'s conversion tables and must
+ * not; every number below arrives over the wire.
+ */
+static void testValueFormatting()
+{
+    printf ("\nreal units, formatted from the device's scaled integers\n");
+
+    // Hz, dec 3 -- the device sends milli-hertz. The ladder renames at 1000
+    // rather than rounding to it.
+    CHECK (fm1::formatScaled (210,      3, "Hz", false) == "0.21 Hz");
+    CHECK (fm1::formatScaled (980000,   3, "Hz", false) == "980 Hz");
+    CHECK (fm1::formatScaled (1200000,  3, "Hz", false) == "1.2 kHz");
+    CHECK (fm1::formatScaled (12500000, 3, "Hz", false) == "12.5 kHz");
+    // AND NEVER "0 Hz". Three significant figures would round an LFO at the
+    // bottom of its range to nothing, which is a lie about a running
+    // modulator; below 1 it takes a fourth figure instead.
+    CHECK (fm1::formatScaled (40,       3, "Hz", false) == "0.04 Hz");
+
+    // ms, dec 3, and the same ladder upward.
+    CHECK (fm1::formatScaled (540000,   3, "ms", false) == "540 ms");
+    CHECK (fm1::formatScaled (45500000, 3, "ms", false) == "45.5 s");
+    // s, dec 2 -- and downward, so a short reverb reads in ms rather than
+    // as "0.54 s".
+    CHECK (fm1::formatScaled (420,      2, "s",  false) == "4.2 s");
+    CHECK (fm1::formatScaled (54,       2, "s",  false) == "540 ms");
+
+    // SIGNED BECAUSE THE RECORD SAYS SO, not because a K_* was looked up:
+    // the fmt byte carries a signed bit and the values cross zero at the
+    // device's own centre.
+    CHECK (fm1::formatScaled (-120, 1, "C", true) == "-12 ct");
+    CHECK (fm1::formatScaled (0,    1, "C", true) == "0 ct");
+    CHECK (fm1::formatScaled (2,    0, "oct", true) == "+2 oct");
+    CHECK (fm1::formatScaled (75,   1, "",    true) == "+7.5");
+
+    // The one spelling this host translates, and it translates nothing else:
+    // fm1_quant.h spells cents "C" to fit the panel's seven-character
+    // column, and "-12 C" reads as a temperature.
+    CHECK (fm1::formatScaled (47, 0, "%",   false) == "47%");
+    CHECK (fm1::formatScaled (8,  0, "bit", false) == "8 bit");
+
+    printf ("\nand parsed back to the same number\n");
+    int64_t v = 0;
+    CHECK (fm1::parseScaled ("1.2 kHz", 3, "Hz", v) && v == 1200000);
+    CHECK (fm1::parseScaled ("1200 Hz", 3, "Hz", v) && v == 1200000);
+    // The spellings the device does not send, accepted anyway on the way in.
+    CHECK (fm1::parseScaled ("-12 ct",  1, "C",  v) && v == -120);
+    CHECK (fm1::parseScaled ("-12 C",   1, "C",  v) && v == -120);
+    // A unit from another dimension is REFUSED rather than reinterpreted --
+    // typing a time into a cents box must not silently mean a number.
+    CHECK (! fm1::parseScaled ("4.2 ms", 1, "C", v));
+}
+
 static void testEnumLabels()
 {
     std::vector<uint8_t> s;
@@ -917,6 +979,7 @@ int main()
     testDescriptorStream();
     testDynamicMerge();
     testEnumLabels();
+    testValueFormatting();
     testLayout();
     testNoFeedbackLoop();
     testChangeFrame();

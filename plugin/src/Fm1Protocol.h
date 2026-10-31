@@ -65,6 +65,7 @@ enum Reply : uint8_t
 // sends an 8-byte INFO and this host must not assume a 10-byte one.
 inline constexpr uint8_t kFeatParam = 0x01u;    // DESCRIBE / PARAM_GET / PARAM_SET
 inline constexpr uint8_t kFeatEnum  = 0x02u;    // ... and BR_D_ESET label sets
+inline constexpr uint8_t kFeatUnit  = 0x04u;    // ... and BR_D_VSET value sets
 
 // br_telemetry's one flag: zero the peaks AFTER sampling them.
 inline constexpr uint8_t kTeleClear = 0x01u;
@@ -120,6 +121,13 @@ struct DeviceInfo
     bool sendsEnumLabels() const
     {
         return hasFeatures && (features & kFeatEnum) != 0;
+    }
+    // Whether the instrument can say what its knob positions MEAN. Nothing
+    // requires this: a host that asks and is told no shows the raw 0..127,
+    // which is what every firmware before this one does.
+    bool sendsValueSets() const
+    {
+        return hasFeatures && (features & kFeatUnit) != 0;
     }
 
     // patch_t in firmware/firmware/src/drone.c:

@@ -788,7 +788,8 @@ bool Fm1Bridge::doDescribe (int block, int instance)
     {
         logLine ("describe: block " + juce::String (block)
                  + (instance >= 0 ? " instance " + juce::String (instance) : juce::String())
-                 + " -- " + juce::String (renamed) + " label(s) moved");
+                 + " -- " + juce::String (renamed)
+                 + " label(s) or reading(s) moved");
     }
 
     if (onDescriptorsChanged && (! narrow || renamed > 0))
@@ -957,7 +958,7 @@ void Fm1Bridge::applyChangeFrame (const std::vector<uint8_t>& body)
             // re-walk of THAT instance -- 25 records, not 494 -- debounced so
             // a knob sweep does not buy one per 25 ms.
             const auto* b = d.block (e.addr.block);
-            if (b != nullptr && b->hasDynamicControls)
+            if (b != nullptr && (b->hasDynamicControls || b->hasDynamicValues))
             {
                 scheduleDynamicRefresh (e.addr.block, e.addr.instance);
                 // AND WHATEVER ELSE NAMES THOSE SLOTS. 64 of the matrix
@@ -967,8 +968,15 @@ void Fm1Bridge::applyChangeFrame (const std::vector<uint8_t>& body)
                 // matrix's label set. Found by asking which blocks draw on a
                 // set the device flagged dynamic, so this host never has to
                 // know what MODTGT is.
+                //
+                // AND WHATEVER DRAWS ON A DYNAMIC VALUE SET, by the same
+                // question asked of the numbers: a reverb's DECAY keeps its
+                // name under every ROOM and every one of its 128 seconds
+                // readings moves, so a refresh that watched only the labels
+                // would leave the numbers confidently wrong.
                 for (const auto& ob : d.blocks())
-                    if (ob.id != b->id && d.usesDynamicLabels (ob.id))
+                    if (ob.id != b->id
+                        && (d.usesDynamicLabels (ob.id) || d.usesDynamicValues (ob.id)))
                         scheduleDynamicRefresh (ob.id, -1);
             }
         }
@@ -1092,7 +1100,7 @@ void Fm1Bridge::run()
                                         == state.info.descriptorRevision);
                     if (haveCache)
                         for (const auto& b : dir.blocks())
-                            if (b.hasDynamicControls)
+                            if (b.hasDynamicControls || b.hasDynamicValues)
                                 dynamicBlocks.push_back (b.id);
                 }
                 if (! haveCache)
@@ -1102,7 +1110,8 @@ void Fm1Bridge::run()
                 }
                 else
                 {
-                    logLine ("using the cached parameter set; refreshing the dynamic labels");
+                    logLine ("using the cached parameter set; refreshing the "
+                             "labels and readings that follow the patch");
                     for (int b : dynamicBlocks)
                         doDescribe (b, -1);
                 }

@@ -719,8 +719,18 @@ public:
     // detent moves this with it.
     int signedValue() const { return juce::roundToInt (getValue()) - centre; }
 
+    // THE DEVICE'S OWN WORD FOR THIS POSITION WHERE THERE IS ONE. A matrix
+    // AMOUNT is a depth with no physical unit and almost certainly carries no
+    // value set, in which case this reads exactly as it did -- signed about
+    // the detent, in steps. But if a firmware ever sends one (a percentage, a
+    // semitone count), it is already centred and already signed by the
+    // numbers themselves, and showing the raw step beside a box that could
+    // say "+6 st" would be the inconsistency.
     juce::String signedText() const
     {
+        if (param.hasValueSet())
+            return param.getText (param.convertTo0to1 (
+                                      static_cast<float> (param.intValue())), 16);
         const int v = signedValue();
         return (v > 0 ? "+" : "") + juce::String (v);
     }

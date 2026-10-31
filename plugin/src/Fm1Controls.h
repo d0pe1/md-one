@@ -230,6 +230,20 @@ public:
         refreshToggleText();
         refreshModulation();
 
+        // A VALUE SET MOVED -- a reverb's ROOM, an FX channel's TYPE. The
+        // box itself needs nothing: it reads through the parameter and is
+        // already right. The TOOLTIP carries the two ends of the knob in
+        // real units, and that is the one thing here that would go stale.
+        // Compared by serial rather than by rebuilding the string, so the
+        // common case of nothing having moved costs one atomic load.
+        const int serial = param.valueSetSerial();
+        if (serial != seenValueSerial)
+        {
+            seenValueSerial = serial;
+            valueRange = param.valueRangeText();
+            setTooltip();
+        }
+
         const auto full = param.getName (64);
         if (full == captionSource)
             return;
@@ -445,6 +459,15 @@ private:
                        + "   id " + juce::String (paramStringId (a))
                        + "\n" + juce::String (param.getNumSteps()) + " steps (0.."
                        + juce::String (param.maxValue()) + ")";
+
+        // WHAT THOSE STEPS ARE, when the device said. The raw range stays on
+        // the line above it: that is still what a host automates and what a
+        // saved project holds, and a box reading "1.2 kHz" should not make
+        // anybody guess what number is in their automation lane.
+        if (valueRange.isNotEmpty())
+            t += "\n" + valueRange
+               + "   (type a value with its unit, or #n for the raw step)";
+
         if (inert)
             t += "\nThis slot is unused by the effect currently loaded, but it is "
                  "still a stable address and still automatable.";
@@ -473,6 +496,8 @@ private:
 
     Fm1Parameter& param;
     const bool inert;
+    juce::String valueRange;
+    int seenValueSerial = -1;
     juce::Label caption;
     juce::String captionSource;
 

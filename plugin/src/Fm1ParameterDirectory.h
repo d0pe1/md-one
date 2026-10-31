@@ -34,8 +34,10 @@
 #pragma once
 
 #include "Fm1Protocol.h"
+#include "Fm1Value.h"
 
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -129,6 +131,12 @@ struct BlockInfo
     std::string name;
 
     bool hasDynamicControls = false;   // filled by the directory, not the device
+
+    // ... and so is this: does anything in this block read its numbers from a
+    // set the device flagged a snapshot? A reverb's DECAY answers yes and
+    // changes no name at all when the ROOM moves, which is why the refresh
+    // cannot be driven by names.
+    bool hasDynamicValues = false;
 };
 
 struct PatchField
@@ -180,6 +188,35 @@ struct ParameterEntry
     std::vector<std::string> enumLabels;
     bool hasLabels() const { return ! enumLabels.empty(); }
     std::string labelFor (int value) const;
+
+    // THE REAL VALUE OF EACH KNOB POSITION, when the device sends one.
+    //
+    // Joined by set id exactly as the labels are, and for the same reason:
+    // every ATTACK on the instrument shares one knob-to-milliseconds map, so
+    // that is one list on the wire rather than four. A firmware from before
+    // value sets ends its CTRL record after the enum set id (or after the
+    // name), `valueSet` reads as 0, and the control shows the raw 0..127 the
+    // instrument has always shown -- which is the honest degradation and is
+    // why nothing here requires the values to exist.
+    //
+    // Held by pointer because a directory is copied around -- the bridge hands
+    // out snapshots, every page keeps its own -- and 494 controls sharing a
+    // dozen 128-entry tables should not mean 494 copies of them. joinValues()
+    // always publishes a FRESH pointer, so a copy of a directory can never see
+    // a set mutate underneath it.
+    int valueSet = 0;
+    std::shared_ptr<const ValueSet> values;
+
+    bool hasValues() const { return values != nullptr && ! values->empty(); }
+    bool hasValueFor (int v) const { return values != nullptr && values->has (v); }
+
+    // "1.2 kHz" / "540 ms" / "-12 ct", or empty when this position has no
+    // value. Never a fabricated number: a position no record covered reads
+    // as nothing here and the caller prints the raw integer instead.
+    std::string valueText (int v) const
+    {
+        return values != nullptr ? values->textFor (v) : std::string();
+    }
 
     bool isDynamic() const { return (flags & kCtrlDynamic) != 0; }
     bool isInert() const { return (flags & kCtrlInert) != 0; }
@@ -244,10 +281,27 @@ public:
     const std::map<int, EnumSet>& enumSets() const { return esets; }
     int labelledControlCount() const;
 
+    const std::map<int, ValueSet>& valueSets() const { return vsets; }
+    int valuedControlCount() const;
+
+    // VALUE RECORDS THIS HOST COULD NOT READ -- a format byte it does not
+    // know, or declared fields that do not account for exactly the bytes
+    // present. Counted rather than ignored, because the visible symptom
+    // ("this knob still reads 0..127") is indistinguishable from an older
+    // firmware, and the two want different answers from whoever is looking.
+    int unreadableValueRecords() const { return badVsets; }
+
     // Does any control in this block draw on a label set whose members move
     // with the patch? Used to decide what else has to be re-read when an
     // effect TYPE changes, without this host knowing what MODTGT is.
     bool usesDynamicLabels (int blockId) const;
+
+    // The same question about the NUMBERS. A reverb's DECAY is called DECAY
+    // whatever ROOM is loaded -- no label moves at all -- while every one of
+    // its 128 seconds readings moves. A refresh driven by label movement
+    // alone would leave those stale, which is the one failure this must not
+    // ship with.
+    bool usesDynamicValues (int blockId) const;
 
     int indexForAddress (const Address& a) const;
 
@@ -269,13 +323,17 @@ public:
 private:
     void indexEverything();
     bool takeEset (const std::vector<uint8_t>& payload, bool* changed = nullptr);
+    bool takeVset (const std::vector<uint8_t>& payload, bool* changed = nullptr);
     void joinLabels();
+    void joinValues();
 
     DeviceInfo nfo;
     std::vector<ParameterEntry> entries;
     std::vector<BlockInfo> blockList;
     std::map<std::string, PatchField> fieldMap;
     std::map<int, EnumSet> esets;
+    std::map<int, ValueSet> vsets;
+    int badVsets = 0;
     std::map<uint32_t, int> addrToIndex;
     std::vector<int> offsetToIndex;     // -1, or index; parallel to the image
     std::vector<char> offsetIsFine;

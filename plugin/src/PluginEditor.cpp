@@ -1478,13 +1478,21 @@ public:
                     4, 0, 150, h, Justification::centredLeft);
         g.setColour (Colours::white);
         g.drawText (p->getName (40), 160, 0, 230, h, Justification::centredLeft);
+        // WHAT IT READS AS, and beside it WHAT IS IN THE AUTOMATION LANE.
+        // This is the diagnostic list: a value box elsewhere may say
+        // "1.2 kHz", and the one place that has to answer "yes, and the host
+        // holds 74" is here.
+        const auto text = p->getText (p->getValue(), 24);
         g.setColour (Colour (0xff9fd0a0));
-        g.drawText (String (p->intValue()), 396, 0, 48, h, Justification::centredRight);
+        g.drawText (text, 396, 0, 92, h, Justification::centredRight);
         g.setColour (Colours::grey);
-        g.drawText (String (p->getNumSteps()) + " steps   kind "
+        String tail;
+        if (text != String (p->intValue()))
+            tail = "= " + String (p->intValue()) + "   ";
+        g.drawText (tail + String (p->getNumSteps()) + " steps   kind "
                         + String (p->kindByte())
                         + (p->isBoolean() ? "   switch" : ""),
-                    456, 0, w - 460, h, Justification::centredLeft);
+                    496, 0, w - 500, h, Justification::centredLeft);
     }
 
 private:
@@ -1698,6 +1706,28 @@ public:
                 << s.info.params << " + " << s.info.globals << " globals";
         tip << "\n" << proc.publishedParameterCount() << " published parameters"
             << (s.descriptorsValid ? " (device-told)" : " (from the cache)");
+
+        // WHETHER THE NUMBERS ARE REAL, said out loud. "This knob reads
+        // 0..127" looks the same whether the instrument is older than value
+        // sets or whether this plugin could not read the ones it sent, and
+        // those want different answers from whoever is looking.
+        {
+            const auto& d = proc.parameterDirectory();
+            if (d.isAuthoritative() && d.size() > 0)
+            {
+                const int valued = d.valuedControlCount();
+                tip << "\n" << valued << " of " << d.size()
+                    << " read in real units";
+                if (valued == 0)
+                    tip << " -- this firmware sends no value sets, so every "
+                           "control shows its raw step";
+                if (d.unreadableValueRecords() > 0)
+                    tip << "\n" << d.unreadableValueRecords()
+                        << " value record(s) this plugin could not read; those "
+                           "controls show raw steps rather than a guess";
+            }
+        }
+
         if (s.detail.isNotEmpty())
             tip << "\n" << s.detail;
         setTooltip (tip);

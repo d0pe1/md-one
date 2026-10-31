@@ -62,6 +62,7 @@ add_library(mdone_protocol STATIC
     src/Fm1Protocol.cpp
     src/Fm1Telemetry.cpp
     src/Fm1ParameterDirectory.cpp
+    src/Fm1Value.cpp
     src/Fm1Layout.cpp)
 target_include_directories(mdone_protocol PUBLIC src)
 set_target_properties(mdone_protocol PROPERTIES POSITION_INDEPENDENT_CODE ON)

@@ -767,12 +767,21 @@ public:
                  ? static_cast<float> (p->intValue()) / static_cast<float> (p->maxValue())
                  : 0.0f;
         }
+        // THE READING UNDER THE DRAWING. The enumeration's word first, then
+        // the real value the device gave this knob position -- so an LFO's
+        // RATE under its waveform says "0.21 Hz" and an envelope's DECAY says
+        // "540 ms". The raw integer is the last resort and the only one that
+        // needs no firmware support, which is what an older instrument gets.
         String label() const
         {
             if (p == nullptr)
                 return {};
-            return e != nullptr && e->hasLabels() ? String (e->labelFor (p->intValue()))
-                                                  : String (p->intValue());
+            if (e != nullptr && e->hasLabels())
+                return String (e->labelFor (p->intValue()));
+            // Through the PARAMETER and not the directory entry, because a
+            // reverb's ROOM moves the seconds without moving a single name,
+            // and a value-only move deliberately does not rebuild this page.
+            return p->getText (p->convertTo0to1 (static_cast<float> (p->intValue())), 16);
         }
     };
 
