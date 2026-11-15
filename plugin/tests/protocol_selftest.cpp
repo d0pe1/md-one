@@ -893,6 +893,350 @@ static void testRecallHoldsAndDoesNotSend()
 // ---------------------------------------------------------------------------
 } // namespace loopsim
 
+
+/* --- A CONTROL MUST FOLLOW ITS KIND WHEN THE TYPE MOVES ------------------
+ *
+ * The owner set FX2 to DELAY and the page read:
+ *
+ *     S10 TIME    885 Hz      <- the CRUSH sample rate's unit
+ *     S11 FEEDBK  10 bit      <- the CRUSH word length's unit
+ *
+ * The NAMES were right, so the narrow DESCRIBE fired and the 02 records
+ * merged. What did not move was which 05 VSET each control reads from.
+ *
+ * br_vset_of maps KIND to set, so a TYPE change moves the slot's kind and
+ * therefore its reference -- while both tables stay perfectly correct and
+ * not one number in either changes. The merge only re-pointed a control
+ * when some set's CONTENTS moved, so it did nothing, and the crusher's Hz
+ * and bit survived onto the delay.
+ *
+ * S09 MIX stayed right throughout, and that is the fingerprint: K_PCT maps
+ * to the same set on both types, so its reference never moved.
+ *
+ * It also looked intermittent. The FIRST visit to a type brings its table
+ * into the directory, which IS a content move and does re-join; every visit
+ * after that finds it already there and silently does nothing.
+ *
+ * There was no test anywhere exercising the 05 path. That is how it shipped.
+ */
+namespace vsetmerge {
+#define SHOW(what, got)                                                        \
+    std::printf ("    %-28s %s\n", what, std::string (got).empty()             \
+                                             ? "(no unit -- raw step)"         \
+                                             : std::string (got).c_str())
+
+static void put (std::vector<uint8_t>& s, uint8_t tag, std::vector<uint8_t> payload,
+                 const char* name)
+{
+    const size_t n = std::strlen (name);
+    payload.push_back (static_cast<uint8_t> (n));
+    payload.insert (payload.end(), name, name + n);
+    s.push_back (tag);
+    s.push_back (static_cast<uint8_t> (payload.size()));
+    s.insert (s.end(), payload.begin(), payload.end());
+}
+
+static void field (std::vector<uint8_t>& s, int off, int len, const char* name)
+{
+    put (s, 0x03, { (uint8_t) (off & 0xFF), (uint8_t) (off >> 8),
+                    (uint8_t) (len & 0xFF), (uint8_t) (len >> 8) }, name);
+}
+
+static void blockRec (std::vector<uint8_t>& s, int id, int flags, int per,
+                      int ninst, int nctl, const char* name)
+{
+    put (s, 0x01, { (uint8_t) id, (uint8_t) flags, (uint8_t) per,
+                    (uint8_t) ninst, (uint8_t) nctl }, name);
+}
+
+static void layout (std::vector<uint8_t>& s)
+{
+    field (s, 0, 1, "magic");
+    field (s, 1, 3, "note");
+    field (s, 4, 3, "on");
+    field (s, 7, 186, "p");
+    field (s, 193, 308, "g");
+    field (s, 501, 186, "fine");
+}
+
+static fm1::DeviceInfo realInfo()
+{
+    std::vector<uint8_t> b { 1, 0xE7, 3, 62, 308 & 0xFF, 308 >> 8,
+                             687 & 0xFF, 687 >> 8, 0x01, 10 };
+    return fm1::parseInfo (b);
+}
+
+// A CTRL record with BOTH appended bytes: the label set and then the value
+// set, which is where br_desc_ctrl puts them.
+static void ctrlSets (std::vector<uint8_t>& s, int blk, int inst, int c, int mx,
+                      int dv, int kind, int flags, int off, const char* name,
+                      int esetId, int vsetId)
+{
+    std::vector<uint8_t> p { (uint8_t) blk, (uint8_t) inst, (uint8_t) c, (uint8_t) mx,
+                             (uint8_t) dv, (uint8_t) kind, (uint8_t) flags,
+                             (uint8_t) (off & 0xFF), (uint8_t) (off >> 8) };
+    const size_t k = std::strlen (name);
+    p.push_back ((uint8_t) k);
+    p.insert (p.end(), name, name + k);
+    p.push_back ((uint8_t) esetId);
+    p.push_back ((uint8_t) vsetId);
+    s.push_back (0x02);
+    s.push_back ((uint8_t) p.size());
+    s.insert (s.end(), p.begin(), p.end());
+}
+
+// br_desc_vset: set, flags, kind, dec, fmt, total, first, n, unit, values.
+// Chunked the way the firmware chunks it, because a record's LEN is one byte.
+static void vsetRec (std::vector<uint8_t>& s, int id, int flags, int kind, int dec,
+                     int width, bool isSigned, const char* unit,
+                     const std::vector<int32_t>& vals)
+{
+    const int total = (int) vals.size();
+    const size_t ulen = std::strlen (unit);
+    const int per = (int) ((255 - 9 - ulen) / (size_t) width);
+    for (int first = 0; first < total; first += per)
+    {
+        const int n = std::min (per, total - first);
+        std::vector<uint8_t> p { (uint8_t) id, (uint8_t) flags, (uint8_t) kind,
+                                 (uint8_t) dec,
+                                 (uint8_t) (width | (isSigned ? 0x80 : 0)),
+                                 (uint8_t) total, (uint8_t) first, (uint8_t) n,
+                                 (uint8_t) ulen };
+        p.insert (p.end(), unit, unit + ulen);
+        for (int k = 0; k < n; ++k)
+        {
+            const uint32_t u = (uint32_t) vals[(size_t) (first + k)];
+            for (int b = 0; b < width; ++b)
+                p.push_back ((uint8_t) (u >> (8 * b)));
+        }
+        s.push_back (0x05);
+        s.push_back ((uint8_t) p.size());
+        s.insert (s.end(), p.begin(), p.end());
+    }
+}
+
+// --- the four per-kind tables, as br_vset_of hands them out -----------------
+//
+// THE SET ID IS PER KIND. br_vset_of maps K_PCT -> BR_VS_PCT, K_SRATE ->
+// BR_VS_SRATE, K_BITS -> BR_VS_BITS, K_DMS -> BR_VS_DMS. An FX slot that
+// changes TYPE changes its KIND, so it changes WHICH SET it draws from --
+// the set itself never moves.
+
+static std::vector<int32_t> pctVals()
+{
+    std::vector<int32_t> v (128);
+    for (int i = 0; i < 128; ++i) v[(size_t) i] = i;
+    return v;
+}
+static std::vector<int32_t> hzVals()
+{
+    std::vector<int32_t> v (128);
+    for (int i = 0; i < 128; ++i) v[(size_t) i] = 100 + 25 * i;
+    return v;
+}
+static std::vector<int32_t> bitVals()
+{
+    std::vector<int32_t> v (128);
+    for (int i = 0; i < 128; ++i) v[(size_t) i] = 1 + i / 16;
+    return v;
+}
+static std::vector<int32_t> msVals()
+{
+    std::vector<int32_t> v (128);
+    for (int i = 0; i < 128; ++i) v[(size_t) i] = 1000 * (10 + i);
+    return v;
+}
+
+enum { kPct = 2, kSrate = 3, kBits = 4, kDms = 5 };
+
+// The five slot records of one FX channel under CRUSH. `base` is the
+// channel's first slot byte, so two channels can be described at once.
+static void crushSlots (std::vector<uint8_t>& s, int inst, int base)
+{
+    ctrlSets (s, 5, inst,  9, 127, 127, 1,  0x01, base + 0, "MIX",   0, kPct);
+    ctrlSets (s, 5, inst, 10, 127,  64, 9,  0x01, base + 1, "RATE",  0, kSrate);
+    ctrlSets (s, 5, inst, 11, 127,  64, 10, 0x01, base + 2, "BITS",  0, kBits);
+    ctrlSets (s, 5, inst, 12, 127,  64, 0,  0x03, base + 3, "----",  0, 0);
+    ctrlSets (s, 5, inst, 13, 127,  64, 0,  0x03, base + 4, "----",  0, 0);
+}
+
+// ... and under DELAY. Same addresses, same bytes, same ranges; different
+// names, different kinds, different SETS.
+static void delaySlots (std::vector<uint8_t>& s, int inst, int base)
+{
+    ctrlSets (s, 5, inst,  9, 127, 127, 1,  0x01, base + 0, "MIX",    0, kPct);
+    ctrlSets (s, 5, inst, 10, 127,  64, 11, 0x01, base + 1, "TIME",   0, kDms);
+    ctrlSets (s, 5, inst, 11, 127,  64, 1,  0x01, base + 2, "FEEDBK", 0, kPct);
+    ctrlSets (s, 5, inst, 12, 127,  64, 1,  0x01, base + 3, "DAMP",   0, kPct);
+    ctrlSets (s, 5, inst, 13, 127,  64, 1,  0x01, base + 4, "SPREAD", 0, kPct);
+}
+
+static void pctSet   (std::vector<uint8_t>& s) { vsetRec (s, kPct,   0, 1,  0, 1, false, "%",   pctVals()); }
+static void hzSet    (std::vector<uint8_t>& s) { vsetRec (s, kSrate, 0, 9,  0, 2, false, "Hz",  hzVals()); }
+static void bitSet   (std::vector<uint8_t>& s) { vsetRec (s, kBits,  0, 10, 0, 1, false, "bit", bitVals()); }
+static void msSet    (std::vector<uint8_t>& s) { vsetRec (s, kDms,   0, 11, 3, 4, false, "ms",  msVals()); }
+
+static void testSlotKindMovesUnderTheReference()
+{
+    std::printf ("\nan FX slot whose KIND moves must take its new value set with it\n");
+
+    // THE FULL WALK. FX1 is already a DELAY and FX2 is a CRUSH, so every one
+    // of the four per-kind tables is in the directory before anything moves.
+    // That is the ordinary state of an instrument with more than one effect
+    // loaded, and it is what makes the merge below change no set's CONTENTS.
+    std::vector<uint8_t> s;
+    layout (s);
+    pctSet (s); hzSet (s); bitSet (s); msSet (s);
+    blockRec (s, 5, 0, 0, 4, 25, "FX");
+    delaySlots (s, 0, 200);
+    crushSlots (s, 1, 225);
+
+    fm1::ParameterDirectory d;
+    CHECK (d.buildFromDescriptors (realInfo(), s));
+
+    const int mix = d.indexForAddress ({ 5, 1,  9 });
+    const int p1  = d.indexForAddress ({ 5, 1, 10 });
+    const int p2  = d.indexForAddress ({ 5, 1, 11 });
+    const int p3  = d.indexForAddress ({ 5, 1, 12 });
+    CHECK (mix >= 0 && p1 >= 0 && p2 >= 0 && p3 >= 0);
+
+    std::printf ("  FX2 is a CRUSH:\n");
+    SHOW ("S10 RATE   @31", d[p1].valueText (31));
+    SHOW ("S11 BITS   @31", d[p2].valueText (31));
+    SHOW ("S12 ----   @31", d[p3].valueText (31));
+    CHECK (d[mix].valueText (27) == "27%");
+    CHECK (d[p1].valueText (31) == "875 Hz");
+    CHECK (d[p2].valueText (31) == "2 bit");
+    CHECK (d[p3].valueText (31).empty());       // the type does not use it
+
+    // THE OWNER'S OWN MOVE: FX2 set to DELAY. The narrow reply carries the two
+    // sets its slots now reference -- and the directory already has both,
+    // unchanged to the byte. So NOT ONE NUMBER IN ANY SET MOVES. What moves is
+    // which set each slot points at.
+    std::vector<uint8_t> re;
+    pctSet (re); msSet (re);
+    blockRec (re, 5, 0, 0, 4, 25, "FX");
+    delaySlots (re, 1, 225);
+
+    bool rejected = true;
+    const int moved = d.mergeDescriptors (re, rejected);
+    CHECK (! rejected);
+    CHECK (moved > 0);                          // the names did move
+
+    std::printf ("  ... set to DELAY -- the report:\n");
+    SHOW ("S10 TIME   @31", d[p1].valueText (31));
+    SHOW ("S11 FEEDBK @31", d[p2].valueText (31));
+    SHOW ("S12 DAMP   @31", d[p3].valueText (31));
+
+    // The names refreshed -- that half has always worked.
+    CHECK (d[p1].name == "TIME");
+    CHECK (d[p2].name == "FEEDBK");
+    CHECK (d[p3].name == "DAMP");
+    // And so did the set IDS on the records...
+    CHECK (d[p1].valueSet == kDms);
+    CHECK (d[p2].valueSet == kPct);
+    CHECK (d[p3].valueSet == kPct);
+    // ... so the READINGS must follow them, and must not be the crusher's.
+    CHECK (d[p1].valueText (31) == "41 ms");    // not "875 Hz"
+    CHECK (d[p2].valueText (31) == "31%");      // not "2 bit"
+    CHECK (d[p3].valueText (31) == "31%");      // not a raw step
+    CHECK (d[mix].valueText (27) == "27%");     // and the one that did not move
+
+    // AND BACK. A slot the loaded type does not use has NO set at all, and
+    // must fall back to the raw step rather than keep the unit of whatever
+    // was loaded a moment ago.
+    std::vector<uint8_t> back;
+    pctSet (back); hzSet (back); bitSet (back);
+    blockRec (back, 5, 0, 0, 4, 25, "FX");
+    crushSlots (back, 1, 225);
+    bool rej2 = true;
+    CHECK (d.mergeDescriptors (back, rej2) > 0);
+    CHECK (! rej2);
+    std::printf ("  ... back to CRUSH:\n");
+    SHOW ("S10 RATE   @31", d[p1].valueText (31));
+    SHOW ("S11 BITS   @31", d[p2].valueText (31));
+    SHOW ("S12 ----   @31", d[p3].valueText (31));
+    CHECK (d[p1].valueText (31) == "875 Hz");
+    CHECK (d[p2].valueText (31) == "2 bit");
+    CHECK (d[p3].valueSet == 0);
+    CHECK (d[p3].valueText (31).empty());
+
+    // THE OTHER CHANNEL IS UNTOUCHED. A narrow walk of FX2 says nothing about
+    // FX1, and the merge must not disturb it.
+    const int o1 = d.indexForAddress ({ 5, 0, 10 });
+    CHECK (o1 >= 0 && d[o1].name == "TIME" && d[o1].valueText (31) == "41 ms");
+
+    // A REFERENCE THIS HOST CANNOT RESOLVE -- a set id from a newer firmware
+    // whose 05 record did not arrive, or did not parse -- reads as the RAW
+    // STEP. Never as the unit of the set the control used to draw on, which
+    // is the whole failure above in its quietest form.
+    std::vector<uint8_t> unknown;
+    blockRec (unknown, 5, 0, 0, 4, 25, "FX");
+    ctrlSets (unknown, 5, 1, 10, 127, 64, 60, 0x01, 226, "WHAT", 0, 31);
+    bool rej3 = true;
+    CHECK (d.mergeDescriptors (unknown, rej3) > 0);
+    CHECK (! rej3);
+    SHOW ("S10 WHAT   @31", d[p1].valueText (31));
+    CHECK (d[p1].valueSet == 31);
+    CHECK (! d[p1].hasValues());
+    CHECK (d[p1].valueText (31).empty());
+}
+
+// --- the label twin ---------------------------------------------------------
+//
+// The same resolution, one field over. A control that STOPS being an
+// enumeration must stop showing the old enumeration's words.
+
+static void eset (std::vector<uint8_t>& s, int id, int flags, int total, int first,
+                  std::vector<const char*> names)
+{
+    std::vector<uint8_t> p { (uint8_t) id, (uint8_t) flags, (uint8_t) total,
+                             (uint8_t) first, (uint8_t) names.size() };
+    for (const char* n : names)
+    {
+        const size_t k = std::strlen (n);
+        p.push_back ((uint8_t) k);
+        p.insert (p.end(), n, n + k);
+    }
+    s.push_back (0x04);
+    s.push_back ((uint8_t) p.size());
+    s.insert (s.end(), p.begin(), p.end());
+}
+
+static void testLabelReferenceMoves()
+{
+    std::printf ("\nand a control that stops being an enumeration stops naming one\n");
+
+    std::vector<uint8_t> s;
+    layout (s);
+    blockRec (s, 5, 0, 0, 4, 25, "FX");
+    eset (s, 6, 0x00, 4, 0, { "OFF", "SOFT", "HARD", "FOLD" });
+    vsetRec (s, kPct, 0, 1, 0, 1, false, "%", pctVals());
+    ctrlSets (s, 5, 0, 10, 3, 0, 20, 0x01, 203, "MODE", 6, 0);
+
+    fm1::ParameterDirectory d;
+    CHECK (d.buildFromDescriptors (realInfo(), s));
+    const int i = d.indexForAddress ({ 5, 0, 10 });
+    CHECK (i >= 0 && d[i].labelFor (2) == "HARD");
+
+    // The TYPE moved and the slot is a percentage now. Same set contents on
+    // the wire -- only the reference moved.
+    std::vector<uint8_t> re;
+    blockRec (re, 5, 0, 0, 4, 25, "FX");
+    vsetRec (re, kPct, 0, 1, 0, 1, false, "%", pctVals());
+    ctrlSets (re, 5, 0, 10, 3, 0, 1, 0x01, 203, "DEPTH", 0, kPct);
+    bool rejected = true;
+    CHECK (d.mergeDescriptors (re, rejected) > 0);
+    CHECK (! rejected);
+    SHOW ("S10 DEPTH  @2", d[i].labelFor (2));
+    CHECK (d[i].enumSet == 0);
+    CHECK (! d[i].hasLabels());
+    CHECK (d[i].labelFor (2) == "2");
+    CHECK (d[i].valueText (2) == "2%");
+}
+#undef SHOW
+} // namespace vsetmerge
+
 using namespace loopsim;
 
 static void testValueFormatting()
@@ -1445,6 +1789,8 @@ int main()
     testJitterUnderFastPanelSweep();
     testClampStillReachesHost();
     testRecallHoldsAndDoesNotSend();
+    vsetmerge::testSlotKindMovesUnderTheReference();
+    vsetmerge::testLabelReferenceMoves();
     testLayout();
     testNoFeedbackLoop();
     testChangeFrame();

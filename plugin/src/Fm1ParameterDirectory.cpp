@@ -333,6 +333,25 @@ int ParameterDirectory::mergeDescriptors (const std::vector<uint8_t>& stream, bo
     int renamed = 0;
     bool labelsMoved = false;
     bool valuesMoved = false;
+
+    // A THIRD THING CAN MOVE, AND IT IS NOT A SET AT ALL -- IT IS A REFERENCE.
+    //
+    // The two flags above ask "did a set's CONTENTS move", which is the right
+    // question for a reverb's ROOM: DECAY keeps its name and its set, and all
+    // 128 of that set's seconds readings change. It is the wrong question for
+    // an effect TYPE. A value set is per KIND -- the device hands out one
+    // table for hertz, one for milliseconds, one for bits -- and what a TYPE
+    // change moves is the slot's KIND, so the slot comes back pointing at a
+    // DIFFERENT set. Both tables were already perfectly correct and not one
+    // number in either of them moved.
+    //
+    // So a merge that re-joined only when a set's contents moved left the slot
+    // holding the pointer it was built with: a delay's TIME reading out of the
+    // crusher's sample-rate table, in hertz, confidently. Worse, it was
+    // intermittent -- the FIRST visit to a type brings its table into the
+    // directory, which IS a content move and does re-join, and every visit
+    // after that finds the table already there and does not.
+    bool refsMoved = false;
     for (const auto& r : recs)
     {
         // A VALUE SET MOVES WITHOUT A SINGLE NAME MOVING. A reverb's DECAY is
@@ -396,29 +415,39 @@ int ParameterDirectory::mergeDescriptors (const std::vector<uint8_t>& stream, bo
         e.kind = p[5];
         e.flags = p[6];
         e.defValue = p[4];
+        // THE SET REFERENCES, READ BY THE SAME RULE buildFromDescriptors USES
+        // -- including the absent case. A record that stops short is a control
+        // that draws on no set, and carrying the old id forward would be the
+        // same lie in a quieter form: a slot keeping the last type's unit
+        // because the device stopped naming one.
         const size_t afterName = 9 + 1 + p[9];
-        if (afterName < p.size())
-            e.enumSet = p[afterName];
-        if (afterName + 1 < p.size())
-            e.valueSet = p[afterName + 1];
+        const int eid = afterName < p.size() ? p[afterName] : kEsetNone;
+        const int vid = afterName + 1 < p.size() ? p[afterName + 1] : kVsetNone;
+        if (eid != e.enumSet)
+        {
+            e.enumSet = eid;
+            refsMoved = true;
+        }
+        if (vid != e.valueSet)
+        {
+            e.valueSet = vid;
+            refsMoved = true;
+        }
     }
 
-    if (labelsMoved)
-    {
+    if (labelsMoved || refsMoved)
         joinLabels();
+    if (valuesMoved || refsMoved)
+        joinValues();
+
+    if (labelsMoved)
         ++renamed;      // at least one member name really moved
-    }
     if (valuesMoved)
-    {
-        joinValues();
         ++renamed;      // a reading really moved, which a host has to be told
-    }
-    else if (labelsMoved)
-    {
-        // The set ids on the CTRL records may have been restated even when no
-        // number moved; re-joining is cheap and keeps the pointers in step.
-        joinValues();
-    }
+    if (refsMoved)
+        ++renamed;      // ... and so has a control that now reads from
+                        // another table entirely, even though every table
+                        // involved is exactly as it was.
     return renamed;
 }
 
@@ -691,6 +720,12 @@ void ParameterDirectory::joinLabels()
     // targets is one list on the wire, not thirty-two.
     for (auto& e : entries)
     {
+        // CLEARED FIRST, because this runs on a MERGE as well as on a build
+        // and a control's set reference can move. A control that stops being
+        // an enumeration, or that points at a set this host never received,
+        // must fall back to its raw number -- which labelFor() does with an
+        // empty list -- and not keep the words of the set it used to draw on.
+        e.enumLabels.clear();
         if (e.enumSet == kEsetNone)
             continue;
         const auto it = esets.find (e.enumSet);

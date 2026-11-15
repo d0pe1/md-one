@@ -118,7 +118,12 @@ public:
     {
         auto next = std::make_shared<const std::vector<std::string>> (std::move (labels));
         const juce::ScopedLock sl (textLock);
-        const bool moved = words == nullptr || *words != *next;
+        // NO WORDS AND STILL NO WORDS IS NOT A MOVE. Every control is offered
+        // its list on every refresh, including the four hundred and some that
+        // have none, so "there was no list and there still is not" has to
+        // answer false -- otherwise the first refresh of a session would
+        // report the whole instrument as renamed and rebuild every page.
+        const bool moved = words == nullptr ? ! next->empty() : *words != *next;
         words = std::move (next);
         return moved;
     }

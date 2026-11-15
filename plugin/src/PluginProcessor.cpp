@@ -202,7 +202,14 @@ void Fm1BridgeProcessor::descriptorsChanged (bool namesChanged)
             p->setDisplayName (nm);
             nameChanged = true;
         }
-        if (live[i].hasLabels() && p->setEnumLabels (live[i].enumLabels))
+        // PUSHED EVEN WHEN THE LIST IS EMPTY, for the same reason the value
+        // set below is pushed even when it is null. A control's set reference
+        // moves with the loaded TYPE, so a control can STOP being an
+        // enumeration -- and getText consults the words before the numbers,
+        // so a word list left behind would go on naming a member in front of
+        // a perfectly good value set. An empty list falls through to the
+        // numbers, and then to the raw step, which is the honest order.
+        if (p->setEnumLabels (live[i].enumLabels))
             wordsChanged = true;
         p->setValueSet (live[i].values);    // a pointer swap, including to null
     }
