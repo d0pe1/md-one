@@ -113,13 +113,31 @@ const int16_t kPitchCorrection = 0;
 /* Shapes whose character depends on a table calibrated in seconds or absolute
  * Hz -- the physical models, filtered, vowel and granular ones.
  *
- * With dsp/mi/braids/resources.cc regenerated at 44.1 kHz these are all
- * correct, and this predicate should report nothing. It is kept because it
- * names exactly which shapes would silently regress if the vendored tables
- * were ever replaced with upstream's 96 kHz ones: everything would stay in
- * tune, and only these would go wrong, which is a hard failure to spot by ear.
+ * THIS COMMENT USED TO CLAIM THESE WERE ALL CORRECT and that the predicate
+ * "should report nothing". That was asserted, never measured, and it was
+ * wrong. Run against a 96 kHz reference build of the same source
+ * (scripts/compare-braids-ref.sh, 27 shapes, MIDI 45, mid TIMBRE and COLOR)
+ * the split is exact and damning:
  *
- * dsp/tests/test_braids.c asserts the tables are the 44.1 kHz ones. */
+ *   MATCH   -- every shape this predicate returns false for, all 16 of them
+ *   DIFFERS -- every shape it returns true for
+ *
+ * Regenerating resources.cc at 44.1 kHz fixed the rate-dependent TABLES. It
+ * could not fix anything calibrated in a constant hardcoded inside
+ * digital_oscillator.cc, because the generator never sees those. VOWEL is
+ * the first one run down and fixed -- dsp/mi/patches/0002-vowel-formant-rate
+ * .patch, which took its worst partial error from 14.9 dB to 0.2 dB. The
+ * other ten are still open; this predicate is the work list, not a
+ * reassurance.
+ *
+ * It also still serves its original purpose: it names exactly which shapes
+ * would silently regress if the vendored tables were ever replaced with
+ * upstream's 96 kHz ones. Everything would stay in tune and only these would
+ * go wrong, which is a hard failure to spot by ear -- as eleven of them
+ * proved by going unnoticed for a month.
+ *
+ * There is no dsp/tests/test_braids.c. This comment used to cite one as
+ * asserting the tables are the 44.1 kHz ones; that file has never existed. */
 inline bool shape_is_rate_calibrated(braids::MacroOscillatorShape s)
 {
     switch (s) {

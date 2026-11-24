@@ -34,6 +34,11 @@ cp -r "$MI"/braids/*.h "$TMPMI/braids/" 2>/dev/null
 DEST_SAVE="$MI/braids/resources.cc"
 cp "$DEST_SAVE" "$B/resources_44k1.cc.bak"
 cp "$MI/braids/resources.h" "$B/resources_44k1.h.bak"
+# The generator writes a THIRD file, and it is the only one of the three that
+# is committed. Restoring just the tables left it saying "sample_rate = 96000"
+# -- so the lie reached git and sat there telling every reader that the
+# shipped build used upstream's 96 kHz tables when it does not.
+cp "$MI/braids/RESOURCES_GENERATED.md" "$B/generated_44k1.md.bak"
 
 "$ROOT/scripts/gen-braids-resources.sh" 96000 >/dev/null 2>&1 || {
     echo "failed to generate 96 kHz tables"; exit 1; }
@@ -43,10 +48,15 @@ cp "$MI/braids/resources.h"  "$B/resources_96k.h"
 # put the 44.1 kHz tables back immediately -- everything else depends on them
 cp "$B/resources_44k1.cc.bak" "$MI/braids/resources.cc"
 cp "$B/resources_44k1.h.bak"  "$MI/braids/resources.h"
+cp "$B/generated_44k1.md.bak" "$MI/braids/RESOURCES_GENERATED.md"
 echo "  44.1 kHz tables restored"
 
+# core_id_host.c carries fm1_host_core_id, which lives in the engine and the
+# engine is not linked here. Without it the reference has not built since the
+# per-core RNG patch landed.
 SRC="$MI/fm1_braids.cc $MI/braids/analog_oscillator.cc $MI/braids/digital_oscillator.cc
-     $MI/braids/macro_oscillator.cc $MI/stmlib/utils/random.cc"
+     $MI/braids/macro_oscillator.cc $MI/stmlib/utils/random.cc
+     $ROOT/dsp/host/core_id_host.c"
 INC="-I$MI -I$MI/stmlib/.."
 FLAGS="-O2 -w -fno-exceptions -fno-rtti"
 
@@ -58,7 +68,11 @@ cp "$B/resources_96k.h" "$B/resources.h"
 # per-block processing at the right wall-clock rate at 44.1 kHz. Without this
 # override both sides would use the same chunk and the comparison would be
 # blind to precisely the bug it exists to catch.
+# FM1_VOWEL_SR=96000 is the same kind of override for RenderVowel's formant
+# scale (dsp/mi/patches/0002-vowel-formant-rate.patch). At 96000 the scale is
+# exactly 1.0, so the reference runs upstream's own numbers untouched.
 $CXX $FLAGS $INC -I"$B" -DRENDER_SR=96000 -DFM1_BRAIDS_CHUNK=24 \
+     -DFM1_VOWEL_SR=96000 \
      -o "$B/render_ref" "$ROOT/dsp/host/render_braids.cc" $SRC \
      "$B/resources_96k.cc" "$ROOT/dsp/host/wav.c" 2>&1 | head -6 || exit 1
 

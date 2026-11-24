@@ -404,14 +404,59 @@ out at the right fundamental.
 
 **Character is still wrong for shapes calibrated in seconds or absolute Hz.**
 The SVF and resonator coefficients, bowing/blowing envelopes, granular rates
-and oscillator delays are still 96 kHz tables and run 2.18× fast. Affected
-shapes are listed in `shape_needs_rate_retune()` — the physical models,
-filtered, vowel and granular ones. They are *in tune but wrong in timbre*.
+and oscillator delays were 96 kHz tables running 2.18× fast. Affected shapes
+are listed in `shape_is_rate_calibrated()` — the physical models, filtered,
+vowel and granular ones. They are *in tune but wrong in timbre*.
 
-Fixing them is a contained job: `lookup_tables.py` is Python-3 clean and
-derives every one of those tables from the single `sample_rate` variable.
-Re-running it at 44100 is the next step for those shapes. (`waveforms.py` has
-a Python-2 `print`, but waveform tables are rate-independent.)
+Re-running `lookup_tables.py` at 44100 fixed the TABLES, and for a month this
+section said that finished the job. **It did not, and the predicate's own
+comment claiming it should "report nothing" was wrong.** Measured against a
+96 kHz reference build of the same source, 2026-11-23:
+
+| | shapes |
+| --- | --- |
+| **MATCH**, all 16 | every shape the predicate returns false for |
+| **DIFFERS**, all 11 | every shape it returns true for |
+
+The generator can only reach tables it generates. Anything calibrated in a
+constant **hardcoded inside `digital_oscillator.cc`** is invisible to it.
+
+**VOWEL is the first one run down and fixed** —
+`dsp/mi/patches/0002-vowel-formant-rate.patch`. Its formant frequencies are
+the hardcoded `vowels_data[9]` / `consonant_data[8]` tables in that file,
+turned straight into a per-sample phase increment, so every formant sat
+96000/44100 = 2.177× too low:
+
+| MIDI 45, mid TIMBRE/COLOR | partials matched | worst level error | centroid |
+| --- | --- | --- | --- |
+| before | 9 / 12 | 14.9 dB | 445 Hz |
+| after | 11 / 12 | 0.2 dB above −22 dB | 914 Hz |
+| 96 kHz reference | — | — | 915 Hz |
+
+It did not present as a dull vowel. Every note-on plays one of eight random
+consonants for 40 ms, and in Braids that burst sits near 950 Hz — clear of a
+110 Hz note. Two octaves down it landed on the fundamental's own low
+harmonics and beat against them, so **the attack read as the pitch jumping**,
+which is how the owner found it by ear. COLOR could not compensate: it drives
+`formant_shift` over 200..711 and mid-COLOR alone needs 993.
+
+**Ten shapes are still open** — bowed, blown, fluted, vowel_fof,
+filtered_noise, twin_peaks, granular, plucked, struck_bell. Each needs the
+same treatment: find the rate-dependent constant the generator cannot see,
+scale it, prove it against the reference.
+
+> **The harness that settles these had not built since 2026-10-23.**
+> `render_braids`, `bench_braids` and `compare-braids-ref.sh` link the
+> vendored tree without the engine, and `ee3ff32` put `fm1_host_core_id`
+> (which they need) in `fm1_drone.cc`. `dsp/host/core_id_host.c` carries it
+> now. Worse, `make` reported the stale binary "up to date" for the whole
+> month, so `check-all.sh`'s `render_braids builds` check passed every run
+> without compiling anything — `MI_HDR` did not list `dsp/shared/`, where
+> both vendored patches reach. It does now.
+>
+> And note what the harness still does **not** do: it never passes
+> `--strike`, so the consonant and excitation paths go uncompared. The vowel
+> onset above was measured by hand.
 
 ## Cost on the real CPU, measured in the emulator
 

@@ -175,15 +175,30 @@ demo: $(BUILD)/render
 # Headers are listed explicitly: the pitch correction lives in fm1_braids.h, so
 # a rule that depends only on .cc files silently keeps a stale binary after an
 # edit there -- which cost a debugging cycle once already.
+#
+# shared/ IS IN THIS LIST, and leaving it out cost a month. Both vendored
+# patches reach into it -- 0001 includes shared/fm1_core.h from random.h, 0002
+# includes shared/fm1_clock.h from digital_oscillator.cc -- so an edit there
+# changes what these targets compile while make sees nothing newer than the
+# binary. That is exactly what happened: render_braids stopped LINKING on
+# 2026-10-23 (ee3ff32, which introduced fm1_host_core_id) and make went on
+# reporting "up to date", so check-all.sh's "render_braids builds" check passed
+# every run for a month without ever compiling it. Deleting the binary was the
+# only thing that exposed it.
 MI_HDR := $(MI_DIR)/fm1_braids.h $(wildcard $(MI_DIR)/braids/*.h) \
-          $(wildcard $(MI_DIR)/stmlib/*.h) $(wildcard $(MI_DIR)/stmlib/utils/*.h)
+          $(wildcard $(MI_DIR)/stmlib/*.h) $(wildcard $(MI_DIR)/stmlib/utils/*.h) \
+          $(wildcard shared/*.h)
 
-$(BUILD)/render_braids: host/render_braids.cc host/wav.c host/wav.h $(MI_SRC) $(MI_HDR) | $(BUILD)
-	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ host/render_braids.cc $(MI_SRC) host/wav.c
+# fm1_host_core_id lives in the engine, and these two targets do not link it.
+# host/core_id_host.c carries it for them; see the comment in that file.
+MI_HOST  := host/core_id_host.c
+
+$(BUILD)/render_braids: host/render_braids.cc host/wav.c host/wav.h $(MI_HOST) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ host/render_braids.cc $(MI_SRC) $(MI_HOST) host/wav.c
 
 # One drone note, for listening and for checking the pitch correction.
-$(BUILD)/bench_braids: host/bench_braids.cc $(MI_SRC) $(MI_HDR) | $(BUILD)
-	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ host/bench_braids.cc $(MI_SRC)
+$(BUILD)/bench_braids: host/bench_braids.cc $(MI_HOST) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ host/bench_braids.cc $(MI_SRC) $(MI_HOST)
 
 braids-bench: $(BUILD)/bench_braids
 	./$(BUILD)/bench_braids

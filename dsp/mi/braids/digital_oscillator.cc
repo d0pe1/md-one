@@ -37,6 +37,12 @@
 #include "braids/parameter_interpolation.h"
 #include "braids/resources.h"
 
+// MD-ONE LOCAL CHANGE -- dsp/mi/patches/0002-vowel-formant-rate.patch.
+// For FM1_SAMPLE_HZ. See kVowelFormantScaleQ14 below for what it is for.
+// Two levels, not three: this file is dsp/mi/braids/, where patch 0001's
+// random.h is dsp/mi/stmlib/utils/.
+#include "../../shared/fm1_clock.h"
+
 namespace braids {
   
 using namespace stmlib;
@@ -466,13 +472,61 @@ static const PhonemeDefinition consonant_data[8] = {
 };
 
 
+// MD-ONE LOCAL CHANGE -- dsp/mi/patches/0002-vowel-formant-rate.patch.
+//
+// THE ONE RATE-DEPENDENT NUMBER gen-braids-resources.sh CANNOT REACH.
+//
+// vowels_data and consonant_data above are hardcoded in this file, not in
+// resources.cc, and formant_frequency is turned straight into a per-sample
+// phase increment:
+//
+//     formant_increment = formant_frequency * 0x1000 * formant_shift
+//
+// A per-sample increment means an absolute frequency of
+// increment / 2^32 * SAMPLE_RATE, so replaying Braids' own numbers at
+// 44.1 kHz puts every formant 96000/44100 = 2.177x too LOW -- an octave
+// and a fifth down -- while the fundamental, which comes from the
+// regenerated lut_oscillator_increments, stays exactly right.
+//
+// Measured before this change, MIDI 45 against a 96 kHz reference build of
+// this same source: 9 of 12 partials matched, worst level error 14.9 dB,
+// spectral centroid 445 Hz where the reference is 915 Hz. After: 11 of 12,
+// worst significant-partial error 0.2 dB. scripts/compare-braids-ref.sh.
+//
+// It is audible as a PITCH artefact rather than a dull vowel, which is how
+// it was found. Every note-on picks one of eight random consonants and
+// plays it for 40 ms (the strike_ branch below). In Braids that burst sits
+// around 950 Hz, well clear of the note; two octaves down it lands on the
+// fundamental's low harmonics and beats against them, so the attack reads
+// as the oscillator jumping pitch.
+//
+// COLOR CANNOT COMPENSATE: it drives formant_shift over 200..711, and
+// mid-COLOR alone needs 993.
+//
+// Q14 and 32-bit on purpose. The whole constant folds inside a uint32
+// (96000 * 16384 = 1,572,864,000), there is no division at run time, and
+// dsp/target/check.sh compiles this file with the real chip compiler.
+//
+// FM1_VOWEL_SR exists so the 96 kHz reference build can set it to 96000,
+// where the scale is exactly 16384 and the shift is a no-op -- without
+// that override both sides would move together and the comparison would be
+// blind to the very bug it exists to catch, exactly as FM1_BRAIDS_CHUNK
+// already is for the block-rate processes.
+#ifndef FM1_VOWEL_SR
+#define FM1_VOWEL_SR FM1_SAMPLE_HZ
+#endif
+static const uint32_t kVowelFormantNativeHz = 96000u;
+static const uint32_t kVowelFormantScaleQ14 =
+    (kVowelFormantNativeHz * 16384u) / (FM1_VOWEL_SR);
+
 void DigitalOscillator::RenderVowel(
     const uint8_t* sync,
     int16_t* buffer,
     size_t size) {
   size_t vowel_index = parameter_[0] >> 12;
   uint16_t balance = parameter_[0] & 0x0fff;
-  uint16_t formant_shift = (200 + (parameter_[1] >> 6));
+  uint16_t formant_shift = (uint16_t)(
+      ((uint32_t)(200 + (parameter_[1] >> 6)) * kVowelFormantScaleQ14) >> 14);
   if (strike_) {
     strike_ = false;
     state_.vow.consonant_frames = 160;
