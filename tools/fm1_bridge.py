@@ -772,7 +772,8 @@ def where(off, nfo, state=None):
 # written down here, so this tool cannot drift away from the firmware the way
 # a mirrored constant does.
 
-TELE_LEN = 158                   # BR_TELE_REV 6; a longer frame is a newer one
+TELE_LEN = 169                   # BR_TELE_REV 7; a longer frame is a newer one
+TELE_LEN_REV6 = 158              # what a rev-6 instrument sends
 TELE_LEN_REV5 = 138              # what a rev-5 instrument sends
 TELE_LEN_REV4 = 106              # what a rev-4 instrument sends
 
@@ -830,6 +831,23 @@ TELE_FIELDS_R6 = (
     ("quiet_ms",       154, 4),
 )
 
+# rev 7: where the modulators are, as eleven SIGNED bytes -- four LFOs, four
+# modulation envelopes, three VCA envelopes. Sources, not matrix slots: a
+# host that has walked the matrix already knows every row's source, curve and
+# amount, so it can derive what each row delivers from these eleven and does
+# not need thirty-two readings to do it.
+TELE_MODS = (
+    [("LFO%d" % (i + 1), 158 + i) for i in range(4)]
+    + [("EN%d" % (i + 1), 162 + i) for i in range(4)]
+    + [("VCA%d" % (i + 1), 166 + i) for i in range(3)]
+)
+
+
+def s8(v):
+    """One of the modulator bytes as a signed value."""
+    return v - 256 if v > 127 else v
+
+
 CPU1 = {0: "never started", 1: "up", 2: "bad job", 3: "timed out"}
 
 # The crumbs, as platform.c numbers them. A name, not an index, because an
@@ -864,10 +882,14 @@ def parse_tele(b):
     fields = TELE_FIELDS
     if len(b) >= TELE_LEN_REV5:
         fields = fields + TELE_FIELDS_R5
-    if len(b) >= TELE_LEN:
+    if len(b) >= TELE_LEN_REV6:
         fields = fields + TELE_FIELDS_R6
     for name, off, width in fields:
         t[name] = int.from_bytes(b[off:off + width], "little")
+    # rev 7: the modulator readings, keyed by name so a caller asks for
+    # "LFO2" rather than for an offset.
+    if len(b) >= TELE_LEN:
+        t["mods"] = {name: s8(b[off]) for name, off in TELE_MODS}
     return t
 
 
@@ -1092,6 +1114,17 @@ def sched_block(t):
         out.append(row("core 1 bad jobs", t["c1_bad"],
                        "core 1 read a job it would not run"
                        if t["c1_bad"] else "none", us=False))
+    if "mods" in t:
+        # One line, not eleven rows: these move, so what a reader wants is
+        # the shape of the whole set at a glance and whether anything is
+        # alive at all -- not eleven labelled numbers to scan down.
+        out.append("")
+        out.append("  modulators (-128..127, source value before any slot)")
+        for group in (("LFO1", "LFO2", "LFO3", "LFO4"),
+                      ("EN1", "EN2", "EN3", "EN4"),
+                      ("VCA1", "VCA2", "VCA3")):
+            cells = "  ".join("%-5s %4d" % (k, t["mods"][k]) for k in group)
+            out.append("    " + cells)
     if "saves" in t:
         out.append(row("output quiet for", t["quiet_ms"],
                        "ms since the output fell under the floor"

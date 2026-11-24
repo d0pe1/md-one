@@ -113,6 +113,7 @@ extern "C" {
 #define FD_FP_12          1
 #define FD_FP_24          2
 #define FD_MD_SRC_NONE    0
+#define FD_MD_SRC_LFO1    1
 #define FD_MD_SRC_DRIFT   5
 #define FD_MD_SRC_ENV     6
 #define FD_MD_SRC_EN1     7
@@ -452,6 +453,16 @@ uint8_t fm1_drone_env_stage(uint8_t voice);
  * page draws it moving: a modulator you cannot see is one you have to guess
  * at, and at 0.1 Hz guessing takes ten seconds a go. */
 int16_t fm1_drone_lfo_value(uint8_t n);
+
+/* WHERE A MODULATION SOURCE IS RIGHT NOW, -32768..32767, BEFORE any matrix
+ * slot's curve or amount. `src` is an FD_MD_SRC_* ; `voice` matters only to
+ * the per-voice sources (the VCA envelope, DRIFT, VEL, KEY, the note
+ * randoms) and is ignored by the LFOs and the four modulation envelopes.
+ *
+ * fm1_drone_mod_value() above answers the other question -- what one SLOT
+ * is delivering. A host that already knows the matrix derives every ring
+ * from eleven of these instead of asking per row. */
+int16_t fm1_drone_src_value(uint8_t src, uint8_t voice);
 
 /* WHAT MATRIX SLOT n IS DELIVERING RIGHT NOW, -32768..32767: its source,
  * through its curve, scaled by its amount. Zero for an unrouted slot.

@@ -497,6 +497,24 @@ class Drone {
      * feeding three voices different amounts. */
     q15_t ModValue(uint8_t slot) const;
 
+    /* WHAT A SOURCE IS PUTTING OUT RIGHT NOW, before any slot's curve or
+     * amount -- which is the whole difference between this and ModValue.
+     *
+     * ModValue answers "what is slot 7 delivering", and a host drawing one
+     * ring per matrix ROW would want that. This answers "where is LFO2",
+     * and a host that already knows the matrix -- the plugin walks it --
+     * derives every ring from a handful of these instead of one reading
+     * per row. Eleven numbers against thirty-two, on a wire where the
+     * telemetry frame is the thing being paid for.
+     *
+     * `vi` is the voice and matters only to the per-voice sources: the VCA
+     * envelope, DRIFT, VEL, KEY and the note randoms. The four LFOs and
+     * the four modulation envelopes are global and ignore it. */
+    q15_t SrcValue(uint8_t src, uint8_t vi) const
+    {
+        return (q15_t)ModSrc(src, vi < FM1_VOICES ? vi : (uint8_t)0u);
+    }
+
     /* Which envelope segment a voice is in, ENV_* from fm1_env.h. The ENV
      * page marks it on the curve: on a drone machine the envelope is often
      * minutes long, so "where am I" is a real question rather than a

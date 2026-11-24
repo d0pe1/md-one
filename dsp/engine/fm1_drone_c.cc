@@ -128,6 +128,7 @@ static_assert(FD_MD_SRC_VEL   == MD_SRC_VEL,    "mod source mirror drifted");
 static_assert(FD_MD_SRC_KEY   == MD_SRC_KEY,    "mod source mirror drifted");
 static_assert(FD_MD_SRC_RND   == MD_SRC_RND,    "mod source mirror drifted");
 static_assert(FD_MD_SRC_RNDQ  == MD_SRC_RNDQ,   "mod source mirror drifted");
+static_assert(FD_MD_SRC_LFO1   == MD_SRC_LFO1,  "mod source mirror drifted");
 static_assert(FD_MD_SRC_COUNT == MD_SRC_COUNT,  "mod source mirror drifted");
 /* The matrix. Every one of these is a literal on the C side and an enum on
  * the C++ side, and the target bases are the ones worth asserting: they are
@@ -246,6 +247,7 @@ void fm1_drone_snap_params(void)                            { g_drone.SnapParams
 uint8_t fm1_drone_env_stage(uint8_t v)                      { return g_drone.EnvStage(v); }
 int16_t fm1_drone_lfo_value(uint8_t n)                      { return g_drone.LfoValue(n); }
 int16_t fm1_drone_mod_value(uint8_t s)                      { return g_drone.ModValue(s); }
+int16_t fm1_drone_src_value(uint8_t s, uint8_t v)           { return g_drone.SrcValue(s, v); }
 
 /* HOW MANY VOICES STAY ON THE MAIN CORE. The rest go to whatever
  * fm1_par_bind() was given; with nothing bound they come straight back and

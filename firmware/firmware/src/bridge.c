@@ -1708,7 +1708,10 @@ static void br_subscribe(const uint8_t *b, uint32_t n)
  * first 106 bytes of a rev-5 frame and is none the wiser. */
 /* rev 6 appends what a SAVE costs, which is the only number that turns the
  * witness above from a suspect into a verdict. */
-#define BR_TELE_REV  6u
+/* 7: the eleven modulator readings at the end. Append-only, and the rev is
+ * how a host knows whether to look -- an older plugin reads rev 6, stops
+ * where rev 6 stopped, and never sees them. */
+#define BR_TELE_REV  7u
 #define BR_T_CLEAR   0x01u          /* zero the peaks AFTER sampling them */
 
 static uint32_t br_tele_ticks;      /* what the last TELEMETRY call cost */
@@ -1816,6 +1819,48 @@ static void br_telemetry(const uint8_t *b, uint32_t n)
      * whole point of the gate -- so this is the only way to see from here
      * that the condition is doing its job. */
     w = br_w32(br_body, w, fm1_ms - t_loud);
+
+    /* --- WHERE THE MODULATORS ARE RIGHT NOW (rev 7) ----------------------
+     *
+     * Eleven signed bytes: four LFOs, four modulation envelopes, three VCA
+     * envelopes. This is what lets a host draw a moving dot on a control
+     * and a live indicator on a modulator -- the two places the plugin
+     * design explicitly forbade animating, because until now there was
+     * nothing truthful to animate from.
+     *
+     * SOURCES, NOT SLOTS, which is the decision worth recording. The
+     * obvious alternative is to send what each of the 32 matrix rows is
+     * delivering (fm1_drone_mod_value). That is thirty-two readings where
+     * this is eleven, it grows with the patch rather than being fixed, and
+     * it is REDUNDANT: the host already walked the matrix, so it knows
+     * every row's source, curve and amount and can derive the rest. Send
+     * the few things it cannot compute and let it compute the many it can.
+     *
+     * COARSE ON PURPOSE. A byte is 1/256 of the range, which is finer than
+     * a dot on a 60 px ring can show and far finer than the eye resolves
+     * at the rate these arrive. Sixteen bits would double the cost of the
+     * one part of this frame that is paid every poll.
+     *
+     * IT RIDES THE TELEMETRY CADENCE and is not a push. The device never
+     * sends it unasked: a host that is not drawing modulators simply does
+     * not poll, and it costs exactly nothing. br_param already sets
+     * midi_dirty and the resulting repaint is the real throughput ceiling
+     * here, so a self-clocked push at animation rate would be competing
+     * with the screen for the main loop.
+     *
+     * The VCA is per voice and the rest are global, which is why the loop
+     * below passes a voice only to the third group. */
+    {
+        uint8_t i;
+        for (i = 0; i < FD_LFOS; i++)
+            br_body[w++] = (uint8_t)(fm1_drone_src_value(
+                (uint8_t)(FD_MD_SRC_LFO1 + i), 0) >> 8);
+        for (i = 0; i < FD_MOD_ENVS; i++)
+            br_body[w++] = (uint8_t)(fm1_drone_src_value(
+                (uint8_t)(FD_MD_SRC_EN1 + i), 0) >> 8);
+        for (i = 0; i < FD_VOICES; i++)
+            br_body[w++] = (uint8_t)(fm1_drone_src_value(FD_MD_SRC_ENV, i) >> 8);
+    }
 
     /* CLEARED AFTER SAMPLING, never instead of it. One round trip is then
      * both "what did the last window cost" and "start a new window", which
