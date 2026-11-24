@@ -486,7 +486,27 @@ This reaches every shape built on `lut_svf_cutoff` — `VOWEL_FOF`,
 `FILTERED_NOISE`, `TWIN_PEAKS` and the four `DIGITAL_FILTER_*` shapes — so
 most of the open list is one fix rather than seven.
 
-**The fix is a TPT filter, and this project has already made that move
+**THE CHEAP FIX WAS TRIED FIRST AND IS NOT ENOUGH.** Before changing a
+filter topology it is worth asking whether fs/8 is a real wall or a
+conservative one. It is conservative -- the generator already constrains
+`damp` against instability separately -- so the clamp was raised to fs/4
+(11.0 kHz at 44.1 kHz), the tables regenerated and `vowel_fof` re-measured:
+
+| soprano, MIDI 45 | partials | worst level error |
+| --- | --- | --- |
+| clamp fs/8 (shipped) | 10 / 12 | 19.6 dB |
+| clamp fs/4 | 11 / 12 | **16.4 dB** |
+| what MATCH looks like (bass) | 12 / 12 | 1.1 dB |
+
+Better and nowhere near enough, for a reason the arithmetic gives: the
+soprano's fifth formant sits at semitone 122.9, which wants **12.4 kHz**,
+and fs/4 is 11.0. Reaching it needs fs/3.5, where a Chamberlin is
+genuinely marginal rather than merely conservative. The experiment cost
+two renders and it closes the cheap route off properly instead of leaving
+it as a thing somebody tries again next year. The generator and the
+shipped tables were restored immediately afterwards.
+
+**So the fix is a TPT filter, and this project has already made that move
 once.** Our own engine is entirely Simper TPT with no Chamberlin left in it
 (`dsp/engine/fm1_tpt.h`), for exactly this reason: a TPT state-variable
 filter is unconditionally stable and accurate to Nyquist, so it needs no
