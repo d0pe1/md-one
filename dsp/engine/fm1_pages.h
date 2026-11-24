@@ -410,6 +410,22 @@ static const fm1_page_t FM1_PG_MENV[] = {
                   G_EN(0, G_EN_RCRV), G_EN(0, G_EN_LOOP) },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       G_EN(0, G_EN_TRIG), SUBJ_ENV, G_EN_STRIDE, 0, 0, 0, 0, PB_ENV },
+
+    /* A THIRD PAGE FOR ONE CONTROL, and the arithmetic forces it rather
+     * than taste choosing it. An envelope has ten controls; TRIG lives on
+     * ALGORITHM, which leaves nine for four knobs a page. Two pages hold
+     * eight. The alternative was to move LOOP off the page it has always
+     * been on to make room, which trades a thin page for a relearned one.
+     *
+     * It is deliberately NOT squeezed in by demoting something: POLARITY
+     * changes what every destination of this envelope receives, so burying
+     * it under a shared knob would hide the one control here that can
+     * invert a whole patch.
+     *
+     * Room for the next per-envelope control, when there is one. */
+    { "EN POL", { G_EN(0, G_EN_POL), PG_NONE, PG_NONE, PG_NONE },
+      { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
+      G_EN(0, G_EN_TRIG), SUBJ_ENV, G_EN_STRIDE, 0, 0, 0, 0, PB_ENV },
 };
 
 

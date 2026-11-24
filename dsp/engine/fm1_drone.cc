@@ -71,7 +71,12 @@ static_assert(G_FX_P(FM1_FX_NPARM) == G_FX_STRIDE - 1,
  * where the one below it ends. These four asserts are the whole contract. */
 static_assert(G_LFO(FM1_LFOS - 1, G_LFO_STRIDE - 1) + 1 == G_EN_BASE,
               "the LFO and modulation envelope blocks are no longer adjacent");
-static_assert(G_EN(FM1_MOD_ENVS - 1, G_EN_LOOP) + 1 == G_MIX_BASE,
+/* G_EN_STRIDE - 1 and not G_EN_LOOP, which is what this said while LOOP
+ * happened to be the envelope's last control. Appending POLARITY made it
+ * fire for the wrong reason: the blocks were still perfectly adjacent and
+ * the assert was simply naming a control that had stopped being the end.
+ * The LFO line above has always been written the tracking way. */
+static_assert(G_EN(FM1_MOD_ENVS - 1, G_EN_STRIDE - 1) + 1 == G_MIX_BASE,
               "the modulation envelope and mix bus blocks are no longer adjacent");
 static_assert(G_MIX(FM1_MIX_CHANS - 1, G_MIX_PAN) + 1 == G_MD_BASE,
               "the mix bus and matrix blocks are no longer adjacent");
@@ -420,6 +425,7 @@ void Drone::Init(uint32_t seed)
         menv_out_[n] = 0;
         menv_trig_[n] = ENT_FREE;
         menv_loop_[n] = 0;
+        menv_pol_[n] = LFP_POS;
         menv_strike_[n] = 0;
     }
 
@@ -1012,6 +1018,7 @@ void Drone::ApplyGlobal(fm1_gidx_t param, uint8_t value)
         case G_EN_RCRV: fm1_env_set_curve_r(e, value); break;
         case G_EN_TRIG: menv_trig_[n] = value < ENT_NTRIG ? value : ENT_FREE; break;
         case G_EN_LOOP: menv_loop_[n] = value ? 1u : 0u; break;
+        case G_EN_POL:  menv_pol_[n] = value < LFP_NPOL ? value : LFP_POS; break;
         default: break;
         }
     } else if (param >= G_LFO_BASE) {
@@ -3108,7 +3115,23 @@ void Drone::Render(int16_t *out, uint32_t n)
                 fm1_env_gate(e, 1);
             }
 
-            if (fm1_env_idle(e) && !menv_loop_[n]) { menv_out_[n] = 0; continue; }
+            /* AN IDLE ENVELOPE IS NOT ALWAYS ZERO, and this is the half of
+             * polarity that is easy to miss.
+             *
+             * A unipolar envelope at rest outputs 0, so the short circuit
+             * above could write 0 and leave. Stretched to BIPOLAR, the
+             * SAME rest sits at -1: that is what -1..+1 means for a 0..+1
+             * signal, and it is the whole reason somebody picks BI -- an
+             * envelope that pulls a target down and releases it back up
+             * through zero. Writing 0 here instead would make a BI
+             * envelope jump to centre the moment it finished, which is a
+             * discontinuity exactly where the shape should be settling.
+             *
+             * NEG rests at 0 like POS does, because -0 is 0. */
+            if (fm1_env_idle(e) && !menv_loop_[n]) {
+                menv_out_[n] = (q15_t)(menv_pol_[n] == LFP_BI ? -32768 : 0);
+                continue;
+            }
             {
                 /* ONE CALL, not `chunk` of them, and the same numbers out of
                  * it: fm1_env_block short-circuits only the stages whose
@@ -3130,7 +3153,21 @@ void Drone::Render(int16_t *out, uint32_t n)
                  * of the stroke. The test read -32768 for a full envelope
                  * on its first run. */
                 lv >>= (FM1_ENV_BITS - 15);
-                menv_out_[n] = (q15_t)(lv > 32767 ? 32767 : lv);
+                if (lv > 32767) lv = 32767;
+                /* POLARITY, and the mapping is the MIRROR of the LFO's
+                 * because the two signals start in different places. An
+                 * LFO is natively bipolar and POS folds it up; an envelope
+                 * is natively 0..+1, so POS is the native stroke, NEG is
+                 * the same stroke downward, and BI stretches it across the
+                 * whole range.
+                 *
+                 * BI is `lv * 2 - 32768` rather than a shift, and the
+                 * clamp above is why it cannot overflow: 32767 * 2 - 32768
+                 * is 32766, inside Q15. Done AFTER the clamp for exactly
+                 * that reason -- stretching first would reach 65534. */
+                if (menv_pol_[n] == LFP_NEG)     lv = -lv;
+                else if (menv_pol_[n] == LFP_BI) lv = lv * 2 - 32768;
+                menv_out_[n] = (q15_t)lv;
             }
         }
 

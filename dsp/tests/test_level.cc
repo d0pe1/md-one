@@ -350,8 +350,16 @@ static void test_reachable(void)
      * So assert the index, as a literal. A test that recomputed it from the
      * enum would agree with whatever the enum produced, including a wrong
      * value -- which is recurring bug family 4 exactly. */
-    ok(G_GAIN == 311,
-       "OUT GAIN is still global 311",
+    /* 315, and it was 311 until the modulation envelopes took a tenth
+     * control. THAT KIND OF MOVE IS LEGITIMATE and this assertion is not
+     * trying to forbid it: growing a block's stride shifts every flat index
+     * after it, which is why it costs a PATCH_MAGIC bump and why a host
+     * addresses controls by (block, instance, control) instead. What the
+     * line forbids is the move happening by ACCIDENT -- somebody inserting
+     * a global mid-table and not noticing that every patch on every device
+     * now reads one parameter as another. */
+    ok(G_GAIN == 315,
+       "OUT GAIN is still global 315",
        "an existing global index moved, so every stored patch is wrong");
 
     ok(G_V1_CH > G_GAIN && G_VOICE_MODE == NGPARAM - 1,

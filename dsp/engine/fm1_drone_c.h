@@ -212,11 +212,11 @@ extern "C" {
 /* Four modulation envelopes, nine controls each, between the LFOs and
  * the mix buses. */
 #define FD_G_EN_BASE     139
-#define FD_G_EN_STRIDE    9
+#define FD_G_EN_STRIDE   10
 #define FD_G_EN(n, j)    (FD_G_EN_BASE + (n) * FD_G_EN_STRIDE + (j))
 #define FD_MOD_ENVS       4
 
-#define FD_G_MIX_BASE    175
+#define FD_G_MIX_BASE    179
 #define FD_G_MIX_STRIDE   2
 #define FD_G_MIX(n, j)   (FD_G_MIX_BASE + (n) * FD_G_MIX_STRIDE + (j))
 #define FD_G_MIX_LEVEL    0
@@ -228,7 +228,7 @@ extern "C" {
  * Global rather than per-voice, which is why the eighteen per-voice
  * parameters above vanished: a slot NAMES its target, so one of these can
  * reach a voice, an effect channel, a mix bus or the master. */
-#define FD_G_MD_BASE     183
+#define FD_G_MD_BASE     187
 #define FD_G_MD_STRIDE     4
 #define FD_G_MD(n, j)    (FD_G_MD_BASE + (n) * FD_G_MD_STRIDE + (j))
 #define FD_G_MD_SRC        0
@@ -293,16 +293,16 @@ extern "C" {
 /* OUT GAIN, appended at the very end rather than beside FD_G_MASTER: every
  * index here is a stored patch byte, and inserting would renumber 300-odd
  * of them. See the note on G_GAIN in fm1_params.h. */
-#define FD_G_GAIN        311
+#define FD_G_GAIN        315
 
 /* THE CHANNEL MAP AND THE VOICE MODE, appended after G_GAIN. Contiguous and
  * in voice order, because drone.c indexes the map as FD_G_V1_CH + voice and
  * fm1_drone.cc static_asserts that it may. */
-#define FD_G_V1_CH       312
-#define FD_G_V2_CH       313
-#define FD_G_V3_CH       314
-#define FD_G_VOICE_MODE  315
-#define FD_NGPARAM       316
+#define FD_G_V1_CH       316
+#define FD_G_V2_CH       317
+#define FD_G_V3_CH       318
+#define FD_G_VOICE_MODE  319
+#define FD_NGPARAM       320
 
 /* A channel setting: 0 is OFF, 1..16 are the channels, 17 is OMNI. */
 #define FD_MIDICH_OFF    0
@@ -403,6 +403,11 @@ uint8_t fm1_drone_env_stage_mod(uint8_t n);  /* FD_ENV_* */
  * one -- which is what fm1_env.h picks between on stage, not per segment. */
 #define FD_G_EN_ACRV  5
 #define FD_G_EN_RCRV  6
+/* POLARITY, LFP_*. POS is the native stroke and the default; NEG is the
+ * same stroke downward, BI stretches 0..+1 across -1..+1. The mapping is
+ * the MIRROR of an LFO's because an envelope starts unipolar -- see
+ * G_EN_POL in fm1_params.h. */
+#define FD_G_EN_POL   9
                                  /* the sum, after master, 0..127 */
 uint8_t fm1_drone_scope(uint8_t i);         /* oldest first, 0..255 */
 #define FD_SCOPE_POINTS 120

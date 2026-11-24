@@ -810,7 +810,14 @@ static const char *const FM1_MODCRV_NAME[MC_NCURVE] = {
 /* EQ band b (0..2), control j. Same shape as the patchbay's G_FX(). */
 /* Modulation envelope n (0..3), control j. */
 #define G_EN_BASE    G_EN1_ATK
-#define G_EN_STRIDE  9
+/* 9 -> 10: POLARITY, appended as control index 9. Growing a stride is the
+ * move G_LFO_STRIDE already made for SLEW, and fm1_blocks.h's comment
+ * documents it as the expected kind of change: a host addresses a control by
+ * its index WITHIN its block, so indices 0..8 go on meaning exactly what
+ * they meant and every automation lane bound to one survives. What does not
+ * survive is the FLAT index of every global after the envelopes -- which is
+ * why this costs a PATCH_MAGIC bump. */
+#define G_EN_STRIDE  10
 #define G_EN(n, j)   (G_EN_BASE + (n) * G_EN_STRIDE + (j))
 #define G_EN_ATK     0
 #define G_EN_HOLD    1
@@ -821,6 +828,29 @@ static const char *const FM1_MODCRV_NAME[MC_NCURVE] = {
 #define G_EN_RCRV    6
 #define G_EN_TRIG    7
 #define G_EN_LOOP    8
+/* POLARITY, and it does NOT mean what an LFO's POL means, because the two
+ * signals do not start in the same place.
+ *
+ * An LFO is natively BIPOLAR, so LFP_POS folds its swing up into 0..+1 and
+ * LFP_NEG folds it down. An envelope is natively UNIPOLAR, 0..+1, so the
+ * same three names have to act on it the other way round:
+ *
+ *   POS   0..+1, the native stroke, and the DEFAULT
+ *   NEG   0..-1, the same stroke pulling the target down instead of up
+ *   BI   -1..+1, the stroke stretched across the whole range
+ *
+ * Reusing LFP_* and K_LFOPOL rather than inventing a parallel set: the
+ * names mean the same thing to a player -- which part of the range comes
+ * out -- and one label set is one thing to learn and one list on the wire.
+ *
+ * THE DEFAULT IS POS AND NOT BI, unlike the LFOs'. BI is the LFO's resting
+ * state because a centred LFO is silent; an envelope in BI rests at FULL
+ * NEGATIVE, because that is where a 0..1 signal stretched to -1..+1 sits
+ * when it is idle. That is the correct meaning of bipolar here and a
+ * perfectly good sound -- a pitch that dives and settles -- but it is not
+ * what somebody adding an envelope expects to happen before they touch
+ * anything. */
+#define G_EN_POL     9
 /* FM1_MOD_ENVS moved up beside FM1_FX_CHANS: the target map sizes the EN
  * category from it and is declared above this. */
 
@@ -976,13 +1006,13 @@ enum {
      * shape with it; these have a trigger instead, so they need only the
      * curves. */
     G_EN1_ATK, G_EN1_HOLD, G_EN1_DEC, G_EN1_SUS, G_EN1_REL,
-    G_EN1_ACRV, G_EN1_RCRV, G_EN1_TRIG, G_EN1_LOOP,
+    G_EN1_ACRV, G_EN1_RCRV, G_EN1_TRIG, G_EN1_LOOP, G_EN1_POL,
     G_EN2_ATK, G_EN2_HOLD, G_EN2_DEC, G_EN2_SUS, G_EN2_REL,
-    G_EN2_ACRV, G_EN2_RCRV, G_EN2_TRIG, G_EN2_LOOP,
+    G_EN2_ACRV, G_EN2_RCRV, G_EN2_TRIG, G_EN2_LOOP, G_EN2_POL,
     G_EN3_ATK, G_EN3_HOLD, G_EN3_DEC, G_EN3_SUS, G_EN3_REL,
-    G_EN3_ACRV, G_EN3_RCRV, G_EN3_TRIG, G_EN3_LOOP,
+    G_EN3_ACRV, G_EN3_RCRV, G_EN3_TRIG, G_EN3_LOOP, G_EN3_POL,
     G_EN4_ATK, G_EN4_HOLD, G_EN4_DEC, G_EN4_SUS, G_EN4_REL,
-    G_EN4_ACRV, G_EN4_RCRV, G_EN4_TRIG, G_EN4_LOOP,
+    G_EN4_ACRV, G_EN4_RCRV, G_EN4_TRIG, G_EN4_LOOP, G_EN4_POL,
 
     G_MIX1_LEVEL, G_MIX1_PAN,
     G_MIX2_LEVEL, G_MIX2_PAN,
@@ -1724,6 +1754,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_EN1_RCRV] = {"EN1 RCURV",127,127, K_CURVE,    0},
     [G_EN1_TRIG] = {"EN1 TRIG",    3,  0, K_ENTRIG,  0},
     [G_EN1_LOOP] = {"EN1 LOOP",    1,  0, K_ONOFF,   0},
+    [G_EN1_POL]  = {"EN1 POL",  LFP_NPOL - 1, LFP_POS, K_LFOPOL, 0},
     [G_EN2_ATK]  = {"EN2 ATT",127,  8, K_MS,      0},
     [G_EN2_HOLD] = {"EN2 HOLD", 127,   0, K_MS,      0},
     [G_EN2_DEC]  = {"EN2 DEC",127,  40, K_MS,      0},
@@ -1733,6 +1764,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_EN2_RCRV] = {"EN2 RCURV",127,127, K_CURVE,    0},
     [G_EN2_TRIG] = {"EN2 TRIG",    3,  0, K_ENTRIG,  0},
     [G_EN2_LOOP] = {"EN2 LOOP",    1,  0, K_ONOFF,   0},
+    [G_EN2_POL]  = {"EN2 POL",  LFP_NPOL - 1, LFP_POS, K_LFOPOL, 0},
     [G_EN3_ATK]  = {"EN3 ATT",127,  8, K_MS,      0},
     [G_EN3_HOLD] = {"EN3 HOLD", 127,   0, K_MS,      0},
     [G_EN3_DEC]  = {"EN3 DEC",127,  40, K_MS,      0},
@@ -1742,6 +1774,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_EN3_RCRV] = {"EN3 RCURV",127,127, K_CURVE,    0},
     [G_EN3_TRIG] = {"EN3 TRIG",    3,  0, K_ENTRIG,  0},
     [G_EN3_LOOP] = {"EN3 LOOP",    1,  0, K_ONOFF,   0},
+    [G_EN3_POL]  = {"EN3 POL",  LFP_NPOL - 1, LFP_POS, K_LFOPOL, 0},
     [G_EN4_ATK]  = {"EN4 ATT",127,  8, K_MS,      0},
     [G_EN4_HOLD] = {"EN4 HOLD", 127,   0, K_MS,      0},
     [G_EN4_DEC]  = {"EN4 DEC",127,  40, K_MS,      0},
@@ -1751,6 +1784,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_EN4_RCRV] = {"EN4 RCURV",127,127, K_CURVE,    0},
     [G_EN4_TRIG] = {"EN4 TRIG",    3,  0, K_ENTRIG,  0},
     [G_EN4_LOOP] = {"EN4 LOOP",    1,  0, K_ONOFF,   0},
+    [G_EN4_POL]  = {"EN4 POL",  LFP_NPOL - 1, LFP_POS, K_LFOPOL, 0},
     [G_MIX1_LEVEL] = {"MIX1 LVL",127, 100, K_NUM,     0},
     [G_MIX1_PAN]   = {"MIX1 PAN",127,  64, K_BIP,     0},
     [G_MIX2_LEVEL] = {"MIX2 LVL",127, 100, K_NUM,     0},

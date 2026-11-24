@@ -72,7 +72,11 @@ static_assert(FD_G_VOICE_MODE == G_VOICE_MODE,  "voice mode mirror drifted");
 static_assert(FD_VM_RANDOM    == VM_RANDOM,     "voice mode enum mirror drifted");
 static_assert(FD_MIDICH_OMNI  == 17,            "a channel setting is OFF, 1..16, OMNI");
 static_assert(FD_G_EN_BASE    == G_EN_BASE,     "mod envelope base mirror drifted");
-static_assert(FD_G_EN(3, FD_G_EN_STRIDE - 1) == G_EN(3, G_EN_LOOP), "mod envelope index mirror drifted");
+/* Both sides by STRIDE - 1, so the pair compares the two blocks' ENDS
+ * rather than one side's end against a control the other side has stopped
+ * ending with. Written G_EN_LOOP before POLARITY was appended. */
+static_assert(FD_G_EN(3, FD_G_EN_STRIDE - 1) == G_EN(3, G_EN_STRIDE - 1), "mod envelope index mirror drifted");
+static_assert(FD_G_EN_POL     == G_EN_POL,      "mod envelope polarity mirror drifted");
 static_assert(FD_MOD_ENVS     == FM1_MOD_ENVS,  "mod envelope count mirror drifted");
 static_assert(FD_G_MIX_BASE   == G_MIX_BASE,    "mix bus base mirror drifted");
 static_assert(FD_G_MIX(3, FD_G_MIX_PAN) == G_MIX(3, G_MIX_PAN), "mix bus index mirror drifted");

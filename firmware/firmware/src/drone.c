@@ -774,10 +774,12 @@ typedef struct {
  * (That argument is about E6 patches and it still stands: the converter does
  * not claim to rescue one. It converts the E7 LAYOUT -- which is what every
  * patch currently on a device and in the owner's backups is.) */
-/* 0xE9: the global table grew by four -- the per-voice MIDI channel map and
+/* 0xEA: the modulation envelopes took a tenth control (POLARITY), which
+ * grew G_EN_STRIDE and shifted every global after the envelopes. 0xE9 was
+ * the global table growing by four -- the per-voice MIDI channel map and
  * the voice mode -- so a patch is four bytes longer and every stored file
  * from before this is the wrong length. */
-#define PATCH_MAGIC 0xE9
+#define PATCH_MAGIC 0xEA
 
 static void patch_store(patch_t *q)
 {

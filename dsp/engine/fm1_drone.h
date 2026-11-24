@@ -1018,6 +1018,8 @@ class Drone {
     q15_t      menv_out_[FM1_MOD_ENVS];
     uint8_t    menv_trig_[FM1_MOD_ENVS];    /* ENT_*, what gates it */
     uint8_t    menv_loop_[FM1_MOD_ENVS];
+    /* LFP_* per envelope. POS is native and is the default; see G_EN_POL. */
+    uint8_t    menv_pol_[FM1_MOD_ENVS];
     /* DroneVoice::strikes as this envelope last saw it. Its own copy, so
      * four envelopes on one voice each see that voice's note. */
     uint8_t    menv_strike_[FM1_MOD_ENVS];
