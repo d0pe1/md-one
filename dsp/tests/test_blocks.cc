@@ -654,6 +654,70 @@ static void test_enum_sets(void)
         sprintf(msg, "MT_NTARGET is %d, the wire's ceiling is 255", MT_NTARGET);
         ok("the target map still fits a byte", MT_NTARGET <= 255, msg);
     }
+
+    /* --- THE BANDED SETS -------------------------------------------------
+     *
+     * A banded kind publishes, for each member, the LOWEST control value
+     * that selects it. The point is that those breakpoints are SCANNED off
+     * the engine's own mapping rather than declared beside it, because a
+     * declared copy is recurring bug family 12 waiting to happen -- and a
+     * wrong breakpoint is the worst shape of wrong available here: the host
+     * writes 64 for HALL, the device lands on PLATE, and both of them
+     * believe they agree.
+     *
+     * So assert the ROUND TRIP, not the arithmetic. */
+    {
+        static const uint8_t bk[] = { K_ROOM, K_FXPOLE };
+        const int nk = (int)(sizeof bk / sizeof bk[0]);
+        int roundtrip = 0, ascending = 0, covered = 0, named = 0, i;
+
+        for (i = 0; i < nk; i++) {
+            uint8_t  k = bk[i];
+            uint16_t n = fm1_band_count(k), b;
+            int      prev = -1;
+            for (b = 0; b < n; b++) {
+                uint8_t f = fm1_band_first(k, (uint8_t)b);
+                /* The value published for a member must land ON it. */
+                if (fm1_band_of(k, f) != (uint8_t)b) roundtrip++;
+                /* They must ascend, or "the last breakpoint at or below the
+                 * knob" is not a way to find the current member. */
+                if ((int)f <= prev) ascending++;
+                prev = (int)f;
+                if (fm1_band_name(k, (uint8_t)b)) named++;
+            }
+            /* Band 0 must start at 0 or the bottom of the knob names
+             * nothing, and every value must land in SOME band. */
+            if (n && fm1_band_first(k, 0) != 0u) covered++;
+            for (b = 0; n && b < 128u; b++)
+                if (fm1_band_of(k, (uint8_t)b) >= n) covered++;
+        }
+
+        sprintf(msg, "%d named members across %d banded kinds", named, nk);
+        ok("every banded member has a name", named > 0, msg);
+
+        sprintf(msg, "%d members whose published value lands elsewhere",
+                roundtrip);
+        ok("a band's first value selects that band", roundtrip == 0, msg);
+
+        sprintf(msg, "%d members out of order", ascending);
+        ok("a banded set's breakpoints ascend", ascending == 0, msg);
+
+        sprintf(msg, "%d gaps or out-of-range values", covered);
+        ok("the bands cover the whole 0..127 knob", covered == 0, msg);
+
+        /* AND BANDED IS NOT ENUMERATED. The two answers are deliberately
+         * disjoint -- one says "max+1 named members", the other "a few
+         * named ranges" -- and a kind in both would reach a host as two
+         * contradictory descriptions of one control. */
+        {
+            int both = 0;
+            for (i = 0; i < 256; i++)
+                if (fm1_band_count((uint8_t)i) && fm1_enum_count((uint8_t)i))
+                    both++;
+            sprintf(msg, "%d kinds claim to be both", both);
+            ok("no kind is banded and enumerated at once", both == 0, msg);
+        }
+    }
     printf("\n");
 }
 

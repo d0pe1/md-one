@@ -526,6 +526,20 @@ static void br_save(void)
  * controls that happen to print a word. Handing a host 128 labels for a
  * reverb's DECAY would be a lie about what the control is.
  *
+ * AND BEING HONEST WAS NOT THE SAME AS BEING USEFUL. That exclusion is
+ * right and it left the reverb's ROOM reaching a host as a bare slider
+ * reading `072` for a control the panel has always drawn as "HALL" -- so
+ * the room was, in the owner's words, something "i cant select ... in the
+ * plugin". Two of the six are now sent as BANDED sets: still 0..127, still
+ * 128 automation steps, but carrying their member names AND the lowest
+ * value that reaches each one, so a host can draw segments without being
+ * told a lie about the control's shape. See BR_EF_BANDED and fm1_enum.h.
+ *
+ * The other four stay out, and for better reasons than "not yet": K_BITS,
+ * K_SRATE and K_CURVE already publish real NUMBERS through the value sets
+ * below, which beats a word; and K_DMODE is composed by ui_spread rather
+ * than read from a table, so it has no members to publish.
+ *
  * THE 203 COMPUTED TARGETS. MT_NTARGET is the biggest enumeration here and
  * the only one with no array behind it: fm1_modtgt_decode() owns the layout
  * and a name is COMPOSED -- "V2 F1CUT", "ALL PITCH", "FX3 DECAY". It is
@@ -626,6 +640,17 @@ static void br_save(void)
 #define BR_CF_INERT   0x02u     /* ... and this type does not use the slot */
 
 #define BR_EF_DYNAMIC 0x01u     /* the member names follow the loaded TYPEs */
+/* BANDED: the control is still 0..127 and its members are RANGES of it
+ * rather than values of it. Every member record carries one extra LEADING
+ * byte -- the lowest control value that selects it -- before its length and
+ * its name. dsp/engine/fm1_enum.h's banded section says which kinds and why
+ * this is not simply an enumeration.
+ *
+ * A FLAG AND NOT A SILENT CHANGE OF SHAPE, because a host that did not know
+ * would read that value byte as a name length and produce garbage. An old
+ * host sees an unknown flag on a set it never asked for; every set it
+ * already understood is unchanged to the byte. */
+#define BR_EF_BANDED  0x02u
 
 /* The value set's flags ARE fm1_quant.h's, passed through unchanged rather
  * than translated into a second vocabulary: FM1_QF_DYNAMIC is bit 0 and
@@ -663,6 +688,10 @@ enum {
     BR_ES_ONOFF, BR_ES_SHAPE, BR_ES_FTYPE, BR_ES_FXTYPE, BR_ES_DEST,
     BR_ES_LFOMODE, BR_ES_MODSRC, BR_ES_SLOT, BR_ES_POLES, BR_ES_ENVMODE,
     BR_ES_ENTRIG, BR_ES_LFOPOL, BR_ES_MODCRV, BR_ES_MODTGT,
+    /* BANDED, not enumerations -- see BR_EF_BANDED. They sit in the same id
+     * space because they travel in the same record; what makes them
+     * different is the flag, not the numbering. */
+    BR_ES_ROOM, BR_ES_FXPOLE,
     BR_ES_EQMODE,                       /* + the band: one list each */
     BR_ES_N = BR_ES_EQMODE + EQ_BANDS
 };
@@ -789,9 +818,20 @@ static uint8_t br_eset_of(uint8_t kind, uint8_t band)
     case K_LFOPOL:  return BR_ES_LFOPOL;
     case K_MODCRV:  return BR_ES_MODCRV;
     case K_MODTGT:  return BR_ES_MODTGT;
+    case K_ROOM:    return BR_ES_ROOM;      /* banded */
+    case K_FXPOLE:  return BR_ES_FXPOLE;    /* banded */
     case K_EQMODE:  return (uint8_t)(BR_ES_EQMODE + band % (uint8_t)EQ_BANDS);
     default:        return BR_ES_NONE;
     }
+}
+
+/* Is this kind's set a run of RANGES rather than a run of values?
+ *
+ * Asked of the KIND and answered by the engine, so this file never carries a
+ * second list of which kinds are banded. */
+static uint8_t br_kind_banded(uint8_t kind)
+{
+    return (uint8_t)(fm1_band_count(kind) != 0u);
 }
 
 /* MEMBER `v` OF SET `s`, SPELLED THE WAY THE PANEL SPELLS IT.
@@ -820,15 +860,23 @@ static const char *br_eset_member(uint8_t s, uint8_t kind, uint8_t v, char *out)
         ui_modtgt(v, out);
         return out;
     }
+    /* A banded set's `v` is a BAND INDEX, not a control value -- which is
+     * the whole difference between the two and the reason the flag exists.
+     * Same single source as every other name: the panel's own table. */
+    if (br_kind_banded(kind)) {
+        nm = fm1_band_name(kind, v);
+        return nm ? nm : "?";
+    }
     nm = fm1_enum_name(kind, band, v);
     return nm ? nm : "?";
 }
 
 static void br_desc_eset(uint8_t s, uint8_t kind)
 {
-    uint16_t total = fm1_enum_count(kind);
+    uint8_t  banded = br_kind_banded(kind);
+    uint16_t total = banded ? fm1_band_count(kind) : fm1_enum_count(kind);
     uint16_t first = 0;
-    uint8_t  flags = 0;
+    uint8_t  flags = banded ? BR_EF_BANDED : 0u;
 
     if (!total) return;
     /* THE COMPOSED SET IS A SNAPSHOT. 64 of its 203 members name an FX slot
@@ -836,6 +884,11 @@ static void br_desc_eset(uint8_t s, uint8_t kind)
      * slot. Same contract as BR_CF_DYNAMIC on the 64 FX control records:
      * re-read the block when a TYPE moves. */
     if (kind == K_MODTGT) flags = BR_EF_DYNAMIC;
+    /* A BANDED SET IS NOT A SNAPSHOT. Its names and its breakpoints come
+     * from compile-time tables and the engine's own 0..127 mapping; neither
+     * reads the patch. So it never carries BR_EF_DYNAMIC, it is safe in the
+     * digest with its members, and a host may cache it for the life of a
+     * descriptor revision -- unlike the composed target list above. */
 
     /* THE DIGEST TAKES THE HEADER AND NOT THE MEMBERS of a dynamic set, for
      * the same reason br_ctrl_kind skips the live FX lookups when digesting:
@@ -872,7 +925,16 @@ static void br_desc_eset(uint8_t s, uint8_t kind)
             const char *nm = br_eset_member(s, kind, (uint8_t)(first + n), nb);
             uint32_t k = 0;
             while (nm[k] && k < BR_NAME_MAX) k++;
-            if (w + 1u + k > 2u + 112u) break;
+            /* The band's leading value byte counts against the budget the
+             * same way the name's length byte does. Getting this wrong
+             * would overflow the record rather than split it. */
+            if (w + (banded ? 2u : 1u) + k > 2u + 112u) break;
+            /* THE LOWEST CONTROL VALUE THAT REACHES THIS BAND, scanned off
+             * the engine's mapping by fm1_band_first rather than computed
+             * here -- see fm1_enum.h. It is what a host writes when the
+             * player picks this member, and what it compares against to
+             * decide which member the current value is in. */
+            if (banded) r[w++] = fm1_band_first(kind, (uint8_t)(first + n));
             w = br_desc_name(r, w, nm);
             n++;
         }

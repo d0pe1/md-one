@@ -132,6 +132,83 @@ static inline const char *fm1_enum_name(uint8_t kind, uint8_t inst, uint8_t v)
     }
 }
 
+/* --- BANDED KINDS: a 0..127 knob that lands in one of a few NAMED bands ---
+ *
+ * THE THIRD ANSWER, and it exists because the first two were both wrong for
+ * the same handful of controls.
+ *
+ * The rule above excludes K_ROOM and K_FXPOLE from being enumerations, and
+ * that exclusion is CORRECT: they are 128-step controls, a host has already
+ * bound automation lanes to all 128 steps, and handing it four labels would
+ * be a lie about what the control is. But the consequence was that a host
+ * got a bare slider reading `072` for a control the PANEL has always drawn
+ * as "HALL" -- so the reverb's room was, in the owner's words, something
+ * "i cant select ... in the plugin". Being honest is not the same as being
+ * useless.
+ *
+ * A BAND IS DISPLAY INFORMATION, NOT A TYPE CHANGE. The control stays
+ * 0..127 on the wire, in the patch and in every automation lane. All this
+ * adds is: these are the names, and here is the lowest value that reaches
+ * each one. A host can then draw four segments and write the band's first
+ * value when one is clicked, while a DAW envelope still sweeps all 128.
+ *
+ * WHICH KINDS. Only the two whose panel formatter is literally
+ * `NAME[f(value)]`, where f is the engine's own mapping:
+ *
+ *     K_ROOM    FM1_RVROOM_NAME[fm1_fx_room(v)]     4 rooms
+ *     K_FXPOLE  FM1_FPOLE_NAME[fm1_fx_poles(v)]     FP_NPOLES slopes
+ *
+ * Deliberately NOT the other four kinds the enumeration rule excludes.
+ * K_BITS, K_SRATE and K_CURVE already publish real NUMBERS through
+ * fm1_quant.h's value sets, which is a better answer than a word; and
+ * K_DMODE is composed by ui_spread rather than read out of a name table, so
+ * it has no members to publish.
+ *
+ * THE BREAKPOINTS ARE SCANNED, NOT DECLARED -- the same discipline
+ * fm1_quant_width already follows for the value sets' field width. A second
+ * statement of `v * N / 128` here would be free to disagree with the one in
+ * fm1_route.h the day either moved, and recurring bug family 12 is exactly
+ * that: a bound written as a literal beside the thing it bounds. So
+ * fm1_band_first asks fm1_band_of, which asks the engine. */
+static inline uint16_t fm1_band_count(uint8_t kind)
+{
+    switch (kind) {
+    case K_ROOM:    return (uint16_t)RV_NROOM;
+    case K_FXPOLE:  return (uint16_t)FP_NPOLES;
+    default:        return 0u;
+    }
+}
+
+/* Which band a value lands in -- the engine's own mapping, not a copy. */
+static inline uint8_t fm1_band_of(uint8_t kind, uint8_t v)
+{
+    switch (kind) {
+    case K_ROOM:    return fm1_fx_room(v);
+    case K_FXPOLE:  return fm1_fx_poles(v);
+    default:        return 0u;
+    }
+}
+
+static inline const char *fm1_band_name(uint8_t kind, uint8_t i)
+{
+    if ((uint16_t)i >= fm1_band_count(kind)) return 0;
+    switch (kind) {
+    case K_ROOM:    return FM1_RVROOM_NAME[i];
+    case K_FXPOLE:  return FM1_FPOLE_NAME[i];
+    default:        return 0;
+    }
+}
+
+/* The LOWEST value that selects band `i`, found by asking fm1_band_of rather
+ * than by inverting it. 128 iterations, run once per descriptor reply. */
+static inline uint8_t fm1_band_first(uint8_t kind, uint8_t i)
+{
+    uint16_t v;
+    for (v = 0u; v < 128u; v++)
+        if (fm1_band_of(kind, (uint8_t)v) == i) return (uint8_t)v;
+    return 0u;
+}
+
 /* A member name is one byte of length plus the characters, and the wire
  * clamps a name at BR_NAME_MAX (16). Nothing here may exceed that or the
  * descriptor would publish a name the panel does not draw. The longest are

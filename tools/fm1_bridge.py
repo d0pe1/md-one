@@ -71,6 +71,8 @@ BF_VOICE = 0x01                  # instances are voice-major: voice = inst/per
 CF_DYNAMIC = 0x01                # the name follows the channel's loaded TYPE
 CF_INERT = 0x02                  # ... and this type does not use the slot
 EF_DYNAMIC = 0x01                # a label set whose members follow the TYPEs
+EF_BANDED  = 0x02                # members are RANGES of a 0..127 knob, each
+                                 # carrying the lowest value that selects it
 VF_DYNAMIC = 0x01                # a value set computed from the patch (the
                                  # reverb's decay needs the channel's ROOM)
 VF_INTERP = 0x02                 # the Q8 fine layer interpolates linearly
@@ -211,11 +213,25 @@ def parse_desc(stream):
             # thirty-two matrix slots share one 13-name source list and one
             # 203-name target list, and inlining those into each control
             # record would have put ~52 KB on a wire whose whole walk is 9.
+            #
+            # A BANDED SET (EF_BANDED) is the same record with one extra
+            # LEADING byte per member: the lowest control value that selects
+            # it. The control is still 0..127 -- the members are RANGES of
+            # it, not values of it -- so a host draws segments and writes a
+            # band's first value while a DAW envelope still sweeps all 128
+            # steps. Reading the flag is not optional: without it that value
+            # byte is mistaken for a name length and the set decodes to
+            # nonsense.
             e = sets.setdefault(p[0], {"flags": p[1], "total": p[2],
-                                       "names": {}})
+                                       "names": {}, "first": {}})
             e["flags"], e["total"] = p[1], p[2]
+            e.setdefault("first", {})
+            banded = bool(p[1] & EF_BANDED)
             j, k = 5, p[4]
             for m in range(k):
+                if banded:
+                    e["first"][p[3] + m] = p[j]
+                    j += 1
                 e["names"][p[3] + m] = name_at(p, j)
                 j += 1 + p[j]
         elif tag == D_VSET:
@@ -265,9 +281,23 @@ def member_name(sets, ctrl, value):
     enumeration, or the instrument predates label sets, or the value is past
     the end of the set -- all three are "show the number", which is what a
     host did for every one of these before.
+
+    A BANDED set is looked up differently and has to be: its members are
+    ranges, so the member is the LAST breakpoint at or below the value, not
+    the one whose index equals it. Looking a banded set up by index would
+    silently return the wrong word for 124 of the 128 positions -- and the
+    four it happened to get right would make it look like it worked.
     """
     e = sets.get(ctrl.get("set", 0)) if ctrl else None
-    return e["names"].get(value) if e else None
+    if not e:
+        return None
+    if e["flags"] & EF_BANDED:
+        best = None
+        for m, lo in sorted(e.get("first", {}).items(), key=lambda kv: kv[1]):
+            if lo <= value:
+                best = m
+        return e["names"].get(best) if best is not None else None
+    return e["names"].get(value)
 
 
 def value_raw(vsets, ctrl, value, fine=0):
@@ -1577,8 +1607,14 @@ def describe(br, nfo, block=None, inst=None, full=False):
             if miss:
                 raise SystemExit("  label set %d is missing members %s -- a "
                                  "record was dropped" % (i, miss[:8]))
+        # A BANDED SET IS EXEMPT FROM max + 1 AND MUST BE. Its members are
+        # ranges of the knob, not values of it: ROOM is four names across
+        # 128 steps, by design and by the device's own arithmetic. Applying
+        # the enumeration rule to it reports the one thing that cannot be
+        # wrong here. What IS worth checking instead is below.
         bad = [(c, sets[c["set"]]) for c in controls
                if c["set"] and c["set"] in sets
+               and not (sets[c["set"]]["flags"] & EF_BANDED)
                and sets[c["set"]]["total"] != c["max"] + 1]
         if bad:
             c, e = bad[0]
@@ -1588,6 +1624,28 @@ def describe(br, nfo, block=None, inst=None, full=False):
                 "extra members unreachable."
                 % (c["block"], c["inst"], c["ctl"], c["name"], c["max"],
                    c["max"] + 1, e["total"]))
+        # THE BANDED EQUIVALENT: breakpoints must ascend, start at 0 and
+        # stay inside the control's range, because a host finds the current
+        # member by taking the last one at or below the knob. A set that
+        # broke any of those would name the wrong band rather than fail,
+        # which is the failure mode worth paying a check for.
+        for c in controls:
+            e = sets.get(c["set"]) if c["set"] else None
+            if not e or not (e["flags"] & EF_BANDED):
+                continue
+            firsts = [e["first"].get(m) for m in range(e["total"])]
+            if any(f is None for f in firsts):
+                raise SystemExit("  (%d,%d,%d) %s is banded but some member "
+                                 "carries no first value"
+                                 % (c["block"], c["inst"], c["ctl"], c["name"]))
+            if firsts[0] != 0 or firsts != sorted(firsts) \
+               or len(set(firsts)) != len(firsts) or firsts[-1] > c["max"]:
+                raise SystemExit(
+                    "  (%d,%d,%d) %s has band breakpoints %s against max %d "
+                    "-- they must start at 0, ascend, not repeat, and stay in "
+                    "range, or a host names the wrong band."
+                    % (c["block"], c["inst"], c["ctl"], c["name"],
+                       firsts, c["max"]))
         unknown = sorted({c["set"] for c in controls
                           if c["set"] and c["set"] not in sets})
         if unknown:
