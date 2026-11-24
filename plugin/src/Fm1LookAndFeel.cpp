@@ -173,6 +173,32 @@ void repaintHoverTarget (juce::Component* c)
 
 // ---------------------------------------------------------------------------
 
+void repaintModulated (juce::Component& root)
+{
+    // A DEPTH-FIRST WALK asking each ParamControl whether anything reaches
+    // it. That question is already answered and cached -- refreshModulation
+    // stores the arcs on the control -- so this is a pointer test per
+    // widget, not a matrix scan per widget.
+    //
+    // VISIBLE ONLY. A page behind a tab repaints when it is shown, and
+    // animating the four pages nobody is looking at is most of the cost
+    // for none of the benefit.
+    for (auto* child : root.getChildren())
+    {
+        if (child == nullptr || ! child->isVisible())
+            continue;
+        if (auto* pc = dynamic_cast<ParamControl*> (child))
+        {
+            if (! pc->modulation().empty())
+                pc->repaint();
+            // No descent: a ParamControl's children are its own slider and
+            // label, and repainting the control covers both.
+            continue;
+        }
+        repaintModulated (*child);
+    }
+}
+
 juce::Colour sectionHue (Section s) { return rawSectionHue (s); }
 
 juce::Colour sectionWash (Section s)
@@ -260,11 +286,27 @@ void ModulationIndex::rebuild (const ParameterDirectory& d, Lookup lookup)
     sources.clear();
     sourceLabels.clear();
     byAddress.clear();
+    for (auto*& p : modPol)
+        p = nullptr;
     lastPrint = 0;
     everBuilt = true;
 
     if (! d.isBuilt() || ! lookup)
         return;
+
+    // THE EIGHT POLARITY CONTROLS, cached once.
+    //
+    // An arc's SPAN depends on whether its source swings both ways, and the
+    // instrument publishes that as an ordinary parameter -- "LFO2 POL",
+    // "EN3 POL". Resolved by the device's own name rather than by address
+    // arithmetic, for the same reason the source hue is: a firmware that
+    // moves a control keeps its name, and a name that stops existing simply
+    // leaves the pointer null and the arc unipolar, which is the safe way
+    // to be wrong.
+    for (const auto& e : d.all())
+        for (int i = 0; i < kLiveMods; ++i)
+            if (e.name == liveModName (i) + " POL")
+                modPol[i] = lookup (e.addr);
 
     int matrixBlock = -1;
     int slotCount = 0;
@@ -488,6 +530,22 @@ void ModulationIndex::rescanRows()
                                   static_cast<float> (arc.amount)
                                       / static_cast<float> (juce::jmax (1, w.amtCentre)));
         arc.allVoices = targetIsAll[static_cast<size_t> (tv)] != 0;
+
+        // WHICH TELEMETRY READING THIS SOURCE IS, by the device's own name.
+        //
+        // Keyed on the name and not on the SOURCE byte, for the reason
+        // sourceHue() is: a firmware that INSERTS a source renumbers every
+        // one after it, and a dot drawn from a stale number would be the
+        // wrong modulator moving the right control -- which looks like
+        // working software and is not. A name that does not match simply
+        // gets no dot.
+        arc.liveIndex = liveIndexForSource (name);
+
+        // AND WHETHER IT SWINGS BOTH WAYS, read from that modulator's own
+        // POL control rather than assumed from its kind. An LFO defaults to
+        // BI and an envelope to POS, but either can be set to anything, and
+        // the arc has to show the range the patch actually reaches.
+        arc.bipolar = sourceIsBipolar (name);
 
         for (uint32_t a : targetAddrs[static_cast<size_t> (tv)])
             byAddress[a].push_back (arc);
@@ -784,9 +842,16 @@ void Fm1LookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int widt
     // its own refresh already fetched. A rotary that is not one of ours, or
     // one nothing modulates, costs one dynamic_cast and takes the fast path.
     const std::vector<ModulationArc>* mods = nullptr;
+    // The index as well as the arcs: the arcs say how deep each routing is
+    // configured, the index says where its source is RIGHT NOW. Fetched
+    // once here rather than per arc -- forComponent walks up to the editor.
+    ModulationIndex* index = nullptr;
     if (auto* owner = dynamic_cast<ParamControl*> (slider.getParentComponent()))
         if (! owner->modulation().empty())
+        {
             mods = &owner->modulation();
+            index = ModulationIndex::forComponent (*owner);
+        }
 
     // THREE RINGS IS THE CAP, and at S size there is not room for even one:
     // a 40 px knob has about five pixels outside its value arc, so a fourth
@@ -880,18 +945,65 @@ void Fm1LookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int widt
         if (r <= 1.0f)
             break;
 
-        const float to = jlimit (rotaryStartAngle, rotaryEndAngle,
-                                 angle + m.depth * sweep);
+        // THE SPAN IS THE SOURCE'S RANGE, NOT ALWAYS ONE SIDE.
+        //
+        // This drew from the knob to `angle + depth * sweep` and stopped,
+        // which is right for a UNIPOLAR source -- an envelope at POS goes
+        // 0..+1 and can only push the value one way. It is half the truth
+        // for a BIPOLAR one: an LFO swinging -1..+1 through the same row
+        // reaches just as far in the other direction, and an arc drawn on
+        // one side tells the player the other half cannot happen.
+        const float to   = jlimit (rotaryStartAngle, rotaryEndAngle,
+                                   angle + m.depth * sweep);
+        const float from = m.bipolar
+                         ? jlimit (rotaryStartAngle, rotaryEndAngle,
+                                   angle - m.depth * sweep)
+                         : angle;
         const auto hue = m.hue.withMultipliedAlpha (dim);
 
-        if (std::fabs (to - angle) > 1.0e-3f)
+        if (std::fabs (to - from) > 1.0e-3f)
         {
             Path arc;
             arc.addCentredArc (centre.x, centre.y, r, r, 0.0f,
-                               jmin (angle, to), jmax (angle, to), true);
+                               jmin (from, to), jmax (from, to), true);
             g.setColour (hue.withAlpha (0.9f * dim));
             g.strokePath (arc, PathStrokeType (arcThick, PathStrokeType::curved,
                                                PathStrokeType::butt));
+        }
+
+        // --- AND WHERE THE MODULATOR ACTUALLY IS, RIGHT NOW --------------
+        //
+        // The one animated thing in this window, and the only reason it is
+        // allowed: §9 banned it because the plugin had nothing truthful to
+        // animate FROM, and BR_TELE_REV 7 is that thing. The device reports
+        // the eleven source values; this draws one of them.
+        //
+        // DRAWN DIFFERENTLY FROM THE ARC ON PURPOSE. The arc is a static
+        // statement about configured depth -- a stroked band. The dot is
+        // live state -- a filled disc with a halo. If they shared a
+        // treatment the player would have to remember which was which, and
+        // at a glance would read a swinging arc as a changing setting.
+        //
+        // No dot when the device does not report this source (DRIFT, VEL,
+        // KEY, the randoms, and the per-voice VCAs): an arc with no dot
+        // says "this routing exists and I cannot show you where it is",
+        // where a dot sitting at the centre would be a claim that it is
+        // centred.
+        if (index != nullptr && index->hasLive() && m.liveIndex >= 0)
+        {
+            const float at = jlimit (rotaryStartAngle, rotaryEndAngle,
+                                     angle + m.depth * index->liveOf (m) * sweep);
+            const Point<float> p (centre.x + r * std::sin (at),
+                                  centre.y - r * std::cos (at));
+            const float dotR = arcThick * 0.85f;
+
+            // The halo first, so the disc sits on top of its own glow
+            // rather than being ringed by it.
+            g.setColour (hue.withAlpha (0.28f * dim));
+            g.fillEllipse (p.x - dotR * 2.0f, p.y - dotR * 2.0f,
+                           dotR * 4.0f, dotR * 4.0f);
+            g.setColour (hue.brighter (0.6f).withAlpha (dim));
+            g.fillEllipse (p.x - dotR, p.y - dotR, dotR * 2.0f, dotR * 2.0f);
         }
 
         // THE MARK THAT IS NOT A COLOUR (§6: never encode state in hue

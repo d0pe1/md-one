@@ -51,6 +51,7 @@
 #include "Fm1Parameter.h"
 #include "Fm1ParameterDirectory.h"
 #include "Fm1Section.h"
+#include "Fm1Telemetry.h"   // the live modulator readings an arc draws its dot from
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
@@ -135,6 +136,12 @@ juce::Colour sectionCaption (Section);
 // FOREGROUND USE ONLY: chips, arcs, a 6 % row tint. Never a panel background.
 juce::Colour sourceHue (const juce::String& sourceName);
 
+// Repaint every VISIBLE control under `root` that a matrix row reaches --
+// the ones with a live modulation dot to move. Defined in
+// Fm1LookAndFeel.cpp, which is already the file that knows what a
+// ParamControl is, so the editor does not have to learn.
+void repaintModulated (juce::Component& root);
+
 // ---------------------------------------------------------------------------
 // Type. §6: two families and the split is semantic -- sans for names,
 // monospace for every number, because a number that changes under a timer
@@ -211,6 +218,28 @@ struct ModulationArc
     int          amount = 0;        // signed about the device's own detent
     float        depth = 0.0f;      // amount as -1..+1 of full scale
     bool         allVoices = false; // the row targets "ALL ...", not this voice
+
+    // WHICH OF THE ELEVEN TELEMETRY READINGS THIS SOURCE IS, or -1.
+    //
+    // The device reports four LFOs, four modulation envelopes and three
+    // VCAs. The sources it does not report -- DRIFT, VEL, KEY and the note
+    // randoms -- get -1 and simply have no live dot. That is honest: an arc
+    // with no dot says "this routing exists and I cannot show you where it
+    // is", where a dot parked at zero would be a claim.
+    int          liveIndex = -1;
+
+    // DOES THIS SOURCE SWING BOTH WAYS?
+    //
+    // It decides the SPAN of the arc, and getting it wrong draws the wrong
+    // half of the control's reachable range. A unipolar envelope at 50% can
+    // only push a value up; the same row driven by a bipolar LFO reaches
+    // equally far down, and an arc that only drew the up half would be
+    // telling the player the bottom half cannot happen.
+    //
+    // Read from the source modulator's own POL control through the
+    // directory -- a published parameter, not a guess and not a mirrored
+    // table.
+    bool         bipolar = false;
 };
 
 // THE 32-ROW SCAN, and the index it produces.
@@ -244,6 +273,37 @@ public:
     // Every routing, newest scan. Used by the modulator strip's row counts.
     int rowsDrivenBy (const juce::String& sourceName) const;
 
+    // --- where the modulators are, right now -----------------------------
+    //
+    // Pushed in from the telemetry frame rather than pulled, because the
+    // index has no bridge and should not grow one: it is a scan over the
+    // matrix, and knowing how to fetch would make it a second place that
+    // talks to the device.
+    //
+    // §9 forbade animating a modulator and was right to while the plugin
+    // had nothing truthful to animate from. BR_TELE_REV 7 is that thing,
+    // so this is the one place the ban lifts -- and only here. An arc is
+    // still a STATIC statement about configured depth; the DOT is the live
+    // part, and they are drawn differently so the two cannot be confused.
+    void setLiveSources (const Telemetry& t)
+    {
+        live = t.hasRev7;
+        for (int i = 0; i < kNumMods; ++i)
+            liveValue[i] = t.modNorm (i);
+    }
+
+    bool hasLive() const { return live; }
+
+    // This arc's source as -1..+1 right now, or 0 when the device does not
+    // report it. Callers must check hasLive() before drawing: zero means
+    // "centred" and "unknown" alike, and only the caller knows which it is
+    // entitled to draw.
+    float liveOf (const ModulationArc& a) const
+    {
+        return (live && a.liveIndex >= 0 && a.liveIndex < kNumMods)
+                   ? liveValue[a.liveIndex] : 0.0f;
+    }
+
     // --- what the right-click menu needs ---------------------------------
 
     // The lowest-numbered slot whose SOURCE is "---", as a 1-based row
@@ -272,6 +332,15 @@ public:
     // modulation information", never as an error.
     static ModulationIndex* forComponent (const juce::Component&);
 
+    // ---------------------------------------------------------------------
+    // Repaint every VISIBLE control a matrix row reaches, under `root`.
+    //
+    // Here rather than in the editor because the walk has to recognise a
+    // ParamControl, and Fm1LookAndFeel.cpp is already the file that knows
+    // what one is -- drawRotarySlider asks the same question. One place
+    // cares; the editor just calls this on its refresh tick.
+    friend void repaintModulated (juce::Component& root);
+
 private:
     struct Slot
     {
@@ -294,6 +363,54 @@ private:
     std::vector<juce::String> sourceLabels;         // by SOURCE value
 
     std::map<uint32_t, std::vector<ModulationArc>> byAddress;
+
+    // THE EIGHT SOURCES THE DEVICE REPORTS AND AN ARC CAN NAME: LFO1..4
+    // then EN1..4.
+    //
+    // The three VCAs are reported too and are deliberately NOT mapped here.
+    // A VCA is PER VOICE, and one arc is shared across every address its
+    // target names -- an "ALL PITCH" row reaches three voices through one
+    // ModulationArc -- so a single liveIndex cannot speak for it. Guessing
+    // voice 1 would animate the wrong envelope on two controls out of
+    // three. A VCA routing draws its arc and no dot, which is the same
+    // honesty the unmapped sources get.
+    static constexpr int kLiveMods = 8;
+
+    static juce::String liveModName (int i)
+    {
+        return (i < 4 ? "LFO" : "EN") + juce::String (i < 4 ? i + 1 : i - 3);
+    }
+
+    static int liveIndexForSource (const juce::String& n)
+    {
+        for (int i = 0; i < kLiveMods; ++i)
+            if (n == liveModName (i))
+                return i;
+        return -1;
+    }
+
+    // Read from the modulator's own published POL control, cached in
+    // modPol. LFP_BI is 0.
+    //
+    // A source with no POL control answers from its nature instead: DRIFT
+    // and the note randoms are inherently bipolar, VEL and KEY are not.
+    // A null pointer -- a firmware that does not publish POL at all --
+    // lands on the same answer, so an older instrument draws unipolar arcs
+    // rather than wrong ones.
+    bool sourceIsBipolar (const juce::String& n) const
+    {
+        const int i = liveIndexForSource (n);
+        if (i >= 0 && i < kLiveMods && modPol[i] != nullptr)
+            return modPol[i]->intValue() == 0;
+        return n.startsWith ("DRIFT") || n.startsWith ("RND");
+    }
+
+    Fm1Parameter* modPol[kLiveMods] = {};
+
+    // The eleven readings, -1..+1, newest telemetry. Plain floats and not a
+    // map: read once per modulated control per repaint.
+    bool  live = false;
+    float liveValue[kNumMods] = {};
 
     uint64_t lastPrint = 0;
     uint32_t lastCheckMs = 0;

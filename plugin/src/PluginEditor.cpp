@@ -3479,6 +3479,12 @@ void Fm1BridgeEditor::changeListenerCallback (ChangeBroadcaster*) { refresh(); }
 
 void Fm1BridgeEditor::timerCallback() { refresh(); }
 
+// The walk itself lives in Fm1LookAndFeel.cpp, which already includes
+// Fm1Controls.h for exactly this reason -- drawRotarySlider has to know what
+// a ParamControl is. Pulling that header in here to repeat the knowledge
+// would be a second place that cares.
+void Fm1BridgeEditor::repaintModulatedControls() { fm1::repaintModulated (*this); }
+
 void Fm1BridgeEditor::refresh()
 {
     const auto s = proc.bridge().snapshot();
@@ -3487,6 +3493,29 @@ void Fm1BridgeEditor::refresh()
     // ONE SCAN, SHARED. Both the strip's "n pending" and the overlay's
     // decision about whether to walk the page want the same number.
     const int pending = proc.pendingParameterCount();
+
+    // WHERE THE MODULATORS ARE, handed to the index so every arc can draw
+    // its dot.
+    //
+    // PUSHED ON THE REFRESH TICK, not fetched per control: one copy of
+    // eleven floats against a lookup per modulated knob per frame, and --
+    // the part that actually matters -- every dot in the window then comes
+    // from the SAME frame. Two knobs driven by LFO2 showing it in two
+    // different places would be worse than not animating at all.
+    //
+    // Only the controls something reaches are repainted. An unmodulated
+    // knob has no dot to move, and repainting all ~494 to animate a
+    // handful is how a window starts dropping the hand turning it.
+    if (auto* index = fm1::ModulationIndex::forComponent (*this))
+    {
+        const bool was = index->hasLive();
+        index->setLiveSources (s.tele);
+        // `was` as well as the new state, so the frame where telemetry
+        // STOPS also repaints -- otherwise the dots freeze mid-swing and
+        // sit there looking like live values for ever.
+        if (index->hasLive() || was)
+            repaintModulatedControls();
+    }
 
     strip->refresh (s, pending, layout.unplacedCount());
 

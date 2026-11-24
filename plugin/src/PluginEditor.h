@@ -98,6 +98,9 @@ private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void timerCallback() override;
     void refresh();
+    // Repaint only the controls a matrix row reaches -- the ones with a
+    // live dot to move. Walks the visible tree once per refresh tick.
+    void repaintModulatedControls();
     void buildSynthTabs();
 
     void openDrawer (int page);         // page < 0 keeps whichever is current

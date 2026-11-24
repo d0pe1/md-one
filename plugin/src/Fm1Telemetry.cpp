@@ -93,6 +93,17 @@ Telemetry parseTelemetry (const std::vector<uint8_t>& b)
         t.hasRev6 = true;
         take (t, b, kRev6, sizeof (kRev6) / sizeof (Field));
     }
+    // rev 7: eleven SIGNED bytes. Read through int8_t rather than the
+    // unsigned `take` the rest of the frame uses -- every other field is a
+    // count or a duration and cannot be negative; a modulator at the bottom
+    // of its swing most certainly can, and reading -85 as 171 would draw
+    // the dot at the wrong end of the ring.
+    if (static_cast<int> (b.size()) >= kTeleLenRev7)
+    {
+        t.hasRev7 = true;
+        for (int i = 0; i < kNumMods; ++i)
+            t.mods[i] = static_cast<int8_t> (b[static_cast<size_t> (kTeleLenRev6 + i)]);
+    }
     return t;
 }
 

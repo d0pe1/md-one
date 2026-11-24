@@ -28,6 +28,24 @@ namespace fm1
 inline constexpr int kTeleLenRev4 = 106;
 inline constexpr int kTeleLenRev5 = 138;
 inline constexpr int kTeleLenRev6 = 158;
+inline constexpr int kTeleLenRev7 = 169;
+
+// rev 7: WHERE THE MODULATORS ARE, as eleven signed bytes.
+//
+// Four LFOs, four modulation envelopes, three VCA envelopes -- the SOURCE
+// value, before any matrix slot's curve or amount. The device deliberately
+// does NOT send what each of the 32 rows is delivering, because this host
+// has walked the matrix and can work that out itself: a row's output is
+// curve(source) scaled by amount, and the only term it cannot know is the
+// source. Eleven numbers instead of thirty-two, and fixed rather than
+// growing with the patch.
+//
+// A byte is 1/256 of the range -- finer than a dot on a 60 px ring can be
+// drawn, and far finer than the eye resolves at the rate these arrive.
+inline constexpr int kNumLfos    = 4;
+inline constexpr int kNumModEnvs = 4;
+inline constexpr int kNumVcas    = 3;
+inline constexpr int kNumMods    = kNumLfos + kNumModEnvs + kNumVcas;
 
 struct Telemetry
 {
@@ -36,8 +54,30 @@ struct Telemetry
     int  bodyLength = 0;
     bool hasRev5 = false;   // the gap's witness
     bool hasRev6 = false;   // what a save costs
+    bool hasRev7 = false;   // where the modulators are
 
     std::map<std::string, uint32_t> f;
+
+    // The eleven modulator readings, -128..127, in the device's order:
+    // LFO1..4, EN1..4, VCA1..3. Zero and meaningless unless hasRev7.
+    //
+    // A plain array and not the `f` map the rest of the frame uses: these
+    // are read on every repaint of every modulated control, where the map
+    // is read once per telemetry arrival for a report. A string lookup per
+    // ring per frame is the wrong shape of cost.
+    int8_t mods[kNumMods] = {};
+
+    int   lfo    (int n) const { return modAt (n); }
+    int   modEnv (int n) const { return modAt (kNumLfos + n); }
+    int   vca    (int n) const { return modAt (kNumLfos + kNumModEnvs + n); }
+
+    // As a signed fraction of full scale, which is what a ring wants.
+    float modNorm (int i) const { return modAt (i) / 127.0f; }
+
+    int modAt (int i) const
+    {
+        return (hasRev7 && i >= 0 && i < kNumMods) ? mods[i] : 0;
+    }
 
     uint32_t get (const char* name, uint32_t fallback = 0) const
     {
