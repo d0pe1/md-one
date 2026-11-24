@@ -125,6 +125,75 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ParamComboBox)
 };
 
+// THE TWO-WAY JOIN FOR A BANDED CONTROL.
+//
+// juce::ComboBoxParameterAttachment assumes one item per step: it maps the
+// parameter onto the item INDEX. That is right for every enumeration on this
+// instrument and wrong for a banded one, where four items span 128 steps --
+// it would ask for item 70 of 4 and show an empty box, and a selection would
+// write 0..3 to a control whose rooms begin at 0, 32, 64 and 96.
+//
+// So banded controls join by VALUE instead. Reading: show the band the
+// current value falls in, which is the last breakpoint at or below it, so a
+// value of 70 reads HALL rather than nothing. Writing: send the BOTTOM of
+// the chosen band, so picking HALL sends 64 and the device lands in HALL.
+//
+// The parameter itself is untouched -- still 0..127, still one automation
+// lane with 128 positions. This is a view onto it, not a narrowing of it,
+// which is the whole reason the device publishes bands instead of pretending
+// the control is an enumeration.
+class BandAttachment final : private juce::ComboBox::Listener
+{
+public:
+    BandAttachment (Fm1Parameter& p, juce::ComboBox& c, const ParameterEntry& e)
+        : combo (c), firsts (e.bandFirsts),
+          attachment (p, [this] (float v) { showValue (v); }, nullptr)
+    {
+        combo.addListener (this);
+        attachment.sendInitialUpdate();
+    }
+
+    ~BandAttachment() override { combo.removeListener (this); }
+
+private:
+    void showValue (float denormalised)
+    {
+        const int v = juce::roundToInt (denormalised);
+        int best = -1;
+        for (size_t i = 0; i < firsts.size(); ++i)
+            if (firsts[i] <= v)
+                best = static_cast<int> (i);
+        if (best < 0)
+            return;
+        const int id = firsts[static_cast<size_t> (best)] + 1;
+        if (combo.getSelectedId() == id)
+            return;
+        // dontSendNotification AND the guard: the first stops JUCE calling
+        // back, the second covers any path that still does. Without them a
+        // device-originated value would be echoed straight back at the
+        // device as a write, which is the feedback loop FOLLOW/HOLD exists
+        // to keep out of this plugin.
+        const juce::ScopedValueSetter<bool> guard (echoing, true);
+        combo.setSelectedId (id, juce::dontSendNotification);
+    }
+
+    void comboBoxChanged (juce::ComboBox*) override
+    {
+        if (echoing)
+            return;
+        const int id = combo.getSelectedId();
+        if (id > 0)
+            attachment.setValueAsCompleteGesture (static_cast<float> (id - 1));
+    }
+
+    juce::ComboBox&  combo;
+    std::vector<int> firsts;    // copied: a directory is handed out as a snapshot
+    juce::ParameterAttachment attachment;
+    bool echoing = false;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (BandAttachment)
+};
+
 class ParamToggleButton final : public juce::ToggleButton
 {
 public:
@@ -169,10 +238,25 @@ public:
                 combo.reset (c);
                 addAndMakeVisible (c);
                 fillCombo (entry);
-                // AFTER the items exist: ComboBoxParameterAttachment maps the
-                // parameter onto the item COUNT, so an empty box would map
-                // every value onto nothing.
-                comboAttach = std::make_unique<juce::ComboBoxParameterAttachment> (param, *c, nullptr);
+                // A BANDED CONTROL CANNOT USE THE STOCK ATTACHMENT.
+                //
+                // ComboBoxParameterAttachment maps the parameter onto the
+                // item INDEX -- it assumes one item per step. ROOM has four
+                // items across 128 steps, so it would ask for item 70 of 4
+                // and show nothing at all, while a write would send 0..3 to
+                // a control whose rooms start at 0, 32, 64 and 96.
+                //
+                // So a banded control gets its own two-way join, by VALUE:
+                // the box shows the band the value falls in, and picking a
+                // band writes the bottom of its range. Everything else keeps
+                // the stock attachment.
+                if (entry.isBanded())
+                    bandAttach = std::make_unique<BandAttachment> (param, *c, entry);
+                else
+                    // AFTER the items exist: ComboBoxParameterAttachment maps
+                    // the parameter onto the item COUNT, so an empty box
+                    // would map every value onto nothing.
+                    comboAttach = std::make_unique<juce::ComboBoxParameterAttachment> (param, *c, nullptr);
                 break;
             }
 
@@ -430,6 +514,30 @@ private:
         // drop-down is still the right widget either way: it is a list of the
         // reachable values, in order, and it stops a host or a hand landing
         // between two of them.
+        // A BANDED CONTROL IS ONE ITEM PER BAND, NOT PER STEP.
+        //
+        // ROOM carries four names across a 0..127 knob, so the loop below
+        // would build a hundred and twenty-eight items reading ROOM, ROOM,
+        // ROOM ... PLATE, PLATE -- which is how a four-way choice becomes
+        // unusable while still looking like it works.
+        //
+        // The item id stays "value + 1", so selection, automation and the
+        // device write are completely unchanged; the value it carries is
+        // simply the BOTTOM of the band. Picking HALL writes 64, the device
+        // lands in HALL, and a DAW envelope still sweeps all 128 steps
+        // underneath, because the parameter was never narrowed.
+        if (entry.isBanded())
+        {
+            for (int i = 0; i < static_cast<int> (entry.enumLabels.size()); ++i)
+            {
+                const int v = entry.bandValue (i);
+                if (v >= 0 && v <= param.maxValue())
+                    combo->addItem (juce::String (entry.enumLabels[(size_t) i]),
+                                    v + 1);
+            }
+            return;
+        }
+
         for (int v = 0; v <= param.maxValue(); ++v)
             combo->addItem (entry.hasLabels() ? juce::String (entry.labelFor (v))
                                               : juce::String (v),
@@ -513,6 +621,8 @@ private:
 
     std::unique_ptr<juce::SliderParameterAttachment> sliderAttach;
     std::unique_ptr<juce::ComboBoxParameterAttachment> comboAttach;
+    std::unique_ptr<BandAttachment> bandAttach;     // instead of comboAttach,
+                                                    // when the control is banded
     std::unique_ptr<juce::ButtonParameterAttachment> buttonAttach;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ParamControl)

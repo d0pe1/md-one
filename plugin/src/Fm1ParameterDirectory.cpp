@@ -113,6 +113,17 @@ uint32_t juceStringHash (const std::string& s)
 
 std::string ParameterEntry::labelFor (int value) const
 {
+    // A BANDED CONTROL IS LOOKED UP BY RANGE, and getting this wrong is the
+    // quiet kind of wrong: indexing ROOM's four names by a 0..127 value
+    // returns the right word for four positions and the wrong one -- or no
+    // word at all -- for the other 124.
+    if (isBanded())
+    {
+        const int i = bandIndexFor (value);
+        if (i >= 0 && i < static_cast<int> (enumLabels.size()))
+            return enumLabels[static_cast<size_t> (i)];
+        return std::to_string (value);
+    }
     if (value >= 0 && value < static_cast<int> (enumLabels.size()))
         return enumLabels[static_cast<size_t> (value)];
     return std::to_string (value);
@@ -529,11 +540,24 @@ bool ParameterDirectory::takeEset (const std::vector<uint8_t>& p, bool* changed)
     const int n = p[4];
     auto& set = esets[id];
     set.dynamic = (p[1] & kEsetDynamic) != 0;
+    // BANDED: one extra LEADING byte per member, the lowest control value
+    // that selects it. Reading the flag is not optional -- without it that
+    // byte is taken for a name length and the whole set decodes to rubbish.
+    set.banded = (p[1] & kEsetBanded) != 0;
     if (static_cast<int> (set.names.size()) < total)
         set.names.resize (static_cast<size_t> (total));
+    if (set.banded && static_cast<int> (set.firsts.size()) < total)
+        set.firsts.resize (static_cast<size_t> (total), 0);
     size_t at = 5;
     for (int k = 0; k < n; ++k)
     {
+        int lo = -1;
+        if (set.banded)
+        {
+            if (at >= p.size())
+                return false;
+            lo = p[at++];
+        }
         std::string nm;
         if (! readName (p, at, nm))
             return false;
@@ -547,6 +571,12 @@ bool ParameterDirectory::takeEset (const std::vector<uint8_t>& p, bool* changed)
             if (changed != nullptr && set.names[static_cast<size_t> (idx)] != nm)
                 *changed = true;
             set.names[static_cast<size_t> (idx)] = std::move (nm);
+            if (set.banded)
+            {
+                if (changed != nullptr && set.firsts[static_cast<size_t> (idx)] != lo)
+                    *changed = true;
+                set.firsts[static_cast<size_t> (idx)] = lo;
+            }
         }
         at += 1 + p[at];
     }
@@ -726,12 +756,18 @@ void ParameterDirectory::joinLabels()
         // must fall back to its raw number -- which labelFor() does with an
         // empty list -- and not keep the words of the set it used to draw on.
         e.enumLabels.clear();
+        e.bandFirsts.clear();
         if (e.enumSet == kEsetNone)
             continue;
         const auto it = esets.find (e.enumSet);
         if (it == esets.end())
             continue;
         e.enumLabels = it->second.names;
+        // Carried onto the entry rather than looked up through the set every
+        // time, because a directory is handed around as a snapshot and the
+        // widgets that draw a control do not hold the set map.
+        if (it->second.banded)
+            e.bandFirsts = it->second.firsts;
         // A set shorter than the control's range leaves the top values
         // unnamed; labelFor() falls back to the number for those rather than
         // showing an empty box.

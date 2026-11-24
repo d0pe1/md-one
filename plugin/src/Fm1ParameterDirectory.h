@@ -147,6 +147,7 @@ struct PatchField
 
 // br_desc_eset's flag byte.
 inline constexpr uint8_t kEsetDynamic = 0x01;   // members follow the loaded TYPEs
+inline constexpr uint8_t kEsetBanded  = 0x02;   // members are RANGES of the knob
 
 // One enumeration's member names, assembled from however many records it took.
 struct EnumSet
@@ -154,6 +155,39 @@ struct EnumSet
     std::vector<std::string> names;
     bool dynamic = false;       // 64 of the matrix's 140 targets name an FX
                                 // slot and move with that channel's TYPE
+
+    // A BANDED SET IS NOT AN ENUMERATION AND MUST NOT BE DRAWN AS ONE.
+    //
+    // Its control is still 0..127 and its members are RANGES of it. The
+    // reverb's ROOM is four names across 128 steps, so member i is NOT
+    // value i; `firsts[i]` is the lowest value that selects member i.
+    //
+    // Indexing a banded set by value would return the wrong word for 124 of
+    // the 128 positions -- and the four it happened to get right would make
+    // it look like it worked. Use bandAt() / bandFirst(), never names[value].
+    bool banded = false;
+    std::vector<int> firsts;    // same length as names when banded
+
+    // Which member a control value lands in: the LAST breakpoint at or below
+    // it. -1 when the set is not banded or carries no breakpoints.
+    int bandAt (int value) const
+    {
+        if (! banded)
+            return -1;
+        int best = -1;
+        for (size_t i = 0; i < firsts.size(); ++i)
+            if (firsts[i] <= value)
+                best = static_cast<int> (i);
+        return best;
+    }
+
+    // The value to WRITE to select member i -- the bottom of its range, so
+    // the device lands in the band the player actually clicked.
+    int bandFirst (int i) const
+    {
+        return (i >= 0 && i < static_cast<int> (firsts.size()))
+                   ? firsts[static_cast<size_t> (i)] : -1;
+    }
 };
 
 struct ParameterEntry
@@ -188,6 +222,39 @@ struct ParameterEntry
     std::vector<std::string> enumLabels;
     bool hasLabels() const { return ! enumLabels.empty(); }
     std::string labelFor (int value) const;
+
+    // BANDED: the labels name RANGES of this control, not values of it.
+    //
+    // The reverb's ROOM is four names across a 0..127 knob. The control is
+    // still 0..127 everywhere that matters -- the wire, the patch, the
+    // automation lane -- so this is a DISPLAY fact and nothing else. What
+    // changes is the join: member i covers values from bandFirsts[i] up to
+    // the next breakpoint, so the current member is the last breakpoint at
+    // or below the value and NOT enumLabels[value].
+    //
+    // hasLabels() is deliberately true for a banded control: it does have
+    // labels, and every caller that only wants to show the right word keeps
+    // working through labelFor(). A caller that builds a CHOICE needs
+    // isBanded() so it writes bandValue(i) rather than i.
+    std::vector<int> bandFirsts;
+    bool isBanded() const { return ! bandFirsts.empty(); }
+
+    // Which labelled member `value` falls in, or -1 when not banded.
+    int bandIndexFor (int value) const
+    {
+        int best = -1;
+        for (size_t i = 0; i < bandFirsts.size(); ++i)
+            if (bandFirsts[i] <= value)
+                best = static_cast<int> (i);
+        return best;
+    }
+
+    // The value to WRITE to land in member i -- the bottom of its range.
+    int bandValue (int i) const
+    {
+        return (i >= 0 && i < static_cast<int> (bandFirsts.size()))
+                   ? bandFirsts[static_cast<size_t> (i)] : -1;
+    }
 
     // THE REAL VALUE OF EACH KNOB POSITION, when the device sends one.
     //
