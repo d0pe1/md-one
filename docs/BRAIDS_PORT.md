@@ -506,8 +506,41 @@ two renders and it closes the cheap route off properly instead of leaving
 it as a thing somebody tries again next year. The generator and the
 shipped tables were restored immediately afterwards.
 
-**So the fix is a TPT filter, and this project has already made that move
-once.** Our own engine is entirely Simper TPT with no Chamberlin left in it
+**AND A DIRECT TPT SUBSTITUTION IS NOT EQUIVALENT. Attempted, measured,
+reverted** (recoverable as `git stash` "tpt-svf attempt"). Five
+`fm1_tpt_t` in place of the five Chamberlins, `fm1_tpt_g(frequency)` from
+the same 1/128-semitone formant tables, `k = 64` for the Q 64 the
+`>> 6` damping gives, the two integrators kept in the two state words the
+Chamberlin already used:
+
+| `vowel_fof`, MIDI 45 | bass | soprano |
+| --- | --- | --- |
+| Chamberlin (shipped) | **12/12, 1.1 dB** | 10/12, 19.6 dB |
+| TPT, direct swap | 9/12, **25.6 dB** | 10/12, 15.9 dB |
+| TPT + Braids' clipping | 9/12, **25.6 dB** | 10/12, 17.4 dB |
+
+**The bass row is the finding.** Bass formants are all below the clamp, so
+the Chamberlin was already correct there -- and the swap broke it by
+25.6 dB while barely helping the soprano. The two topologies' bandpass
+taps do not carry the same gain, and the error is large and
+frequency-dependent, which points at a factor in `g` rather than a
+constant.
+
+The obvious suspect was ruled out on the way: Braids runs stmlib's
+`CLIP()` -- a hard +-32767 -- over BOTH integrator states every sample,
+and at Q 64 those states sit far above that, so the bank is a limiter
+inside a resonant loop rather than a clean filter. Reproducing that
+clipping in the TPT changed the bass result by **nothing at all**
+(25.6 dB either way), so the saturation is not what the difference is.
+
+So the conversion needs the two transfer functions equated on paper
+first -- specifically what the Chamberlin's `bp` is scaled by relative to
+Simper's `v1` -- and not a swap plus measurement. Guess-and-check in
+vendored DSP is how a shape ends up subtly wrong in a way no test
+catches.
+
+**The fix is still a TPT filter, and this project has already made that
+move once.** Our own engine is entirely Simper TPT with no Chamberlin left in it
 (`dsp/engine/fm1_tpt.h`), for exactly this reason: a TPT state-variable
 filter is unconditionally stable and accurate to Nyquist, so it needs no
 clamp at all. Braids' vendored `svf.h` and `RenderVowelFof`'s inline bank
