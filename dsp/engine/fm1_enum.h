@@ -85,6 +85,10 @@ static inline uint16_t fm1_enum_count(uint8_t kind)
     case K_ENTRIG:  return (uint16_t)ENT_NTRIG;
     case K_LFOPOL:  return (uint16_t)LFP_NPOL;
     case K_MODCRV:  return (uint16_t)MC_NCURVE;
+    /* Eighteen values and eighteen names, one per value -- a true
+     * enumeration, so no banding. OFF, 1..16, OMNI. */
+    case K_MIDICH:  return 18u;
+    case K_VMODE:   return (uint16_t)VM_NMODES;
     /* COMPOSED, NOT STORED. A matrix target's name is "V2 F1CUT",
      * "ALL PITCH", "FX3 DECAY" -- a prefix plus one of four suffix lists,
      * and fm1_modtgt_decode() owns the layout. There is deliberately no
@@ -128,6 +132,8 @@ static inline const char *fm1_enum_name(uint8_t kind, uint8_t inst, uint8_t v)
     case K_ENTRIG:  return FM1_ENTRIG_NAME[v];
     case K_LFOPOL:  return FM1_LFOPOL_NAME[v];
     case K_MODCRV:  return FM1_MODCRV_NAME[v];
+    case K_MIDICH:  return FM1_MIDICH_NAME[v];
+    case K_VMODE:   return FM1_VMODE_NAME[v];
     default:        return 0;
     }
 }

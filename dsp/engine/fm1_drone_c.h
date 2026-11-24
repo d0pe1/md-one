@@ -294,7 +294,24 @@ extern "C" {
  * index here is a stored patch byte, and inserting would renumber 300-odd
  * of them. See the note on G_GAIN in fm1_params.h. */
 #define FD_G_GAIN        311
-#define FD_NGPARAM       312
+
+/* THE CHANNEL MAP AND THE VOICE MODE, appended after G_GAIN. Contiguous and
+ * in voice order, because drone.c indexes the map as FD_G_V1_CH + voice and
+ * fm1_drone.cc static_asserts that it may. */
+#define FD_G_V1_CH       312
+#define FD_G_V2_CH       313
+#define FD_G_V3_CH       314
+#define FD_G_VOICE_MODE  315
+#define FD_NGPARAM       316
+
+/* A channel setting: 0 is OFF, 1..16 are the channels, 17 is OMNI. */
+#define FD_MIDICH_OFF    0
+#define FD_MIDICH_OMNI   17
+
+/* How voices sharing one channel divide a note, mirroring VM_* . */
+#define FD_VM_UNISON     0
+#define FD_VM_CYCLE      1
+#define FD_VM_RANDOM     2
 
 /* LFO shapes, mirroring the LFO_* enum in fm1_lfo.h. */
 #define FD_LFO_TRI        0

@@ -338,9 +338,25 @@ static void test_reachable(void)
 {
     printf("the control exists where a player can find it\n");
 
-    ok(G_GAIN == NGPARAM - 1,
-       "OUT GAIN is appended, not inserted",
+    /* THE CLAIM IS "NOTHING MOVED", NOT "GAIN IS LAST".
+     *
+     * This read `G_GAIN == NGPARAM - 1` while GAIN happened to be the final
+     * global, which was a fine proxy right up to the moment four more were
+     * appended after it -- at which point it failed while the thing it
+     * exists to protect was perfectly intact. The danger was never GAIN
+     * being last; it is GAIN's INDEX moving, because that index is a stored
+     * patch byte and a CC number in somebody's controller map.
+     *
+     * So assert the index, as a literal. A test that recomputed it from the
+     * enum would agree with whatever the enum produced, including a wrong
+     * value -- which is recurring bug family 4 exactly. */
+    ok(G_GAIN == 311,
+       "OUT GAIN is still global 311",
        "an existing global index moved, so every stored patch is wrong");
+
+    ok(G_V1_CH > G_GAIN && G_VOICE_MODE == NGPARAM - 1,
+       "the channel map was appended after it",
+       "the new globals were inserted, which renumbers everything after");
 
     ok(FM1_MTGLO_NAME[MT_GLO_GAIN] != 0 && MT_GLO_GAIN < MT_GLO_N,
        "the modulation matrix can reach it",

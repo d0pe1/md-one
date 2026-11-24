@@ -1057,6 +1057,42 @@ enum {
      * also 1.0. So before this, nothing anywhere could make the instrument
      * louder than the oscillators happened to be. */
     G_GAIN,
+
+    /* --- WHICH MIDI CHANNEL TALKS TO WHICH VOICE ------------------------
+     *
+     * Appended at the end for the same reason G_GAIN was: every index above
+     * is a stored patch byte and a CC number.
+     *
+     * Before this, a voice's MIDI channel WAS its index -- drone.c dispatched
+     * on `ch < NV`, so voice 1 answered channel 1 and nothing else, and
+     * channels 4-15 were dead. That is fine for one keyboard and useless for
+     * a chain: the owner runs a TR-8S, a Digitone II and a TD-3-MO through
+     * one USAMO and needs to choose which of them reaches which voice.
+     *
+     * 0 is OFF, 1..16 are the channels, 17 is OMNI. The defaults are 1, 2, 3,
+     * which is exactly what the hardwired dispatch did -- so this changes no
+     * behaviour until somebody changes a setting.
+     */
+    G_V1_CH, G_V2_CH, G_V3_CH,
+
+    /* WHAT HAPPENS WHEN VOICES SHARE A CHANNEL, which is the setting that
+     * makes the rest of it interesting.
+     *
+     * UNISON  every matching voice takes the note. With each voice at its own
+     *         OCTAVE and DETUNE -- and each one internally a TRIPLE shape
+     *         whose TIMBRE is a table of semitone intervals -- one key press
+     *         is a stacked chord. This is the default because it is what the
+     *         old hardwired dispatch did when two voices could not share a
+     *         channel at all, and it is what a drone machine wants.
+     * CYCLE   round robin: the note goes to the next matching voice only.
+     * RANDOM  the note goes to one matching voice, chosen at random.
+     *
+     * CYCLE and RANDOM turn the instrument into a three-voice polyphonic
+     * synth on one channel; UNISON keeps it a chord machine. A voice on a
+     * channel of its own behaves identically under all three.
+     */
+    G_VOICE_MODE,
+
     NGPARAM
 };
 
@@ -1293,7 +1329,31 @@ enum {
      * fm1_lfo_set_slew runs on, so the screen and the ramp cannot disagree.
      * Zero reads STEP rather than "0.000%", because zero is not a small
      * slew -- it is the hard edge, bit-identical to S&H. */
-    K_SLEW
+    K_SLEW,
+    /* A VOICE'S MIDI CHANNEL: OFF, 1..16, OMNI. FM1_MIDICH_NAME below.
+     *
+     * A TRUE ENUMERATION, unlike K_ROOM -- eighteen values and eighteen
+     * names, one per value, so it needs no banding. OFF at the bottom and
+     * OMNI at the top rather than OMNI at 0, because the knob then reads as
+     * a line from "nothing" through the channels to "everything". */
+    K_MIDICH,
+    /* HOW VOICES SHARING A CHANNEL DIVIDE A NOTE. FM1_VMODE_NAME below. */
+    K_VMODE
+};
+
+/* The eighteen channel settings, spelled as the panel spells them. Written
+ * out rather than generated: a generated "%d" would cost a formatter on a
+ * path that has none, and the two ends of the list are words anyway. */
+static const char *const FM1_MIDICH_NAME[18] = {
+    "OFF",
+    "1",  "2",  "3",  "4",  "5",  "6",  "7",  "8",
+    "9",  "10", "11", "12", "13", "14", "15", "16",
+    "OMNI"
+};
+
+enum { VM_UNISON = 0, VM_CYCLE, VM_RANDOM, VM_NMODES };
+static const char *const FM1_VMODE_NAME[VM_NMODES] = {
+    "UNISON", "CYCLE", "RANDOM"
 };
 
 typedef struct {
@@ -1749,6 +1809,17 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
      * above); this is reachable over SysEx through the FM-Bridge, which is
      * how a DAW would automate it anyway. */
     [G_GAIN]       = {"OUT GAIN", 127, 0, K_NUM, 0},
+
+    /* THE CHANNEL MAP. Defaults 1, 2, 3 -- byte-for-byte what the hardwired
+     * `ch < NV` dispatch did, so nothing changes until somebody chooses.
+     *
+     * No CC on any of the four. Routing is not a performance control, and a
+     * stray CC that silently moved a voice onto another channel would be
+     * very hard to diagnose from the symptom (a key that stopped working). */
+    [G_V1_CH]      = {"V1 CHAN",  17, 1, K_MIDICH, 0},
+    [G_V2_CH]      = {"V2 CHAN",  17, 2, K_MIDICH, 0},
+    [G_V3_CH]      = {"V3 CHAN",  17, 3, K_MIDICH, 0},
+    [G_VOICE_MODE] = {"VOICES", VM_NMODES - 1, VM_UNISON, K_VMODE, 0},
 };
 
 /* --- which parameters are slewed -----------------------------------------

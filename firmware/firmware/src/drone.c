@@ -476,6 +476,97 @@ static void apply_gates_at(uint32_t when)
 
 static void apply_gates(void) { apply_gates_at(0); }
 
+/* --- WHICH VOICES ANSWER A MIDI CHANNEL ----------------------------------
+ *
+ * Before the channel map, a voice's channel WAS its index: the dispatch
+ * tested `ch < NV`, so voice 1 answered channel 1, voices 4-16 answered
+ * nothing, and two devices could not share a voice or one device two.
+ *
+ * A bitmask rather than a voice number, because the answer is genuinely a
+ * SET: three voices may sit on one channel, and under UNISON all three take
+ * the note. Returning a single index would have forced the caller to loop
+ * anyway and would have made UNISON impossible to express.
+ *
+ * 0 is OFF, 1..16 are the channels, 17 is OMNI. `ch` is the wire's 0-based
+ * nibble, so the comparison is against the setting minus one.
+ */
+static uint8_t voices_on_channel(uint8_t ch)
+{
+    uint8_t m = 0, v;
+    for (v = 0; v < NV; v++) {
+        uint8_t s = fm1_drone_get_global((fm1_gidx_t)(FD_G_V1_CH + v));
+        if (s == FD_MIDICH_OFF) continue;
+        if (s == FD_MIDICH_OMNI || (uint8_t)(s - 1u) == ch)
+            m |= (uint8_t)(1u << v);
+    }
+    return m;
+}
+
+/* WHICH OF THEM ACTUALLY TAKE THIS NOTE.
+ *
+ * UNISON hands the note to every matching voice. With each voice at its own
+ * OCTAVE and DETUNE -- and each one internally a TRIPLE shape whose TIMBRE
+ * is a table of semitone intervals -- one key is a stacked chord. That is
+ * the default and it is what a drone machine wants.
+ *
+ * CYCLE and RANDOM hand it to exactly one, which turns the instrument into
+ * a three-note polyphonic synth on a single channel.
+ *
+ * THE ROTATION IS PER CHANNEL AND NOT GLOBAL. One counter shared by every
+ * channel would make a note on channel 1 advance the rotation for channel
+ * 2, so a two-device rig would hear its voices wander between parts for
+ * reasons happening somewhere else entirely.
+ *
+ * A VOICE THAT IS ALREADY HOLDING THIS NOTE WINS, under every mode. Playing
+ * the same key twice should retrigger the voice that has it rather than
+ * light a second one and leave the first droning -- which matters here more
+ * than on a normal synth, because these notes are LATCHED and the orphan
+ * would never release.
+ */
+static uint8_t cycle_next[16];
+static uint32_t pick_rng = 0x1234567u;
+
+static uint8_t pick_voices(uint8_t ch, uint8_t note)
+{
+    uint8_t m = voices_on_channel(ch), mode, v, n = 0, k;
+
+    if (!m) return 0;
+    mode = fm1_drone_get_global((uint16_t)FD_G_VOICE_MODE);
+    if (mode == FD_VM_UNISON) return m;
+
+    /* A VOICE ALREADY HOLDING THIS NOTE TAKES IT BACK. Playing the same key
+     * twice should retrigger that voice, not light a second one and leave
+     * the first sounding -- and here the orphan would never release,
+     * because these notes are LATCHED. */
+    for (v = 0; v < NV; v++)
+        if ((m & (uint8_t)(1u << v)) && st.on[v] && st.note[v] == note)
+            return (uint8_t)(1u << v);
+
+    /* Then a free one, in rotation, before stealing. */
+    for (v = 0; v < NV; v++) if (m & (uint8_t)(1u << v)) n++;
+
+    if (mode == FD_VM_RANDOM) {
+        /* A local xorshift rather than stmlib's: that one is per CORE and
+         * is stepped by the digital Braids shapes inside the audio ISR, so
+         * drawing from it here would make a render depend on how many notes
+         * had been played -- and take the golden-hash tests with it. */
+        pick_rng ^= pick_rng << 13;
+        pick_rng ^= pick_rng >> 17;
+        pick_rng ^= pick_rng << 5;
+        k = (uint8_t)((pick_rng >> 16) % n);
+    } else {
+        k = (uint8_t)(cycle_next[ch & 15u] % n);
+        cycle_next[ch & 15u] = (uint8_t)((k + 1u) % n);
+    }
+
+    for (v = 0; v < NV; v++) {
+        if (!(m & (uint8_t)(1u << v))) continue;
+        if (k == 0) return (uint8_t)(1u << v);
+        k--;
+    }
+    return m;                                   /* unreachable */
+}
+
 /* What survives a power-off: the whole patch.
  *
  * The globals are in here now. Without them the FX patchbay -- which is where
@@ -683,7 +774,10 @@ typedef struct {
  * (That argument is about E6 patches and it still stands: the converter does
  * not claim to rescue one. It converts the E7 LAYOUT -- which is what every
  * patch currently on a device and in the owner's backups is.) */
-#define PATCH_MAGIC 0xE8
+/* 0xE9: the global table grew by four -- the per-voice MIDI channel map and
+ * the voice mode -- so a patch is four bytes longer and every stored file
+ * from before this is the wrong length. */
+#define PATCH_MAGIC 0xE9
 
 static void patch_store(patch_t *q)
 {
@@ -853,26 +947,46 @@ static void midi_service(void)
         } else if (msg == 0xB0u) {
             fm1_drone_midi_cc(ch, d1, d2);
             midi_dirty = 1;             /* coalesced below, not drawn here */
-        } else if (msg == 0x90u && d2 && ch < NV) {
-            st.note[ch] = d1;
-            st.on[ch] = 1;
-            /* d2 IS THE VELOCITY, and this is the one call site that has a
-             * real one. It was read into d2 and thrown away; MD_SRC_VEL is
-             * the thing that was missing on the other end of it. The branch
-             * condition above already guarantees d2 != 0 -- a zero-velocity
-             * note-on is a note-off and leaves through the branch below. */
-            fm1_drone_note_on_at(ch, d1, d2, t_rx);
+        } else if (msg == 0x90u && d2 && voices_on_channel(ch)) {
+            uint8_t hit = pick_voices(ch, d1);
+            for (v = 0; v < NV; v++) {
+                if (!(hit & (uint8_t)(1u << v))) continue;
+                st.note[v] = d1;
+                st.on[v] = 1;
+                /* d2 IS THE VELOCITY, and this is the one call site that
+                 * has a real one. It was read into d2 and thrown away;
+                 * MD_SRC_VEL is the thing that was missing on the other end
+                 * of it. The branch condition above already guarantees
+                 * d2 != 0 -- a zero-velocity note-on is a note-off and
+                 * leaves through the branch below. */
+                fm1_drone_note_on_at(v, d1, d2, t_rx);
+            }
             apply_gates_at(t_rx);
             /* Only the pages that DRAW a note pay for one. See
              * ui_page_shows_note: it is HOME and PITCH now, and it is asked
              * of the body rather than of the menu. */
             if (ui_page_shows_note()) midi_dirty = 1;
-        } else if ((msg == 0x80u || (msg == 0x90u && !d2)) && ch < NV) {
-            /* A note-off silences the voice only in a releasing mode. In
+        } else if ((msg == 0x80u || (msg == 0x90u && !d2))
+                   && voices_on_channel(ch)) {
+            /* A NOTE-OFF GOES TO EVERY VOICE HOLDING THAT NOTE ON THAT
+             * CHANNEL, and never through pick_voices().
+             *
+             * The allocator is for deciding where a note STARTS. Asking it
+             * again on release would send the off to whichever voice is
+             * next in the rotation rather than the one actually sounding,
+             * so under CYCLE every note would be released by the wrong
+             * voice and the right one would drone for ever. Matching on the
+             * note is the only correct rule, and it is the same rule
+             * UNISON needs.
+             *
+             * A note-off silences the voice only in a releasing mode. In
              * DRONE it is still ignored -- holding a key is not how that
              * instrument is played, and MUTE or CC 123 is how you stop it. */
-            if (voice_releases(ch) && st.note[ch] == d1) {
-                st.on[ch] = 0;
+            uint8_t on_ch = voices_on_channel(ch);
+            for (v = 0; v < NV; v++) {
+                if (!(on_ch & (uint8_t)(1u << v))) continue;
+                if (!voice_releases(v) || st.note[v] != d1) continue;
+                st.on[v] = 0;
                 apply_gates_at(t_rx);
                 if (ui_page_shows_note()) midi_dirty = 1;
             }

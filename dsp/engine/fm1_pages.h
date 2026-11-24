@@ -512,6 +512,24 @@ static const fm1_page_t FM1_PG_GLO[] = {
     { "GLOBAL", { G_MASTER, G_SPREAD, G_HAAS, PG_NONE },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       PG_NONE, SUBJ_NONE, 0, 0, 0, 0, 0, PB_OUT },
+    /* WHICH MIDI CHANNEL TALKS TO WHICH VOICE, and what happens when two of
+     * them agree. Exactly four controls, one per knob, which is what a page
+     * is -- this one did not have to be squeezed or split.
+     *
+     * Under GLO rather than PATCH because it is a property of the RIG and
+     * not of the sound: the owner's TR-8S, Digitone II and TD-3-MO share
+     * one USAMO, and which of them reaches which voice does not change when
+     * a patch does. It is stored in the patch all the same, because a patch
+     * built for three incoming parts is not the same patch as one built for
+     * a single keyboard.
+     *
+     * VOICES sits on knob 4 and not on ALGORITHM. It is an ordinary stored
+     * setting, where ALGORITHM on the pages that use it APPLIES something to
+     * the live patch; a persistent choice there would be the only
+     * reversible ALGORITHM on the instrument. */
+    { "MIDI",   { G_V1_CH, G_V2_CH, G_V3_CH, G_VOICE_MODE },
+      { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
+      PG_NONE, SUBJ_NONE, 0, 0, 0, 0, 0, PB_AUTO },
     /* No knobs: ALGORITHM picks the load test and applying it is the only
      * thing this page does. It overwrites the LIVE patch and deliberately
      * does not mark it dirty, so it can never be saved over the stored one

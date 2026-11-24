@@ -84,8 +84,23 @@ static_assert(G_MIX(FM1_MIX_CHANS - 1, G_MIX_PAN) + 1 == G_MD_BASE,
  * DOES need pushing has to grow a branch of its own first. */
 static_assert(G_MD(FM1_MD_SLOTS - 1, G_MD_AMT) + 1 == G_GAIN,
               "the matrix and the output gain are no longer adjacent");
-static_assert(G_GAIN == NGPARAM - 1,
-              "the output gain is not the tail of the global table");
+/* THE TAIL MOVED, AND THE ASSERT MOVED WITH IT RATHER THAN BEING DELETED.
+ *
+ * G_GAIN was the last global and this pinned it there, so that anything
+ * appended after it had to come here and think about ApplyGlobal first.
+ * That is exactly what the channel map did, and the answer is that it needs
+ * no arm: the four new entries are ROUTING, not engine state. Nothing is
+ * pushed into a device -- drone.c reads them when a note arrives -- and
+ * ApplyGlobal's top-down chain never reaches them because they sit above
+ * the matrix, which is itself the block with nothing to push.
+ *
+ * So the pin is re-aimed at the real tail rather than removed. The next
+ * person to append still has to come here, which is all it was ever for. */
+static_assert(G_VOICE_MODE == NGPARAM - 1,
+              "the voice mode is not the tail of the global table");
+static_assert(G_V1_CH == G_GAIN + 1 && G_V3_CH == G_V1_CH + 2,
+              "the channel map must stay contiguous and in voice order: "
+              "drone.c indexes it as G_V1_CH + voice");
 static_assert(G_GAIN > G_MIX_BASE,
               "ApplyGlobal would try to push the output gain into a device");
 /* ApplyGlobal dispatches by testing lower bounds from the top down, so the

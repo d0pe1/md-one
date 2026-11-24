@@ -120,13 +120,13 @@ static void test_bijection(void)
     ok("the triples number exactly as many as the parameters",
        total == FD_VOICES * FD_NPARAM + FD_NGPARAM, msg);
 
-    /* 498 is the number docs/dsp/HOST_CONTROL.md is written around. Stated
+    /* 502 is the number docs/dsp/HOST_CONTROL.md is written around. Stated
      * as a literal on purpose: if it ever changes, the document and this
      * line are the two places that have to be revisited together. It was
-     * 494 until the LFOs took a ninth control -- four more parameters, one
-     * per LFO, and this line is one of the two places that had to move. */
-    sprintf(msg, "%d, and HOST_CONTROL.md section 1 says 498", total);
-    ok("... which is 498", total == 498, msg);
+     * 494 until the LFOs took a ninth control, then 498, and now 502 --
+     * the per-voice MIDI channel map (three) and the voice mode (one). */
+    sprintf(msg, "%d, and HOST_CONTROL.md section 1 says 502", total);
+    ok("... which is 502", total == 502, msg);
 
     walk_marks();
 
@@ -1126,10 +1126,11 @@ static void test_patch_offsets(void)
 
     sprintf(msg, "%d bytes, and the firmware's sizeof(patch_t) is what INFO "
                  "reports", PT_SIZE);
-    /* 691, up from 687: G_LFO_STRIDE 8 -> 9 put four more bytes in g[].
+    /* 695, up from 691: the channel map and the voice mode put four more
+     * bytes in g[]. (691 was up from 687, when G_LFO_STRIDE went 8 -> 9.)
      * A literal, because the whole point of this assertion is that the
-     * image size is a number a host is told and must not discover. */
-    ok("the image is 691 bytes", PT_SIZE == 691, msg);
+     * image size is a number a host is TOLD and must not discover. */
+    ok("the image is 695 bytes", PT_SIZE == 695, msg);
     printf("\n");
 }
 

@@ -118,7 +118,15 @@ static const uint8_t FM1_VOICE_MAP[] = {
  * and third here: the enum's order is a history of what was appended when,
  * and a control index does not have to repeat it. */
 static const uint16_t FM1_GLOBAL_MAP[] = {
-    G_MASTER, G_SPREAD, G_HAAS, G_GAIN
+    G_MASTER, G_SPREAD, G_HAAS, G_GAIN,
+    /* THE CHANNEL MAP AND THE VOICE MODE. Singletons with no stride of their
+     * own, which is precisely what this block is for -- so they need no new
+     * block id, and a host reaches them the moment the walk reports them.
+     *
+     * Appended rather than placed by subject, for the reason the comment
+     * above already gives: a control index issued once is in somebody's
+     * project file, and tidiness is not worth renumbering GAIN. */
+    G_V1_CH, G_V2_CH, G_V3_CH, G_VOICE_MODE
 };
 #define FM1_GLOBAL_NCTL \
     ((int)(sizeof FM1_GLOBAL_MAP / sizeof FM1_GLOBAL_MAP[0]))
