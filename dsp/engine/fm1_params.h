@@ -1311,7 +1311,27 @@ typedef struct {
 
 static const fm1_pdef_t FM1_PDEF[NPARAM] = {
     /*               name       max  def  kind      cc */
-    [P_SHAPE]      = {"SHAPE",   47,   0, K_SHAPE,   0},
+    /* SINE TRIANGLE (3), not CSAW (0). Index 0 was never a choice -- it is
+     * where Braids' own list happens to start, and CSAW is the harshest and
+     * most aliasing-prone oscillator in the set. Now that the device boots
+     * to the table defaults and sounds nothing until a note arrives
+     * (firmware/src/drone.c), this row IS the instrument's init voice, so
+     * it has to be a shape worth landing on.
+     *
+     * TRIPLE SAW (9) was the obvious candidate -- it is what every cycle
+     * figure in docs/ was measured with and what the old boot patch used on
+     * every voice -- and it was tried here first. It RAILS: test_mix's "one
+     * voice stays below the limiter knee" went to 32767 with error 0,
+     * because a TRIPLE shape is three detuned oscillators summed and the
+     * default LEVEL of 100 was set for one. An init patch that clips is
+     * precisely the thing this change exists to stop.
+     *
+     * So the neutral voice is the gentlest single oscillator in the list: a
+     * sine-to-triangle morph with TIMBRE at its centre, no aliasing, modest
+     * level, and an obvious thing to shape away from.
+     *
+     * Changes no stored byte's meaning: no PATCH_MAGIC bump. */
+    [P_SHAPE]      = {"SHAPE",   47,   3, K_SHAPE,   0},
     [P_TIMBRE]     = {"TIMBRE", 127,  64, K_NUM,     0},
     [P_COLOR]      = {"COLOR",  127,  64, K_NUM,     0},
     /* 64 = centre = no modulation, as an attenuverter's detent. FM defaults

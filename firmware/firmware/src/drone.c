@@ -946,29 +946,41 @@ static void app_main(void)
      * at a point where nothing is listening. */
     drone_bench_measure_mips();
 
-    /* A sounding default, so the instrument makes noise the moment it boots:
-     * four detuned voices an octave apart with a little comb and drift. */
+    /* THE BOOT PATCH IS SILENT, AND NOTHING IS LATCHED.
+     *
+     * It used to be "a sounding default, so the instrument makes noise the
+     * moment it boots" -- three detuned voices latched on, each with a comb,
+     * drift, FM and its own level and pan. That is the right answer for a
+     * standalone box you switch on to hear something. It is the wrong one
+     * for THIS instrument, which is a studio device on the end of a USB
+     * cable: the drone started the instant the host enumerated it, so
+     * opening a session meant being shouted at by a patch nobody chose.
+     *
+     * So the boot state is now the PARAMETER TABLE'S OWN DEFAULTS and
+     * nothing else -- every control at the centre or the value its row in
+     * fm1_params.h declares. The voices are configured and routed (P_DEST
+     * defaults to 9, P_LEVEL to 100, MASTER to 100), they are simply not
+     * gated. Play a note and a voice speaks immediately.
+     *
+     * Three things that deliberately did NOT change. A saved patch still
+     * overrides all of this a few lines below, so anyone who stores a drone
+     * still boots into it. st.note[] still gets a spread of starting notes,
+     * so the panel reads sensibly and latching a voice by hand lands
+     * somewhere musical rather than on note 0. And the parameter snap below
+     * still runs -- see its own comment.
+     *
+     * THE COST, stated because it is real: after a flash the device no
+     * longer proves itself audible without a keypress. That was a genuine
+     * convenience and it is now one key away.
+     */
     for (v = 0; v < NV; v++) {
         st.note[v] = (uint8_t)(29 + v * 7);
-        st.on[v] = 1;
-        fm1_drone_set_param(v, FD_P_SHAPE,       (uint8_t)(v == 3 ? 12 : 9));
-        fm1_drone_set_param(v, FD_P_TIMBRE,      (uint8_t)(70 - v * 8));
-        fm1_drone_set_param(v, FD_P_DETUNE,      (uint8_t)(50 + (v & 1 ? 3 : -3)));
-        fm1_drone_set_param(v, FD_P_DRIFT_RATE,  (uint8_t)(10 + v * 4));
-        fm1_drone_set_param(v, FD_P_FM,          (uint8_t)(40 + v * 6));
-        /* A comb in the first insert slot: the chain this boot patch has
-         * always used, now that the comb is a block of its own again rather
-         * than a mode of the filter. */
-        fm1_drone_set_param(v, FD_P_SL(0, FD_P_SL_TYPE), FD_SL_COMB);
-        fm1_drone_set_param(v, FD_P_SL(0, FD_P_SL_P2),   (uint8_t)(40 + v * 14));
-        fm1_drone_set_param(v, FD_P_SL(0, FD_P_SL_MIX),  (uint8_t)(28 + v * 10));
-        fm1_drone_set_param(v, FD_P_LEVEL,       (uint8_t)(104 - v * 12));
-        fm1_drone_set_param(v, FD_P_PAN,         (uint8_t)(26 + v * 26));
-        fm1_drone_note_on(v, st.note[v], UI_VEL);   /* a patch, not a note */
+        st.on[v] = 0;
     }
-    /* The boot patch is not a knob turn either: without this the instrument
-     * powers on at the table defaults and slides into its own preset over
-     * the first 45 ms. */
+    /* Still wanted with nothing latched. The engine slews, so a parameter
+     * that arrives as a target rather than a value slides there over the
+     * first 45 ms -- inaudible here, but the patch a host reads back in
+     * that window would not be the patch the device is holding. */
     fm1_drone_snap_params();
     /* st lives in .bss, so this would otherwise default to 0 -- which is a
      * valid voice index, and would boot with voice 1 soloed. */
