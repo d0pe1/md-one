@@ -445,6 +445,67 @@ filtered_noise, twin_peaks, granular, plucked, struck_bell. Each needs the
 same treatment: find the rate-dependent constant the generator cannot see,
 scale it, prove it against the reference.
 
+### The SVF clamp: one cause, most of the remaining shapes
+
+Not every one of the ten is its own puzzle. `lookup_tables.py` builds the
+state-variable filter's cutoff table like this:
+
+```python
+f = cutoff / sample_rate
+f[f > 1 / 8.0] = 1 / 8.0        # the Chamberlin SVF's stability limit
+f = 2 * numpy.sin(numpy.pi * f)
+```
+
+That clamp is **a fraction of the sample rate**, so regenerating the table
+moves it:
+
+| | clamp bites above | in Hz |
+| --- | --- | --- |
+| 96 kHz (upstream) | semitone 127 | **12.4 kHz** |
+| 44.1 kHz (ours) | semitone 113 | **5.5 kHz** |
+
+**Fourteen semitones of filter range disappear**, and every cutoff between
+5.5 and 12.4 kHz collapses onto 5.5 kHz. The generator is behaving
+correctly; the limit is the Chamberlin topology, which goes unstable above
+fs/8 and cannot simply be given a higher ceiling.
+
+**Proven rather than argued**, by a prediction the clamp makes and nothing
+else does. `formant_f_data`'s five formants for a BASS voice top out at
+semitone 112.7 — below the clamp at both rates. A SOPRANO's reach 122.9 —
+above it at 44.1 kHz only. So bass should match and soprano should not:
+
+| `vowel_fof`, MIDI 45 | partials | worst level error |
+| --- | --- | --- |
+| COLOR 0 (bass) | **12 / 12** | **1.1 dB** |
+| COLOR 32767 (soprano) | 10 / 12 | **19.6 dB** |
+
+It is the same filter, the same code and the same patch; only the formant
+frequencies differ, and they differ exactly across the clamp.
+
+This reaches every shape built on `lut_svf_cutoff` — `VOWEL_FOF`,
+`FILTERED_NOISE`, `TWIN_PEAKS` and the four `DIGITAL_FILTER_*` shapes — so
+most of the open list is one fix rather than seven.
+
+**The fix is a TPT filter, and this project has already made that move
+once.** Our own engine is entirely Simper TPT with no Chamberlin left in it
+(`dsp/engine/fm1_tpt.h`), for exactly this reason: a TPT state-variable
+filter is unconditionally stable and accurate to Nyquist, so it needs no
+clamp at all. Braids' vendored `svf.h` and `RenderVowelFof`'s inline bank
+are the last Chamberlin filters in the tree. Converting them is a third
+vendored patch and changes the sound of those shapes — toward upstream, which
+is the point — at some CPU cost, since a TPT step is a few more multiplies
+than a Chamberlin one.
+
+**Not every remaining shape is this.** The physical models (bowed, blown,
+fluted, plucked) show envelope deltas of 1.0-1.6 dB mean, which is a timing
+difference rather than a filter one, and `plucked` picks its oversampling
+`shift` from the absolute phase increment — a quantity that is 2.177x larger
+at 44.1 kHz for the same note. And treat the noise shapes' reported "pitch
+errors" with suspicion: `FILTERED_NOISE`, `TWIN_PEAKS` and `GRANULAR` have
+no stable partials, so the comparator is being asked a question it cannot
+answer. That is recurring bug family 8 waiting to happen — check the harness
+before believing the failure.
+
 > **The harness that settles these had not built since 2026-10-23.**
 > `render_braids`, `bench_braids` and `compare-braids-ref.sh` link the
 > vendored tree without the engine, and `ee3ff32` put `fm1_host_core_id`
