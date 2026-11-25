@@ -1281,6 +1281,34 @@ void DigitalOscillator::RenderPlucked(
   state_.plk[0].previous_sample = previous_sample;
 }
 
+// THE BRIDGE FILTER IS NOT WHAT MAKES BOWED HOT. Tried and reverted;
+// recorded here so it is not tried again.
+//
+// It is a one-pole lowpass applied once per sample inside the string's
+// feedback loop, and its coefficients are hardcoded -- pole 18022/32768 =
+// 0.550, DC gain 14008/(32768-18022) = 0.950 -- so its CUTOFF moves with
+// the sample rate: 9134 Hz at Braids' 96 kHz and only 4196 Hz at ours.
+// That looked like recurring bug family 11 (a filter inside a feedback
+// loop is heard as per-pass attenuation, not as a corner) and it is a
+// real difference.
+//
+// It is not, however, the level difference. Re-tuning to preserve the
+// analog cutoff -- p_new = p_old^(96000/44100) = 0.2721 -> 8917, with the
+// DC gain held by g = 0.950 * (32768 - 8917) = 22657 -- took BOWED from
+// 2.7 dB hot to 3.8 dB hot. Worse, and consistently so across the whole
+// envelope.
+//
+// The arithmetic says why, after the fact: at the FUNDAMENTAL the two
+// filters are already identical. |H(110 Hz)| is 0.950 at 96 kHz and 0.950
+// at 44.1 kHz with the same coefficients, because 110 Hz is far below
+// either corner. The loop's energy balance at the note's own frequency
+// never depended on this filter, so changing it could only move the
+// harmonics -- and it moved them the wrong way.
+//
+// Whatever makes BOWED and BLOWN run hot is elsewhere, and the excitation
+// path they share is the remaining suspect: lut_bowing_envelope and
+// lut_blowing_envelope are indexed at HALF RATE here (`excitation_ptr >>
+// 1`) by a loop that itself runs at half the sample rate.
 static const int32_t kBridgeLPGain = 14008;
 static const int32_t kBridgeLPPole1 = 18022;
 static const int32_t kBiquadGain = 6553;
