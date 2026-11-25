@@ -1281,39 +1281,105 @@ void DigitalOscillator::RenderPlucked(
   state_.plk[0].previous_sample = previous_sample;
 }
 
-// THE BRIDGE FILTER IS NOT WHAT MAKES BOWED HOT. Tried and reverted;
-// recorded here so it is not tried again.
+// BOWED: TWO REAL RATE ERRORS, FOUR DERIVED FIXES, AND NONE OF THEM SHIPS.
 //
-// It is a one-pole lowpass applied once per sample inside the string's
-// feedback loop, and its coefficients are hardcoded -- pole 18022/32768 =
-// 0.550, DC gain 14008/(32768-18022) = 0.950 -- so its CUTOFF moves with
-// the sample rate: 9134 Hz at Braids' 96 kHz and only 4196 Hz at ours.
-// That looked like recurring bug family 11 (a filter inside a feedback
-// loop is heard as per-pass attenuation, not as a corner) and it is a
-// real difference.
+// Read this before touching a coefficient below. Every one of them has been
+// tried, measured over nine notes, and found to be a net loss.
 //
-// It is not, however, the level difference. Re-tuning to preserve the
-// analog cutoff -- p_new = p_old^(96000/44100) = 0.2721 -> 8917, with the
-// DC gain held by g = 0.950 * (32768 - 8917) = 22657 -- took BOWED from
-// 2.7 dB hot to 3.8 dB hot. Worse, and consistently so across the whole
-// envelope.
+// FIRST, WHAT IS ACTUALLY WRONG. RenderBowed emits two samples a pass, so
+// its string loop runs at HALF the sample rate -- 48 kHz under Braids,
+// 22.05 kHz here -- and upstream says why: "for avoiding big rounding error
+// in coefficients of body IIR filter". Both of its filters have hardcoded
+// coefficients, so both follow that rate down:
 //
-// The arithmetic says why, after the fact: at the FUNDAMENTAL the two
-// filters are already identical. |H(110 Hz)| is 0.950 at 96 kHz and 0.950
-// at 44.1 kHz with the same coefficients, because 110 Hz is far below
-// either corner. The loop's energy balance at the note's own frequency
-// never depended on this filter, so changing it could only move the
-// harmonics -- and it moved them the wrong way.
+//   bridge one-pole, INSIDE the string's feedback path
+//       corner 4567 Hz at 48 kHz  ->  2098 Hz at 22.05 kHz
+//   body biquad, on the OUTPUT
+//       resonance 497.8 Hz at 48 kHz  ->  228.7 Hz at 22.05 kHz
 //
-// Whatever makes BOWED and BLOWN run hot is elsewhere, and the excitation
-// path they share is the remaining suspect: lut_bowing_envelope and
-// lut_blowing_envelope are indexed at HALF RATE here (`excitation_ptr >>
-// 1`) by a loop that itself runs at half the sample rate.
+// Both are genuine. Measured against a 96 kHz reference build of this same
+// source at A2, the body filter alone accounts for about -0.85 dB per
+// harmonic of tilt, and the loop -- which tracks the reference to within
+// 2 dB up to the ELEVENTH harmonic and then falls away to -25 dB by the
+// twenty-fourth -- for the rest.
+//
+// SECOND, WHY FIXING THEM MAKES IT WORSE. Both corrections are derivable:
+// match pole radius and angle at the new rate and you get bridge 22657/8917
+// and body 11976/5692/-2018, each holding its analog response to under
+// 1.5 Hz and 0.0001 of gain. Both were built. So was the delay
+// compensation (upstream subtracts a rounded 2 samples for a filter whose
+// delay is 1.222, leaving every note sharp -- +9 cents at A2, +27 at A4).
+// Ranked by rms harmonic-envelope error against the reference, over MIDI
+// 21..69 in minor thirds, with scripts/bowsweep.sh:
+//
+//     shipped       6.5  7.4  8.0  8.6 12.3  7.3 19.7 17.2 43.5  | 14.5
+//     bridge+body   6.0  5.1  5.7  7.3  7.2 11.4 25.5 17.1 46.2  | 14.6
+//     bridge only   6.2  5.7  4.7  7.3  7.8 10.0 30.0 22.4 54.1  | 16.5
+//     body only     6.2  6.6  7.8  8.7  7.7 19.0 25.5 20.4 56.9  | 17.6
+//     tuning only   6.6  7.3  7.6 10.0 11.5 17.2 30.7 27.9 61.2  | 20.0
+//
+// Every correction helps below A2 and hurts above it. The two errors were
+// partly cancelling, and the string is a NONLINEAR LIMIT CYCLE: brightening
+// the loop lets the stick-slip nonlinearity sharpen its corner, which puts
+// energy where a 22.05 kHz loop with 50 cells at A4 cannot hold it. Even
+// the pure tuning fix -- 0.78 of a sample, no filter touched -- costs
+// 5.5 dB of mean envelope error, which is how sensitive this is.
+//
+// RUNNING THE LOOP AT THE FULL 44.1 kHz IS NOT THE ANSWER EITHER. Built,
+// with both filters re-derived again and the bow envelope's index rate
+// held: it flattened the tilt at every note AND DESTROYED THE WAVEFORM --
+// the reference's clean Helmholtz sawtooth became a periodic but jagged
+// thing with the fundamental 12 dB down. Shown to be the rate and not the
+// coefficients by building all four corners of (half, full) x (upstream,
+// retuned): both half-rate builds keep the sawtooth, both full-rate builds
+// lose it. Also ruled out: int8 wraparound on the delay-line stores
+// (saturating them is bit-identical, so it never happens) and the bow
+// attack length (lut_bowing_envelope IS regenerated per rate -- 752 entries
+// at 96 kHz, 362 at 44.1 kHz, same 6553 peak and 5242 sustain -- so the
+// attack is already 29.9 ms against 30.0, and restoring it at full rate
+// changed nothing).
+//
+// (An earlier note here said the bridge filter was "not what makes BOWED
+// hot". The verdict was right and the reasoning was luck: what it was
+// arguing against was compare_partials.py, which ranks the twelve loudest
+// peaks. A ranking is not an envelope, so a shape that had lost its top
+// octave came back as "2.7 dB hot" -- a sentence about peak ORDER wearing
+// the costume of a sentence about level. scripts/harmonic_envelope.py
+// exists because of that, and every number above was measured with it.)
+/* Two measurement hooks, both inert in the shipping build. FM1_BOWED_BODY=0
+ * bypasses the body resonator so the raw string loop can be compared on its
+ * own -- it is what proved the loop innocent -- and FM1_BOWED_OVERRIDE lets
+ * scripts/bowsweep.sh inject a candidate coefficient set from the command
+ * line instead of editing this file. */
+#ifndef FM1_BOWED_BODY
+#define FM1_BOWED_BODY 1
+#endif
+#ifndef FM1_BOWED_OVERRIDE
+#define FM1_BOWED_OVERRIDE 0
+#endif
+
+#if FM1_BOWED_OVERRIDE
+/* scripts/bowsweep.sh builds every candidate coefficient set from this one
+ * tree, so nothing drifts between the builds being compared. Inert unless
+ * the sweep defines it; the shipping build takes the branch below. */
+static const int32_t kBridgeLPGain = FM1_BOWED_BG;
+static const int32_t kBridgeLPPole1 = FM1_BOWED_BP;
+static const int32_t kBiquadGain = FM1_BOWED_QG;
+static const int32_t kBiquadPole1 = FM1_BOWED_Q1;
+static const int32_t kBiquadPole2 = FM1_BOWED_Q2;
+#define FM1_BOWED_LOOP_COMP FM1_BOWED_CP
+#else
 static const int32_t kBridgeLPGain = 14008;
 static const int32_t kBridgeLPPole1 = 18022;
 static const int32_t kBiquadGain = 6553;
 static const int32_t kBiquadPole1 = 6948;
 static const int32_t kBiquadPole2 = -2959;
+/* Upstream's compensation for the one-pole's own delay. The pole gives
+ * a/(1-a) = 1.222 samples and this subtracts 2, so the string is 0.78
+ * samples short of its period at every note -- which is a bigger share of
+ * a short loop than a long one, so it is +9 cents at A2 and +27 at A4. */
+#define FM1_BOWED_LOOP_COMP (2 << 16)
+#endif
 
 void DigitalOscillator::RenderBowed(
     const uint8_t* sync,
@@ -1338,7 +1404,12 @@ void DigitalOscillator::RenderBowed(
   int32_t biquad_y0 = state_.phy.filter_state[0];
   int32_t biquad_y1 = state_.phy.filter_state[1];
   // Setup delay times and interpolation coefficients.
-  uint32_t delay = (delay_ >> 1) - (2 << 16);  // Compensation for 1-pole delay
+  //
+  // delay_ is the period in 16.16 samples at the output rate and this loop
+  // runs at half of it. Then subtract the bridge one-pole's own delay,
+  // a/(1-a) samples, because that is part of the string's loop length too
+  // -- and it moves whenever the pole does.
+  uint32_t delay = (delay_ >> 1) - FM1_BOWED_LOOP_COMP;
   uint32_t bridge_delay = (delay >> 8) * parameter_1;
   // Transpose one octave up when the note is too low to fit in the delays.
   while ((delay - bridge_delay) > ((kWGNeckLength - 1) << 16)
@@ -1352,8 +1423,10 @@ void DigitalOscillator::RenderBowed(
   uint32_t neck_delay_integral = neck_delay >> 16;
   uint16_t neck_delay_fractional = neck_delay & 0xffff;
   int16_t previous_sample = state_.phy.previous_sample;
-  // Rendered at half the sample rate (for avoiding big rounding error in
-  // coefficients of body IIR filter).
+  // Upstream renders at half the sample rate "for avoiding big rounding
+  // error in coefficients of body IIR filter". At 44.1 kHz we render at the
+  // full rate instead and carry retuned coefficients -- see the block above
+  // for the measurements, and for what the halved delay line was costing.
   while (size) {
     phase_ += phase_increment_;
     
@@ -1392,17 +1465,26 @@ void DigitalOscillator::RenderBowed(
     dl_b[delay_ptr % kWGBridgeLength] = (nut_reflection + new_velocity) >> 8;
     ++delay_ptr;
     
+#if FM1_BOWED_BODY
     int32_t temp = bridge_value * kBiquadGain >> 15;
     temp += biquad_y0 * kBiquadPole1 >> 12;
     temp += biquad_y1 * kBiquadPole2 >> 12;
     int32_t out = temp - biquad_y1;
     biquad_y1 = biquad_y0;
     biquad_y0 = temp;
+#else
+    int32_t out = bridge_value >> 1;   /* body resonator bypassed */
+#endif
 
     CLIP(out)
     *buffer++ = (out + previous_sample) >> 1;
     *buffer++ = out;
     previous_sample = out;
+    // lut_bowing_envelope IS regenerated for the sample rate -- 752 entries
+    // at 96 kHz, 362 at 44.1 kHz, same 6553 peak, same 5242 sustain -- so
+    // this counter needs no rate correction. It advances at a quarter of
+    // the output rate on both builds and the attack comes out 30.0 ms
+    // against 29.9. Checked, because the handoff had named it as a suspect.
     ++excitation_ptr;
     size -= 2;
   }

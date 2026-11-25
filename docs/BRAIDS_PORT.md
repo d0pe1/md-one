@@ -483,6 +483,17 @@ for. `plucked` and `fluted` are within a decibel. **Only `bowed` and
 excess grows over the first half-second rather than being a fixed offset.
 That points at the excitation path they share, not at five separate bugs.
 
+> **THE PARAGRAPH ABOVE IS WRONG, AND IT IS LEFT STANDING BECAUSE OF HOW
+> IT WENT WRONG.** `bowed` is not hot; its harmonic envelope is TILTED,
+> which an RMS envelope cannot see and which `compare_partials.py` —
+> ranking the twelve loudest peaks — reported as a level error because a
+> shape that has lost its top octave re-ranks which twelve those are.
+> And `blown` does not share an excitation path with `bowed`: `RenderBlown`
+> never touches `lut_bowing_envelope` or `lut_blowing_envelope` at all, and
+> drives its breath from `Random::GetSample()`. The shared-excitation
+> theory was built on a function neither shape calls, and it survived
+> because nobody opened `RenderBlown` to check. See the next section.
+
 > **AND THE TOOL LIED FIRST — twice in one investigation.** The envelope
 > measurements above initially showed the bell dying at 0.4 s while the
 > reference rang on, which is what sent this at `RenderStruckBell` and its
@@ -492,6 +503,74 @@ That points at the excitation path they share, not at five separate bugs.
 > that collapsed. Recurring bug family 8 again, this time in a tool written
 > during this very investigation to check the harness that had already
 > misled it once. **Read the rate from the file.**
+
+### `bowed`: two real rate errors, and why neither one gets fixed
+
+Both of `RenderBowed`'s filters live at the loop rate, and `RenderBowed`
+emits two samples a pass — so its loop runs at **half** the sample rate,
+48 kHz under Braids and 22.05 kHz here. Both filters have hardcoded
+coefficients. Both therefore land an octave and a fifth low:
+
+| filter | where it sits | at 48 kHz | at 22.05 kHz |
+| --- | --- | --- | --- |
+| bridge one-pole | **inside** the string's feedback path | corner 4567 Hz | 2098 Hz |
+| body biquad | on the output | resonance 497.8 Hz | 228.7 Hz |
+
+Both are real. Measured at A2 against the 96 kHz reference with
+`scripts/harmonic_envelope.py`, the body filter alone accounts for about
+−0.85 dB per harmonic of tilt; the loop tracks the reference **to within
+2 dB up to the eleventh harmonic** and then falls away to −25 dB by the
+twenty-fourth.
+
+Both corrections are straightforward to derive — match pole radius and
+angle at the new rate — and both hold their analog response to under
+1.5 Hz and 0.0001 of gain. So is the tuning: upstream subtracts a rounded
+2 samples to compensate a filter whose delay is 1.222, leaving every note
+sharp by 0.78 of a sample, which is **+9 cents at A2 and +27 at A4**.
+
+**All of them were built. None of them ships.** Ranked by rms
+harmonic-envelope error against the reference over MIDI 21–69 in minor
+thirds (`scripts/bowsweep.sh`, lower is better):
+
+| coefficients | 21 | 27 | 33 | 39 | 45 | 51 | 57 | 63 | 69 | mean |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **shipped** | 6.5 | 7.4 | 8.0 | 8.6 | 12.3 | 7.3 | 19.7 | 17.2 | 43.5 | **14.5** |
+| bridge + body | 6.0 | 5.1 | 5.7 | 7.3 | 7.2 | 11.4 | 25.5 | 17.1 | 46.2 | 14.6 |
+| bridge only | 6.2 | 5.7 | 4.7 | 7.3 | 7.8 | 10.0 | 30.0 | 22.4 | 54.1 | 16.5 |
+| body only | 6.2 | 6.6 | 7.8 | 8.7 | 7.7 | 19.0 | 25.5 | 20.4 | 56.9 | 17.6 |
+| tuning only | 6.6 | 7.3 | 7.6 | 10.0 | 11.5 | 17.2 | 30.7 | 27.9 | 61.2 | 20.0 |
+
+Every correction helps below A2 and hurts above it. The two errors were
+**partly cancelling**, and the bowed string is a *nonlinear limit cycle*:
+brightening the loop lets the stick-slip nonlinearity sharpen its corner,
+and that puts energy where a 22.05 kHz loop with 50 cells at A4 cannot
+hold it. Even the pure tuning fix — 0.78 of a sample, not one filter
+touched — costs 5.5 dB of mean envelope error. That is the measure of how
+sensitive this is, and the reason the derivation being right is not an
+argument that the change is right.
+
+**Also built and rejected:** running the loop at the full 44.1 kHz, with
+both filters re-derived again. It flattened the tilt at every note *and
+destroyed the waveform* — the reference's clean Helmholtz sawtooth became
+a periodic but jagged thing with the fundamental 12 dB down. Building all
+four corners of (half, full) × (upstream, retuned) showed it was the rate
+and not the coefficients: both half-rate builds keep the sawtooth, both
+full-rate builds lose it. **Ruled out along the way:** `int8` wraparound
+on the delay-line stores (saturating them is bit-identical, so it never
+happens), and the bow attack length — `lut_bowing_envelope` *is*
+regenerated per rate, 752 entries at 96 kHz against 362 at 44.1 kHz with
+the same 6553 peak and 5242 sustain, so the attack is already 29.9 ms
+against 30.0.
+
+> **What this cost, and what it bought.** The investigation started from a
+> handoff that said `bowed` ran "2.7 dB hot" with the excess growing, and
+> named the excitation path it shares with `blown` as the suspect. Three
+> things in that sentence were wrong: it is not a level error, `blown`
+> shares nothing (`RenderBlown` calls neither envelope), and the suspect
+> function is called by `RenderFluted`, which was never broken. What
+> produced all three was one measuring instrument used outside its range.
+> `scripts/harmonic_envelope.py` is the replacement, and
+> `scripts/bowsweep.sh` makes the next candidate a one-line experiment.
 
 ### The SVF clamp: one cause, most of the remaining shapes
 

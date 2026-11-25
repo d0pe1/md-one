@@ -84,7 +84,15 @@ the same session as the bump.**
   plugin draws it as a **live dot** on every modulated ring, and the arc now
   spans the source's real range (bipolar sources reach both ways).
 
-### The Braids port: two shapes open, not ten
+### The Braids port: ONE shape open, not two, and not ten
+
+> **No DSP changed on 2026-11-25.** The session's entire output is two
+> measuring tools, a 109-line comment, and the evidence for *not* making a
+> change that five separate derivations all said was correct. If that reads
+> as a wasted day, read the table in `BRAIDS_PORT.md`: four of those five
+> would have shipped a regression above A2, and the fifth — a pure tuning
+> correction touching no filter — costs 5.5 dB.
+
 
 `scripts/compare-braids-ref.sh` HAD NOT LINKED since 2026-10-23, and `make`
 reported the stale binary up to date, so check-all's "render_braids builds"
@@ -95,28 +103,70 @@ passed for a month without compiling. Fixed; `MI_HDR` now lists `dsp/shared/`.
 | **Fixed** | `vowel` (patch 0002 — formants 2.177x flat), `vowel_fof` (patch 0003) |
 | **Never broken** | `struck_bell`, `plucked`, `fluted` — all within 1 dB |
 | **Harness cannot answer** | `filtered_noise`, `twin_peaks`, `granular` — noise, and `compare_partials` matches peaks |
-| **OPEN** | **`bowed`, `blown`** — both 2-3 dB hot, excess GROWS |
+| **Characterised, deliberately not fixed** | **`bowed`** — see below |
+| **OPEN** | **`blown`** — 2.2 dB hot and the gap widens; untouched |
 
-**The next thing to try** is the excitation path those two share:
-`lut_bowing_envelope` / `lut_blowing_envelope` are indexed at HALF RATE
-(`excitation_ptr >> 1`) by a loop that itself runs at half the sample rate —
-two rate divisions stacked on a table regenerated for one of them. Start by
-counting how many times `excitation_ptr` advances per second against the
-reference.
+#### `bowed` is closed, and the answer is "change nothing"
+
+**The previous entry here was wrong in three ways, and all three came from
+one instrument used outside its range.** It said `bowed` ran 2–3 dB hot,
+that `blown` shared its excitation path, and that `excitation_ptr`'s rate
+was the suspect. In fact: `bowed` is not hot, it is *tilted*;
+`RenderBlown` calls **neither** envelope and drives its breath from
+`Random::GetSample()`, so the two shapes share nothing; and
+`lut_bowing_envelope` **is** regenerated per rate (752 entries at 96 kHz,
+362 at 44.1 kHz, same peak and sustain), so the attack is already 29.9 ms
+against 30.0. The function the theory was built on is called by
+`RenderFluted`, which was never broken.
+
+What `bowed` actually has is two real rate errors — its bridge one-pole
+(corner 4567 → 2098 Hz) and its body biquad (resonance 497.8 → 228.7 Hz),
+both because the loop runs at half the sample rate — plus 0.78 of a sample
+of missing delay compensation, worth **+9 cents at A2 and +27 at A4**.
+
+**All three corrections were derived, built and measured over nine notes.
+Every one is a net loss.** The two filter errors partly cancel, and the
+string is a nonlinear limit cycle: brightening the loop lets the stick-slip
+nonlinearity sharpen its corner and put energy where a 22.05 kHz loop with
+50 cells at A4 cannot hold it. Even the pure tuning fix costs 5.5 dB of
+mean envelope error. Running the loop at the full rate flattens the tilt
+and *destroys the Helmholtz sawtooth*. The table and the reasoning are in
+`docs/BRAIDS_PORT.md`; re-run it any time with `scripts/bowsweep.sh`.
 
 **Already tried and ruled out, do not repeat:** raising the SVF clamp to
 fs/4 (recovers 3 dB of 19.6); swapping the FOF bank to TPT (broke the BASS
 case, which was RIGHT, by 25.6 dB — the Chamberlin there is a hard-clipped
-resonator, pinned at 32767 for inputs of 1000 and 8000 alike); re-tuning
-`kBridgeLPGain`/`kBridgeLPPole1` for the rate (2.7 dB hot became 3.8).
+resonator, pinned at 32767 for inputs of 1000 and 8000 alike); **every one
+of the five `bowed` coefficient sets in the table in `BRAIDS_PORT.md`**,
+including the full-rate loop, `int8` saturation on the delay-line stores
+(bit-identical — it never overflows) and the bow attack rate.
+
+**Two tools came out of it**, and the next `bowed`-shaped question should
+start with them rather than with `compare_partials.py`:
+
+- `scripts/harmonic_envelope.py` — measures *every* harmonic 1..N at a
+  told fundamental instead of ranking the twelve loudest peaks, and
+  normalises to each file's whole envelope rather than its fundamental
+  (the filters under test have a zero at DC, so harmonic 1 is the worst
+  possible reference). Reports **tilt, offset, scatter and an rms total**,
+  because a tilt and a scatter need opposite fixes and a worst-harmonic
+  number cannot tell them apart.
+- `scripts/bowsweep.sh` — builds every candidate coefficient set from one
+  tree via `FM1_BOWED_OVERRIDE` and scores it across the keyboard. A new
+  idea costs one line.
 
 ### Three lessons, and all three cost real time
 
-1. **The harness lied twice.** `compare_partials` matched random noise peaks
-   on `filtered_noise` and manufactured three bugs; `pcmenv.py` hardcoded
-   44100 while every reference render is 96 kHz, so a bell whose decay
-   MATCHED looked like one dying early. **Read the rate from the file.**
-   Recurring bug family 8 is not only about the device's tests.
+1. **The harness lied three times.** `compare_partials` matched random noise
+   peaks on `filtered_noise` and manufactured three bugs; `pcmenv.py`
+   hardcoded 44100 while every reference render is 96 kHz, so a bell whose
+   decay MATCHED looked like one dying early; and `compare_partials` again
+   reported `bowed` as "2.7 dB hot" when what it had was a 35 dB spectral
+   tilt — because ranking the twelve loudest peaks re-ranks them when a
+   shape loses its top octave, and a sentence about peak ORDER came out
+   wearing the costume of a sentence about LEVEL. **Check that the
+   instrument can express the defect before believing it has not found
+   one.** Recurring bug family 8 is not only about the device's tests.
 2. **Measure one thing in isolation before changing it.** Two TPT attempts
    failed inside a five-formant shape; `dsp/host/svfcmp.cc` answered in one
    run. It and `dsp/host/pcmenv.py` are kept for exactly this.
@@ -124,10 +174,23 @@ resonator, pinned at 32767 for inputs of 1000 and 8000 alike); re-tuning
    coefficient.** The bridge filter's corner is wrong by 2.177x and is
    nonetheless exactly right at the fundamental, where the loop's energy
    actually balances.
+4. **A correct derivation is not an argument that the change is right.**
+   Every `bowed` coefficient in the rejected table was derived by matching
+   pole radius and angle, and every one holds its analog response to under
+   1.5 Hz. All of them make the instrument worse, because the filter sits
+   inside a nonlinear limit cycle that the arithmetic says nothing about.
+   **Measure the whole range before shipping a fix that is obviously
+   correct** — these all looked best at the one note first tried.
 
 ### Live threads, in no particular order
 
-- `bowed` / `blown` excitation (above).
+- **`blown`** — the only Braids shape still genuinely open. 2.2 dB hot at
+  0.7 s with the gap widening. It has *not* been investigated: everything
+  previously written about it was the shared-excitation theory, which was
+  wrong about which functions it calls. Start by reading `RenderBlown`
+  itself — it is short, it uses `Random::GetSample()` for breath,
+  `lut_flute_body_filter[normalized_pitch]` on the output, and a bore delay
+  line, and the first question is which of those three carries the rate.
 - **The plugin shell** — the owner wants Serum-shaped: modulators always
   visible as a rail across every page, drag a source onto a control to
   assign, drag ON the control to scale. `docs/PLUGIN_DESIGN.md` §2 and §10
