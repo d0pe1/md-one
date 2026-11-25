@@ -708,7 +708,36 @@ void DigitalOscillator::RenderVowelFof(
         parameter_[1],
         parameter_[0],
         i) + (12 << 7);
-    svf_f[i] = Interpolate824(lut_svf_cutoff, frequency << 17);
+    // MD-ONE LOCAL CHANGE -- dsp/mi/patches/0003-fof-oversample.patch.
+    //
+    // ONE OCTAVE LOWER, because this bank now runs at TWICE the sample rate.
+    //
+    // lut_svf_cutoff is clamped by its generator at fs/8 -- the Chamberlin's
+    // accuracy limit -- which is 12.4 kHz at Braids' 96 kHz and only 5.5 kHz
+    // at ours, so fourteen semitones of range vanished and every formant
+    // above 5.5 kHz collapsed onto it. Measured: a BASS voice, whose
+    // formants stop at semitone 112.7, matched the reference 12/12 at
+    // 1.1 dB, while a SOPRANO, whose fifth reaches 122.9, was out by 19.6.
+    //
+    // The clamp is on fc/fs, so running the filter at 2fs doubles the
+    // ceiling -- past every formant in the tables.
+    //
+    // AND IT NEEDS NO NEW TABLE, which is what makes this cheap. The table
+    // holds 2*sin(pi*fc/fs); 2fs wants 2*sin(pi*fc/2fs), which is the same
+    // table read ONE OCTAVE LOWER. An exact identity rather than an
+    // approximation, so the generator is untouched and so is every other
+    // shape's view of it.
+    //
+    // WHY NOT A TPT, which is what this project uses everywhere else and
+    // what two earlier attempts tried: at Q 64 this bank's states run some
+    // sixty times the input and stmlib's CLIP() catches them on EVERY
+    // sample. Measured in isolation (dsp/host/svfcmp.cc), the output is
+    // pinned at 32767 for an input of 1000 and for an input of 8000 alike.
+    // It is not a filter with saturation in it; it is a hard-clipped
+    // resonator, and the clipping is most of what the shape sounds like. A
+    // TPT reproduces the response and would then have to re-create the
+    // saturation on top. Oversampling the Chamberlin keeps it for nothing.
+    svf_f[i] = Interpolate824(lut_svf_cutoff, (frequency - (12 << 7)) << 17);
     amplitudes[i] = InterpolateFormantParameter(
         formant_a_data,
         parameter_[1],
@@ -748,12 +777,23 @@ void DigitalOscillator::RenderVowelFof(
     int32_t in = this_saw_sample;
     int32_t out = 0;
     for (int32_t i = 0; i < 5; ++i) {
-      int32_t notch = in - (svf_bp[i] >> 6);
-      svf_lp[i] += svf_f[i] * svf_bp[i] >> 15;
-      CLIP(svf_lp[i])
-      int32_t hp = notch - svf_lp[i];
-      svf_bp[i] += svf_f[i] * hp >> 15;
-      CLIP(svf_bp[i])
+      // TWICE PER SAMPLE -- see the coefficient above. Zero-order hold on
+      // the input: the sample is simply presented to both passes, because
+      // the alternative is an interpolator on a path that is about to be
+      // hard clipped anyway.
+      //
+      // The output is taken from the SECOND pass, not an average of the
+      // two. Averaging would be a one-zero lowpass at the 2x rate sitting
+      // in front of the clipper, which would take the edge off exactly the
+      // saturation this whole approach exists to preserve.
+      for (int32_t pass = 0; pass < 2; ++pass) {
+        int32_t notch = in - (svf_bp[i] >> 6);
+        svf_lp[i] += svf_f[i] * svf_bp[i] >> 15;
+        CLIP(svf_lp[i])
+        int32_t hp = notch - svf_lp[i];
+        svf_bp[i] += svf_f[i] * hp >> 15;
+        CLIP(svf_bp[i])
+      }
       out += svf_bp[i] * amplitudes[0] >> 17;
     }
     CLIP(out);

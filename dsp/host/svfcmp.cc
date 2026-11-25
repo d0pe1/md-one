@@ -43,6 +43,42 @@ struct Chamberlin {
     }
 };
 
+// THE SAME CHAMBERLIN, RUN TWICE PER SAMPLE.
+//
+// The clamp is on fc/fs, so raising fs raises the ceiling: at 2x it bites
+// at 11.1 kHz instead of 5.5, which clears every formant in the tables --
+// a soprano's highest is semitone 122.9 and 2x clamps at 125.
+//
+// AND THE COEFFICIENT NEEDS NO NEW TABLE. lut_svf_cutoff holds
+// 2*sin(pi*fc/fs); running at 2fs wants 2*sin(pi*fc/2fs), which is the SAME
+// table read one octave lower. The identity is exact rather than an
+// approximation, so neither the generator nor the other shapes' table is
+// touched.
+//
+// Zero-order hold on the input -- the sample is presented twice -- because
+// the alternative is an interpolator on a path that is about to be hard
+// clipped anyway.
+struct Chamberlin2x {
+    int32_t lp = 0, bp = 0, f = 0;
+    void set(double fc) {
+        double x = fc / (2.0 * kFs);            // the 2x rate
+        if (x > 1.0 / 8.0) x = 1.0 / 8.0;
+        f = (int32_t) (2.0 * std::sin(M_PI * x) * 32767.0);
+    }
+    int32_t one(int32_t in) {
+        int32_t notch = in - (bp >> 6);
+        lp += f * bp >> 15;
+        if (lp < -32767) lp = -32767;
+        if (lp >  32767) lp =  32767;
+        int32_t hp = notch - lp;
+        bp += f * hp >> 15;
+        if (bp < -32767) bp = -32767;
+        if (bp >  32767) bp =  32767;
+        return bp;
+    }
+    int32_t step(int32_t in) { one(in); return one(in); }
+};
+
 // Ours, driven the way the attempted port drove it.
 struct Tpt {
     fm1_tpt_t t{};
@@ -81,17 +117,24 @@ double peakAt(double fc, int32_t amp) {
 } // namespace
 
 int main() {
-    printf("fc Hz      amp   chamberlin        tpt     tpt/cham   dB\n");
+    printf("fc Hz      amp   chamberlin  cham@2x        tpt\n");
     for (double fc : { 300.0, 700.0, 1500.0, 3000.0, 5000.0, 5400.0,
                        8000.0, 12000.0 }) {
         for (int32_t amp : { 1000, 8000 }) {
-            double c = peakAt<Chamberlin>(fc, amp);
-            double t = peakAt<Tpt>(fc, amp);
-            double r = c > 0.0 ? t / c : 0.0;
-            printf("%7.0f %7d %11.0f %10.0f %11.3f %7.1f\n",
-                   fc, amp, c, t, r,
-                   r > 0.0 ? 20.0 * std::log10(r) : -99.0);
+            printf("%7.0f %7d %11.0f %8.0f %10.0f\n",
+                   fc, amp,
+                   peakAt<Chamberlin>(fc, amp),
+                   peakAt<Chamberlin2x>(fc, amp),
+                   peakAt<Tpt>(fc, amp));
         }
     }
+    // WHERE EACH ONE STOPS TRACKING, which is the whole question. A filter
+    // still at its centre frequency rings; one whose cutoff has been
+    // clamped below the input is being asked to pass a tone it no longer
+    // resonates at, and the output falls away.
+    printf("\nthe ceiling: output at fc, amp 8000\n");
+    for (double fc : { 5000.0, 6000.0, 8000.0, 10000.0, 11000.0, 12400.0 })
+        printf("%7.0f Hz   1x %7.0f   2x %7.0f\n", fc,
+               peakAt<Chamberlin>(fc, 8000), peakAt<Chamberlin2x>(fc, 8000));
     return 0;
 }

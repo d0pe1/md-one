@@ -440,10 +440,10 @@ harmonics and beat against them, so **the attack read as the pitch jumping**,
 which is how the owner found it by ear. COLOR could not compensate: it drives
 `formant_shift` over 200..711 and mid-COLOR alone needs 993.
 
-**Ten shapes are still open** — bowed, blown, fluted, vowel_fof,
-filtered_noise, twin_peaks, granular, plucked, struck_bell. Each needs the
-same treatment: find the rate-dependent constant the generator cannot see,
-scale it, prove it against the reference.
+**Nine shapes are still open** — bowed, blown, fluted, filtered_noise,
+twin_peaks, granular, plucked, struck_bell. Each needs the same treatment:
+find the rate-dependent constant the generator cannot see, scale it, prove
+it against the reference. (`vowel_fof` was the tenth and is fixed below.)
 
 ### The SVF clamp: one cause, most of the remaining shapes
 
@@ -566,18 +566,36 @@ like.
 So the question was never "what gain relates the two bandpass taps". The
 Chamberlin's gain is not a number here; it is the rail.
 
-**This changes the recommendation for this shape.** A TPT bank reproduces
-the RESPONSE and would then have to re-create the saturation on top of it
-to sound like Braids -- and the saturation is doing most of the audible
-work. The cheaper and more faithful route is to keep the Chamberlin and
-attack the clamp instead: run the bank at **2x oversampling**, where fs/8
-is 11 kHz rather than 5.5, against a cutoff table generated at 88.2 kHz for
-it. The clipping behaviour is preserved exactly and most of the lost
-formant range comes back, for two filter passes per sample on one shape.
+**So the fix was rate, not topology — and VOWEL_FOF is now SOLVED.**
+`dsp/mi/patches/0003-fof-oversample.patch` runs the bank at 2fs, which
+doubles the clamp's ceiling past every formant in the tables:
 
-It still does not reach 12.4 kHz, so a soprano's top formant stays a
-little short. Whether that last semitone or two is worth more than the
-simplicity is a judgement nobody has had to make yet.
+| `vowel_fof`, MIDI 45 | bass | soprano |
+| --- | --- | --- |
+| before | 12/12, 1.1 dB | 10/12, **19.6 dB** |
+| after | 12/12, **0.8 dB** | 12/12, **1.2 dB** |
+
+and the shape also MATCHES at the default mid TIMBRE/COLOR, where it had
+been failing since the port.
+
+**No new table was needed**, which is what made it cheap. The table holds
+`2·sin(π·fc/fs)` and 2fs wants `2·sin(π·fc/2fs)` — the same table read
+**one octave lower**. An exact identity, not an approximation, so the
+generator is untouched and so is every other shape's view of it.
+
+Proven in isolation before it was applied, which is the lesson of the two
+failed TPT attempts: at 1x the Chamberlin's output falls away above
+5.5 kHz (11557 at 8 kHz, 5292 at 12.4); at 2x it is still fully resonant
+at 12.4 kHz, upstream's own ceiling.
+
+Zero-order hold on the input, and the output taken from the SECOND pass
+rather than an average — averaging is a one-zero lowpass at the 2x rate in
+front of the clipper, and would take the edge off exactly the saturation
+the approach exists to preserve.
+
+**Cost: 30,777 → 52,193 cycles a block**, 2.2% → 3.7% of the emulator's
+budget and about 7.4% of the device's. It is now the dearest shape, above
+TRIPLE_SAW's 35,341, and it is paid only when the shape is loaded.
 
 **The other SVF shapes may well answer differently.** `FILTERED_NOISE`,
 `TWIN_PEAKS` and the four `DIGITAL_FILTER_*` shapes go through
