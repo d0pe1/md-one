@@ -464,12 +464,34 @@ reason it was checked rather than chased. **Before judging `twin_peaks` or
 energies, or a spectral envelope) rather than peak matching. Partial
 matching is the wrong instrument for a shape with no partials.
 
-**The five genuinely open ones are the physical models and the bell**, and
-their signature is different: envelope deltas of 1.0–1.6 dB *mean* over
-three seconds, which is a timing fault rather than a filter one.
-`RenderPlucked` also picks its oversampling `shift` from the absolute
-phase increment, a quantity 2.177× larger at 44.1 kHz for the same note —
-the first place to look.
+**And then the five turned out to be two.** Decay envelopes measured
+directly, one strike, 100 ms slices, against the 96 kHz reference:
+
+| shape | reference @ 0.7 s | ours @ 0.7 s | verdict |
+| --- | --- | --- | --- |
+| `struck_bell` | −67.1 dB | **−67.6 dB** | matches within 0.5 dB throughout |
+| `plucked` | −23.4 dB | −22.5 dB | within 0.9 dB throughout |
+| `fluted` | −5.6 dB | −5.2 dB | 0.4 dB at steady state |
+| `blown` | −14.3 dB | **−12.1 dB** | 2.2 dB hot, and the gap WIDENS |
+| `bowed` | −17.0 dB | **−14.3 dB** | 2.7 dB hot, sustained |
+
+`struck_bell` is exact — the `FM1_BRAIDS_CHUNK` 12/10 alternation does
+precisely what it was built to do, and the bell is the shape it was built
+for. `plucked` and `fluted` are within a decibel. **Only `bowed` and
+`blown` are genuinely wrong**, and they share a signature: both run
+2–3 dB hot, both are EXCITATION-driven (bow and breath), and in both the
+excess grows over the first half-second rather than being a fixed offset.
+That points at the excitation path they share, not at five separate bugs.
+
+> **AND THE TOOL LIED FIRST — twice in one investigation.** The envelope
+> measurements above initially showed the bell dying at 0.4 s while the
+> reference rang on, which is what sent this at `RenderStruckBell` and its
+> per-call decay at all. That was `pcmenv.py` hardcoding 44100 while the
+> reference renders at 96 kHz: its time axis was out by 2.177× on exactly
+> the files being compared against, so a decay that MATCHED looked like one
+> that collapsed. Recurring bug family 8 again, this time in a tool written
+> during this very investigation to check the harness that had already
+> misled it once. **Read the rate from the file.**
 
 ### The SVF clamp: one cause, most of the remaining shapes
 
