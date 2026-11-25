@@ -539,8 +539,55 @@ Simper's `v1` -- and not a swap plus measurement. Guess-and-check in
 vendored DSP is how a shape ends up subtly wrong in a way no test
 catches.
 
-**The fix is still a TPT filter, and this project has already made that
-move once.** Our own engine is entirely Simper TPT with no Chamberlin left in it
+### What the two filters actually do, measured in isolation
+
+Inferring the relation from a five-formant spectrum failed twice, so the
+third attempt drove ONE filter of each topology with a sine at its own
+centre frequency and read the output. `dsp/build/svfcmp.cc`, 44.1 kHz,
+Q 64 on both:
+
+| fc | in | Chamberlin out | TPT out |
+| --- | --- | --- | --- |
+| 300 Hz | 1000 | **32767** | 1046 |
+| 300 Hz | 8000 | **32767** | 8350 |
+| 1500 Hz | 1000 | **32767** | 1031 |
+| 1500 Hz | 8000 | **32767** | 8244 |
+| 5400 Hz | 8000 | **32767** | 6942 |
+| 8000 Hz | 8000 | 11557 | 5385 |
+
+**The Chamberlin is pinned at the clip.** 32767 for an input of 1000 and
+32767 for an input of 8000, at every frequency it can still reach. At Q 64
+its states run some sixty times the input and stmlib's `CLIP()` catches
+them on every sample, so the bank is not a filter with a little saturation
+in it -- it is a **hard-clipped resonator**, and its output level carries
+no information about its input level at all. That is what the shape sounds
+like.
+
+So the question was never "what gain relates the two bandpass taps". The
+Chamberlin's gain is not a number here; it is the rail.
+
+**This changes the recommendation for this shape.** A TPT bank reproduces
+the RESPONSE and would then have to re-create the saturation on top of it
+to sound like Braids -- and the saturation is doing most of the audible
+work. The cheaper and more faithful route is to keep the Chamberlin and
+attack the clamp instead: run the bank at **2x oversampling**, where fs/8
+is 11 kHz rather than 5.5, against a cutoff table generated at 88.2 kHz for
+it. The clipping behaviour is preserved exactly and most of the lost
+formant range comes back, for two filter passes per sample on one shape.
+
+It still does not reach 12.4 kHz, so a soprano's top formant stays a
+little short. Whether that last semitone or two is worth more than the
+simplicity is a judgement nobody has had to make yet.
+
+**The other SVF shapes may well answer differently.** `FILTERED_NOISE`,
+`TWIN_PEAKS` and the four `DIGITAL_FILTER_*` shapes go through
+`braids/svf.h`, which takes its damping from `lut_svf_damp` rather than a
+hardcoded `>> 6`. They are not necessarily saturated, and a TPT conversion
+may be straightforward for them. Measure each one before assuming either
+way -- this shape's answer was a surprise and cost three attempts.
+
+**For those, the fix may still be a TPT filter, and this project has
+already made that move once.** Our own engine is entirely Simper TPT with no Chamberlin left in it
 (`dsp/engine/fm1_tpt.h`), for exactly this reason: a TPT state-variable
 filter is unconditionally stable and accurate to Nyquist, so it needs no
 clamp at all. Braids' vendored `svf.h` and `RenderVowelFof`'s inline bank
