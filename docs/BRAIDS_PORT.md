@@ -440,10 +440,36 @@ harmonics and beat against them, so **the attack read as the pitch jumping**,
 which is how the owner found it by ear. COLOR could not compensate: it drives
 `formant_shift` over 200..711 and mid-COLOR alone needs 993.
 
-**Nine shapes are still open** — bowed, blown, fluted, filtered_noise,
-twin_peaks, granular, plucked, struck_bell. Each needs the same treatment:
-find the rate-dependent constant the generator cannot see, scale it, prove
-it against the reference. (`vowel_fof` was the tenth and is fixed below.)
+**The open list is shorter than "ten", and two of the three reasons are
+not bugs in the port at all.**
+
+| | |
+| --- | --- |
+| **FIXED** | `vowel` (patch 0002), `vowel_fof` (patch 0003) |
+| **THE HARNESS, not the engine** | `filtered_noise`, and almost certainly `twin_peaks` and `granular` |
+| **GENUINELY OPEN** | bowed, blown, fluted, plucked, struck_bell |
+
+**`filtered_noise` is not broken.** Its SVF cutoff comes from `pitch_`, so
+at the test note it sits at 110 Hz — nowhere near the 5.5 kHz clamp. And
+the twelve "partials" `compare_partials` matched were all between 92 and
+157 Hz: random spectral peaks in a noise band around that cutoff, not
+harmonics. The reported 24–86 cent "pitch errors" are different noise
+peaks landing in adjacent bins, the levels agree within a few dB, and both
+renders put their energy in the same place.
+
+That is recurring bug family 8 exactly — *the test can be wrong instead of
+the engine* — and it was predicted before it was checked, which is the only
+reason it was checked rather than chased. **Before judging `twin_peaks` or
+`granular`, the harness needs a noise-appropriate comparison** (band
+energies, or a spectral envelope) rather than peak matching. Partial
+matching is the wrong instrument for a shape with no partials.
+
+**The five genuinely open ones are the physical models and the bell**, and
+their signature is different: envelope deltas of 1.0–1.6 dB *mean* over
+three seconds, which is a timing fault rather than a filter one.
+`RenderPlucked` also picks its oversampling `shift` from the absolute
+phase increment, a quantity 2.177× larger at 44.1 kHz for the same note —
+the first place to look.
 
 ### The SVF clamp: one cause, most of the remaining shapes
 
