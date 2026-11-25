@@ -39,6 +39,108 @@ time, as the earlier guess in this document assumed. 32 KB against our
 - Repo: `C:\temp\GitHub\fm1-laboratory` — public at `github.com/d0pe1/md-one`
 - WSL distro `archlinux` does all building. Windows side runs git and the flasher.
 
+---
+
+## READ THIS FIRST: what changed on 2026-11-24/25
+
+**The numbers in the rest of this document predate this section.** Where they
+disagree, this wins.
+
+| | was | **is** |
+| --- | --- | --- |
+| `PATCH_MAGIC` | 0xE8 | **0xEA** |
+| globals / parameters | 312 / 498 | **320 / 506** |
+| patch image | 691 B | **699 B** |
+| telemetry rev | 6 | **7** |
+
+**Two format breaks landed, and nobody loses a patch.**
+`tools/fm1_patch_e8_to_ea.py` converts E8/E9 images losslessly —
+`--in-place DIR` keeps the originals as `.e8`, and `--selftest` walks every
+old byte to its new home. The owner's three patches are converted and
+`Chordster` was loaded onto `FM-1_971` and played. **Write the migration in
+the same session as the bump.**
+
+### Landed, flashed and verified on `FM-1_971`
+
+- **The device boots SILENT.** `drone.c` no longer latches voices; boot state
+  is the parameter table's defaults. Idle CPU is **3.4%** against 26% before.
+  A saved patch still overrides. Init shape is **SINE TRIANGLE** — TRIPLE SAW
+  rails the limiter at the default LEVEL, and `test_mix` said so.
+- **Per-voice MIDI channel** — `G_V1..V3_CH` (OFF / 1-16 / OMNI, default
+  1/2/3) and `G_VOICE_MODE` (UNISON / CYCLE / RANDOM) on a new **GLO > MIDI**
+  page. UNISON + three voices on one channel is the chord machine; CYCLE and
+  RANDOM make it a three-note poly synth. A note-off never goes through the
+  allocator — it goes to every voice holding that note.
+- **Mod-envelope `POL`** on **MENV > EN POL**, 3-way, POS default. The
+  mapping MIRRORS the LFO's because an envelope starts unipolar, and an idle
+  BI envelope rests at FULL NEGATIVE — the idle short-circuit carries the
+  polarity or a BI envelope jumps to centre when it finishes.
+- **Banded label sets** (`BR_EF_BANDED`) — a 0..127 control can publish named
+  RANGES with the lowest value that reaches each. Reverb **ROOM** is a
+  drop-down in the plugin again; filter poles came free. The control stays
+  128 steps, so automation is untouched.
+- **An 11-byte modulator feed** in telemetry rev 7 (4 LFO, 4 ENV, 3 VCA) —
+  SOURCES, not slots, because the host has already walked the matrix. The
+  plugin draws it as a **live dot** on every modulated ring, and the arc now
+  spans the source's real range (bipolar sources reach both ways).
+
+### The Braids port: two shapes open, not ten
+
+`scripts/compare-braids-ref.sh` HAD NOT LINKED since 2026-10-23, and `make`
+reported the stale binary up to date, so check-all's "render_braids builds"
+passed for a month without compiling. Fixed; `MI_HDR` now lists `dsp/shared/`.
+
+| | |
+| --- | --- |
+| **Fixed** | `vowel` (patch 0002 — formants 2.177x flat), `vowel_fof` (patch 0003) |
+| **Never broken** | `struck_bell`, `plucked`, `fluted` — all within 1 dB |
+| **Harness cannot answer** | `filtered_noise`, `twin_peaks`, `granular` — noise, and `compare_partials` matches peaks |
+| **OPEN** | **`bowed`, `blown`** — both 2-3 dB hot, excess GROWS |
+
+**The next thing to try** is the excitation path those two share:
+`lut_bowing_envelope` / `lut_blowing_envelope` are indexed at HALF RATE
+(`excitation_ptr >> 1`) by a loop that itself runs at half the sample rate —
+two rate divisions stacked on a table regenerated for one of them. Start by
+counting how many times `excitation_ptr` advances per second against the
+reference.
+
+**Already tried and ruled out, do not repeat:** raising the SVF clamp to
+fs/4 (recovers 3 dB of 19.6); swapping the FOF bank to TPT (broke the BASS
+case, which was RIGHT, by 25.6 dB — the Chamberlin there is a hard-clipped
+resonator, pinned at 32767 for inputs of 1000 and 8000 alike); re-tuning
+`kBridgeLPGain`/`kBridgeLPPole1` for the rate (2.7 dB hot became 3.8).
+
+### Three lessons, and all three cost real time
+
+1. **The harness lied twice.** `compare_partials` matched random noise peaks
+   on `filtered_noise` and manufactured three bugs; `pcmenv.py` hardcoded
+   44100 while every reference render is 96 kHz, so a bell whose decay
+   MATCHED looked like one dying early. **Read the rate from the file.**
+   Recurring bug family 8 is not only about the device's tests.
+2. **Measure one thing in isolation before changing it.** Two TPT attempts
+   failed inside a five-formant shape; `dsp/host/svfcmp.cc` answered in one
+   run. It and `dsp/host/pcmenv.py` are kept for exactly this.
+3. **Compute the response at the frequency that matters BEFORE changing a
+   coefficient.** The bridge filter's corner is wrong by 2.177x and is
+   nonetheless exactly right at the fundamental, where the loop's energy
+   actually balances.
+
+### Live threads, in no particular order
+
+- `bowed` / `blown` excitation (above).
+- **The plugin shell** — the owner wants Serum-shaped: modulators always
+  visible as a rail across every page, drag a source onto a control to
+  assign, drag ON the control to scale. `docs/PLUGIN_DESIGN.md` §2 and §10
+  already specify all of it; step 11 is drag-to-assign. Envelope curves on
+  VOICE are still missing.
+- **Macros** — `MACRO1..4` as matrix sources with patch-stored names
+  (`docs/IDEAS.md:267`). Would need a third `PATCH_MAGIC` bump; deliberately
+  deferred so the format can settle.
+- A per-voice **semitone** offset. There is OCTAVE (±4) and DETUNE (±50
+  cents) and nothing between, so cross-voice chords need a matrix row.
+
+---
+
 ## Hard constraints — do not violate
 
 1. **Never expose device identifiers, chip keys, or calibration data** in logs or
