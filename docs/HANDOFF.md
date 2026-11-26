@@ -1310,6 +1310,20 @@ These have each bitten **more than once**. Check for them by reflex.
     counter keep incrementing — correct while there were 127 globals, and a
     wrap to 0 at 255. The bounds check was on the right variable in the
     wrong place. Prefer `int` for anything that counts past an array.
+14. **A value DERIVED from the descriptor and cached, while the descriptor
+    itself is live.** `Layout::build` resolved `Widget::automatic` into a
+    concrete knob-or-drop-down once, when the editor's tabs were built, and
+    stored the answer in `Group::widgets`. Everything else about an FX slot —
+    its name, its inert flag, its label set, its value set — was re-read from
+    the directory on every rebuild and was always right; the one *derived*
+    value was not, so each slot kept the widget the **first-seen effect**
+    gave it. A REVERB ROOM drop-down stayed a drop-down over DELAY TIME,
+    filled from an entry that no longer had labels: an empty box with no unit,
+    sitting among correctly-renamed neighbours that had visibly re-packed
+    around it. The whole dynamic-descriptor machinery worked. One cached
+    *conclusion* about it did not. **Ask of every cached value: what did I
+    derive this from, and can that thing change?** Prefer re-deriving at the
+    point of use when the answer is yes and the derivation is a function call.
 
 ## Things that are true and easy to doubt
 
@@ -1322,5 +1336,8 @@ These have each bitten **more than once**. Check for them by reflex.
   interrupts off and a drone never goes quiet, so the old idle autosave was a
   guaranteed dropout. It now writes on SHIFT+PATCH or when every voice is muted,
   and the header shows `*` while unsaved.
-- **`PATCH_MAGIC` is `0xDB`** and was bumped three times in one session. Bump it
-  whenever a stored byte changes meaning.
+- **`PATCH_MAGIC` is `0xEA`** (this line said `0xDB` long after it stopped being
+  true — the dated section at the top of this file is the one that is kept
+  current). It has been bumped three times in one session before now. Bump it
+  whenever a stored byte changes meaning, and write the migration in the same
+  session.

@@ -327,7 +327,39 @@ void SynthPage::buildControls()
             if (inst >= 0 && e.sub != inst)
                 continue;
             filtered.push_back (g.entries[k]);
-            widgets.push_back (k < g.widgets.size() ? g.widgets[k] : Widget::knob);
+
+            // A DYNAMIC SLOT'S WIDGET HAS TO FOLLOW THE LOADED TYPE, BECAUSE
+            // EVERYTHING ELSE ABOUT IT ALREADY DOES.
+            //
+            // Layout::build resolves Widget::automatic ONCE, against the
+            // directory as it stood when the tabs were built, and stores the
+            // answer in g.widgets. That is right for every static control --
+            // nothing about them moves -- and wrong for the 64 FX slots, whose
+            // KIND is a property of the effect that happens to be loaded:
+            //
+            //     slot 2   REVERB ROOM   banded, 4 items   -> a drop-down
+            //              DELAY TIME    0..127 ms         -> a knob
+            //     slot 4   LP SLOPE      banded, 4 items   -> a drop-down
+            //              REVERB DIFFUS 0..127 %          -> a knob
+            //
+            // rebuild() swaps in the new directory and re-runs this function,
+            // so the names, the inert flags, the label sets and the value sets
+            // all follow the new effect -- but g.widgets was never recomputed,
+            // so each slot kept the widget the FIRST-SEEN effect gave it. A
+            // ROOM drop-down stayed a drop-down over DELAY TIME, filled from an
+            // entry that no longer has labels, which is a box with nothing in
+            // it and no unit anywhere; and a SLOPE that should have become four
+            // named items stayed a rotary sweeping 128 steps. Meanwhile the
+            // inert flags DID move, so the demoted tail re-packed and the whole
+            // group visibly shifted around the wrong widgets.
+            //
+            // Only entries the DEVICE flagged dynamic are re-resolved. No rule
+            // in Fm1Layout.cpp assigns an FX slot a widget explicitly -- they
+            // are all reached by the automatic "FX PARAMETERS" rule -- so this
+            // overrides no deliberate choice, and the matrix's explicit combos
+            // are untouched.
+            const auto declared = k < g.widgets.size() ? g.widgets[k] : Widget::knob;
+            widgets.push_back (e.isDynamic() ? Layout::automaticWidget (e) : declared);
         }
         if (filtered.empty())
             continue;

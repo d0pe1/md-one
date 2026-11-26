@@ -1234,6 +1234,127 @@ static void testLabelReferenceMoves()
     CHECK (d[i].labelFor (2) == "2");
     CHECK (d[i].valueText (2) == "2%");
 }
+
+// A banded label set, which the plain `eset` helper above cannot write: one
+// extra LEADING byte per member, the lowest control value that selects it.
+// REVERB ROOM is four items spread over 128 steps and is the real case.
+static void bandedEset (std::vector<uint8_t>& s, int id, int total,
+                        std::vector<std::pair<int, const char*>> members)
+{
+    std::vector<uint8_t> p { (uint8_t) id, (uint8_t) fm1::kEsetBanded,
+                             (uint8_t) total, 0, (uint8_t) members.size() };
+    for (const auto& m : members)
+    {
+        p.push_back ((uint8_t) m.first);
+        const size_t k = std::strlen (m.second);
+        p.push_back ((uint8_t) k);
+        p.insert (p.end(), m.second, m.second + k);
+    }
+    s.push_back (0x04);
+    s.push_back ((uint8_t) p.size());
+    s.insert (s.end(), p.begin(), p.end());
+}
+
+// AND THE WIDGET HAS TO MOVE WITH IT.
+//
+// Everything above tests the DIRECTORY, and the directory was never the
+// problem: names, label sets, value sets and inert flags all followed the
+// loaded type correctly. What did not follow was the thing drawn on screen.
+//
+// Layout::build resolves Widget::automatic ONCE, when the editor's tabs are
+// built, and stores the answer in Group::widgets. SynthPage::rebuild swaps in
+// the new directory and re-runs buildControls, so every one of those correct
+// values was read again -- against a widget list nobody had recomputed. An FX
+// slot therefore kept the widget the FIRST-SEEN effect gave it: a ROOM
+// drop-down stayed a drop-down over DELAY TIME, filled from an entry that no
+// longer had labels, so it showed nothing and had no unit box at all. The
+// inert flags DID move, so the demoted tail re-packed underneath and the whole
+// group visibly shifted around the wrong widgets.
+//
+// This is the assertion the page now makes for any entry the DEVICE flagged
+// dynamic. It lives here rather than beside the page because Fm1SynthPages.cpp
+// needs JUCE and this binary deliberately does not.
+static void testWidgetFollowsTheLoadedType()
+{
+    std::printf ("\nand the WIDGET follows the loaded type, not the first one seen\n");
+
+    // FX1 under REVERB. Slot 10 is ROOM -- four bands over 128 steps, which is
+    // a drop-down -- and slot 11 is DECAY, a plain reading, which is a knob.
+    std::vector<uint8_t> s;
+    layout (s);
+    blockRec (s, 5, 0, 0, 4, 25, "FX");
+    bandedEset (s, 7, 4, { { 0, "SMALL" }, { 32, "MED" }, { 64, "LARGE" }, { 96, "HALL" } });
+    vsetRec (s, kPct, 0, 1, 0, 1, false, "%", pctVals());
+    vsetRec (s, kDms, 0, 11, 3, 4, false, "ms", msVals());
+    ctrlSets (s, 5, 0,  9, 127, 127, 1, 0x01, 200, "MIX",  0, kPct);
+    ctrlSets (s, 5, 0, 10, 127,  64, 9, 0x01, 201, "ROOM", 7, 0);
+    ctrlSets (s, 5, 0, 11, 127,  64, 1, 0x01, 202, "DECAY", 0, kPct);
+
+    fm1::ParameterDirectory d;
+    CHECK (d.buildFromDescriptors (realInfo(), s));
+    const int room  = d.indexForAddress ({ 5, 0, 10 });
+    const int decay = d.indexForAddress ({ 5, 0, 11 });
+    CHECK (room >= 0 && decay >= 0);
+    CHECK (d[room].isDynamic() && d[decay].isDynamic());
+
+    // What the page would draw, by the same call buildControls makes.
+    CHECK (fm1::Layout::automaticWidget (d[room])  == fm1::Widget::combo);
+    CHECK (fm1::Layout::automaticWidget (d[decay]) == fm1::Widget::knob);
+    SHOW ("S10 ROOM   @70", d[room].labelFor (70));
+    CHECK (d[room].labelFor (70) == "LARGE");
+    CHECK (d[room].isBanded());
+
+    // THE LAYOUT'S FROZEN ANSWER, taken now, exactly as Layout::build takes it
+    // when the tabs are first built.
+    fm1::Layout lay;
+    lay.build (d);
+    const auto frozenRoom  = fm1::Layout::automaticWidget (d[room]);
+    const auto frozenDecay = fm1::Layout::automaticWidget (d[decay]);
+
+    // SET TO DELAY. Slot 10 is TIME in milliseconds -- no labels at all -- and
+    // slot 11 is FEEDBK, a percentage. Same addresses, same ranges, same bytes.
+    std::vector<uint8_t> re;
+    blockRec (re, 5, 0, 0, 4, 25, "FX");
+    vsetRec (re, kPct, 0, 1, 0, 1, false, "%", pctVals());
+    vsetRec (re, kDms, 0, 11, 3, 4, false, "ms", msVals());
+    ctrlSets (re, 5, 0,  9, 127, 127, 1,  0x01, 200, "MIX",    0, kPct);
+    ctrlSets (re, 5, 0, 10, 127,  64, 11, 0x01, 201, "TIME",   0, kDms);
+    ctrlSets (re, 5, 0, 11, 127,  64, 1,  0x01, 202, "FEEDBK", 0, kPct);
+    bool rejected = true;
+    CHECK (d.mergeDescriptors (re, rejected) > 0);
+    CHECK (! rejected);
+
+    // The directory moved -- it always did.
+    CHECK (d[room].name == "TIME");
+    CHECK (! d[room].hasLabels());
+    CHECK (! d[room].isBanded());
+    SHOW ("S10 TIME   @70", d[room].valueText (70));
+    CHECK (d[room].valueText (70) == "80 ms");
+
+    // AND SO MUST THE WIDGET. A drop-down here is a box with nothing in it.
+    CHECK (fm1::Layout::automaticWidget (d[room])  == fm1::Widget::knob);
+    CHECK (fm1::Layout::automaticWidget (d[decay]) == fm1::Widget::knob);
+
+    // THE REGRESSION ITSELF: the frozen answer and the live one now disagree,
+    // which is precisely why the page may not use the frozen one. If this ever
+    // stops being true the test below has stopped testing anything.
+    CHECK (frozenRoom != fm1::Layout::automaticWidget (d[room]));
+    CHECK (frozenDecay == fm1::Layout::automaticWidget (d[decay]));
+
+    // AND BACK, because a drop-down that never returns is the same bug mirrored.
+    std::vector<uint8_t> back;
+    blockRec (back, 5, 0, 0, 4, 25, "FX");
+    bandedEset (back, 7, 4, { { 0, "SMALL" }, { 32, "MED" }, { 64, "LARGE" }, { 96, "HALL" } });
+    vsetRec (back, kPct, 0, 1, 0, 1, false, "%", pctVals());
+    ctrlSets (back, 5, 0,  9, 127, 127, 1, 0x01, 200, "MIX",   0, kPct);
+    ctrlSets (back, 5, 0, 10, 127,  64, 9, 0x01, 201, "ROOM",  7, 0);
+    ctrlSets (back, 5, 0, 11, 127,  64, 1, 0x01, 202, "DECAY", 0, kPct);
+    bool rej2 = true;
+    CHECK (d.mergeDescriptors (back, rej2) > 0);
+    CHECK (! rej2);
+    CHECK (fm1::Layout::automaticWidget (d[room]) == fm1::Widget::combo);
+    CHECK (d[room].isBanded() && d[room].labelFor (70) == "LARGE");
+}
 #undef SHOW
 } // namespace vsetmerge
 
@@ -1791,6 +1912,7 @@ int main()
     testRecallHoldsAndDoesNotSend();
     vsetmerge::testSlotKindMovesUnderTheReference();
     vsetmerge::testLabelReferenceMoves();
+    vsetmerge::testWidgetFollowsTheLoadedType();
     testLayout();
     testNoFeedbackLoop();
     testChangeFrame();
