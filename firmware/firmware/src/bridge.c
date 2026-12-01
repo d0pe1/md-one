@@ -1553,11 +1553,16 @@ static void br_subscribe(const uint8_t *b, uint32_t n)
  *
  * RAW TICKS, NOT A PERCENTAGE, for the load figures. A percentage needs a
  * budget, a budget needs the real block size and the real clock, and the
- * only clock this firmware can honestly name is the 24 MHz CRYSTAL behind
- * TIMER4 (hal/fm1_time.h). The 240 MHz core figure everything else is quoted
- * against is marked "[community]" in docs/HARDWARE_ARCHITECTURE.md and this
- * firmware sets no PLL -- drone_bench_measure_mips exists precisely because
- * nobody knows it. So the frame carries ticks, the frame count they were
+ * only clock this frame should REST on is the 24 MHz CRYSTAL behind TIMER4
+ * (hal/fm1_time.h), and that decision outlived the thing that prompted it.
+ * The core figure was "[community]" hearsay at 240 MHz when this was
+ * written; it is now read off PLL2 at 360 (hal/fm1_clk.h, 2026-12-01).
+ * Shipping ticks was right anyway, and more right than it knew: a 50%
+ * error in the core clock -- which is what had been sitting there all
+ * along -- would have passed straight through a percentage computed on
+ * either side of the cable, and every load figure this frame has ever
+ * carried is untouched by the correction. So the frame carries ticks, the
+ * frame count they were
  * spent on, the tick rate and the sample rate, and the host divides. It
  * computes the percentage with the SAME integer expression ui_draw_load
  * uses -- ticks * 441 / (2400 * n) -- so a number printed on the host and a

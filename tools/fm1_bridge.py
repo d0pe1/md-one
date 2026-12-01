@@ -763,9 +763,12 @@ def where(off, nfo, state=None):
 # The device side is br_telemetry in firmware/firmware/src/bridge.c, and the
 # argument for this shape is written out there. The short of it: the frame
 # carries RAW 24 MHz TICKS and the numbers needed to divide them, never a
-# percentage of a clock nobody has measured. The 240 MHz core figure the rest
-# of the repository quotes is marked "[community]" and this firmware sets no
-# PLL, so a budget derived from it would be a guess wearing a decimal point.
+# percentage derived from a core clock. That was written when the core
+# figure was "[community]" hearsay at 240 MHz; it has since been read off
+# PLL2 at 360 (firmware/hal/fm1_clk.h, 2026-12-01). The shape was right
+# regardless -- a 50% error in the clock would have passed straight through
+# a percentage computed on either side, and not one load figure this tool
+# has ever printed is affected by the correction.
 #
 # What IS trustworthy is TIMER4, free-running off the 24 MHz crystal, and the
 # 44100 Hz the DAC is clocked at. Both arrive in the frame rather than being

@@ -43,21 +43,49 @@ arithmetic our toolchain lacks, so Plaits **links** for the first time
 
 It links. It does not run.
 
-| Engine | cycles / 24-frame call | per 256-frame block | % budget |
-| --- | --- | --- | --- |
-| wavetable | 146,938 | 1,567,336 | **113%** |
-| virtual_analog | 172,597 | 1,841,033 | **132%** |
-| fm | 220,687 | 2,353,998 | **169%** |
+These are **emulator instruction counts**, and the honest way to read them is
+against the rate this chip can actually retire instructions — not against a
+cycle budget, because the emulator counts one cycle per instruction and the
+device does not.
 
-That is **one voice, free-running**, against the 1,393,152 cycles available
-for the entire instrument. The shipping four-voice engine — two filters, EQ,
-drive, AHDSR, patchbay and mixer — runs at **20.4%**.
+| Engine | insns / 24-frame call | per 256-frame block | **MIPS required** |
+| --- | --- | --- | --- |
+| wavetable | 146,938 | 1,567,336 | **270** |
+| virtual_analog | 172,597 | 1,841,033 | **317** |
+| fm | 220,687 | 2,353,998 | **405** |
+
+A 256-frame block is 5.804 ms, so 1,567,336 instructions inside one demands
+270 million instructions a second. **The device's measured ceiling is 204
+MIPS** — and that is the ALU loop, a dependency chain of register adds
+touching no memory at all, timed against the 24 MHz crystal on GLO ▸ BENCH.
+Put a memory round trip in the loop and it measures **86**.
+
+So Plaits' *cheapest* engine needs 1.3× more instruction throughput than the
+chip manages with zero memory traffic, and 3.1× what it manages with any.
+Soft-float Plaits, linking `libcompiler_rt.a`, will be nowhere near a
+register-only ceiling. That is **one voice, free-running**; the shipping
+four-voice engine — two filters, EQ, drive, AHDSR, patchbay and mixer — runs
+at **42% of wall-clock block time**, measured on the device.
+
+> **This table read "113% / 132% / 169% of budget" until 2026-12-01, and it
+> was a trap armed for the clock correction.** Those percentages divided an
+> *instruction* count by the *cycles* available at an assumed 240 MHz —
+> equating one with the other. The clock is 360 MHz
+> (`HARDWARE_ARCHITECTURE.md`), so rescaling the budget by 1.5× turns
+> wavetable's "113%" into "75%, fits with room to spare", which is the exact
+> opposite of what the measurement means. The MIPS form cannot be rescaled
+> wrongly because it names no clock at all. **Prefer it anywhere an emulator
+> count meets the device.**
+>
+> Two caveats the old table never carried: the 24-frame figure is
+> extrapolated 10.7× to a block, and Plaits was never vendored into `dsp/`
+> nor its probe committed, so none of this is reproducible in-tree today.
 
 The gap is the whole story:
 
 ```
-Braids, dearest shape  (HARMONICS)     45,139 cycles / voice / block
-Plaits, cheapest engine (wavetable) 1,567,336 cycles / voice / block
+Braids, dearest shape  (HARMONICS)     45,139 insns / voice / block
+Plaits, cheapest engine (wavetable) 1,567,336 insns / voice / block
                                         ~35x
 ```
 
@@ -76,7 +104,7 @@ number format — and on a chip with no FPU, that difference is everything.
   `strike_` flag set, documented above.
 * **The spread was sampled rather than assumed**: 1.5x between cheapest and
   dearest, against 3x across Braids' shapes. No spread rescues something that
-  starts at 113%.
+  starts at 270 MIPS against a 204 MIPS ceiling.
 * **stmlib's portable paths** were used (`-DTEST`), not its ARM inline
   assembly (`ssat`, `usat`, `vsqrt.f32`), which this chip cannot execute.
 * **The libm surface is tiny** and was not the obstacle: Plaits calls no libm
@@ -108,8 +136,8 @@ table above is the only thing worth keeping.
 
 ## FM, measured — what the chip was built for
 
-Plaits' `fm` engine costs 169% of budget for one voice. The thing it is
-*imitating* costs 3%.
+Plaits' `fm` engine needs 405 MIPS for one voice, against a measured ceiling
+of 204. The thing it is *imitating* needs about 8.
 
 Measured with `dsp/target/probe_fm.cc` via `scripts/measure-fm-cycles.sh`:
 `OPS` operators in a serial stack, the deepest one fed back into itself. A
@@ -130,8 +158,8 @@ skipped.
 > hardware on 2026-10-22 (`ROADMAP.md`). The stall falls entirely on code
 > that reads flash, and FM is almost nothing but sine-table lookup -- so
 > these numbers are the ones most likely to be wrong, in the direction of
-> being too good. At a Braids-like 3x, twelve 6-operator voices would be
-> ~113% of budget rather than 37.7%, and would not fit. It may stall less:
+> being too good. At a Braids-like 3x, twelve 6-operator voices would need
+> ~270 MIPS rather than ~90, and would not fit. It may stall less:
 > one small table with high locality is a kinder access pattern than
 > mip-mapped wavetables. **Nobody has measured it on the device.**
 
@@ -149,8 +177,12 @@ a six-operator FM voice             45,318 cycles / voice / block
 
 **A full DX7-class voice costs the same as one Braids shape.** And the stock
 FM-1 firmware's own configuration — 12 voices of 6 operators, 72 simultaneous
-operators — fits in **37.7%** of our budget, with the filters, EQ and patchbay
-still affordable on top.
+operators — comes to **~90 MIPS**, with the filters, EQ and patchbay still
+affordable on top. (This read "37.7% of budget" before the clock was
+corrected; see the warning on the Plaits table above for why an emulator
+count must not be quoted as a percentage of cycles. 90 MIPS against the
+device's measured 86 mixed / 204 register-only is the same caution the box
+below gives, stated in a unit that cannot be rescaled into optimism.)
 
 ### Why it is so cheap, when Braids is not
 
@@ -770,7 +802,8 @@ before believing the failure.
 flat pi32v2 image, runs it in fm1-emu, and subtracts a zero-block build from a
 64-block build so setup, `Init()`, the `.data` copy and the harness all cancel.
 
-The emulator clocks the AC791N at 240 MHz, one instruction per cycle, so
+The emulator counts one instruction per cycle -- the device averages ~2.9 at
+its real 360 MHz -- so
 retired instructions are the cycle estimate. **One block is 256 frames at
 44.1 kHz = 5.805 ms = 1,393,152 cycles.**
 

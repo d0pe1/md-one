@@ -253,12 +253,20 @@ uint8_t drone_bench_level(void) { return bench_level; }
 
 /* --- what speed is this chip actually running at? ------------------------
  *
- * Every cycle figure in this repository is quoted against 240 MHz, and
- * docs/HARDWARE_ARCHITECTURE.md marks that number "[community]" -- it is
- * hearsay, and this firmware never sets a PLL. The stock app does
- * (fm1-emu's isa-notes.md finds pll_clock_init in its CRT), so we run at
- * whatever the SPL happened to leave configured, which nobody has
- * measured.
+ * SETTLED, 2026-12-01: 360 MHz. hal/fm1_clk.h reads PLL2 and the BENCH page
+ * prints it beside these two figures as `268/360M`. This firmware still sets
+ * no PLL -- it inherits the boot loader's 360, which is above JieLi's rated
+ * 320 and is what every FM-1 in the field runs.
+ *
+ * THESE TWO LOOPS ARE WORTH MORE NOW THAN THEY WERE, not less. A timed loop
+ * only ever measures the PRODUCT `CPI x f_core`; while the clock was a
+ * guess the pair was degenerate and could be read either way -- which is
+ * precisely how hal/fm1_clk.h came to argue "199 MIPS at ~1.2 cycles an
+ * instruction, therefore 240 MHz", deriving a clock from an assumption
+ * about the one quantity nobody had measured. With f_core read from a
+ * register these numbers yield CPI instead of depending on it: ~204 MIPS on
+ * the ALU loop at 360 MHz is 1.77 cycles an instruction, ~86 on the mixed
+ * loop is 4.2.
  *
  * TIMER4 is the one clock we can trust: free-running from the 24 MHz
  * CRYSTAL (fm1_time.h), not divided from the core. So time a loop of known
@@ -275,32 +283,28 @@ uint8_t drone_bench_level(void) { return bench_level; }
  * The answer is MIPS, not MHz, and the loop is deliberately a MIX -- two
  * ALU operations and one memory round trip. A pure-register loop would
  * report the core's peak rate, which no real code ever sees; this is
- * closer to what the engine actually experiences. So a result near 240
- * means the clock is 240 MHz AND memory is nearly free, while a result
- * near 130 means either a slower clock or a cycle or two per access --
- * and the two can be told apart by what the figure does if a PLL is ever
- * configured.
+ * closer to what the engine actually experiences. At the measured 360 MHz
+ * its ~86 MIPS is 4.2 cycles an instruction -- a read-modify-write plus an
+ * unpredicted taken branch, which is ordinary -- against the ALU loop's
+ * 1.77. The two together are what a DSP block's real cost sits between.
  */
 #define BENCH_ITERS 200000u
 #define BENCH_IPI   3u          /* counted in the disassembly, see above */
 
 /* The UNROLLED counterpart, and the reason there are two of these.
  *
- * The mixed loop above measured 94.4 MIPS on the device. That single
- * number cannot say WHY: at 240 MHz it means 7.6 cycles for those three
- * instructions, which a read-modify-write plus an unpredicted taken branch
- * would explain; at 95 MHz it means one cycle each, which would mean the
- * clock is a quarter of what every figure in this repository assumes.
+ * The mixed loop above measures ~86 MIPS on the device, and that single
+ * number could not say WHY while the clock was unknown: a slow core and a
+ * fast one paying for memory look identical from one timed loop.
  *
  * Eight dependent register adds between branches amortise the branch and
- * touch no memory, so this one approaches the core's retire rate. The two
- * together separate the clock from the stalls:
- *
- *   both near 95     the core really is running at about 95-110 MHz, and
- *                    a PLL nobody configures is the largest win available
- *   this one much
- *   higher           the clock is high and the first loop was paying for
- *                    memory and branches, which is ordinary
+ * touch no memory, so this one approaches the core's retire rate, and the
+ * pair separates the stalls from the clock. It answered: ~204 against ~86
+ * is a factor of 2.4, so the first loop was paying for memory and branches
+ * and the core was never slow. The register read in hal/fm1_clk.h has
+ * since confirmed it from the other direction -- 360 MHz -- which turns
+ * these two figures from a question about the clock into an answer about
+ * CPI: 1.77 on the ALU loop, 4.2 on the mixed one.
  *
  * The adds are a dependency CHAIN on purpose -- a += b; b += c; ... -- so
  * the compiler cannot reorder them into something shorter, and the result

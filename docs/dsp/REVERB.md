@@ -1300,6 +1300,17 @@ and it is worth knowing where it is.
 
 The deciding section. Numbers, not adjectives.
 
+> **Do not rescale the budget constant below.** It is 1,393,152 because it
+> was computed at 240 MHz, and the core actually runs at **360**
+> (`docs/HARDWARE_ARCHITECTURE.md`, 2026-12-01). Every percentage in this
+> section is nevertheless **correct as it stands**: each is an *emulator
+> instruction count* over that constant, and the chain that turns it into a
+> device figure — multiply by 1.92 — cancels the constant exactly. Rescale
+> the budget to 2,089,728 and the four-channel case falls from "139.7%,
+> impossible" to "93.1%, fits", `FM1_RV_MAX = 2` stops looking justified,
+> and the cap comes out. It is justified. The hardware rows further down
+> are TIMER4 wall-clock and are the authority over all of it.
+
 **The accounting.** Budget is **1,393,152 cycles per 256-frame block** =
 **5,442 cycles per frame** (`docs/SIGNAL_PATH.md` §8). The reverb network runs
 at **half rate**, so there are **128 network samples per block** and a cost of

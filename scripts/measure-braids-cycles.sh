@@ -10,7 +10,7 @@
 # render loop and without it -- runs both in fm1-emu, and subtracts. Setup,
 # Init(), the .data copy and the harness all cancel, leaving the render cost.
 #
-# The emulator clocks the AC791N at 240 MHz and one instruction per cycle, so
+# The emulator counts one instruction per cycle (the device averages ~2.9), so
 # retired instructions are the cycle estimate. That is OPTIMISTIC: real silicon
 # stalls on XIP flash reads (every Braids lookup table lives in flash), on RAM
 # contention with core 1, and on interrupts. Read the numbers as a lower bound
@@ -120,12 +120,23 @@ SHAPES=("$@")
 [ ${#SHAPES[@]} -eq 0 ] && SHAPES=(TRIPLE_SAW TRIPLE_SINE SAW_SWARM HARMONICS \
                                    BOWED FLUTED PLUCKED FILTERED_NOISE WAVETABLES)
 N=64
+# THE 240000000 IS DELIBERATELY NOT 360000000, AND MUST STAY.
+#
+# The core runs at 360 MHz (firmware/hal/fm1_clk.h, read off PLL2 on
+# 2026-12-01); this constant is not a statement about it. The column it
+# feeds divides an EMULATOR INSTRUCTION COUNT by it, and the only way
+# that column is ever turned into a device figure is to multiply by the
+# measured 1.92x -- which cancels this constant exactly. Change it to
+# 360000000 and every %BUDGET ever recorded in docs/ stops comparing,
+# while the device estimates derived from them silently drop by a third.
+# See the warning on the Plaits table in docs/BRAIDS_PORT.md for what
+# that rescaling does to a verdict.
 BUDGET=$(( 240000000 / 44100 * 256 ))
 
 build_common || exit 1
 
 echo "FM-1 audio block: 256 frames at 44.1 kHz = 5.805 ms"
-echo "240 MHz, 1 insn/cycle (optimistic) -> $BUDGET cycles per block"
+echo "1 insn/cycle (optimistic) -> $BUDGET normaliser; x1.92 for the device"
 echo
 printf '  %-16s %13s %9s %9s %8s\n' SHAPE CYCLES/BLOCK us/BLOCK '%BUDGET' VOICES
 printf '  %-16s %13s %9s %9s %8s\n' ---------------- ------------- --------- --------- --------

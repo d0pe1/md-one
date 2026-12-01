@@ -4,9 +4,13 @@ Compiled from `references/fm1-emu/docs/recon.md`, `references/FM-1-RE`,
 `references/lunar-modulator/docs/`, `references/dinghy/docs/`, and what our own
 toolchain run confirmed directly.
 
-**We own no FM-1 yet.** Everything below is from community reverse engineering
-or from our own emulator and compiler observations. Nothing here has been
-checked against a device by us. Confidence is marked per claim.
+**This opened "We own no FM-1 yet" for a long time after one arrived.** There
+is a device — `FM-1_971` — and the firmware in this repository runs on it, so
+anything here can now be checked rather than inherited. Much of the page still
+has not been: the marks below say which is which, and `[community]` means
+exactly what it says. **When a `[community]` claim turns out to matter, go and
+measure it.** The clock sat there as hearsay, wrong by half as much again,
+underneath every performance figure in the repository.
 
 | Mark | Meaning |
 | --- | --- |
@@ -20,13 +24,36 @@ checked against a device by us. Confidence is marked per claim.
 | --- | --- | --- |
 | SoC | JieLi (珠海杰理) **AC791N / WL82** | [community] |
 | CPU | **pi32v2**, JieLi's proprietary 32-bit ISA, **dual core** | [community] |
-| Clock | 240 MHz | [community] |
+| Clock | **360 MHz** SYS (HSB 180, LSB 60) | **[verified here]** |
 | Flash | **1 MB, single bank**, XIP mapped at `0x02000000` | [community] |
 | RAM | **512 KiB** at `0x01C00000` — see the map below | **[verified here]** |
 | FPU | **none** | **[verified here]** |
 | Debug | **no recovery button, no test pads, no debug header** | [community] |
 
 The embedded string `JL-BR22` is inherited library naming, **not** the SoC ID.
+
+> **The clock said 240 MHz here for months, as `[community]`, and it was
+> wrong by half as much again.** Read off `FM-1_971` on 2026-12-01 through
+> `hal/fm1_clk.h`, shown on GLO ▸ BENCH as `268/360M`: 24 MHz ÷ 12 = 2 MHz
+> reference, × 270 = 540 MHz VCO, × 2/3 = **360 MHz**. M-VAVE's own
+> unmodified `FM-1_015` package config says the same thing
+> (`SYS_CLK=360000000`), and three other projects read 360 off three other
+> units. JieLi *rates* the part at 320; the FM-1's boot loader overclocks it,
+> and every unit in the field ships that way.
+>
+> **Where the 240 came from**, because it is instructive: FM-1-RE found the
+> stock CRT calling `pll_clock_init(24000000, 240000000, 0, 0)`. That call is
+> never reached (`callers=0`, its own disconnected component in their
+> callgraph), it programs the **USB** PLL at `0x16A00` rather than the system
+> PLL2 at `0x119AC`, and its feedback field is `mhz * 2 - 2`, so the figure in
+> it is a 480 MHz USB VCO. Three errors stacked, and our own HAL then read
+> that same USB register, got the 0 it should have got, and called it a locked
+> SFR. **Nothing was locked and nothing was measured.**
+>
+> **Do not try to change it.** melodee shipped a 360 → 320 retune — the
+> *safe* direction, JieLi's own rated clock — and bricked units into mask-ROM
+> UBOOT behind a black screen, on exactly the units whose second core is
+> already marginal. Four releases to withdraw it. We run both cores.
 
 ### The RAM map
 
@@ -182,7 +209,7 @@ hand, are in **`FIRMWARE_SAFETY.md`**. Read that before connecting a device.
 * Any claim about **physical** behaviour — we have no device.
 * Whether the two unmodelled MMIO registers at `0x00013e08` / `0x00013e0c` that
   Dinghy hits ~15 000 times per 3 s matter on real silicon.
-* Actual cycle costs. Our benchmark is host-relative only; a 240 MHz pi32v2
+* Actual cycle costs. Our benchmark is host-relative only; a 360 MHz pi32v2
   figure needs `fm1_ticks()` on hardware or a cycle count from the emulator.
 * Whether the emulator's timing model is accurate enough that code tuned to its
   budget will meet the real ISR deadline.

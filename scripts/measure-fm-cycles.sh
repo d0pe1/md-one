@@ -40,6 +40,17 @@ CF="-target pi32v2 -Os -ffreestanding -nostdlib -fno-builtin -std=c99 -I$H"
     || { echo "fm1_osc.c failed:" >&2; head -8 "$W/e_osc.txt" >&2; exit 1; }
 
 BLOCKS=32
+# THE 240000000 IS DELIBERATELY NOT 360000000, AND MUST STAY.
+#
+# The core runs at 360 MHz (firmware/hal/fm1_clk.h, read off PLL2 on
+# 2026-12-01); this constant is not a statement about it. The column it
+# feeds divides an EMULATOR INSTRUCTION COUNT by it, and the only way
+# that column is ever turned into a device figure is to multiply by the
+# measured 1.92x -- which cancels this constant exactly. Change it to
+# 360000000 and every %BUDGET ever recorded in docs/ stops comparing,
+# while the device estimates derived from them silently drop by a third.
+# See the warning on the Plaits table in docs/BRAIDS_PORT.md for what
+# that rescaling does to a verdict.
 BUDGET=$(( 240000000 / 44100 * 256 ))
 
 run() {   # run <blocks> <ops> <feedback> <voices>
@@ -90,7 +101,7 @@ PY
 }
 
 echo "FM operator cost on pi32v2 -- 256-frame block, serial stack"
-echo "Budget: $BUDGET cycles/block (5.805 ms at 240 MHz)"
+echo "Budget: $BUDGET (a normaliser, not the clock; x1.92 for the device)"
 echo "For scale: the stock firmware runs 12 voices x 6 operators = 72."
 echo
 printf '  %-22s %12s %11s %9s %9s\n' CONFIGURATION 'CYC/BLOCK' 'PER VOICE' 'PER OP' '% BUDGET'

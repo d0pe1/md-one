@@ -19,7 +19,7 @@ owner supplied:
 |---|---|
 | CPU | **double-core** 32-bit RISC, *"Support FPU"* — see below |
 | cache | **32 KB I-cache 8-way, 24 KB D-cache 6-way** |
-| clock | **DC–320 MHz**; we measure ~240 |
+| clock | datasheet **DC–320 MHz**; the boot loader runs it at **360**, read not assumed |
 | interrupts | 128 vectored, four priority levels |
 | flash | the trailing `8` of `AC7911B8` is the part-number field for **8 Mbit = 1 MB** |
 
@@ -276,12 +276,34 @@ Useful measurement targets:
 
 Cycle measurement on real `pi32v2` goes through the emulator harness —
 `scripts/measure-drone-cycles.sh`, and ad-hoc ladder scripts in the session
-scratchpad. **The emulator is ~1.92× optimistic**; a device/emulator ratio of
-**1.90-1.96×** has been confirmed four times, and it is simply CYCLES PER
-INSTRUCTION. The BENCH page measures 199 MIPS on a register-only loop (core
-~240 MHz) and 94 on one with a memory round trip and a taken branch. Real
-DSP code averages about two cycles an instruction; the emulator counts one.
-Not fetch stalls, not a slow clock.
+scratchpad. **The emulator is ~1.92× optimistic**, and it is simply CYCLES PER
+INSTRUCTION: the emulator counts one, the device averages about **2.9**.
+The BENCH page measures ~204 MIPS on a register-only loop and ~86 on one
+with a memory round trip and a taken branch. Not fetch stalls, not a slow
+clock — **the core runs at 360 MHz**, read off PLL2 and shown on GLO ▸ BENCH
+as `268/360M`.
+
+> Two corrections live in that paragraph, both from 2026-12-01.
+>
+> **The CPI used to read "about two", because the clock was assumed to be
+> 240 MHz.** Only the PRODUCT `CPI × f_core` is measured — the two are
+> degenerate in every measurement this repo has ever taken — so fixing the
+> clock moves the CPI and nothing else. The 1.92× ratio itself is unaffected:
+> both of its inputs are wall-clock, the 240 MHz in the middle cancels, and
+> it remains valid as a predictor at any clock.
+>
+> **"Confirmed four times" was overstated.** One derivation is clean (device
+> 42% ÷ emulator 21.8% = 1.926). One is contaminated — its 75% is retracted
+> to 84% two hundred lines further down, and it divided a *two-core* reading
+> by a *single-core* count; redone it is 2.13×. One (1.96) has no derivation
+> anywhere in the tree. The band is real but wider and softer than it reads.
+>
+> **An emulator count must never be quoted as a percentage of cycles.** That
+> is what put "Plaits needs 113% of budget" in `BRAIDS_PORT.md`, which the
+> clock correction would have turned into "75%, fits" — the opposite of the
+> truth, because the numerator is instructions and the denominator cycles.
+> Quote **MIPS required** against the measured 204/86 instead; it names no
+> clock and so cannot be rescaled into optimism.
 
 ## THE PANEL WAS REORGANISED. READ THIS BEFORE TOUCHING THE UI.
 

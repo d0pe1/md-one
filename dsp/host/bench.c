@@ -3,7 +3,7 @@
  * Measure the shared oscillator against the firmware's real audio budget.
  *
  * app_audio() gets 256 frames and must finish well inside 5.8 ms; RULES.md
- * advises staying under half of that. The host is far faster than a 240 MHz
+ * advises staying under half of that. The host is far faster than a 360 MHz
  * pi32v2, so this does NOT predict target cost -- it gives a relative number
  * to track as the engine grows, and a per-voice figure to reason with.
  * The authoritative target measurement is fm1_ticks() on the device or a cycle

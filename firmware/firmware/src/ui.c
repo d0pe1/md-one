@@ -249,6 +249,22 @@ static void ui_u8(uint8_t v, char *s)
     s[3] = 0;
 }
 
+/* 1..4 digits, UNPADDED, and advancing the caller's cursor.
+ *
+ * ui_u8 above pads to three so a column keeps its width; this one is for a
+ * figure read once and compared against a number you already have in mind,
+ * where "0360" reads as a field width rather than a frequency. It also has
+ * to reach past 255: the PLL multiplier field is 268. */
+static void ui_unum(uint32_t v, char *s, uint32_t *i)
+{
+    char b[10];
+    uint32_t n = 0;
+
+    if (!v) { s[(*i)++] = '0'; return; }
+    while (v && n < sizeof b) { b[n++] = (char)('0' + v % 10u); v /= 10u; }
+    while (n) s[(*i)++] = b[--n];
+}
+
 static void ui_i16(int32_t v, char *s)
 {
     uint32_t i = 0;
@@ -1610,22 +1626,40 @@ static void ui_body_bench(void)
      * is where the rest of the diagnostics are. */
     ui_draw_uac(Y_BODY + 2 * BM_ROW);
 
-    /* What the chip actually runs at, measured against the 24 MHz crystal
-     * instead of assumed. Every cycle figure in this repository is quoted
-     * against a 240 MHz that docs/HARDWARE_ARCHITECTURE.md marks
-     * "[community]", and this firmware sets no PLL of its own. */
+    /* What the chip actually runs at: two instruction rates measured against
+     * the 24 MHz crystal, and the core clock READ rather than assumed.
+     *
+     * The clock half is `<multiplier>/<SYS>M`, raw field first on purpose.
+     * A decode of a register that is not answering manufactures a plausible
+     * frequency out of zeroes -- this page printed "PLL 24M" that way for
+     * months -- so the number the decode rests on goes on screen beside it.
+     * Expect 268/360M. A 0 on the left means believe nothing on the right.
+     *
+     * 28 of the 29 characters this row holds (232 px at 8 px a glyph). */
     i = 0; line[0] = 0;
     ui_str(line, &i, "MIX ");
     ui_mips(drone_bench_mips_x10(), line, &i);
     ui_str(line, &i, "ALU ");
     ui_mips(drone_bench_peak_x10(), line, &i);
+    {
+        uint32_t mhz = fm1_clk_sys_khz() / 1000u;
+        ui_unum(fm1_clk_mult_raw(), line, &i);
+        line[i++] = '/';
+        if (mhz) {
+            ui_unum(mhz, line, &i);
+            line[i++] = 'M';
+        } else {
+            ui_str(line, &i, "---");   /* a source this decode does not know */
+        }
+    }
     line[i] = 0;
     draw_text_box(8, Y_BODY + 3 * BM_ROW, 232, &FONT_S, line, C_ON, 0);
 
     /* THE SECOND CORE. This line used to show the PLL register raw, which
-     * reads 0 on this device and has said so for every build since -- it
-     * closed the clock question and then had nothing left to tell anybody.
-     * The ALU figure above answers that question now.
+     * read 0 for every build it shipped in -- because it was reading the USB
+     * PLL at 0x16A00, not the system PLL2 at 0x119AC. The zero was taken for
+     * a locked SFR and closed the clock question for months. The row above
+     * reads the right register and answers it properly now.
      *
      * What goes here instead is whether core 1 started, because there is
      * no other way to find out: it renders nothing yet, so a core that
@@ -1634,9 +1668,7 @@ static void ui_body_bench(void)
      * C1 is the breadcrumb the core itself writes: C1000001 from its entry
      * stub, C1000002 once it is in its own loop. 00000000 means it never
      * reached even the entry -- a different failure from reaching it and
-     * not answering, and the two want different fixes.
-     *
-     * fm1_clk_pll_raw() is still in hal/fm1_clk.h if it is ever wanted. */
+     * not answering, and the two want different fixes. */
     i = 0; line[0] = 0;
     {
         uint8_t cs = fm1_cpu1_state();
@@ -3269,7 +3301,7 @@ static void ui_body_fxrows(void)
  * comes from an emulator that counts instructions and calls them cycles;
  * this is the one that does not.
  *
- * fm1_ticks() runs at 24 MHz, a tenth of the CPU clock, and the time
+ * fm1_ticks() runs at 24 MHz, a fifteenth of the 360 MHz core, and the time
  * available for n frames is n/44100 seconds. So
  *
  *     percent = 100 * (ticks / 24e6) / (n / 44100)

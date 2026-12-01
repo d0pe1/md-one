@@ -4,9 +4,11 @@
  *
  * Built as a flat probe image (references/fm1-emu/probes/harness) and run with
  *   fm1-emu --bin work/probe_braids_xip.bin --entry 0x02000120
- * which reports instructions retired. The emulator clocks the AC791N at
- * 240 MHz and one instruction per cycle, so retired instructions are our
- * cycle estimate.
+ * which reports instructions retired at one instruction per cycle. The
+ * device averages about 2.9 cycles an instruction at its real 360 MHz, so
+ * these counts are INSTRUCTIONS and must not be read as a fraction of a
+ * cycle budget -- see the warning on the Plaits table in
+ * docs/BRAIDS_PORT.md for what that conflation does to a verdict.
  *
  * Cost is isolated by building twice with different BLOCKS and subtracting,
  * so table setup, Init() and the harness cancel out:

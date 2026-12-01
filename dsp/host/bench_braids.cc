@@ -3,7 +3,7 @@
  * What does a Braids voice cost, relative to the FM-1's audio budget?
  *
  * app_audio() gets 256 frames and 5.8 ms, and RULES.md advises staying under
- * half of that. The host is far faster than a 240 MHz pi32v2, so these are
+ * half of that. The host is far faster than a 360 MHz pi32v2, so these are
  * RELATIVE figures: they rank shapes against each other and against our own
  * oscillator, and show how cost scales with voice count. They do not predict
  * the device. See docs/OPEN_QUESTIONS.md Q2.
@@ -72,7 +72,7 @@ int main(void)
 {
     printf("Braids voices against the FM-1 audio block (%u frames, %.2f ms)\n",
            BLOCK, BUDGET_US / 1000.0);
-    printf("HOST timings -- relative only, not a prediction for 240 MHz pi32v2\n\n");
+    printf("HOST timings -- relative only, not a prediction for 360 MHz pi32v2\n\n");
     printf("  %-16s %10s %10s %10s\n", "shape", "1 voice", "4 voices", "x4 scale");
     printf("  %-16s %10s %10s %10s\n", "----------------", "--------", "--------", "--------");
 

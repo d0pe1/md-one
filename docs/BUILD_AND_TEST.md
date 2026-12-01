@@ -121,7 +121,7 @@ static footprint: osc 8 B/voice, block buffer 512 B
 ```
 
 **Do not read these as device numbers.** A desktop x86 core is far faster than
-a 240 MHz pi32v2. The value is the trend as the engine grows, and 8 bytes per
+a 360 MHz pi32v2. The value is the trend as the engine grows, and 8 bytes per
 voice is a real figure.
 
 ### `make target` — passed

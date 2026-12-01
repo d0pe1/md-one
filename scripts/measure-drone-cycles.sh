@@ -96,6 +96,17 @@ PY
 }
 
 N=32
+# THE 240000000 IS DELIBERATELY NOT 360000000, AND MUST STAY.
+#
+# The core runs at 360 MHz (firmware/hal/fm1_clk.h, read off PLL2 on
+# 2026-12-01); this constant is not a statement about it. The column it
+# feeds divides an EMULATOR INSTRUCTION COUNT by it, and the only way
+# that column is ever turned into a device figure is to multiply by the
+# measured 1.92x -- which cancels this constant exactly. Change it to
+# 360000000 and every %BUDGET ever recorded in docs/ stops comparing,
+# while the device estimates derived from them silently drop by a third.
+# See the warning on the Plaits table in docs/BRAIDS_PORT.md for what
+# that rescaling does to a verdict.
 BUDGET=$(( 240000000 / 44100 * 256 ))
 
 echo
