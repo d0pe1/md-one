@@ -107,6 +107,10 @@ extern "C" int main(void);
 extern "C" {
 extern uint32_t _data_start[], _data_end[], _data_load[];
 extern uint32_t _bss_start[], _bss_end[];
+/* dsp/target/probe.ld claims .ctors and .init_array inside .data now; see the
+ * comment there for what they were doing before. */
+extern void (*_ctors_start[])(void), (*_ctors_end[])(void);
+extern void (*_init_array_start[])(void), (*_init_array_end[])(void);
 }
 
 extern "C" int main(void)
@@ -120,6 +124,16 @@ extern "C" int main(void)
         while (d < _data_end) *d++ = *s++;
         for (uint32_t *b = _bss_start; b < _bss_end; b++) *b = 0;
     }
+
+    /* RUN THE GLOBAL CONSTRUCTORS. crt0 does not, and Braids never needed it;
+     * Plaits' resonators do. .init_array runs forward and .ctors backward,
+     * which is the convention each was defined with -- there is one entry
+     * here so the order is academic, and it is written correctly anyway
+     * because the next engine may have two. */
+    for (void (**f)(void) = _init_array_start; f < _init_array_end; ++f)
+        (*f)();
+    for (void (**f)(void) = _ctors_end; f-- > _ctors_start; )
+        (*f)();
 
     stmlib::BufferAllocator allocator(arena, sizeof arena);
     engine.Init(&allocator);

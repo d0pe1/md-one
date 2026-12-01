@@ -106,7 +106,7 @@ those becomes **one instruction**. Re-measured with
 | virtual_analog | 172,597 | **9,046** | 19.1× | **17** | 317 |
 | fm | 220,687 | **13,178** | 16.7× | **24** | 405 |
 | string | — | **12,486** | — | **23** | — |
-| modal | — | *unmeasured* | — | — | — |
+| modal | — | **17,629** | — | **32** | — |
 
 against the device's measured **204 MIPS** register-only and **86** with a
 memory round trip. **Every one of them fits, with room to spare.**
@@ -118,9 +118,25 @@ matters: it proves the probe measures what the original measured, that the
 engine is doing real work rather than cheaply rendering silence, and
 therefore that the hardware-float column is real.
 
-**`modal` is recorded as unmeasured, not as a dash.** It halts with "core 0
-jumped to 0x00000000" at every arena size up to 32 KiB, so the fault is not
-the allocator and is not understood. The other four measure.
+**`modal` halted until the harness was fixed, and the fix matters more than
+the engine.** `dsp/target/probe.ld` claimed no `.ctors`, so the linker placed
+it as an **orphan section**: inside RAM, but outside `_data_start.._data_end`
+and outside `.bss` — neither loaded from flash nor zeroed — and crt0 never ran
+it either. Braids has no global constructors and never noticed in seven weeks
+of probes.
+
+Plaits' two **resonator** engines have one each, and they failed differently:
+
+- `modal` called through the unconstructed object and halted with *"core 0
+  jumped to 0x00000000"*.
+- `string` **ran anyway and produced a number**, which is the worse failure of
+  the two. It happens to be the right number — 12,486 both before and after —
+  but that could not have been asserted before the fix, only observed after.
+
+`.ctors` and `.init_array` are now claimed inside `.data`, so the probe's
+existing copy loop carries them, and the probe runs them before `Init()`.
+Verified neutral for every other probe: Braids' HARMONICS measures 52,633
+instructions a block with the old linker script and the new one.
 
 **What this does and does not mean.** These are emulator instructions at one
 per cycle; the device averages ~2.9, so read them as a lower bound — but a

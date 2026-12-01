@@ -52,6 +52,30 @@ SECTIONS
         . = ALIGN(4);
         _data_start = .;
         *(.data*) *(.sdata*)
+
+        /* GLOBAL CONSTRUCTORS, AND THEY WERE AN ORPHAN SECTION UNTIL NOW.
+         *
+         * Nothing here claimed .ctors, so the linker placed it after .data
+         * on its own: inside the RAM region, but OUTSIDE _data_start.._data_end
+         * and outside .bss. So it was neither loaded from flash nor zeroed --
+         * it was whatever the RAM happened to hold -- and crt0 never ran it
+         * either. Braids has no global constructors and never noticed. Plaits'
+         * two RESONATOR engines have one each: `modal` halted with "core 0
+         * jumped to 0x00000000" and `string` ran on an unconstructed object
+         * and produced a number anyway, which is the worse of the two
+         * failures.
+         *
+         * Claimed INSIDE .data so the probe's existing copy loop carries it,
+         * with bounds so the probe can run them. */
+        . = ALIGN(4);
+        _ctors_start = .;
+        KEEP(*(SORT(.ctors*)))
+        _ctors_end = .;
+        . = ALIGN(4);
+        _init_array_start = .;
+        KEEP(*(SORT(.init_array*)))
+        _init_array_end = .;
+
         . = ALIGN(4);
         _data_end = .;
     } > RAM AT > XIP
