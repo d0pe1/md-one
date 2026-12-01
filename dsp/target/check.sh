@@ -61,8 +61,10 @@ for src in shared/*.c; do
     if [ -n "$bad" ]; then
         echo "FAIL (needs compiler runtime)"
         printf '%s\n' "$bad" | sed 's/^/    uses /'
-        echo "    -> no FPU and no libgcc on this chip; use fixed point, and"
-        echo "       shift instead of dividing 64-bit values (see docs/RULES.md)"
+        echo "    -> dsp/ is integer-only: no libgcc here, and the host tests"
+        echo "       compare bit-for-bit. (The chip DOES have an FPU -- see"
+        echo "       firmware/tools/build.py -- but dsp/ does not use it.)"
+        echo "       Shift instead of dividing 64-bit values (see docs/RULES.md)"
         fails=$((fails + 1))
         continue
     fi

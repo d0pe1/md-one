@@ -27,7 +27,7 @@ underneath every performance figure in the repository.
 | Clock | **360 MHz** SYS (HSB 180, LSB 60) | **[verified here]** |
 | Flash | **1 MB, single bank**, XIP mapped at `0x02000000` | [community] |
 | RAM | **512 KiB** at `0x01C00000` — see the map below | **[verified here]** |
-| FPU | **none** | **[verified here]** |
+| FPU | **single-precision, hardware, 2.84 cycles/op** | **[verified here]** |
 | Debug | **no recovery button, no test pads, no debug header** | [community] |
 
 The embedded string `JL-BR22` is inherited library naming, **not** the SoC ID.
@@ -54,6 +54,21 @@ The embedded string `JL-BR22` is inherited library naming, **not** the SoC ID.
 > *safe* direction, JieLi's own rated clock — and bricked units into mask-ROM
 > UBOOT behind a black screen, on exactly the units whose second core is
 > already marginal. Four releases to withdraw it. We run both cores.
+
+> **AND THE FPU ROW SAID `none`, ALSO AS `[verified here]`.** Same shape as
+> the clock, four rows up: a real observation, a wrong inference, and a
+> confidence mark that made it look settled. The observation was that a
+> `float` fails to link with `__addsf3` undefined. That is true of a chip
+> with no FPU **and** of a chip whose FPU the compiler was not told to emit,
+> and this is the second kind. `-mcpu=r3 -mfprev1` produces
+> `r0 = r0 + r1 (f)` — one instruction, divide included — and the device
+> measures **2.84 cycles an operation** against 1.77 for an integer ALU op
+> and 3.82 for an integer op that touches memory.
+>
+> Two `[verified here]` rows in this table were wrong at once, and both were
+> "we ran a test" standing in for "the test could distinguish the cases".
+> **A confidence mark records who looked, not whether the question was
+> answerable by what they looked at.**
 
 ### The RAM map
 

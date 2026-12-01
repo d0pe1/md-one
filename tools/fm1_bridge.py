@@ -775,7 +775,8 @@ def where(off, nfo, state=None):
 # written down here, so this tool cannot drift away from the firmware the way
 # a mirrored constant does.
 
-TELE_LEN = 169                   # BR_TELE_REV 7; a longer frame is a newer one
+TELE_LEN = 171                   # BR_TELE_REV 8; a longer frame is a newer one
+TELE_LEN_REV7 = 169              # what a rev-7 instrument sends
 TELE_LEN_REV6 = 158              # what a rev-6 instrument sends
 TELE_LEN_REV5 = 138              # what a rev-5 instrument sends
 TELE_LEN_REV4 = 106              # what a rev-4 instrument sends
@@ -891,8 +892,13 @@ def parse_tele(b):
         t[name] = int.from_bytes(b[off:off + width], "little")
     # rev 7: the modulator readings, keyed by name so a caller asks for
     # "LFO2" rather than for an offset.
-    if len(b) >= TELE_LEN:
+    if len(b) >= TELE_LEN_REV7:
         t["mods"] = {name: s8(b[off]) for name, off in TELE_MODS}
+    # rev 8: the FLOAT bench loop. The chip has an FPU -- it was switched
+    # off by a missing compiler flag rather than absent -- and this is the
+    # only number that says whether that is worth anything.
+    if len(b) >= TELE_LEN:
+        t["fpu_mips_x10"] = int.from_bytes(b[169:171], "little")
     return t
 
 
@@ -985,8 +991,11 @@ def bench_table(t, bench_names=None):
     out.append(sched_block(t))
     out.append("")
     out.append("  measured CPU: mixed loop %s MIPS, ALU loop %s MIPS "
-               "(no clock assumed)"
+               "(integer, no clock assumed)"
                % (fmt_x10(t["mips_x10"]), fmt_x10(t["alu_mips_x10"])))
+    if "fpu_mips_x10" in t:
+        out.append("  hardware FLOAT: %s MIPS on the same dependency chain, "
+                   "8 ops a pass" % fmt_x10(t["fpu_mips_x10"]))
     return "\n".join(out)
 
 

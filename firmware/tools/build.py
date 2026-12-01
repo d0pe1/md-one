@@ -37,7 +37,40 @@ APP_SLOT = fm1pkg_make.APP_SLOT
 LOADER_LOAD = 0x01C0A800
 LOADER_NAME = b"usb_hid_ota.bin"    # the file name the SPL looks for
 DOCKER_IMAGE = os.environ.get("JIELI_DOCKER_IMAGE", "debian:bookworm-slim")
-CFLAGS = ["-Os", "-ffunction-sections", "-fno-builtin", "-Wall", "-Wno-unused-function"]
+# THE FPU IS REAL AND WAS SWITCHED OFF, not absent.
+#
+# Every "no FPU" statement in this repository -- RULES.md rule 1,
+# HARDWARE_ARCHITECTURE.md's `[verified here]`, dsp/target/check.sh's advice --
+# rests on one observation: a float makes the link fail with __addsf3
+# undefined. The observation is true; the inference from it is not. A MISSING
+# FPU and a SWITCHED-OFF one produce the identical error, and the switch is an
+# undocumented JieLi clang flag:
+#
+#   clang -target pi32v2 -O2                 -c fptest.c  -> __addsf3 __mulsf3 __divsf3
+#   clang -target pi32v2 -mcpu=r3 -mfprev1 … -c fptest.c  -> no undefined symbols
+#
+# and the disassembly of the second is one instruction per operation:
+#
+#   fadd:  r0 = r0 + r1 (f)   rts
+#   fmul:  r0 = r0 * r1 (f)   rts
+#   fdiv:  r0 = r0 / r1 (f)   rts
+#
+# DIVIDE INCLUDED. Verified on this toolchain 2026-12-02. fm1-base ships the
+# same three flags; X0X found the flag first.
+#
+# -ffp-contract=off because there is no fused multiply-add here, and because
+# it is also what keeps a host render bit-comparable with the device.
+#
+# ENABLING THE FLAG FORCES NOTHING. Integer code compiles as before; what
+# changes is that a float is now ABLE to be a float instead of a link error.
+# dsp/ stays integer-only by its own rules, which are about portability and
+# determinism rather than about this chip's silicon.
+#
+# WHAT IS STILL UNMEASURED: throughput. One instruction is not one cycle, and
+# until the device says otherwise this buys a link, not a speed.
+FPU = ["-mcpu=r3", "-mfprev1", "-ffp-contract=off"]
+CFLAGS = ["-Os", "-ffunction-sections", "-fno-builtin", "-Wall", "-Wno-unused-function",
+          *FPU]
 LINE = re.compile(r"^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2} )+)\s*\t(.*)$")
 
 # SDK files of AC79NN_SDK_V1.2.1_2023-12-13 (the tested version)

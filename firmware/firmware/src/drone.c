@@ -318,11 +318,42 @@ uint8_t drone_bench_level(void) { return bench_level; }
  * Re-count after any compiler or flag change. */
 #define BENCH_UIPI   9u
 
+/* AND THE SAME CHAIN IN FLOAT, because the chip has an FPU after all.
+ *
+ * The no-float rule in RULES.md and the "[verified here] FPU none" in
+ * HARDWARE_ARCHITECTURE.md both rest on one observation -- a float fails to
+ * link with __addsf3 undefined -- and that observation cannot tell a MISSING
+ * FPU from a SWITCHED-OFF one. It is switched off: -mcpu=r3 -mfprev1 emits
+ * `r0 = r0 + r1 (f)`, one instruction, divide included.
+ *
+ * THAT BUYS A LINK, NOT A SPEED, and this loop is the difference. One
+ * instruction is not one cycle; an FPU that takes twenty cycles an operation
+ * is slower than the integer code it would replace, and nobody has asked
+ * this one. So: the same eight-deep dependency chain as the integer loop
+ * above, same iteration count, same timing against the crystal -- the two
+ * figures are directly comparable and their ratio IS the answer.
+ *
+ * THE CHAIN AVERAGES RATHER THAN ACCUMULATES. `a += b` eight times a pass
+ * for 100,000 passes reaches +inf long before the end, and inf arithmetic on
+ * an undocumented FPU may not cost what normal arithmetic costs -- the
+ * measurement would then be of a case no DSP code ever runs. `(a + b) * 0.5`
+ * converges on the mean instead: every operand stays near 1.0, normal,
+ * never denormal, never infinite, for as long as the loop runs.
+ *
+ * Two operations per statement, four statements, so EIGHT float ops a pass
+ * against the integer loop's eight adds. Re-count BENCH_FIPI in the
+ * disassembly after any compiler or flag change -- reading the C has given
+ * the wrong number twice in this function already. */
+#define BENCH_FITERS 100000u
+#define BENCH_FIPI   9u         /* 8 float ops + the fused decrement-and-branch */
+
 static uint32_t bench_mips_x10;
 static uint32_t bench_peak_x10;
+static uint32_t bench_fpu_x10;
 
 uint32_t drone_bench_mips_x10(void) { return bench_mips_x10; }
 uint32_t drone_bench_peak_x10(void) { return bench_peak_x10; }
+uint32_t drone_bench_fpu_x10(void) { return bench_fpu_x10; }
 
 void drone_bench_measure_mips(void)
 {
@@ -349,6 +380,23 @@ void drone_bench_measure_mips(void)
         sink = a + b + c + d;
         bench_peak_x10 = dt ? (BENCH_UITERS / 100u) * BENCH_UIPI * 24000u / dt
                             : 0u;
+    }
+
+    {
+        static volatile float fsink;
+        float a = 1.0f, b = 1.25f, c = 0.75f, d = 1.5f;
+        t0 = fm1_ticks();
+        for (i = 0; i < BENCH_FITERS; i++) {
+            a = (a + b) * 0.5f;
+            b = (b + c) * 0.5f;
+            c = (c + d) * 0.5f;
+            d = (d + a) * 0.5f;
+        }
+        dt = fm1_ticks() - t0;
+        fsink = a + b + c + d;
+        (void)fsink;
+        bench_fpu_x10 = dt ? (BENCH_FITERS / 100u) * BENCH_FIPI * 24000u / dt
+                           : 0u;
     }
 }
 

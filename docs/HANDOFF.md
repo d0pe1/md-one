@@ -23,13 +23,51 @@ owner supplied:
 | interrupts | 128 vectored, four priority levels |
 | flash | the trailing `8` of `AC7911B8` is the part-number field for **8 Mbit = 1 MB** |
 
-**The FPU is not reachable and the integer-only rule stands.** The datasheet
-says the core supports one; the toolchain cannot emit it. A float multiply,
-add, divide and even a float→int cast each compile to a library call —
-`__mulsf3`, `__addsf3`, `__divsf3`, `__fixsfsi` — which is exactly why
-JieLi's own stock firmware links those symbols out of its
-`libcompiler_rt.a`. Tested directly, not inferred. Do not relax rule 5 on
-the strength of a datasheet bullet.
+**THE FPU IS REAL, AND THIS PARAGRAPH USED TO SAY IT WAS NOT.** It read
+"the toolchain cannot emit it — tested directly, not inferred. Do not relax
+rule 5 on the strength of a datasheet bullet." The test was real and the
+inference from it was wrong, in exactly the shape of the clock mistake
+above: **a missing FPU and a switched-off FPU produce the identical link
+error.** `__addsf3` undefined means "this compiler did not emit hardware
+float", not "this chip has none.
+
+The switch is one undocumented JieLi clang flag. Verified on this toolchain
+2026-12-02:
+
+```
+clang -target pi32v2 -O2                        -> __addsf3 __mulsf3 __divsf3
+clang -target pi32v2 -mcpu=r3 -mfprev1 -ffp-contract=off  -> no undefined symbols
+
+fadd:  r0 = r0 + r1 (f)   rts        fdiv:  r0 = r0 / r1 (f)   rts
+```
+
+One instruction per operation, **divide included**. The datasheet bullet was
+right and we talked ourselves out of it.
+
+**AND IT IS FAST ENOUGH TO MATTER — measured on `FM-1_971`, telemetry rev 8:**
+
+| loop (8-deep dependency chain) | MIPS | cycles/op at 360 MHz |
+| --- | --- | --- |
+| integer, registers only | 203.8 | **1.77** |
+| **hardware float** (4 add + 4 mul) | **126.8** | **2.84** |
+| integer, with a memory round trip | 94.2 | 3.82 |
+
+A float operation costs about **1.6× an integer ALU operation**, and *less*
+than an integer operation that touches memory. Not 20×, which is the number
+that would have made this a curiosity.
+
+**WHAT THAT DOES NOT SAY.** The chain measures LATENCY, not throughput —
+independent operations may pipeline better. Divide is untested and is where
+float should win hardest, since integer divide is brutal. Single precision
+only; no doubles; no fused multiply-add (hence `-ffp-contract=off`, which is
+also what keeps a host render bit-comparable with the device). Float code is
+still code and still pays the ~3× XIP stall unless it lives in RAM. And
+nothing has been ported: these are the properties of the silicon, not a
+claim about the engine.
+
+`firmware/tools/build.py` carries the flags now. `dsp/` stays integer-only,
+but for its own reasons — portability and bit-exact host/device agreement —
+and not because the chip cannot.
 
 **The I-cache is why XIP was survivable** and why moving the audio path into
 RAM bought only ~8%: instructions were not being fetched over SPI one at a

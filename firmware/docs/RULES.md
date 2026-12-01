@@ -5,8 +5,12 @@ has habits. These are the ones that cost the SLOOP / sloopDX / zp12 people time;
 
 ## Integers only
 
-- **No `float`, no `double`.** There is no FPU and no libgcc to emulate one: the link fails. Use fixed point:
-  Q15 (a value times 32768) for levels, Q12 for gains, a 32-bit phase for oscillators.
+- **Fixed point by default — but the FPU is real.** This rule read "there is no FPU and no libgcc to emulate
+  one: the link fails". The link failure is real; the conclusion was not. `-mcpu=r3 -mfprev1` emits
+  `r0 = r0 + r1 (f)`, one instruction, divide included, and the device measures **2.84 cycles a float op**
+  against 1.77 for an integer ALU op (`docs/HANDOFF.md`). `firmware/tools/build.py` sets the flags.
+  Use fixed point — Q15 for levels, Q12 for gains, a 32-bit phase for oscillators — because it is what the
+  engine is written in and what the host tests compare bit-for-bit, not because a float cannot link.
 - **No 64-bit division.** `int64_t` multiplication is fine; `a / b` or `a % b` on 64-bit values needs
   `__udivdi3`, which is not there: the link fails. Shift instead, or divide 32-bit values.
 - **A division by zero does not crash.** It gives a wrong value (the trap is off, as SLOOP has it, because the

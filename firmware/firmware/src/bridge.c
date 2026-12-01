@@ -1716,7 +1716,7 @@ static void br_subscribe(const uint8_t *b, uint32_t n)
 /* 7: the eleven modulator readings at the end. Append-only, and the rev is
  * how a host knows whether to look -- an older plugin reads rev 6, stops
  * where rev 6 stopped, and never sees them. */
-#define BR_TELE_REV  7u
+#define BR_TELE_REV  8u
 #define BR_T_CLEAR   0x01u          /* zero the peaks AFTER sampling them */
 
 static uint32_t br_tele_ticks;      /* what the last TELEMETRY call cost */
@@ -1866,6 +1866,18 @@ static void br_telemetry(const uint8_t *b, uint32_t n)
         for (i = 0; i < FD_VOICES; i++)
             br_body[w++] = (uint8_t)(fm1_drone_src_value(FD_MD_SRC_ENV, i) >> 8);
     }
+
+    /* rev 8: THE FLOAT BENCH LOOP, and it goes HERE, at the very end.
+     *
+     * It went in beside its two integer siblings first, which is where it
+     * belongs by meaning and is the wrong place by protocol: every field
+     * after it shifted two bytes and the host read a 1,555,611-second
+     * uptime off a frame whose own revision byte said it should be
+     * trusted. APPEND-ONLY is the whole of the forward-compatibility
+     * contract -- a rev-7 host must read a rev-8 frame unchanged -- and
+     * "append" means at the end of the FRAME, not next to the related
+     * thing. The host joins them back up; the wire does not have to. */
+    w = br_w16(br_body, w, drone_bench_fpu_x10());   /* float loop, tenths */
 
     /* CLEARED AFTER SAMPLING, never instead of it. One round trip is then
      * both "what did the last window cost" and "start a new window", which
