@@ -89,6 +89,15 @@ stage "target probes"
 PF="-target pi32v2 -Os -ffreestanding -nostdlib -fno-builtin -fno-exceptions
     -fno-rtti -fno-threadsafe-statics -std=c++11
     -I$MI/shim -I$MI -I$MI/stmlib/.. -I$H -I$R/dsp/engine"
+# probe_plaits.cc needs three more things, and they are listed here rather
+# than excluded from the glob above: references/eurorack for Plaits itself
+# (references/ is already a dependency -- $H is in it), dsp/target/fpshim
+# for the <math.h> Braids never needed, -DTEST for stmlib's portable paths
+# instead of its ARM ssat/usat, and the FPU flags, without which every
+# float in it is a link error. A probe that cannot be compiled is a probe
+# that rots, which is what this loop exists to prevent.
+PF="$PF -I$R/references/eurorack -I$R/dsp/target/fpshim -DTEST
+    -mcpu=r3 -mfprev1 -ffp-contract=off"
 # Globbed, not listed. A named list is a list someone forgets to extend, and
 # the probe left off it is the one that rots -- which is the failure this
 # script exists to catch. probe_svf and probe_fm were both missing from the

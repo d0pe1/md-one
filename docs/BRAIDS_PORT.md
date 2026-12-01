@@ -67,19 +67,8 @@ register-only ceiling. That is **one voice, free-running**; the shipping
 four-voice engine — two filters, EQ, drive, AHDSR, patchbay and mixer — runs
 at **42% of wall-clock block time**, measured on the device.
 
-> **This table read "113% / 132% / 169% of budget" until 2026-12-01, and it
-> was a trap armed for the clock correction.** Those percentages divided an
-> *instruction* count by the *cycles* available at an assumed 240 MHz —
-> equating one with the other. The clock is 360 MHz
-> (`HARDWARE_ARCHITECTURE.md`), so rescaling the budget by 1.5× turns
-> wavetable's "113%" into "75%, fits with room to spare", which is the exact
-> opposite of what the measurement means. The MIPS form cannot be rescaled
-> wrongly because it names no clock at all. **Prefer it anywhere an emulator
-> count meets the device.**
->
-> Two caveats the old table never carried: the 24-frame figure is
-> extrapolated 10.7× to a block, and Plaits was never vendored into `dsp/`
-> nor its probe committed, so none of this is reproducible in-tree today.
+> **AND THE WHOLE TABLE IS VOID, because it measured SOFT float.** See below.
+> It is kept because what it got wrong is worth more than what it got right.
 
 The gap is the whole story:
 
@@ -91,6 +80,64 @@ Plaits, cheapest engine (wavetable) 1,567,336 insns / voice / block
 
 Same algorithm class, same chip, same harness. The only difference is the
 number format — and on a chip with no FPU, that difference is everything.
+
+### It links, it does not run — and that was the missing compiler flag
+
+**2026-12-02. The table above is void.** It linked `libcompiler_rt.a`, which
+is M-VAVE's **soft-float** library, so every `+` in it was a call. Those
+calls disassemble out of the SDK's own copy at:
+
+| helper | instructions |
+| --- | --- |
+| `__addsf3` | **130** |
+| `__mulsf3` | 99 |
+| `__divsf3` | 111 |
+| `__fixsfsi` | 24 |
+
+The chip has a hardware FPU — it was switched off by a missing compiler flag,
+not absent (`HARDWARE_ARCHITECTURE.md`) — and with `-mcpu=r3 -mfprev1` each of
+those becomes **one instruction**. Re-measured with
+`scripts/measure-plaits-cycles.sh`, same harness, same 24-frame call, same
+`-DTEST` portable stmlib paths:
+
+| engine | soft float | **hardware float** | ratio | **MIPS required** | was |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| wavetable | 147,594 | **9,137** | 16.2× | **17** | 270 |
+| virtual_analog | 172,597 | **9,046** | 19.1× | **17** | 317 |
+| fm | 220,687 | **13,178** | 16.7× | **24** | 405 |
+| string | — | **12,486** | — | **23** | — |
+| modal | — | *unmeasured* | — | — | — |
+
+against the device's measured **204 MIPS** register-only and **86** with a
+memory round trip. **Every one of them fits, with room to spare.**
+
+**The harness was validated by reproducing the number it overturns.** Run in
+`SOFT=1` mode it reports 147,594 instructions a call against the 146,938 this
+document has carried since 2026-10-17 — 0.45% apart. That is the check that
+matters: it proves the probe measures what the original measured, that the
+engine is doing real work rather than cheaply rendering silence, and
+therefore that the hardware-float column is real.
+
+**`modal` is recorded as unmeasured, not as a dash.** It halts with "core 0
+jumped to 0x00000000" at every arena size up to 32 KiB, so the fault is not
+the allocator and is not understood. The other four measure.
+
+**What this does and does not mean.** These are emulator instructions at one
+per cycle; the device averages ~2.9, so read them as a lower bound — but a
+lower bound 10× under the ceiling is still a different answer from
+"impossible". Nothing is ported: Plaits is built straight out of
+`references/eurorack`, not vendored, because measuring before porting is
+still the right order. `string` needs `fabsf` **inside** its sample loop,
+which `dsp/target/fpshim/fastmath.c` supplies as a sign-bit clear — a real
+port needs a real single-precision libm, which is the one genuine deliverable
+this leaves behind.
+
+> **The sentence this section replaces was "It links. It does not run."** It
+> was true, carefully measured, falsifiable, and it answered a question
+> nobody had asked: *how fast is Plaits when every float operation is a
+> hundred-instruction function call?* The port decision for the whole
+> instrument — Braids rather than Plaits, Rings, Elements or Clouds — rested
+> on it. Recurring bug family 8 does not only apply to tests.
 
 #### What was done to make the measurement falsifiable
 

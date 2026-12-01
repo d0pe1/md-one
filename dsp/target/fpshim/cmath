@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * SCRATCH. dsp/mi/shim/cmath exists for Braids, which needs no
+ * transcendentals and no M_PI. Plaits' resonators reach stmlib/dsp/filter.h,
+ * which spells its coefficient as float(M_PI) -- so the constant has to be
+ * visible, and the declarations with it. Shadows the Braids shim because
+ * dsp/build/fpshim is first on the include path.
+ */
+#ifndef FM1_FPSHIM_CMATH
+#define FM1_FPSHIM_CMATH
+#include "math.h"
+namespace std {
+using ::sqrtf; using ::fabsf; using ::floorf; using ::ceilf;
+using ::powf;  using ::expf;  using ::logf;   using ::log2f;
+using ::sinf;  using ::cosf;  using ::tanf;   using ::atanf; using ::atan2f;
+using ::tanhf; using ::fmodf; using ::copysignf;
+using ::sqrt;  using ::fabs;  using ::floor;  using ::ceil;
+using ::pow;   using ::exp;   using ::log;    using ::sin; using ::cos;
+using ::tan;   using ::atan;  using ::atan2;
+}
+#endif
