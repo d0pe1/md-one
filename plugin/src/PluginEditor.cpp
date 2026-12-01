@@ -3381,6 +3381,33 @@ void Fm1BridgeEditor::buildSynthTabs()
             tabs.addTab (String (t.name), bg, page, true);
         }
     }
+
+    // THE RAIL, built last because it is not a tab and does not care which
+    // ones exist. A click asks the shell to go and edit that modulator; the
+    // rail itself has no idea the tab bar is there.
+    rail = std::make_unique<fm1::ModRail> (proc.parameterDirectory(), lookup);
+    rail->onPick = [this] (const String& m) { openModulatorTab (m); };
+    addAndMakeVisible (rail.get());
+}
+
+// THE ONE PLACE THAT KNOWS BOTH HALVES. The rail names a modulator, the MOD
+// page knows how to open one, and neither needs to know about the other.
+//
+// Which tab is MOD is asked of the pages rather than of a string: a ModPage
+// that has no table is the modulator half (ModPage::hasTable is the same
+// branch internally), so a rename of the tab does not break this.
+void Fm1BridgeEditor::openModulatorTab (const String& modulator)
+{
+    for (int i = 0; i < tabs.getNumTabs(); ++i)
+    {
+        auto* page = dynamic_cast<fm1::ModPage*> (tabs.getTabContentComponent (i));
+        if (page == nullptr || ! page->editsModulators())
+            continue;
+        tabs.setCurrentTabIndex (i);
+        page->openModulator (modulator);
+        rail->setActive (modulator);
+        return;
+    }
 }
 
 Fm1BridgeEditor::~Fm1BridgeEditor()
@@ -3408,6 +3435,11 @@ void Fm1BridgeEditor::resized()
     // plugin and the instrument are telling two different stories.
     if (heldBar->isVisible())
         heldBar->setBounds (r.removeFromTop (40));
+
+    // THE RAIL TAKES ITS HEIGHT FROM ITS OWN CONTENT, and takes it from the
+    // BOTTOM so the tab bar stays welded to the page it labels.
+    if (rail != nullptr && ! rail->isEmpty())
+        rail->setBounds (r.removeFromBottom (rail->heightFor (r.getWidth())));
 
     tabs.setBounds (r);
     overlay->setBounds (r);
@@ -3589,6 +3621,11 @@ void Fm1BridgeEditor::refresh()
     for (auto* p : modPages)
         p->refreshCaptions();
 
+    // The rail on the same tick and for the same reason: a row count moves
+    // when the matrix does, and a shape moves when the panel does.
+    if (rail != nullptr)
+        rail->refresh();
+
     // A LABEL SET moving is more than a caption: a drop-down's items are
     // filled when it is built, so the matrix's target list has to be rebuilt
     // rather than relabelled. Only on a real change -- the generation counter
@@ -3605,6 +3642,13 @@ void Fm1BridgeEditor::refresh()
                 p->rebuild (live);
             for (auto* p : modPages)
                 p->rebuild (live);
+            // Same contract: the rail holds references into the directory's
+            // entries, so a re-walk tears it down and rebuilds it too.
+            if (rail != nullptr)
+            {
+                rail->rebuild (live);
+                resized();          // its height follows its chip count
+            }
         }
     }
 }

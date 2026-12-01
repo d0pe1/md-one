@@ -71,6 +71,11 @@ namespace fm1
 // this one and the two cannot include each other.
 using ParameterLookup = std::function<Fm1Parameter* (const Address&)>;
 
+// One modulator, drawn: hue, name, row count, and a thumbnail of its own
+// shape. Defined in Fm1ModPage.cpp and shared by ModPage's strip and by the
+// persistent ModRail below, so the two can never drift apart.
+class ModChip;
+
 class ModPage final : public juce::Component
 {
 public:
@@ -100,9 +105,34 @@ public:
     // directory's entries, so it is torn down and rebuilt.
     void rebuild (const ParameterDirectory&);
 
+    // IS THIS THE MODULATOR HALF? Asked by the shell so it can find the page
+    // that knows how to open one, WITHOUT matching on the tab's name -- the
+    // same branch this class already takes internally, exposed rather than a
+    // second rule that could come to disagree with it.
+    bool editsModulators() const;
+
+    // Open one, by name, because something outside picked it. A no-op on the
+    // half that has no editor, and on a name this device does not publish.
+    void openModulator (const juce::String& name);
+
+    // THE TWO THINGS A CHIP SAYS THAT ARE NOT ITS NAME, factored out because
+    // ModRail below says them too. Static, because neither depends on a page:
+    // both are questions about the DIRECTORY and the live parameter values,
+    // and a rail that computed either its own way would be a second answer
+    // waiting to disagree with this one.
+    static std::map<juce::String, int>
+        rowCountsBySource (const ParameterDirectory&, const ParameterLookup&);
+
+    // A modulator's own shape, drawn from its own parameters into `cell`.
+    // `entries` are its directory indices. An empty Path for a source with no
+    // shape to show -- DRIFT, VCA, VEL and the rest -- which is honest: there
+    // is nothing of theirs to draw.
+    static juce::Path thumbFor (const ParameterDirectory&, const ParameterLookup&,
+                                const std::vector<int>& entries,
+                                juce::Rectangle<float> cell);
+
 private:
     class Row;          // one line of the table: a slot, a run, or the crumb
-    class Chip;         // one modulator in the strip
     class ShapeView;    // the drawn LFO waveform or ADSHR contour
     class ModEditor;    // a chip's full editor: the drawing and its controls
     class Splitter;     // the draggable divide between table and modulators
@@ -148,7 +178,7 @@ private:
     // the ONLY way to reach a modulator.
     juce::Component tabBar;
     juce::Component strip;
-    std::vector<std::unique_ptr<Chip>> chips;
+    std::vector<std::unique_ptr<ModChip>> chips;
 
     juce::Viewport editorView;
     std::unique_ptr<ModEditor> editor;
@@ -181,6 +211,74 @@ private:
     bool stripFocusOff = false; // the focus toggle: table takes the whole page
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ModPage)
+};
+
+// THE RAIL: THE MODULATORS, ON EVERY PAGE.
+//
+// docs/PLUGIN_DESIGN.md section 10, step 10's strip, pulled forward because
+// step 11 needs something to drag FROM. The owner's words were "on serum the
+// modulators are kind of always visible, no matter what you edit, voices,
+// mixing, effects" -- and ours were visible on exactly the two tabs that are
+// already about modulation, which is the one place you do not need reminding.
+//
+// IT IS NOT A SECOND ModPage. It owns no editor, no table and no sub-tabs; it
+// is fourteen ModChips and nothing else. Clicking one does not edit it here --
+// there is no room and no reason -- it asks the shell to go to `MOD` and open
+// it, which is one click to the same place the sub-tab would have taken you.
+//
+// IT BUILDS FROM THE DIRECTORY, NOT FROM A TAB, for the reason ModPage's own
+// strip does (see buildStrip): the source enumeration lives on the matrix's
+// SOURCE control, and a rail that only saw one tab's groups would publish a
+// shorter list of sources than the instrument has. Having no Tab at all makes
+// that the only thing it CAN do, which is the right constraint to be under.
+//
+// THE COUNTS AND THE THUMBNAILS ARE ModPage's, through the two statics above.
+// A chip in the rail and the same chip on `MOD` cannot disagree, because
+// there is one function behind each of the three things a chip says.
+class ModRail final : public juce::Component
+{
+public:
+    ModRail (const ParameterDirectory&, ParameterLookup);
+    ~ModRail() override;
+
+    // The directory moved -- an FX TYPE change, or a whole re-walk. Same
+    // contract as ModPage::rebuild: everything here holds references into the
+    // directory's entries, so it is torn down and rebuilt.
+    void rebuild (const ParameterDirectory&);
+
+    // The editor's 8 Hz tick: row counts and shapes follow the device.
+    void refresh();
+
+    // No sources published -- a firmware too old to send label sets. The
+    // shell asks so it can give the height back to the pages instead.
+    bool isEmpty() const;
+
+    // Which modulator the MOD tab currently has open, so the rail can show it
+    // held. Empty when the user is anywhere else.
+    void setActive (const juce::String& modulator);
+
+    // Clicking a chip. The shell decides what that means; the rail does not
+    // know the tab bar exists.
+    std::function<void (const juce::String&)> onPick;
+
+    // How tall the rail wants to be at this width -- one row of chips when
+    // they fit, wrapping when they do not. The shell asks before it lays out,
+    // so the rail never silently eats a page's height.
+    int heightFor (int width) const;
+
+    void resized() override;
+    void paint (juce::Graphics&) override;
+
+private:
+    void build();
+    int  flow (int width, bool place);
+
+    ParameterDirectory dir;
+    ParameterLookup lookup;
+    std::vector<std::unique_ptr<ModChip>> chips;
+    juce::String active;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ModRail)
 };
 
 } // namespace fm1

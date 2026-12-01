@@ -25,6 +25,9 @@ constexpr int kSrc = 0, kTgt = 1, kCrv = 2, kAmt = 3, kSlotControls = 4;
 constexpr int kRowH = 28, kSpacerH = 20, kCrumbH = 18;
 constexpr int kHeaderH = 22, kSplitH = 8;
 constexpr int kChipH = 26, kChipGap = 4, kChipW = 86;
+// The rail's own inset. Its own constant because the rail is a seam in the
+// window frame, not a group box, and must not inherit a page's padding.
+constexpr int kRailPad = 5;
 constexpr int kCellW = 82, kCellH = 84;
 constexpr int kMinTableH = kRowH * 2;
 
@@ -1276,10 +1279,16 @@ private:
 // running, which you assumed; the count says whether it is connected to
 // anything, which you frequently got wrong.
 
-class ModPage::Chip final : public Button
+// ONE CHIP, TWO HOMES. This was ModPage::Chip, private to the page that
+// invented it. It is at namespace scope now because the RAIL shows the same
+// fourteen modulators on every tab and must draw them the same way -- a
+// second chip that merely looked similar would drift the first time either
+// was touched, and the hue/row-count/thumbnail trio is the whole of what a
+// chip says. ModPage still owns the sub-tab styling; the rail never sets it.
+class ModChip final : public Button
 {
 public:
-    Chip (const String& modName, bool isEditable)
+    ModChip (const String& modName, bool isEditable)
         : Button (modName), name (modName), editable (isEditable),
           hue (sourceHue (modName))
     {
@@ -1405,7 +1414,7 @@ private:
     bool chosen = false;
     bool tabbed = false;
 
-    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Chip)
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ModChip)
 };
 
 // ===========================================================================
@@ -1706,7 +1715,7 @@ void ModPage::buildStrip()
     for (const auto& label : names)
     {
         const bool editable = modulators.find (label) != modulators.end();
-        auto chip = std::make_unique<Chip> (label, editable);
+        auto chip = std::make_unique<ModChip> (label, editable);
 
         // NOT EDITABLE HERE IS NOT THE SAME AS NOT EDITABLE. VCA is a source
         // in the device's own enumeration whose five controls are VOICE
@@ -1721,43 +1730,8 @@ void ModPage::buildStrip()
         // parameters, so a chip is never a picture of something the device is
         // not set to.
         if (editable)
-        {
-            std::map<String, ShapeView::Role> roles;
-            for (int idx : modulators[label].entries)
-            {
-                const auto& e = dir[idx];
-                ShapeView::Role r;
-                r.p = lookup (e.addr);
-                r.e = &e;
-                if (r.p != nullptr)
-                    roles[roleOf (e)] = r;
-            }
-            ShapeView probe (roles, sourceHue (label));
-            const Rectangle<float> cell (0.0f, 0.0f, Chip::kThumbW, Chip::kThumbH);
-            if (probe.shapeKind() == ShapeView::Kind::lfo)
-            {
-                LfoShape s;
-                if (roles.count ("MODE")) s.mode = roles["MODE"].label().toUpperCase();
-                if (roles.count ("POL"))  s.pol = roles["POL"].label().toUpperCase();
-                if (roles.count ("SLEW")) s.slew = roles["SLEW"].unit();
-                if (roles.count ("ENERGY")) s.energy = roles["ENERGY"].unit();
-                chip->setThumb (lfoPath (sampleLfo (s, 48, 2.0f, false), cell));
-            }
-            else if (probe.shapeKind() == ShapeView::Kind::envelope)
-            {
-                EnvShape e;
-                auto u = [&roles] (const char* k) {
-                    const auto it = roles.find (k);
-                    return it == roles.end() ? 0.0f : it->second.unit();
-                };
-                e.a = u ("ATT") + u ("ATK");
-                e.h = u ("HOLD");
-                e.d = u ("DEC");
-                e.s = u ("SUS");
-                e.r = u ("REL");
-                chip->setThumb (envPath (e, cell));
-            }
-        }
+            chip->setThumb (thumbFor (dir, lookup, modulators[label].entries,
+                                      { 0.0f, 0.0f, ModChip::kThumbW, ModChip::kThumbH }));
 
         auto* raw = chip.get();
         chip->onClick = [this, raw] { selectModulator (raw->modulator()); };
@@ -1815,7 +1789,8 @@ void ModPage::selectModulator (const String& name)
 // fact section 9 put in the place of an indicator ring. A page that dropped it
 // the moment the table moved would have told you every modulator drives
 // nothing, which is a different claim and usually a false one.
-std::map<String, int> ModPage::countBySource() const
+std::map<String, int> ModPage::rowCountsBySource (const ParameterDirectory& dir,
+                                                  const ParameterLookup& lookup)
 {
     std::map<String, int> counts;
     for (int i = 0; i < static_cast<int> (dir.size()); ++i)
@@ -1831,6 +1806,63 @@ std::map<String, int> ModPage::countBySource() const
         }
     }
     return counts;
+}
+
+std::map<String, int> ModPage::countBySource() const
+{
+    return rowCountsBySource (dir, lookup);
+}
+
+bool ModPage::editsModulators() const { return ! hasTable(); }
+
+void ModPage::openModulator (const String& name)
+{
+    if (! hasTable())
+        selectModulator (name);
+}
+
+// The thumbnail block that used to sit inline in buildStrip. Unchanged apart
+// from taking its inputs as arguments, so a chip in the rail is drawn by the
+// same code that draws one on MOD.
+Path ModPage::thumbFor (const ParameterDirectory& dir, const ParameterLookup& lookup,
+                        const std::vector<int>& entries, Rectangle<float> cell)
+{
+    std::map<String, ShapeView::Role> roles;
+    for (int idx : entries)
+    {
+        const auto& e = dir[idx];
+        ShapeView::Role r;
+        r.p = lookup (e.addr);
+        r.e = &e;
+        if (r.p != nullptr)
+            roles[roleOf (e)] = r;
+    }
+
+    ShapeView probe (roles, Colours::white);   // constructed only to be asked
+    if (probe.shapeKind() == ShapeView::Kind::lfo)
+    {
+        LfoShape s;
+        if (roles.count ("MODE")) s.mode = roles["MODE"].label().toUpperCase();
+        if (roles.count ("POL"))  s.pol = roles["POL"].label().toUpperCase();
+        if (roles.count ("SLEW")) s.slew = roles["SLEW"].unit();
+        if (roles.count ("ENERGY")) s.energy = roles["ENERGY"].unit();
+        return lfoPath (sampleLfo (s, 48, 2.0f, false), cell);
+    }
+    if (probe.shapeKind() == ShapeView::Kind::envelope)
+    {
+        EnvShape e;
+        auto u = [&roles] (const char* k) {
+            const auto it = roles.find (k);
+            return it == roles.end() ? 0.0f : it->second.unit();
+        };
+        e.a = u ("ATT") + u ("ATK");
+        e.h = u ("HOLD");
+        e.d = u ("DEC");
+        e.s = u ("SUS");
+        e.r = u ("REL");
+        return envPath (e, cell);
+    }
+    return {};
 }
 
 void ModPage::updateRowCounts()
@@ -1940,7 +1972,7 @@ int ModPage::layOutTable (int w)
 // one click each and the one you are on is the one with the bar under it.
 int ModPage::layOutTabs (int width, bool place)
 {
-    std::vector<Chip*> tabs;
+    std::vector<ModChip*> tabs;
     for (auto& c : chips)
         if (c->isEditable())
             tabs.push_back (c.get());
@@ -1971,7 +2003,7 @@ int ModPage::layOutTabs (int width, bool place)
 // chip was ever for.
 int ModPage::flowChips (int width, bool place)
 {
-    std::vector<Chip*> bare;
+    std::vector<ModChip*> bare;
     for (auto& c : chips)
         if (! c->isEditable())
             bare.push_back (c.get());
@@ -2163,6 +2195,148 @@ void ModPage::rebuild (const ParameterDirectory& d)
     strip.removeAllChildren();
     dir = d;
     build();
+}
+
+// --- the rail ---------------------------------------------------------------
+
+ModRail::ModRail (const ParameterDirectory& d, ParameterLookup lk)
+    : dir (d), lookup (std::move (lk))
+{
+    setInterceptsMouseClicks (false, true);   // the backing is not a target
+    build();
+}
+
+ModRail::~ModRail() = default;
+
+bool ModRail::isEmpty() const { return chips.empty(); }
+
+void ModRail::build()
+{
+    chips.clear();
+    removeAllChildren();
+
+    // EVERY SOURCE THE DEVICE ENUMERATES, in its order, by the same route
+    // ModPage::buildStrip takes -- the matrix's SOURCE control carries the
+    // list, so a firmware that grows a source gets a chip here with no edit.
+    const ParameterEntry* sourceEntry = nullptr;
+    for (int i = 0; i < static_cast<int> (dir.size()) && sourceEntry == nullptr; ++i)
+    {
+        const auto& e = dir[i];
+        if (isMatrixEntry (e) && e.addr.control == kSrc && e.hasLabels())
+            sourceEntry = &e;
+    }
+    if (sourceEntry == nullptr)
+        return;                     // a firmware with no label sets: no rail
+
+    // Which directory entries belong to each unit, filed by the device's own
+    // spelling exactly as ModPage::build does it -- "LFO2 RATE" under "LFO2".
+    // The WHOLE directory, because the rail has no tab to be narrowed by.
+    std::map<String, std::vector<int>> owned;
+    for (int i = 0; i < static_cast<int> (dir.size()); ++i)
+    {
+        const auto& e = dir[i];
+        if (isMatrixEntry (e))
+            continue;
+        const auto unit = unitOf (e);
+        if (unit.isNotEmpty())
+            owned[unit].push_back (i);
+    }
+
+    const Rectangle<float> cell (0.0f, 0.0f, ModChip::kThumbW, ModChip::kThumbH);
+    for (int v = 0; v <= sourceEntry->maxValue; ++v)
+    {
+        const String label (sourceEntry->labelFor (v));
+        if (isNoneLabel (label))
+            continue;
+
+        const auto it = owned.find (label);
+        const bool editable = it != owned.end();
+        auto chip = std::make_unique<ModChip> (label, editable);
+        if (editable)
+            chip->setThumb (ModPage::thumbFor (dir, lookup, it->second, cell));
+
+        auto* raw = chip.get();
+        chip->onClick = [this, raw] { if (onPick) onPick (raw->modulator()); };
+        addAndMakeVisible (raw);
+        chips.push_back (std::move (chip));
+    }
+
+    refresh();
+}
+
+void ModRail::refresh()
+{
+    const auto counts = ModPage::rowCountsBySource (dir, lookup);
+    for (auto& c : chips)
+    {
+        const auto it = counts.find (c->modulator());
+        c->setCount (it == counts.end() ? 0 : it->second);
+        c->setSelected (c->modulator() == active);
+    }
+}
+
+void ModRail::setActive (const String& modulator)
+{
+    if (modulator == active)
+        return;
+    active = modulator;
+    for (auto& c : chips)
+        c->setSelected (c->modulator() == active);
+}
+
+// ONE ROW IF THEY FIT, WRAPPING IF THEY DO NOT, and the same metrics the
+// page's own strip uses so the two read as one thing seen twice.
+int ModRail::flow (int width, bool place)
+{
+    if (chips.empty())
+        return 0;
+
+    const int avail = jmax (kChipW, width);
+    int x = 0, y = 0;
+    for (auto& c : chips)
+    {
+        if (x > 0 && x + kChipW > avail)
+        {
+            x = 0;
+            y += kChipH + kChipGap;
+        }
+        if (place)
+            c->setBounds (x, y, kChipW, kChipH);
+        x += kChipW + kChipGap;
+    }
+    return y + kChipH;
+}
+
+int ModRail::heightFor (int width) const
+{
+    if (chips.empty())
+        return 0;
+    return const_cast<ModRail*> (this)->flow (width - 2 * kRailPad, false)
+         + 2 * kRailPad;
+}
+
+void ModRail::resized()
+{
+    flow (getWidth() - 2 * kRailPad, true);
+    for (auto& c : chips)
+        c->setTopLeftPosition (c->getX() + kRailPad, c->getY() + kRailPad);
+}
+
+void ModRail::paint (Graphics& g)
+{
+    // A seam, not a panel. The rail sits between the tab bar and the page and
+    // has to read as part of the frame rather than as a fifth group box.
+    g.setColour (colour::bgApp);
+    g.fillRect (getLocalBounds());
+    g.setColour (colour::line);
+    g.fillRect (0, getHeight() - 1, getWidth(), 1);
+}
+
+void ModRail::rebuild (const ParameterDirectory& d)
+{
+    dir = d;
+    build();
+    resized();
 }
 
 } // namespace fm1

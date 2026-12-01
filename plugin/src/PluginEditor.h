@@ -130,6 +130,14 @@ private:
     // page that existed; with MATRIX a tab again that name said the wrong
     // one of the two.
     std::vector<fm1::ModPage*> modPages;
+
+    // THE MODULATOR RAIL, a member of the SHELL rather than of a page, which
+    // is the entire point: it has to survive changing tabs. It sits at the
+    // bottom, full width, below the pages -- so every control on every page
+    // is above it, which is the direction a drag will travel.
+    std::unique_ptr<fm1::ModRail> rail;
+    void openModulatorTab (const juce::String& modulator);
+
     int builtForParameterCount = -1;
     int seenDescriptorGeneration = 0;
 
