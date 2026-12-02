@@ -42,7 +42,7 @@ static void check(int cond, const char *what, const char *detail)
 static void sweep(uint8_t *voice_seen, uint8_t *global_seen)
 {
     fm1_nav_t n;
-    uint8_t m, pg, s, k;
+    uint8_t m, pg, s, k, sf;
 
     for (m = 0; m < M_NMENU; m++) {
         for (pg = 0; pg < FM1_MENU[m].npages; pg++) {
@@ -58,7 +58,9 @@ static void sweep(uint8_t *voice_seen, uint8_t *global_seen)
             if (!nbank) nbank = 1;
 
             for (s = 0; s < nsub; s++)
+            for (sf = 0; sf < 2; sf++)
             for (rw = 0; rw < nbank; rw++) {
+                const uint8_t shape = sf ? FM1_SHAPE_PLAITS : 0;
                 /* Knobs, SHIFT + knobs, and the ALGORITHM encoder. The
                  * shift layer is part of the sweep because it is part of
                  * what a human can reach: the MOD pages put a destination's
@@ -74,9 +76,25 @@ static void sweep(uint8_t *voice_seen, uint8_t *global_seen)
                 n.sel[kind] = s;
                 n.bank = rw;
 
+                /* BOTH SHAPE FAMILIES, because KNOB3 on the BRAIDS page
+                 * is FM on a Braids shape and STRUCT on a Plaits one --
+                 * the one knob whose identity the page table does not fix
+                 * (fm1_page_knob_shaped).
+                 *
+                 * Swept for the same reason the shift layer is: this
+                 * measures what a HUMAN CAN REACH, and a parameter you can
+                 * only get to by first selecting a particular shape is
+                 * still reachable. Sweeping one family would have reported
+                 * STRUCT unreachable -- which it did, the first time this
+                 * ran after the swap, and the test was right to.
+                 *
+                 * Two representative shapes, not all forty-nine: the
+                 * predicate is `>= FM1_SHAPE_PLAITS` and nothing else about
+                 * a shape reaches a knob, so a third would add a row and
+                 * no coverage. */
                 for (k = 0; k < FM1_KNOBS; k++) {
-                    ids[k] = fm1_page_knob(&n, k);
-                    ids[FM1_KNOBS + k] = fm1_page_shift_knob(&n, k);
+                    ids[k] = fm1_page_knob_shaped(&n, k, shape, 0);
+                    ids[FM1_KNOBS + k] = fm1_page_knob_shaped(&n, k, shape, 1);
                 }
                 ids[FM1_KNOBS * 2] = fm1_page_alg(&n);
 

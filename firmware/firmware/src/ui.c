@@ -1295,11 +1295,17 @@ static void ui_draw_knobs(void)
          * the MOD pages there is nothing under the modifier, so the row does
          * not change and SHIFT stays invisible -- which is what makes it
          * safe to hold while reaching for something else. */
-        int  id = ui_shift ? fm1_page_shift_knob(&ui_nav, k) : PG_NONE;
+        /* fm1_page_knob_shaped, not fm1_page_knob: the BRAIDS page swaps
+         * KNOB3 between FM and STRUCT by shape family, and that is the one
+         * knob on this instrument whose identity is not fixed by the page
+         * table. See the comment on it in fm1_pages.h. */
+        uint8_t sh = (uint8_t)(fm1_drone_get_param(ui_voice(), P_SHAPE)
+                               % FM1_NSHAPES);
+        int  id = ui_shift ? fm1_page_knob_shaped(&ui_nav, k, sh, 1) : PG_NONE;
         char val[20];
         int32_t x = (int32_t)k * COL_W;
 
-        if (id == PG_NONE) id = fm1_page_knob(&ui_nav, k);
+        if (id == PG_NONE) id = fm1_page_knob_shaped(&ui_nav, k, sh, 0);
         ui_fmt(id, val);
 
         /* FINE EDITING IS VISIBLE IN THE VALUE ITSELF NOW, and the suffix
@@ -4023,11 +4029,16 @@ static int ui_encoders(void)
              * modulation source behind its depth. It still has no function
              * of its own (invariant 4), and on every page without a shift
              * layer it changes nothing. */
-            int id = ui_shift ? fm1_page_shift_knob(&ui_nav, k) : PG_NONE;
+            uint8_t sh = (uint8_t)(fm1_drone_get_param(ui_voice(), P_SHAPE)
+                                   % FM1_NSHAPES);
+            /* Shaped, as the draw does -- or SHIFT + KNOB3 would EDIT a
+             * different parameter from the one the screen is showing. */
+            int id = ui_shift ? fm1_page_knob_shaped(&ui_nav, k, sh, 1)
+                              : PG_NONE;
             int fine = 0;
 
             if (id == PG_NONE) {
-                id = fm1_page_knob(&ui_nav, k);
+                id = fm1_page_knob_shaped(&ui_nav, k, sh, 0);
 
                 /* SHIFT JUMPS A WHOLE TARGET RUN, the same gesture that
                  * makes 48 shapes navigable.

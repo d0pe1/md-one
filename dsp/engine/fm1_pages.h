@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "fm1_params.h"
+#include "fm1_shapes.h"             /* FM1_SHAPE_PLAITS, for knob 3 on BRAIDS */
 /* The CHAN page has one row per mixer channel, so it needs to know how
  * many there are. fm1_route.h is plain C and carries no engine state. */
 #include "fm1_route.h"
@@ -208,31 +209,28 @@ typedef struct {
 
 /* --- EDIT: the oscillator and its voice ---------------------------------- */
 static const fm1_page_t FM1_PG_EDIT[] = {
-    /* THE MODIFIER CARRIES WHAT YOU SET ONCE, NOT WHAT YOU PLAY.
+    /* THE BRAIDS LAYOUT IS THE ONE STORED HERE, and knob 3 is swapped for
+     * STRUCT only on the shapes that have a third oscillator control --
+     * see fm1_page_knob_shaped() below, which is the whole mechanism.
      *
-     * FM and MOD are attenuverters scaling the drift into pitch and timbre.
-     * They are patch design: you find a depth, you leave it, and you do not
-     * reach for it again mid-performance. TIMBRE, COLOR and -- on the Plaits
-     * shapes -- STRUCT are the opposite, which is why they get the bare
-     * knobs and FM and MOD go under SHIFT.
+     * This is the third version of this page and the first two were both
+     * wrong in an instructive way:
      *
-     * This is the second version of this page. The first put STRUCT on
-     * SHIFT + KNOB1 and left FM and MOD on bare knobs 3 and 4, which had the
-     * priority exactly backwards: it buried the one control you want under
-     * your fingers while a drift depth sat in the open.
+     *   v1  STRUCT on SHIFT + KNOB1, FM and MOD bare. Priority backwards:
+     *       it buried the control you play under a modifier while a drift
+     *       depth you set once sat in the open.
+     *   v2  STRUCT bare on knob 3, FM and MOD both under SHIFT. Right for
+     *       the one Plaits shape and wrong for the forty-eight Braids ones,
+     *       which have exactly four controls and had been using all four
+     *       bare knobs perfectly well.
      *
-     * FM AND MOD DO NOT MOVE PHYSICALLY. They stay on knobs 3 and 4 and
-     * simply gain a modifier, so a hand that knows where they are still
-     * knows. STRUCT takes the knob 3 position FM vacated, leaving knob 4
-     * bare-empty and shifted-MOD.
-     *
-     * ks[] has existed since the MOD pages needed it -- a destination wants
-     * a DEPTH and a SOURCE, which is eight controls on four knobs -- and
-     * until now every other page left it empty. It is not a free field: the
-     * macros wanted it on all twenty-three pages and were given their own
-     * page instead, precisely so that this one could spend it here. */
-    { "BRAIDS", { P_TIMBRE, P_COLOR, P_STRUCT, PG_NONE },
-      { PG_NONE, PG_NONE, P_FM, P_MOD },
+     * So neither layout is right for both families, and the page carries
+     * the Braids one because that is what forty-eight of forty-nine shapes
+     * want. Nothing is lost on either side: a Braids shape keeps all four
+     * bare knobs, and a Plaits shape trades FM -- a drift depth -- for the
+     * control it actually plays, with FM still one modifier away. */
+    { "BRAIDS", { P_TIMBRE, P_COLOR, P_FM, P_MOD },
+      { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       P_SHAPE, SUBJ_VOICE, 0 },
 
     /* DRIFT RATE sits on KNOB4 because it has nowhere else to be and belongs
@@ -819,6 +817,41 @@ static inline int fm1_page_shift_knob(const fm1_nav_t *n, uint8_t knob)
     return id + (int)p->stride * (int)n->sel[p->subject]
               + (knob < p->bankknobs
                  ? (int)p->bstride * (int)fm1_nav_bank_of(n) : 0);
+}
+
+/* THE ONE PLACE A KNOB DEPENDS ON SOMETHING OUTSIDE THE PAGE TABLE.
+ *
+ * Every other control on this instrument is wherever the table says it is,
+ * and that is worth defending -- a layout that rearranges itself is a
+ * layout you cannot learn. This is the single exception and it earns it:
+ * the BRAIDS page serves two oscillator families with different numbers of
+ * controls. Braids' forty-eight shapes have TIMBRE, COLOR, FM and MOD,
+ * which is exactly four knobs. The Plaits shapes have a third oscillator
+ * control, STRUCT, and no fourth knob to put it on.
+ *
+ * So KNOB3 ALONE swaps: FM on a Braids shape, STRUCT on a Plaits one, with
+ * FM moving to the modifier rather than disappearing. Knobs 1, 2 and 4 are
+ * the same on every shape, and nothing is unreachable anywhere.
+ *
+ * WHY KNOB3 AND NOT KNOB4. Knob 4 is MOD -- drift into timbre -- and on a
+ * string TIMBRE is brightness, so MOD is as useful there as anywhere. FM is
+ * drift into pitch, which a struck string wants least of the four. Taking
+ * the least useful control's knob is the whole choice.
+ *
+ * `shape` is passed IN rather than read here, because this header knows
+ * nothing about the engine and should keep it that way; the caller already
+ * has the voice. The page is identified by `alg == P_SHAPE`, which is true
+ * of the BRAIDS page and no other -- ui.c already uses that same test to
+ * decide where ALGORITHM edits a shape. */
+static inline int fm1_page_knob_shaped(const fm1_nav_t *n, uint8_t knob,
+                                       uint8_t shape, int shifted)
+{
+    const fm1_page_t *p = fm1_nav_page(n);
+
+    if (p->alg == P_SHAPE && knob == 2 && shape >= FM1_SHAPE_PLAITS)
+        return shifted ? P_FM : P_STRUCT;
+
+    return shifted ? fm1_page_shift_knob(n, knob) : fm1_page_knob(n, knob);
 }
 
 /* The parameter id on the ALGORITHM encoder, or PG_NONE. */
