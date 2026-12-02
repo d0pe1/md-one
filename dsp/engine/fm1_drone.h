@@ -19,6 +19,8 @@
 #define FM1_DRONE_H
 
 #include "../mi/fm1_braids.h"
+#include "../mi/fm1_plaits.h"
+#include "fm1_shapes.h"              /* FM1_SHAPE_PLAITS: where Braids ends */
 #include "../shared/fm1_fixed.h"
 #include "fm1_drift.h"
 #include "fm1_env.h"
@@ -80,7 +82,26 @@ namespace fm1 {
 #define FM1_FILTERS 2       /* per voice: OSC -> F1 -> VCA -> F2 -> pan */
 
 struct DroneVoice {
-    BraidsVoice  osc;
+    /* TWO OSCILLATORS, ONE SOUNDING. Shapes 0..47 are Braids, 48 onwards are
+     * Plaits (dsp/engine/fm1_shapes.h draws the line at FM1_SHAPE_PLAITS), and
+     * every voice carries both so that any shape can play on any voice --
+     * which has been this engine's rule since the Braids port, and is what
+     * makes SHIFT + ALGORITHM safe to spin.
+     *
+     * The cost of the idle one is RAM, not time: nothing renders for a shape
+     * that is not selected. BraidsVoice is 17,152 B of MacroOscillator,
+     * almost all of it physical-model delay lines; PlaitsStringVoice is about
+     * 5.4 KB, of which 5,120 B is String's own two delay lines. Measured, not
+     * estimated -- firmware/tools/build.py prints the pool figure on every
+     * build and refuses the link if it stops fitting.
+     *
+     * Use the Osc* methods below rather than reaching for either member.
+     * They are the only place the two families are told apart, and they read
+     * p[P_SHAPE] at each call rather than caching a flag beside it: a value
+     * derived from a live descriptor and then cached is the bug that left the
+     * FX tab showing the wrong units. */
+    BraidsVoice       osc;
+    PlaitsStringVoice pls;
     fm1_filter_t f[FM1_FILTERS];
     /* Two insert slots, between the filters. This is where COMB and RESO
      * went when they stopped being filter modes -- stackable now, and each
@@ -235,6 +256,79 @@ struct DroneVoice {
     int16_t      mod[MD_NDEST];
 
     int16_t      scratch[FM1_BLOCK];
+
+    /* --- the oscillator facade --------------------------------------------
+     *
+     * The six things the engine asks of an oscillator, dispatched on the
+     * shape. Every call site used to read `d.osc.`; they read `d.Osc` now,
+     * and this is the only code that knows there is more than one family.
+     *
+     * READ FROM p[P_SHAPE], NEVER FROM A CACHED FLAG. A `bool is_plaits`
+     * beside it would be a value derived from state that is itself live, and
+     * the FX tab has already demonstrated what that costs: the widgets were
+     * resolved once when the tab was built and then kept while the descriptor
+     * underneath them changed, so the controls moved and the units did not.
+     * A byte comparison per call is cheaper than the class of bug.
+     *
+     * Not virtual, and the two oscillators share no base class. A vtable
+     * would put an indirect call on the per-sample path for a choice that
+     * changes when a knob turns; the branch predictor sees the same answer
+     * every block. It also keeps both types concrete, so the pool accounting
+     * in firmware/tools/build.py still has a size it can check. */
+    inline bool OscIsPlaits() const { return p[P_SHAPE] >= FM1_SHAPE_PLAITS; }
+
+    inline void OscInit()
+    {
+        /* BOTH, unconditionally. Init is not on any audio path, and an
+         * oscillator that is initialised only when first selected is one that
+         * renders from uninitialised delay lines the first time a patch loads
+         * with it already chosen. */
+        osc.Init();
+        pls.Init();
+    }
+
+    inline void OscSetShape(uint8_t shape)
+    {
+        /* The Braids object is told the shape even when a Plaits one is
+         * selected, so that going back is instant and silent. Plaits has
+         * nothing to be told: its shape IS which object we call. */
+        if (shape < FM1_SHAPE_PLAITS)
+            osc.set_shape((braids::MacroOscillatorShape)shape);
+    }
+
+    inline void OscSetPitch(int16_t pitch)
+    {
+        if (OscIsPlaits()) pls.set_pitch(pitch);
+        else               osc.set_pitch(pitch);
+    }
+
+    inline void OscSetParams(int16_t timbre, int16_t colour)
+    {
+        if (OscIsPlaits()) pls.set_parameters(timbre, colour);
+        else               osc.set_parameters(timbre, colour);
+    }
+
+    inline void OscStrike()
+    {
+        if (OscIsPlaits()) {
+            /* Velocity reaches the oscillator here and nowhere else. On a
+             * string it is not a level: Plaits' accent lifts brightness and
+             * damping as well as the excitation, so a soft note is darker and
+             * shorter as well as quieter. Braids has no equivalent input --
+             * its shapes take a bare Strike() -- which is why this is inside
+             * the branch rather than above it. */
+            pls.set_accent(vel);
+            pls.Strike();
+        } else {
+            osc.Strike();
+        }
+    }
+
+    inline void OscRender(int16_t *out, size_t n)
+    {
+        if (OscIsPlaits()) pls.Render(out, n);
+        else               osc.Render(out, n);
+    }
 };
 
 class Drone {

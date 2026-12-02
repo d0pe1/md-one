@@ -28,6 +28,18 @@ ENG="$ROOT/dsp/engine"
 W="$ROOT/dsp/build/probe_drone"
 CXX="$TC/pi32v2/bin/clang++"
 SHAPE="${1:-TRIPLE_SAW}"
+# A NAME is a Braids shape and gets the enum prefix; a BARE NUMBER is a shape
+# index and is passed through. Shapes 48 and up are not in
+# braids::MacroOscillatorShape at all -- they are Plaits models, dispatched to
+# a different oscillator (dsp/engine/fm1_shapes.h) -- so there is no enumerator
+# to name them with and the index is the only spelling there is.
+#
+#   scripts/measure-drone-cycles.sh TRIPLE_SAW    Braids, by name
+#   scripts/measure-drone-cycles.sh 48            Plaits STRING, by index
+case "$SHAPE" in
+    ''|*[!0-9]*) SHAPE_D="braids::MACRO_OSC_SHAPE_$SHAPE" ;;
+    *)           SHAPE_D="$SHAPE" ;;
+esac
 RACK="${2:-FX_NONE}"
 # Extra -D flags for the probe, e.g. FM1_PROBE_FLAGS="-DMOD_SLOTS_ON=32".
 # Echoed with the table below, because a figure taken under a flag nobody can
@@ -41,27 +53,48 @@ mkdir -p "$W"
 # -std=c++11 matches firmware/tools/build.py. This clang is 4.0.1 and defaults
 # to C++98; measuring the engine in a different language mode from the one it
 # ships in is measuring something else.
+# -DTEST and the FPU flags match firmware/tools/build.py, for the same reason
+# -std=c++11 does: this has to build what ships. Without -mfprev1 the Plaits
+# shapes would link soft-float helpers and measure about twelve times their
+# real cost -- the error docs/BRAIDS_PORT.md's old Plaits table was made of.
 FLAGS="-target pi32v2 -Os -ffreestanding -nostdlib -fno-builtin -fno-exceptions
-       -fno-rtti -fno-threadsafe-statics -std=c++11
+       -fno-rtti -fno-threadsafe-statics -std=c++11 -DTEST
+       -mcpu=r3 -mfprev1 -ffp-contract=off
        -I$MI/shim -I$MI -I$MI/stmlib/.. -I$H"
 SRC="$ENG/fm1_drone.cc $MI/fm1_braids.cc $MI/braids/analog_oscillator.cc
      $MI/braids/digital_oscillator.cc $MI/braids/macro_oscillator.cc
-     $MI/braids/resources.cc $MI/stmlib/utils/random.cc"
+     $MI/braids/resources.cc $MI/stmlib/utils/random.cc
+     $MI/fm1_plaits.cc $MI/plaits/dsp/physical_modelling/string_voice.cc
+     $MI/plaits/dsp/physical_modelling/string.cc $MI/plaits/resources.cc
+     $MI/stmlib/dsp/units.cc"
 
 echo "building shared objects..." >&2
 COMMON="$W/crt0.o"
 "$CXX" $FLAGS -c "$H/crt0.S" -o "$W/crt0.o" 2>/dev/null || exit 1
 for s in $SRC; do
-    o="$W/$(basename "${s%.*}").o"
+    # Directory plus stem. braids/resources.cc and plaits/resources.cc would
+    # otherwise both be resources.o, and the second would quietly replace the
+    # first in $COMMON -- so the link fails on Braids' tables, or worse,
+    # succeeds because --gc-sections had already dropped the reference.
+    o="$W/$(basename "$(dirname "$s")")_$(basename "${s%.*}").o"
     "$CXX" $FLAGS -c "$s" -o "$o" 2>"$W/err.txt" || {
         echo "COMPILE FAIL $s"; head -8 "$W/err.txt"; exit 1; }
     COMMON="$COMMON $o"
 done
+# The libm, in C so the names stay unmangled. Compiled as C++ these become
+# _Z5fabsff, and the link then reports `fabsf` undefined while the object
+# plainly contains one -- a confusing half hour already spent once.
+"$TC/pi32v2/bin/clang" -target pi32v2 -Os -ffreestanding -nostdlib \
+    -fno-builtin -mcpu=r3 -mfprev1 -ffp-contract=off \
+    -DFM1_FASTMATH_PROVIDE_LIBM -c "$MI/fm1_fastmath.c" \
+    -o "$W/mi_fm1_fastmath.o" 2>"$W/err.txt" || {
+    echo "COMPILE FAIL fm1_fastmath.c"; head -8 "$W/err.txt"; exit 1; }
+COMMON="$COMMON $W/mi_fm1_fastmath.o"
 
 run() {   # run <blocks> <voices> -> instructions
     local blocks=$1 voices=$2 tag="v${2}_b${1}_$RACK"
     "$CXX" $FLAGS $EXTRA -DBLOCKS="$blocks" -DVOICES_ON="$voices" \
-           -DSHAPE="braids::MACRO_OSC_SHAPE_$SHAPE" -DRACK1="$RACK" \
+           -DSHAPE="$SHAPE_D" -DRACK1="$RACK" \
            -c "$ROOT/dsp/target/probe_drone.cc" -o "$W/probe_$tag.o" \
            2>"$W/err_$tag.txt" || {
         echo "COMPILE FAIL probe" >&2; head -8 "$W/err_$tag.txt" >&2; return 1; }
@@ -119,7 +152,7 @@ echo
 # up. Printing the configuration means no table can be quoted without the
 # conditions it was taken under.
 echo "probe defaults:"
-sed -n 's/^#define \(BLOCKS\|VOICES_ON\|EVENTS\|F2_MODE\|SLOT1\|F1_MODE\|SLOPE\|EQ_BANDS_ON\|DRIVE_ON\|COMB_MIX\|MOD_SLOTS_ON\|MENV_ON\|RACK[1-4]\|FX_PARALLEL\) /  \1 = /p' \
+sed -n 's/^#define \(BLOCKS\|VOICES_ON\|EVENTS\|F2_MODE\|SLOT1\|F1_MODE\|VSLOPE\|EQ_BANDS_ON\|DRIVE_ON\|COMB_MIX\|MOD_SLOTS_ON\|MENV_ON\|RACK[1-4]\|FX_PARALLEL\) /  \1 = /p' \
     "$ROOT/dsp/target/probe_drone.cc" | sed 's/$//'
 [ -n "$EXTRA" ] && echo "  OVERRIDDEN BY: $EXTRA"
 echo

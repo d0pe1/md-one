@@ -103,9 +103,28 @@
  * filter, and the cascade also re-solves on every SLOPE or RES move; a probe
  * that can only build 12 dB measures the cheap half of the filter and calls
  * it the filter. A change to fm1_tpt.h that cost the cascade dearly would
- * have been invisible to every row in docs/. */
-#ifndef SLOPE
-#define SLOPE FP_12
+ * have been invisible to every row in docs/.
+ *
+ * VSLOPE, not SLOPE, and probe_change.cc has spelled it that way all along.
+ *
+ * stmlib/dsp/dsp.h defines a FUNCTION-LIKE macro named SLOPE -- a one-pole
+ * asymmetric follower -- and it arrived in this probe's include graph the
+ * moment the engine grew a Plaits oscillator: fm1_drone.h -> fm1_plaits.h ->
+ * stmlib/dsp/limiter.h -> stmlib/dsp/dsp.h.
+ *
+ * The collision was quiet in the worst way. MI's definition came first, so
+ * the #ifndef guard below suppressed OURS, and the two uses further down
+ * expanded to a function-like macro name with no arguments -- which the
+ * preprocessor leaves alone, so the compiler saw a bare identifier and said
+ * "use of undeclared identifier 'SLOPE'". The error named the symbol but not
+ * the reason, and nothing in it pointed at an oscillator.
+ *
+ * Ours renamed rather than theirs #undef-ed: the vendored tree stays
+ * untouched by rule, and a probe-local build knob is the thing that should
+ * carry a probe-local name. scripts/measure-drone-cycles.sh passes -DVSLOPE
+ * and reports it under that name. */
+#ifndef VSLOPE
+#define VSLOPE FP_12
 #endif
 /* HOW MANY OF THE FOUR MODULATION ENVELOPES ARE AWAKE.
  *
@@ -239,8 +258,8 @@ extern "C" int main(void)
          * second filter. */
         drone.SetParam(v, P_F2_TYPE,     F2_MODE);
         drone.SetParam(v, P_F2_RES,      60);
-        drone.SetParam(v, P_F1_POLE,     SLOPE);
-        drone.SetParam(v, P_F2_POLE,     SLOPE);
+        drone.SetParam(v, P_F1_POLE,     VSLOPE);
+        drone.SetParam(v, P_F2_POLE,     VSLOPE);
         /* Through the FX when there is any, straight out otherwise. In
          * PARALLEL mode each voice gets its own channel, which is the
          * patch that costs 92% on the device. */

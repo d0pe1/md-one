@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * Names and categories for Braids' 48 oscillator shapes.
+ * Names and categories for the oscillator shapes: Braids' 48, then Plaits'.
  *
  * Braids itself puts these on a four-character LED display and gets away with
  * it, because its users learn the codes over months. We have a 240x240 screen
@@ -9,18 +9,34 @@
  * string, which is unusable. SHIFT + ALGORITHM jumps whole categories and
  * turns that into three.
  *
- * The order is braids::MacroOscillatorShape in dsp/mi/braids/settings.h and
- * must stay in step with it: the index IS the parameter value. That header is
- * C++ and namespaced, so the firmware's C UI cannot read it -- hence this.
+ * Shapes 0..47 are braids::MacroOscillatorShape in dsp/mi/braids/settings.h
+ * and must stay in step with it: the index IS the parameter value. That header
+ * is C++ and namespaced, so the firmware's C UI cannot read it -- hence this.
  * A test checks the count; nothing can check the spelling, so these were
  * transcribed against the enum rather than from memory.
+ *
+ * SHAPE 48 ONWARDS IS NOT BRAIDS. Those are Plaits models, which the engine
+ * dispatches to a different oscillator object entirely (dsp/mi/fm1_plaits.h).
+ * The boundary is FM1_SHAPE_PLAITS below and it is the ONLY place the two
+ * families are told apart -- one comparison, read from p[P_SHAPE] at each use
+ * rather than cached anywhere, because a cached copy of something the
+ * descriptor already knows is how the FX tab's units went stale.
+ *
+ * Appending rather than interleaving is deliberate: the index is the stored
+ * patch value, so inserting a Plaits shape among the Braids ones would
+ * silently re-point every saved patch above it at a different oscillator.
  */
 #ifndef FM1_SHAPES_H
 #define FM1_SHAPES_H
 
 #include <stdint.h>
 
-#define FM1_NSHAPES 48
+/* The first shape that is not Braids. Everything below renders through
+ * BraidsVoice; everything from here renders through a Plaits model. */
+#define FM1_SHAPE_PLAITS 48
+#define FM1_SHAPE_STRING 48     /* Plaits' extended Karplus-Strong string */
+
+#define FM1_NSHAPES 49
 
 static const char *const FM1_SHAPE_NAME[FM1_NSHAPES] = {
     /*  0 */ "CSAW",            "MORPH",           "SAW SQUARE",
@@ -44,6 +60,7 @@ static const char *const FM1_SHAPE_NAME[FM1_NSHAPES] = {
     /* 41 */ "FILTERED NOISE",  "TWIN PEAKS",      "CLOCKED NOISE",
     /* 44 */ "GRANULAR CLOUD",  "PARTICLE NOISE",
     /* 46 */ "DIGITAL MOD",     "QUESTION MARK",
+    /* 48 */ "STRING",
 };
 
 /* --- what TIMBRE and COLOR actually do -----------------------------------
@@ -111,6 +128,7 @@ static const char *const FM1_SHAPE_TIMBRE[FM1_NSHAPES] = {
     /* 45 PARTICLE NOISE  */ "DENSTY",
     /* 46 DIGITAL MOD     */ "RATE",
     /* 47 QUESTION MARK   */ "SPEED",
+    /* 48 STRING          */ "BRIGHT",
 };
 
 static const char *const FM1_SHAPE_COLOR[FM1_NSHAPES] = {
@@ -162,6 +180,7 @@ static const char *const FM1_SHAPE_COLOR[FM1_NSHAPES] = {
     /* 45 PARTICLE NOISE  */ "SPREAD",
     /* 46 DIGITAL MOD     */ "DATA",
     /* 47 QUESTION MARK   */ "NOISE",
+    /* 48 STRING          */ "DAMP",
 };
 
 /* --- categories ----------------------------------------------------------
@@ -173,7 +192,7 @@ static const char *const FM1_SHAPE_COLOR[FM1_NSHAPES] = {
  * in one category you skip in a single jump, which costs nothing and avoids a
  * "where did it go" problem later.
  */
-#define FM1_NSHAPE_CATS 12
+#define FM1_NSHAPE_CATS 13
 
 typedef struct {
     const char *name;
@@ -193,10 +212,16 @@ static const fm1_shape_cat_t FM1_SHAPE_CAT[FM1_NSHAPE_CATS] = {
     { "WAVETABLE", 37 },
     { "NOISE",     41 },
     { "MISC",      46 },
+    /* Its own category, not folded into PHYSICAL with Braids' bowed and
+     * plucked models. Those are Braids shapes with Braids' two knobs; this
+     * one is a different oscillator with a different cost and a different
+     * failure mode, and SHIFT + ALGORITHM landing on it is the fastest way
+     * to find out whether the new thing works. */
+    { "PLAITS",    FM1_SHAPE_PLAITS },
 };
 
-/* Which category a shape belongs to. Linear over twelve entries, called once
- * per redraw -- a lookup table would be 48 bytes to save nothing. */
+/* Which category a shape belongs to. Linear over thirteen entries, called
+ * once per redraw -- a lookup table would be 49 bytes to save nothing. */
 static inline uint8_t fm1_shape_cat(uint8_t shape)
 {
     uint8_t c = FM1_NSHAPE_CATS - 1;

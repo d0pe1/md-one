@@ -1420,8 +1420,13 @@ static const fm1_pdef_t FM1_PDEF[NPARAM] = {
      * sine-to-triangle morph with TIMBRE at its centre, no aliasing, modest
      * level, and an obvious thing to shape away from.
      *
-     * Changes no stored byte's meaning: no PATCH_MAGIC bump. */
-    [P_SHAPE]      = {"SHAPE",   47,   3, K_SHAPE,   0},
+     * Changes no stored byte's meaning: no PATCH_MAGIC bump.
+     *
+     * The max moved 47 -> 48 when Plaits' STRING was appended as shape 48.
+     * That is not a format change either, and for a stronger reason: it
+     * WIDENS the range, so every value an old patch can hold still means what
+     * it meant. dsp/tests/test_pages.c asserts this stays FM1_NSHAPES - 1. */
+    [P_SHAPE]      = {"SHAPE",   48,   3, K_SHAPE,   0},
     [P_TIMBRE]     = {"TIMBRE", 127,  64, K_NUM,     0},
     [P_COLOR]      = {"COLOR",  127,  64, K_NUM,     0},
     /* 64 = centre = no modulation, as an attenuverter's detent. FM defaults

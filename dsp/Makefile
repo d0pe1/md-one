@@ -22,25 +22,48 @@ BUILD   := build
 SHARED  := shared/fm1_osc.c
 HOSTLIB := host/wav.c host/ref_osc.c
 
-# --- vendored Mutable Instruments Braids (MIT) ------------------------------
+# --- vendored Mutable Instruments Braids and Plaits (MIT) -------------------
 # Warnings are NOT tightened here: this is upstream code we keep byte-identical
-# so it can be re-pulled. Our own adapter is dsp/mi/fm1_braids.cc.
+# so it can be re-pulled. Our own adapters are dsp/mi/fm1_braids.cc and
+# dsp/mi/fm1_plaits.cc.
 MI_DIR   := mi
+# Plaits' string model, shapes 48 and up. Four files and a generated table
+# against Braids' five, because scripts/vendor-plaits.sh takes StringVoice
+# rather than the whole StringEngine and emits the one table it references
+# instead of copying all 76 KB of upstream's resources.cc. The two trees share
+# stmlib/utils/random.cc below.
+PL_SRC   := $(MI_DIR)/fm1_plaits.cc \
+            $(MI_DIR)/plaits/dsp/physical_modelling/string_voice.cc \
+            $(MI_DIR)/plaits/dsp/physical_modelling/string.cc \
+            $(MI_DIR)/plaits/resources.cc \
+            $(MI_DIR)/stmlib/dsp/units.cc
 MI_SRC   := $(MI_DIR)/fm1_braids.cc \
             $(MI_DIR)/braids/analog_oscillator.cc \
             $(MI_DIR)/braids/digital_oscillator.cc \
             $(MI_DIR)/braids/macro_oscillator.cc \
             $(MI_DIR)/braids/resources.cc \
-            $(MI_DIR)/stmlib/utils/random.cc
+            $(MI_DIR)/stmlib/utils/random.cc \
+            $(PL_SRC)
 MI_INC   := -I$(MI_DIR) -I$(MI_DIR)/stmlib/..
-MI_FLAGS := -O2 -Wall -fno-exceptions -fno-rtti
+# -DTEST is MI's own "this is not an STM32" switch, needed from the moment
+# Plaits arrives: without it stmlib/dsp/dsp.h's Clip16/ClipU16/Sqrt are ARM
+# ssat/usat/vsqrt inline assembly. firmware/tools/build.py carries the same
+# flag and argues there why it is also safe for Braids.
+#
+# NO fm1_fastmath.c here, deliberately. On the device that file supplies fabsf
+# and sqrtf because there is no libm; the host has a real one, and defining
+# FM1_FASTMATH_PROVIDE_LIBM would collide with it. fabsf is exact everywhere,
+# so host and device still agree bit for bit -- and the half of fm1_fastmath.c
+# that could be wrong in an interesting way is tested on its own by
+# $(BUILD)/test_fastmath below.
+MI_FLAGS := -O2 -Wall -fno-exceptions -fno-rtti -DTEST
 
 # --- our drone engine (MIT, written here) -----------------------------------
 ENG_DIR := engine
 ENG_SRC := $(ENG_DIR)/fm1_drone.cc
 ENG_HDR := $(wildcard $(ENG_DIR)/*.h) $(wildcard shared/*.h)
 
-.PHONY: all test bench modbench demo target clean table braids braids-all braids-bench braids-ram drone drone-all gain fresp envshape verb sawprobe combpeaks fxequiv
+.PHONY: all test bench modbench demo target clean table braids braids-all braids-bench braids-ram plaits plaits-pitch drone drone-all gain fresp envshape verb sawprobe combpeaks fxequiv
 all: $(BUILD)/render $(BUILD)/bench $(BUILD)/test_osc $(BUILD)/render_braids
 
 $(BUILD):
@@ -205,6 +228,22 @@ MI_HOST  := host/core_id_host.c
 
 $(BUILD)/render_braids: host/render_braids.cc host/wav.c host/wav.h $(MI_HOST) $(MI_SRC) $(MI_HDR) | $(BUILD)
 	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ host/render_braids.cc $(MI_SRC) $(MI_HOST) host/wav.c
+
+# The same slice for Plaits' string. Its reason for existing is the pitch:
+# Plaits takes all of it from one constant, so one measured fundamental
+# settles whether the 44.1 kHz patch is right. scripts/check-plaits-pitch.sh
+# does the measuring.
+$(BUILD)/render_plaits: host/render_plaits.cc host/wav.c host/wav.h $(MI_HOST) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ host/render_plaits.cc $(MI_SRC) $(MI_HOST) host/wav.c
+
+plaits: $(BUILD)/render_plaits
+	./$(BUILD)/render_plaits --note 48 --timbre 20000 --color 24000 --sec 4 \
+	    --out $(BUILD)/plaits_string_drone.wav
+	./$(BUILD)/render_plaits --note 48 --timbre 20000 --color 18000 --sec 4 \
+	    --strike 700 --out $(BUILD)/plaits_string_plucked.wav
+
+plaits-pitch: $(BUILD)/render_plaits
+	../scripts/check-plaits-pitch.sh
 
 # One drone note, for listening and for checking the pitch correction.
 $(BUILD)/bench_braids: host/bench_braids.cc $(MI_HOST) $(MI_SRC) $(MI_HDR) | $(BUILD)

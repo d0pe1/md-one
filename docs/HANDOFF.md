@@ -79,7 +79,49 @@ time, as the earlier guess in this document assumed. 32 KB against our
 
 ---
 
-## READ THIS FIRST: what changed on 2026-11-24/25
+## READ THIS FIRST: Plaits STRING shipped, 2026-12-02
+
+**Shape 48 is the Plaits string.** `FM1_NSHAPES` is 49, `P_SHAPE`'s max is 48,
+and there is a thirteenth shape category called PLAITS. Not a format change:
+widening a max cannot alter what a stored byte means, so `PATCH_MAGIC` stays
+0xEA.
+
+| | |
+| --- | --- |
+| flash | 238,396 B of 581,564 (+7,272) |
+| pool | 330,704 B of 344,064 (+16,764) |
+| **RAMTEXT** | **63,724 B of 65,536 — 1,812 B spare** |
+| cost, 3 voices, no FX | 284,291 insns/block vs TRIPLE SAW's 241,600 |
+| pitch | within 7 cents over four octaves |
+
+**RAMTEXT IS NOW THE BINDING CONSTRAINT ON THIS INSTRUMENT.** Flash has 343 KB
+spare and the pool 13 KB; the 64 KiB the audio path executes from has 1.8 KB.
+Anything further that must run from RAM needs something moved out first.
+`build.py` fails the build rather than overflowing — and it has to run from
+RAM, not merely for speed: `fm1_drone.o` is in `.fast_text`, so a call to XIP
+is 4 MB and `R_PI32V2_LONG_JUMP_23M2` cannot encode 4 MB. Objects left in
+flash fail the link.
+
+Everything about the port is in **docs/BRAIDS_PORT.md § Plaits STRING,
+ported** — including why it is `StringVoice` and not `StringEngine`, why
+`resources.cc` is generated, and the one behaviour that is ours.
+
+**It is not on hardware yet.** Verified: 19/19 checks, firmware links and
+boots in the emulator, host render in tune and at a level matching Braids'
+own shapes. The device figure is the one that decides, and the BENCH page
+will give it.
+
+**Two things to know before touching it.**
+
+1. **STRUCTURE has nowhere to go.** Plaits gives the string three macro
+   controls; this engine has TIMBRE and COLOR. We keep brightness and damping
+   and fix structure at 0.25. The fix is `P_STRUCT`, and the moment is the
+   `PATCH_MAGIC` bump the macros work already needs — one migration, not two.
+2. **`-DTEST` is now on the whole engine build.** It is MI's own "not an
+   STM32" switch; without it `stmlib/dsp/dsp.h` is ARM inline assembly. It is
+   safe for Braids and `firmware/tools/build.py` argues why in place.
+
+## What changed on 2026-11-24/25
 
 **The numbers in the rest of this document predate this section.** Where they
 disagree, this wins.
@@ -1384,6 +1426,29 @@ These have each bitten **more than once**. Check for them by reflex.
     *conclusion* about it did not. **Ask of every cached value: what did I
     derive this from, and can that thing change?** Prefer re-deriving at the
     point of use when the answer is yes and the derivation is a function call.
+15. **Two names that were distinct collapse into one when a second vendored
+    tree arrives.** Both of these landed within an hour of each other when
+    Plaits was added beside Braids, and neither error named its cause.
+    * **Object files, by stem.** `firmware/tools/build.py`,
+      `dsp/target/check.sh` and `scripts/measure-drone-cycles.sh` all built
+      `build/<stem>.o`. `braids/resources.cc` and `plaits/resources.cc` are
+      different files with the same stem, so the second silently overwrote
+      the first *and* the link list named it twice. Whether that produced a
+      missing-symbol error or a quietly wrong binary depended on
+      `--gc-sections`. All three now use `<parent>_<stem>.o`. **If a source
+      list can hold two paths with the same basename, the basename is not an
+      identifier.**
+    * **Preprocessor macros, by include order.** `dsp/target/probe_drone.cc`
+      had `#ifndef SLOPE / #define SLOPE FP_12` as a build knob.
+      `stmlib/dsp/dsp.h` defines a *function-like* `SLOPE(out, in, pos, neg)`,
+      and it entered that probe's include graph the moment the engine grew a
+      Plaits oscillator. MI's definition came first, the `#ifndef` suppressed
+      ours, and the two bare uses expanded to a function-like macro name with
+      no arguments — which the preprocessor leaves alone. The compiler said
+      "use of undeclared identifier 'SLOPE'", which names the symbol and
+      nothing else. **A short ALL-CAPS name in our own code is a collision
+      waiting for the next vendored header.** Renamed to `VSLOPE`, which
+      `probe_change.cc` had been using all along.
 
 ## Things that are true and easy to doubt
 

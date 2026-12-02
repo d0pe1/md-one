@@ -87,15 +87,35 @@ if [ -d mi/braids ]; then
     # DIFFERENTLY from the firmware that actually ships -- and rejected
     # static_assert, which the firmware build accepts. A verification script
     # that does not build what is shipped is not verifying much.
+    #
+    # -DTEST and the FPU flags are here because firmware/tools/build.py has
+    # them, which is the same argument -std=c++11 is here for: a check that
+    # does not build what ships is not checking much. See build.py for why
+    # -DTEST is necessary for Plaits and safe for Braids.
+    #
+    # The BANNED list below is UNCHANGED and now matters more, not less. With
+    # the FPU reachable there is no legitimate reason for __addsf3 to appear
+    # in any of these objects -- if one does, the flags did not take, which is
+    # exactly the failure that made Plaits look 12x too expensive for a year.
     MI_FLAGS="-target pi32v2 -O2 -ffreestanding -nostdlib -fno-builtin \
               -fno-exceptions -fno-rtti -fno-threadsafe-statics -std=c++11 \
+              -DTEST -mcpu=r3 -mfprev1 -ffp-contract=off \
               -Imi/shim -Imi -Imi/stmlib/.."
     for src in engine/fm1_drone.cc \
                mi/fm1_braids.cc mi/braids/analog_oscillator.cc \
                mi/braids/digital_oscillator.cc mi/braids/macro_oscillator.cc \
-               mi/braids/resources.cc mi/stmlib/utils/random.cc; do
+               mi/braids/resources.cc mi/stmlib/utils/random.cc \
+               mi/fm1_plaits.cc \
+               mi/plaits/dsp/physical_modelling/string_voice.cc \
+               mi/plaits/dsp/physical_modelling/string.cc \
+               mi/plaits/resources.cc mi/stmlib/dsp/units.cc; do
         [ -f "$src" ] || continue
-        obj="$out/$(basename "${src%.cc}").o"
+        # Parent directory plus stem, not the stem alone: braids/resources.cc
+        # and plaits/resources.cc would otherwise both be resources.o, and the
+        # disassembly left behind at the end would silently be whichever ran
+        # last. firmware/tools/build.py had the same collision and there it
+        # dropped a translation unit from the link.
+        obj="$out/$(basename "$(dirname "$src")")_$(basename "${src%.cc}").o"
         printf '  %-24s ' "$(basename "$src")"
         if ! "$CXX" $MI_FLAGS -c "$src" -o "$obj" 2> "$out/err.txt"; then
             echo "FAIL (compile)"

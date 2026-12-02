@@ -25,10 +25,22 @@ for. Counting `float`/`double` tokens across each module's DSP sources:
 | elements | 9.4 | STM32F4 + FPU |
 | **plaits** | **10.0** | STM32F4 + FPU |
 
-The FM-1 has no FPU and no libgcc soft-float, so a single `float` fails the
-link. Braids was written under exactly that constraint and ports almost
-directly. Rings, Clouds, Elements and Plaits assume hardware floating point
-and would each need a full fixed-point rewrite — a different project.
+~~The FM-1 has no FPU and no libgcc soft-float, so a single `float` fails the
+link.~~ Braids was written under exactly that constraint and ports almost
+directly. ~~Rings, Clouds, Elements and Plaits assume hardware floating point
+and would each need a full fixed-point rewrite — a different project.~~
+
+> **The premise of this whole section was wrong, and the table is still
+> useful.** The FM-1 *does* have a hardware FPU, reachable through one
+> undocumented JieLi flag (`-mfprev1`); see
+> `docs/HARDWARE_ARCHITECTURE.md`. Every argument below that reasons from
+> "no FPU" to "cannot run" is void, and the sections that follow show what
+> happened when each was re-measured with the flag on. Plaits' `string` now
+> ships as shape 48 — **Plaits STRING, ported**, below.
+>
+> The float-token column keeps its value: it still predicts *how much work a
+> port is*, which is why Braids was the right first choice and still is. It
+> just never predicted what it was read as predicting.
 
 This is also why hortator could ship Plaits' *drum* models: those are the
 cheap, mostly-integer ones. It is not evidence the rest of Plaits fits.
@@ -191,11 +203,136 @@ hortator's integer Plaits *drum* ports are evidence the approach works, but
 they are **GPL-3.0-only** and would live in `firmware/`, never `dsp/`. A port
 written from the MIT original keeps `dsp/` reusable and is the cleaner route.
 
+> **Superseded, and not by a fixed-point rewrite.** The paragraph above
+> picked the right two engines for the wrong reason. `string` shipped as
+> shape 48 — Emilie's float source, unmodified, through the hardware FPU. No
+> hand-written port was needed and none should be attempted: the vendored
+> code is MIT, re-pullable, and *measurably correct* against upstream in a
+> way a transcription never is. See **Plaits STRING, ported** below.
+
 #### The experiment is not in the tree
 
-Plaits was never vendored into `dsp/`, and the probe was never added to
-`dsp/target/`, because measuring before porting was the entire point. The
-table above is the only thing worth keeping.
+~~Plaits was never vendored into `dsp/`, and the probe was never added to
+`dsp/target/`, because measuring before porting was the entire point.~~
+
+Both halves of that are now out of date. `dsp/target/probe_plaits.cc` and
+`scripts/measure-plaits-cycles.sh` are in the tree — they are what overturned
+the verdict — and `dsp/mi/plaits/` holds the string path. The measuring-first
+principle held; it just produced a different answer the second time it was
+applied with the right compiler flags.
+
+## Plaits STRING, ported
+
+Shape 48. Extended Karplus–Strong, Emilie Gillet's `StringVoice` vendored
+unmodified under MIT, running on the hardware FPU at 44.1 kHz.
+
+### What it actually cost
+
+| | |
+| --- | --- |
+| Vendored files | 9 (`scripts/vendor-plaits.sh`) |
+| Generated tables | `lut_svf_shift`, 257 floats, 1,028 B |
+| Local patches | 1, and it changes two numbers |
+| libm written | `fabsf`. That is the whole list for this path |
+| Flash | +7,272 B of 581,564 |
+| RAM pool | +16,764 B — 5,588 B per voice, of which 5,120 is String's two delay lines |
+| **RAMTEXT** | **+4,318 B, leaving 1,812 B of 65,536** |
+| Cost, 3 voices | 284,291 instructions/block against TRIPLE SAW's 241,600 |
+
+**RAMTEXT is now the binding constraint on this instrument**, and by a wide
+margin — flash has 343 KB spare and the pool 13 KB, but the 64 KiB of RAM the
+audio path executes from has 1.8 KB. Anything further that must run from RAM
+needs something else moved out first. `firmware/tools/build.py` fails the
+build rather than letting it overflow.
+
+It has to run from RAM, too, and not merely for speed: `fm1_drone.o` lives in
+`.fast_text`, so a call from it down to XIP is 4 MB and
+`R_PI32V2_LONG_JUMP_23M2` cannot encode 4 MB. Leaving the Plaits objects in
+flash does not run slowly, it fails the link.
+
+### Per-voice cost against the Braids shapes
+
+Three voices, no FX, `scripts/measure-drone-cycles.sh`. PER-VOICE is the
+marginal cost of the third voice, so the fixed per-block overhead is already
+paid:
+
+| shape | insns/block | % of emulator budget | per voice |
+| --- | ---: | ---: | ---: |
+| BOWED | 186,290 | 13.4% | 54,471 |
+| PLUCKED | 200,597 | 14.4% | 59,079 |
+| TRIPLE SAW | 241,600 | 17.3% | 73,082 |
+| STRUCK BELL | 256,732 | 18.4% | 77,962 |
+| **STRING (48)** | **284,291** | **20.4%** | **87,186** |
+
+The most expensive shape in the instrument, 19% above TRIPLE SAW — which is
+the shape every other published figure here is measured against, so read
+those rows as a floor rather than a typical. These are emulator instructions
+at one per cycle; the device averages ~2.9 cycles an instruction, and the
+BENCH page is the figure that decides.
+
+### The sample rate did not bite, and here is why
+
+Braids cost weeks of rate bugs because its constants are baked into
+`digital_oscillator.cc` where no table generator can see them. Plaits is the
+opposite: every rate dependency on the string path is symbolic in two
+constants in `plaits/dsp/dsp.h`. The audit is in the preamble of
+`dsp/mi/patches/0005-plaits-sample-rate.patch`; the whole list is three lines,
+two of them in `string.cc` and one in `engine.h`, and `string_voice.cc`
+contains no absolute time or frequency at all.
+
+`scripts/check-plaits-pitch.sh` measures it rather than asserting it —
+autocorrelation over four octaves, because a struck string's loudest partial
+is frequently not its first:
+
+```
+note   expected        measured       error
+  36      65.41 Hz       65.52 Hz      +3.0 cents
+  48     130.81 Hz      131.00 Hz      +2.5 cents
+  60     261.63 Hz      261.94 Hz      +2.1 cents
+  72     523.25 Hz      525.47 Hz      +7.3 cents
+```
+
+The failure it is built to catch is 48000/44100 = **+147 cents**.
+
+### Three knobs into two
+
+Upstream's `StringEngine` maps `harmonics → structure`, `timbre² →
+brightness`, `morph → damping`. The engine has TIMBRE and COLOR, so the
+bottom two are kept, in order and with the same squaring, and **STRUCTURE has
+nowhere to go** — it is fixed at 0.25, deliberately the dead zone where
+`String` takes neither the curved-bridge nor the dispersion branch, i.e. the
+plain Karplus–Strong string.
+
+That is a gap, not a design. The fix is a third oscillator parameter,
+`P_STRUCT`, and the moment to add it is the `PATCH_MAGIC` bump the macros
+work already needs — both are patch-format changes and one migration is
+cheaper than two.
+
+### What is ours rather than Emilie's
+
+One thing: the sequencing in `PlaitsStringVoice::Strike()`. Upstream chooses
+between a continuously-excited string and a plucked one from whether a
+trigger is patched. A drone instrument wants both, so the adapter runs the
+string sustained by default and, on a strike, switches the dust off for
+exactly one period — `1/f0` samples, the same figure `StringVoice` computes
+for itself — and lets the noise burst through. Both are upstream code paths.
+
+### It takes StringVoice, not StringEngine
+
+`StringEngine` is three `StringVoice`s behind a round-robin allocator so a new
+note does not cut the ringing one. This engine already has three independent
+voices with their own envelopes, so that allocator would be a second, worse
+copy of something we have, at three times the cost and three times the RAM.
+
+### Why resources.cc is generated and not copied
+
+Upstream's is 76,484 B of object — wavetables, chord tables, FM patch banks,
+speech data — and the string path references exactly one symbol out of it.
+`scripts/gen-plaits-resources.sh` recomputes `lut_svf_shift` from MI's own
+formula and **refuses to write the file unless all 257 entries match
+upstream's shipped values as float32**. They do. That proves two things at
+once: the formula in `lookup_tables.py` is the one that produced the shipped
+table, and our file carries upstream's exact bits.
 
 ## FM, measured — what the chip was built for
 

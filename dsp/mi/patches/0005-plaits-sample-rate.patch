@@ -1,0 +1,69 @@
+MD-One: Plaits runs at 44.1 kHz.
+
+THE WHOLE RATE CORRECTION, AND IT IS TWO NUMBERS.
+
+Braids cost us weeks of this. Its rate-dependent constants are baked into
+digital_oscillator.cc where no table generator can see them, so vowel ran its
+formants 2.177x high, the struck bell rang 2.18x too long, and bowed was an
+octave out -- each found separately, by ear or by spectrum, months apart.
+
+Plaits is the opposite, and this patch is short because of it: every rate
+dependency on the string path is SYMBOLIC in the two constants below. The
+audit, file by file over the vendored set:
+
+    string.cc:57     dc_blocker_.Init(1.0f - 20.0f / kSampleRate)
+    string.cc:126    stretch_correction = (160.0f / kSampleRate) * delay
+    engine.h:42      NoteToFrequency -> a0 = (440/8) / kCorrectedSampleRate
+
+    string_voice.cc  NOTHING. Every frequency in it is a multiple of f0, and
+                     even the excitation burst length is `1.0f / f0`, which
+                     is a count of SAMPLES and so follows the rate for free.
+    delay_line.h     NOTHING. Lengths are in samples.
+    dust.h           NOTHING. Its argument is a per-sample probability.
+    filter.h         NOTHING. Svf is normalised-frequency throughout.
+
+So changing kSampleRate and kCorrectedSampleRate calibrates the port. There
+is no second shoe here; if one drops later it will be in an engine we have
+not vendored yet, and the audit above is the thing to repeat before taking
+one.
+
+WHY BOTH BECOME THE SAME NUMBER is argued in the comment the patch adds, not
+here, because it is a fact about the FM-1 that the next reader of dsp.h needs
+in front of them.
+
+ONE THING IMPROVES. kDelayLineSize is 1024 SAMPLES, so String's delay line
+holds a fundamental down to 44100/1024 = 43.1 Hz, against 46.9 Hz at Plaits'
+own rate. Below that it falls back to its own linear-interpolation upsampler,
+exactly as it does upstream -- just a semitone and a half later.
+
+Licence: plaits is MIT (c) Emilie Gillet. Modifying it is permitted; the
+header stays intact and this patch is the record of what we changed.
+--- a/plaits/dsp/dsp.h
++++ b/plaits/dsp/dsp.h
+@@ -33,7 +33,8 @@
+ 
+ namespace plaits {
+   
+-static const float kSampleRate = 48000.0f;
++// FM-1: 44100, not Plaits' 48000. dsp/mi/patches/0005-plaits-sample-rate.patch.
++static const float kSampleRate = 44100.0f;
+ 
+ // There is no proper PLL for I2S, only a divider on the system clock to derive
+ // the bit clock.
+@@ -44,7 +45,15 @@
+ //
+ // That's only 4.6 cts of error, but we care!
+ 
+-static const float kCorrectedSampleRate = 47872.34f;
++// FM-1: the two rates are the SAME here, and that is not laziness. Emilie's
++// 47872.34 is the frame clock an STM32 I2S divider can actually produce when
++// asked for 48000 -- a hardware miss she corrects for. The FM-1 is a USB
++// audio device: host and device agree on 44100 by contract, and every other
++// table in this firmware (dsp/shared/fm1_clock.h, the TPT and crush tables)
++// is built at exactly that. If the DAC's true rate ever turns out to drift
++// from nominal it drifts for all of them together, and this is not the place
++// to correct it.
++static const float kCorrectedSampleRate = 44100.0f;
+ const float a0 = (440.0f / 8.0f) / kCorrectedSampleRate;
+ 
+ const size_t kMaxBlockSize = 24;

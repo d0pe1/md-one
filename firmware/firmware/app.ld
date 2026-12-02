@@ -79,9 +79,13 @@ SECTIONS
          * a .text.fm1par_* section for the same reason. */
         *fm1_drone.o(.text.fm1par*)
         *(EXCLUDE_FILE(*fm1_drone.o *fm1_drone_c.o *fm1_braids.o
-                       *macro_oscillator.o *analog_oscillator.o) .text*)
+                       *macro_oscillator.o *analog_oscillator.o
+                       *mi_fm1_plaits.o *physical_modelling_string_voice.o
+                       *physical_modelling_string.o *mi_fm1_fastmath.o) .text*)
         *(EXCLUDE_FILE(*fm1_drone.o *fm1_drone_c.o *fm1_braids.o
-                       *macro_oscillator.o *analog_oscillator.o) .rodata*)
+                       *macro_oscillator.o *analog_oscillator.o
+                       *mi_fm1_plaits.o *physical_modelling_string_voice.o
+                       *physical_modelling_string.o *mi_fm1_fastmath.o) .rodata*)
         . = ALIGN(4); _etext = .;
     } > XIP
     .ram_text : { _rt_start = .; KEEP(*(.ram_text*)) . = ALIGN(4); _rt_end = .; } > RAMTEXT AT > XIP
@@ -109,6 +113,32 @@ SECTIONS
         *fm1_braids.o(.text* .rodata*)
         *macro_oscillator.o(.text* .rodata*)
         *analog_oscillator.o(.text* .rodata*)
+        /* Plaits' string, for the same reason and one more.
+         *
+         * THE SAME REASON: it is the audio path, and from XIP every
+         * instruction is fetched over SPI. That bites harder here than on
+         * Braids -- the whole point of this shape is that the chip has an FPU,
+         * and an FP instruction stalled on a flash fetch costs what the
+         * soft-float call it replaced used to.
+         *
+         * THE ONE MORE: it is not optional. fm1_drone.o lives here, so a call
+         * from it down to XIP is 4 MB, and R_PI32V2_LONG_JUMP_23M2 cannot
+         * encode 4 MB. Leaving these in flash does not merely run slowly, it
+         * fails the link -- which is how this list came to include them.
+         *
+         * fm1_fastmath.o comes too: string.cc calls fabsf inside its sample
+         * loop, and that call has exactly the same 4 MB to cross.
+         *
+         * NOT moved: plaits_resources.o (lut_svf_shift) and dsp_units.o (the
+         * pitch-ratio tables). Both are read once per RENDER CALL rather than
+         * per sample -- damping compensation and SemitonesToRatio are
+         * computed outside String's sample loop -- so 3.9 KB of RAMTEXT would
+         * buy one flash read every 24 samples. They stay in XIP where there
+         * is room. */
+        *mi_fm1_plaits.o(.text* .rodata*)
+        *physical_modelling_string_voice.o(.text* .rodata*)
+        *physical_modelling_string.o(.text* .rodata*)
+        *mi_fm1_fastmath.o(.text* .rodata*)
         . = ALIGN(4); _ft_end = .;
     } > RAMTEXT AT > XIP
     _ft_load = LOADADDR(.fast_text);

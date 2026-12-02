@@ -431,7 +431,7 @@ void Drone::Init(uint32_t seed)
 
     for (uint8_t v = 0; v < FM1_VOICES; v++) {
         DroneVoice &d = v_[v];
-        d.osc.Init();
+        d.OscInit();
         for (uint8_t fi = 0; fi < FM1_FILTERS; fi++) fm1_filter_init(&d.f[fi]);
         for (uint8_t si = 0; si < FM1_SLOTS; si++)    fm1_slot_init(&d.sl[si]);
         fm1_eq_init(&d.eq);
@@ -459,7 +459,7 @@ void Drone::Init(uint32_t seed)
         d.vel = 100;
         d.gate = 0;
         d.strikes = 0;
-        d.osc.set_shape((braids::MacroOscillatorShape)d.p[P_SHAPE]);
+        d.OscSetShape(d.p[P_SHAPE]);
         ApplyPitch(v);
     }
     for (uint32_t i = 0; i < 1536u; i++) haas_[i] = 0;
@@ -536,7 +536,7 @@ void Drone::ApplyPitch(uint8_t v)
 
     /* Stored, not applied: Render() adds the per-block drift on top. */
     d.pitch_base = (int16_t)pitch;
-    d.osc.set_pitch((int16_t)pitch);
+    d.OscSetPitch((int16_t)pitch);
 
     /* The comb tracks the BASE pitch and does not follow the drift. A fixed
      * resonator against a drifting source is what produces the slow beating;
@@ -627,7 +627,7 @@ void Drone::ApplyNoteAud(uint8_t voice, uint8_t act)
 {
     DroneVoice &d = v_[voice];
     if (act & NA_GATE)   fm1_env_gate(&d.env, (uint8_t)((act & NA_GATEV) ? 1u : 0u));
-    if (act & NA_STRIKE) d.osc.Strike();
+    if (act & NA_STRIKE) d.OscStrike();
 }
 
 uint8_t Drone::ApplyNoteCtl(uint32_t e)
@@ -858,7 +858,7 @@ void Drone::ApplyParam(uint8_t voice, uint8_t param, uint8_t value)
 
     switch (param) {
     case P_SHAPE:
-        d.osc.set_shape((braids::MacroOscillatorShape)value);
+        d.OscSetShape(value);
         break;
     case P_OCTAVE: case P_DETUNE:
         ApplyPitch(voice);
@@ -2157,7 +2157,7 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
             pitch += (ModOf(d, MD_PITCH) * (12 * kPitchPerSemitone)) >> 15;
             if (pitch < 0) pitch = 0;
             if (pitch > 127 * kPitchPerSemitone) pitch = 127 * kPitchPerSemitone;
-            d.osc.set_pitch((int16_t)pitch);
+            d.OscSetPitch((int16_t)pitch);
 
             /* MOD: drift into timbre.
              *
@@ -2191,7 +2191,7 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
             if (colour < 0)     colour = 0;
             if (colour > 32767) colour = 32767;
 
-            d.osc.set_parameters((int16_t)timbre, (int16_t)colour);
+            d.OscSetParams((int16_t)timbre, (int16_t)colour);
 
             /* The four filter destinations are the expensive ones: unlike a
              * level or a pitch, which are read straight out of a variable,
@@ -2386,7 +2386,7 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
                      * oscillator write is wrong, so it is put back. */
                     if (retune) {
                         ApplyPitch(vi);
-                        d.osc.set_pitch((int16_t)pitch);
+                        d.OscSetPitch((int16_t)pitch);
                     }
                 }
             }
@@ -2556,14 +2556,16 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
              * per-sample test was added to it, which is why a note costs an
              * extra loop set-up rather than 256 extra compares.
              *
-             * d.osc.Render buffers across calls (dsp/mi/fm1_braids.cc), so
+             * d.OscRender buffers across calls -- dsp/mi/fm1_braids.cc and
+             * dsp/mi/fm1_plaits.cc both do, by the same scheme -- so
              * rendering a block as two pieces gives the SAME SAMPLES as
              * rendering it as one. The one residual is the strike itself:
-             * up to eleven samples of already-generated oscillator output
-             * may be waiting in that buffer, so an excitation can be up to
-             * 0.25 ms late. That is the strike flag, not the gate -- the
-             * VCA still opens on the exact frame -- and 0.25 ms against the
-             * 5.8 ms this removes is where it should sit. */
+             * already-generated oscillator output may be waiting in that
+             * buffer, so an excitation can be up to a chunk late -- eleven
+             * samples on Braids, twenty-four on Plaits, so 0.25 ms or
+             * 0.54 ms. That is the strike flag, not the gate -- the VCA
+             * still opens on the exact frame -- and either figure against
+             * the 5.8 ms this removes is where it should sit. */
             uint32_t s0 = vstart;
 
             stmlib::Random::Seed(d.rng);
@@ -2576,7 +2578,7 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
               }
               s1 = ei < d.nev ? (uint32_t)(d.ev[ei] >> 3) : chunk;
               if (s1 > chunk) s1 = chunk;
-              d.osc.Render(d.scratch + s0, (size_t)(s1 - s0));
+              d.OscRender(d.scratch + s0, (size_t)(s1 - s0));
               for (uint32_t i = s0; i < s1; i++) {
                 /* OSC -> F1 -> VCA -> F2. The VCA sits BETWEEN the filters by
                  * design (SIGNAL_PATH.md OPEN-2): F2 in a resonant mode rings
