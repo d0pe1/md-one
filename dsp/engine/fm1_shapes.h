@@ -220,6 +220,27 @@ static const fm1_shape_cat_t FM1_SHAPE_CAT[FM1_NSHAPE_CATS] = {
     { "PLAITS",    FM1_SHAPE_PLAITS },
 };
 
+/* WHAT KNOB3 ON THE BRAIDS PAGE IS CALLED, which depends on whether the
+ * shape has a third oscillator control at all.
+ *
+ * A predicate and not a table, unlike FM1_SHAPE_TIMBRE and FM1_SHAPE_COLOR
+ * above. Those earn their forty-nine entries because every row differs --
+ * PW, WAVE, FOLD, HARM. This would be forty-eight copies of one string, and
+ * a table whose rows are all the same is a predicate somebody has to keep
+ * in step by hand.
+ *
+ * `----` rather than STRUCT on the Braids shapes, because P_STRUCT really
+ * is inert there: MacroOscillator takes two parameters and the adapter has
+ * nothing to hand it. The byte is still stored and still edits -- hiding
+ * the knob would make a control that appears and disappears with the shape,
+ * which is a control you stop trusting -- but the screen says plainly that
+ * turning it will do nothing. Same spelling the FX pages use for a slot a
+ * type does not have. */
+static inline const char *fm1_shape_struct_name(uint8_t shape)
+{
+    return shape >= FM1_SHAPE_PLAITS ? "STRUCT" : "----";
+}
+
 /* Which category a shape belongs to. Linear over thirteen entries, called
  * once per redraw -- a lookup table would be 49 bytes to save nothing. */
 static inline uint8_t fm1_shape_cat(uint8_t shape)

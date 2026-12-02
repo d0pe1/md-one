@@ -1121,8 +1121,13 @@ static const char *ui_label(int id)
      * guessed; "RATIO 064" tells you what you are holding. Derived from the
      * renderers -- see FM1_SHAPE_TIMBRE and docs/BRAIDS_SHAPES.md. */
     if (fm1_page_scope(&ui_nav) == SCOPE_VOICE &&
-        (id == P_TIMBRE || id == P_COLOR)) {
+        (id == P_TIMBRE || id == P_COLOR || id == P_STRUCT)) {
         uint8_t sh = fm1_drone_get_param(ui_voice(), P_SHAPE) % FM1_NSHAPES;
+        /* STRUCT is the third oscillator control and only the Plaits shapes
+         * have one, so on the other forty-eight it reads `----`. The same
+         * argument as the two above, one step further: a knob labelled
+         * STRUCT that does nothing is worse than one that says so. */
+        if (id == P_STRUCT) return fm1_shape_struct_name(sh);
         return id == P_TIMBRE ? FM1_SHAPE_TIMBRE[sh] : FM1_SHAPE_COLOR[sh];
     }
 

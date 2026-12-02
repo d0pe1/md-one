@@ -208,25 +208,31 @@ typedef struct {
 
 /* --- EDIT: the oscillator and its voice ---------------------------------- */
 static const fm1_page_t FM1_PG_EDIT[] = {
-    /* SHIFT + KNOB1 is STRUCT, the Plaits string's third macro control.
+    /* THE MODIFIER CARRIES WHAT YOU SET ONCE, NOT WHAT YOU PLAY.
+     *
+     * FM and MOD are attenuverters scaling the drift into pitch and timbre.
+     * They are patch design: you find a depth, you leave it, and you do not
+     * reach for it again mid-performance. TIMBRE, COLOR and -- on the Plaits
+     * shapes -- STRUCT are the opposite, which is why they get the bare
+     * knobs and FM and MOD go under SHIFT.
+     *
+     * This is the second version of this page. The first put STRUCT on
+     * SHIFT + KNOB1 and left FM and MOD on bare knobs 3 and 4, which had the
+     * priority exactly backwards: it buried the one control you want under
+     * your fingers while a drift depth sat in the open.
+     *
+     * FM AND MOD DO NOT MOVE PHYSICALLY. They stay on knobs 3 and 4 and
+     * simply gain a modifier, so a hand that knows where they are still
+     * knows. STRUCT takes the knob 3 position FM vacated, leaving knob 4
+     * bare-empty and shifted-MOD.
      *
      * ks[] has existed since the MOD pages needed it -- a destination wants
      * a DEPTH and a SOURCE, which is eight controls on four knobs -- and
-     * every other page has left it empty. This is the second use and the
-     * same argument: shape 48 wants three oscillator controls where Braids
-     * wants two, and the fourth knob is already spoken for.
-     *
-     * It sits under KNOB1 beside TIMBRE rather than under KNOB2 or KNOB3,
-     * because TIMBRE and STRUCT are the two that shape the string's
-     * character while COLOR is its decay -- so the modifier swaps between
-     * the two related controls rather than putting one anywhere spare.
-     *
-     * On the forty-eight Braids shapes SHIFT + KNOB1 edits a parameter the
-     * oscillator ignores. That is deliberate and cheaper than hiding it: a
-     * knob that appears and disappears with the shape is a knob you stop
-     * trusting, and this costs one stored byte either way. */
-    { "BRAIDS", { P_TIMBRE, P_COLOR, P_FM, P_MOD },
-      { P_STRUCT, PG_NONE, PG_NONE, PG_NONE },
+     * until now every other page left it empty. It is not a free field: the
+     * macros wanted it on all twenty-three pages and were given their own
+     * page instead, precisely so that this one could spend it here. */
+    { "BRAIDS", { P_TIMBRE, P_COLOR, P_STRUCT, PG_NONE },
+      { PG_NONE, PG_NONE, P_FM, P_MOD },
       P_SHAPE, SUBJ_VOICE, 0 },
 
     /* DRIFT RATE sits on KNOB4 because it has nowhere else to be and belongs
