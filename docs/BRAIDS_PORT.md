@@ -252,23 +252,59 @@ flash does not run slowly, it fails the link.
 
 ### Per-voice cost against the Braids shapes
 
-Three voices, no FX, `scripts/measure-drone-cycles.sh`. PER-VOICE is the
-marginal cost of the third voice, so the fixed per-block overhead is already
-paid:
+**Measured on `FM-1_971`, 2026-12-02** — three voices sounding, no FX,
+default patch, peak over a 5-second window read from GLO ▸ BENCH. The budget
+is 139,319 ticks:
 
-| shape | insns/block | % of emulator budget | per voice |
-| --- | ---: | ---: | ---: |
-| BOWED | 186,290 | 13.4% | 54,471 |
-| PLUCKED | 200,597 | 14.4% | 59,079 |
-| TRIPLE SAW | 241,600 | 17.3% | 73,082 |
-| STRUCK BELL | 256,732 | 18.4% | 77,962 |
-| **STRING (48)** | **284,291** | **20.4%** | **87,186** |
+| shape | peak ticks | **% of budget** |
+| --- | ---: | ---: |
+| SINE TRIANGLE (3) | 27,511 | 19.7% |
+| STRUCK BELL (32) | 27,490 | 19.7% |
+| TRIPLE SAW (9) | 31,350 | 22.5% |
+| **STRING (48)** | **32,314** | **23.1%** |
 
-The most expensive shape in the instrument, 19% above TRIPLE SAW — which is
-the shape every other published figure here is measured against, so read
-those rows as a floor rather than a typical. These are emulator instructions
-at one per cycle; the device averages ~2.9 cycles an instruction, and the
-BENCH page is the figure that decides.
+Idle, with nothing gated, is 3.3%. Zero late blocks throughout, and STRING
+repeated to the exact tick across two separate runs.
+
+**STRING is the dearest shape, by 0.6 points of budget over TRIPLE SAW.**
+The whole spread from cheapest shape to dearest is 3.4 points across three
+voices — about 1.1 points per voice — because the oscillator is a minority
+of what a block costs. Filters, envelopes, EQ, panning and the mix are most
+of the 16.4 points that gating three voices adds.
+
+Oscillator cost and FX cost add independently, so a patch sitting at 86% of
+budget becomes about 86.6% with STRING in it rather than a Braids shape.
+
+#### The emulator over-predicted this five-fold, and mis-ranked the shapes
+
+The same comparison through `scripts/measure-drone-cycles.sh`, marginal cost
+of the third voice so the fixed overhead is already paid:
+
+| shape | insns/block | per voice |
+| --- | ---: | ---: |
+| BOWED | 186,290 | 54,471 |
+| PLUCKED | 200,597 | 59,079 |
+| TRIPLE SAW | 241,600 | 73,082 |
+| STRUCK BELL | 256,732 | 77,962 |
+| STRING (48) | 284,291 | 87,186 |
+
+That table says STRING costs 19% more than TRIPLE SAW per voice. The device
+says 2.7% more of a block. **It also gets the order wrong**: STRUCK BELL
+ranks above TRIPLE SAW here and below it — tied with the cheapest shape —
+on hardware.
+
+`HANDOFF.md` already warns that the emulator is a lower bound, because it
+counts one instruction per cycle where the device averages ~2.9. This is a
+second and separate effect: **that ratio is not uniform across shapes.**
+Braids' digital shapes read `braids/resources.o`'s 55 KB of wavetables,
+which `firmware/app.ld` deliberately leaves in XIP flash because they do not
+fit in RAM, while STRING's entire working set is 5 KB of delay lines in
+`.fast_text`. Shapes that touch flash and shapes that do not are not on one
+scale, and no instruction count can see the difference.
+
+**Do not use the emulator to compare one shape against another.** It is
+sound for "did this change make this code cheaper", which is what it was
+built for. The BENCH page is the only thing that ranks shapes.
 
 ### The sample rate did not bite, and here is why
 

@@ -17,6 +17,14 @@
  * build.py. Re-measured with -mcpu=r3 -mfprev1 the string engine costs about
  * 23 MIPS of the device's 204, and the whole libm it needs is fabsf.
  *
+ * ON THE DEVICE IT IS CHEAPER THAN THAT SOUNDS. Three voices of this shape
+ * sounding measure 23.1% of the audio budget on FM-1_971, against TRIPLE
+ * SAW's 22.5% -- six tenths of a point, where the emulator predicted three.
+ * The emulator overstates it because Braids' digital shapes read 55 KB of
+ * wavetables out of XIP flash while this reads 5 KB of delay lines out of
+ * RAM, which an instruction count cannot see. docs/BRAIDS_PORT.md carries
+ * both tables and the warning not to rank shapes with the emulator again.
+ *
  * --- IT IS A StringVoice, NOT A StringEngine ------------------------------
  *
  * Plaits' StringEngine is THREE StringVoices behind a round-robin allocator,

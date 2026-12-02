@@ -91,8 +91,23 @@ widening a max cannot alter what a stored byte means, so `PATCH_MAGIC` stays
 | flash | 238,396 B of 581,564 (+7,272) |
 | pool | 330,704 B of 344,064 (+16,764) |
 | **RAMTEXT** | **63,724 B of 65,536 — 1,812 B spare** |
-| cost, 3 voices, no FX | 284,291 insns/block vs TRIPLE SAW's 241,600 |
+| cost, 3 voices, no FX | **23.1% of budget vs TRIPLE SAW's 22.5%** — on `FM-1_971` |
 | pitch | within 7 cents over four octaves |
+
+**Flashed and measured on `FM-1_971`, 2026-12-02.** Three STRING voices
+sounding peak at **23.1%** of the audio budget with zero late blocks, and the
+device reports shape 48 as `STRING` through its own descriptor walk. It is
+the dearest shape in the instrument — by 0.6 points over TRIPLE SAW. An
+86%-of-budget patch becomes about 86.6%.
+
+> **The emulator over-predicted that five-fold and ranked the shapes
+> wrongly** — it puts STRUCK BELL above TRIPLE SAW; the device puts it below,
+> tied with the cheapest. The cause is not the known ~2.9 CPI: it is that the
+> ratio is **not uniform across shapes**, because Braids' digital shapes read
+> 55 KB of wavetables from XIP flash while STRING's 5 KB working set is in
+> RAM. **Never rank shapes with `measure-drone-cycles.sh`** — it is sound
+> only for "did this change make this code cheaper".
+> `docs/BRAIDS_PORT.md` has both tables side by side.
 
 **RAMTEXT IS NOW THE BINDING CONSTRAINT ON THIS INSTRUMENT.** Flash has 343 KB
 spare and the pool 13 KB; the 64 KiB the audio path executes from has 1.8 KB.
