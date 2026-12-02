@@ -47,7 +47,7 @@ mkdir -p "$W"
 # none of them is a libm call.
 FLAGS="-target pi32v2 -Os -ffreestanding -nostdlib -fno-builtin -fno-exceptions
        -fno-rtti -fno-threadsafe-statics -DTEST -w
-       -I$ROOT/dsp/target/fpshim -I$ROOT/dsp/mi/shim -I$EUR -I$H"
+       -I$ROOT/dsp/target/fpshim -DFM1_FASTMATH_PROVIDE_LIBM -I$ROOT/dsp/mi/shim -I$EUR -I$H"
 
 if [ "${SOFT:-0}" = 1 ]; then
     MODE="SOFT float (libcompiler_rt, the old measurement)"
@@ -73,11 +73,11 @@ case "$ENG" in
                  $EUR/plaits/dsp/physical_modelling/string.cc
                  $EUR/plaits/dsp/physical_modelling/resonator.cc
                  $EUR/stmlib/utils/random.cc
-                 $ROOT/dsp/target/fpshim/fastmath.c" ;;
+                 $ROOT/dsp/mi/fm1_fastmath.c" ;;
   modal)  EXTRA="$EUR/plaits/dsp/physical_modelling/modal_voice.cc
                  $EUR/plaits/dsp/physical_modelling/resonator.cc
                  $EUR/stmlib/utils/random.cc
-                 $ROOT/dsp/target/fpshim/fastmath.c" ;;
+                 $ROOT/dsp/mi/fm1_fastmath.c" ;;
 esac
 FLAGS="$FLAGS -DPLAITS_ENGINE_HEADER=\"plaits/dsp/engine/${ENG}_engine.h\" -DPLAITS_ENGINE_CLASS=$CLASS"
 SRC="$EUR/plaits/dsp/engine/${ENG}_engine.cc $EXTRA

@@ -61,6 +61,16 @@ $(BUILD)/bench: host/bench.c $(SHARED) shared/fm1_sine_table.h | $(BUILD)
 $(BUILD)/test_osc: tests/test_osc.c $(SHARED) host/ref_osc.c shared/fm1_sine_table.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_osc.c $(SHARED) host/ref_osc.c $(LDLIBS)
 
+# THE WHOLE LIBM PLAITS NEEDS, measured rather than listed: fabsf and sqrtf.
+# Tested on the host because the ALGORITHM is the half that can be wrong in an
+# interesting way; the device's codegen is exercised by the Plaits probe
+# linking against it (scripts/measure-plaits-cycles.sh).
+$(BUILD)/test_fastmath: tests/test_fastmath.c mi/fm1_fastmath.c mi/fm1_fastmath.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_fastmath.c mi/fm1_fastmath.c $(LDLIBS)
+
+fastmath: $(BUILD)/test_fastmath
+	./$(BUILD)/test_fastmath
+
 $(BUILD)/test_comb: tests/test_comb.c $(ENG_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_comb.c $(LDLIBS)
 
