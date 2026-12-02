@@ -24,6 +24,16 @@ template <class It, class Size, class T> inline It fill_n(It first, Size n, cons
     return first;
 }
 
+/* plaits/dsp/fm/envelope.h copies a patch's four rates and four levels, and
+ * six_op_engine.cc copies a whole patch out of a SysEx bank. Forward only,
+ * which is all either does -- a std::copy whose ranges overlap backwards is
+ * undefined behaviour upstream too, so the plain loop is not a shortcut. */
+template <class In, class Out> inline Out copy(In first, In last, Out dst)
+{
+    for (; first != last; ++first, ++dst) *dst = *first;
+    return dst;
+}
+
 /* braids/quantizer.cc walks a sorted scale table. */
 template <class It, class T> inline It upper_bound(It first, It last, const T& v)
 {
