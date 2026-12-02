@@ -308,6 +308,20 @@ struct DroneVoice {
         else               osc.set_parameters(timbre, colour);
     }
 
+    /* STRUCT, the third oscillator control, which only the Plaits shapes
+     * have. Braids' MacroOscillator takes two parameters and there is
+     * nothing to hand it, so the Braids branch is not an omission.
+     *
+     * Separate from OscSetParams rather than a third argument to it,
+     * because the two are read from different places: TIMBRE and COLOR come
+     * out of the slewed Q8 accumulators with modulation summed in, and
+     * STRUCT is read straight from the byte. Widening OscSetParams would
+     * have made the Braids call site carry an argument it discards. */
+    inline void OscSetStruct(int16_t structure)
+    {
+        if (OscIsPlaits()) pls.set_structure(structure);
+    }
+
     inline void OscStrike()
     {
         if (OscIsPlaits()) {

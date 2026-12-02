@@ -208,8 +208,25 @@ typedef struct {
 
 /* --- EDIT: the oscillator and its voice ---------------------------------- */
 static const fm1_page_t FM1_PG_EDIT[] = {
+    /* SHIFT + KNOB1 is STRUCT, the Plaits string's third macro control.
+     *
+     * ks[] has existed since the MOD pages needed it -- a destination wants
+     * a DEPTH and a SOURCE, which is eight controls on four knobs -- and
+     * every other page has left it empty. This is the second use and the
+     * same argument: shape 48 wants three oscillator controls where Braids
+     * wants two, and the fourth knob is already spoken for.
+     *
+     * It sits under KNOB1 beside TIMBRE rather than under KNOB2 or KNOB3,
+     * because TIMBRE and STRUCT are the two that shape the string's
+     * character while COLOR is its decay -- so the modifier swaps between
+     * the two related controls rather than putting one anywhere spare.
+     *
+     * On the forty-eight Braids shapes SHIFT + KNOB1 edits a parameter the
+     * oscillator ignores. That is deliberate and cheaper than hiding it: a
+     * knob that appears and disappears with the shape is a knob you stop
+     * trusting, and this costs one stored byte either way. */
     { "BRAIDS", { P_TIMBRE, P_COLOR, P_FM, P_MOD },
-      { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
+      { P_STRUCT, PG_NONE, PG_NONE, PG_NONE },
       P_SHAPE, SUBJ_VOICE, 0 },
 
     /* DRIFT RATE sits on KNOB4 because it has nowhere else to be and belongs
@@ -544,6 +561,28 @@ static const fm1_page_t FM1_PG_GLO[] = {
      * the live patch; a persistent choice there would be the only
      * reversible ALGORITHM on the instrument. */
     { "MIDI",   { G_V1_CH, G_V2_CH, G_V3_CH, G_VOICE_MODE },
+      { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
+      PG_NONE, SUBJ_NONE, 0, 0, 0, 0, 0, PB_AUTO },
+    /* FOUR KNOBS THAT ARE MATRIX SOURCES. Exactly four controls, one per
+     * knob, which is what a page is -- like MIDI above, this one did not
+     * have to be squeezed or split.
+     *
+     * A PAGE, NOT SHIFT + KNOB. docs/IDEAS.md §2a proposed claiming ks[] on
+     * all twenty-three pages so the macros were under your hands wherever
+     * you were. The appeal is obvious and the cost was not: it would have
+     * spent the per-page modifier, permanently, on every page at once -- and
+     * the Plaits string wanted exactly one of those slots a week later, for
+     * STRUCT on the BRAIDS page. A global claim on a per-page field is the
+     * kind of decision that is free until the first time it is not.
+     *
+     * What is lost is real and worth naming: reaching a macro is now a menu
+     * press and a page, not a modifier. The matrix is where a macro does its
+     * work and the MATRIX page is two presses from here, so the gesture that
+     * matters -- assign, then turn -- stays short.
+     *
+     * Under GLO because a macro is a property of the whole patch rather than
+     * of a voice, and because there is nothing per-voice about a hand. */
+    { "MACRO",  { G_MACRO1, G_MACRO2, G_MACRO3, G_MACRO4 },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
       PG_NONE, SUBJ_NONE, 0, 0, 0, 0, 0, PB_AUTO },
     /* No knobs: ALGORITHM picks the load test and applying it is the only

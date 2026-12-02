@@ -7,6 +7,7 @@
 static_assert(FD_P_ENV_MODE   == P_ENV_MODE,    "param mirror drifted");
 static_assert(FD_P_ENV_ACRV   == P_ENV_ACRV,    "param mirror drifted");
 static_assert(FD_P_ENV_RCRV   == P_ENV_RCRV,    "param mirror drifted");
+static_assert(FD_P_STRUCT     == P_STRUCT,      "param mirror drifted");
 static_assert(FD_G_EN_ACRV    == G_EN_ACRV,     "env slot mirror drifted");
 static_assert(FD_G_EN_RCRV    == G_EN_RCRV,     "env slot mirror drifted");
 static_assert(FD_G_FX_P1      == G_FX_P1,       "patchbay slot base mirror drifted");
@@ -128,6 +129,8 @@ static_assert(FD_MD_SRC_VEL   == MD_SRC_VEL,    "mod source mirror drifted");
 static_assert(FD_MD_SRC_KEY   == MD_SRC_KEY,    "mod source mirror drifted");
 static_assert(FD_MD_SRC_RND   == MD_SRC_RND,    "mod source mirror drifted");
 static_assert(FD_MD_SRC_RNDQ  == MD_SRC_RNDQ,   "mod source mirror drifted");
+static_assert(FD_MD_SRC_MACRO1 == MD_SRC_MACRO1, "mod source mirror drifted");
+static_assert(FD_MD_SRC_MACRO4 == MD_SRC_MACRO4, "mod source mirror drifted");
 static_assert(FD_MD_SRC_LFO1   == MD_SRC_LFO1,  "mod source mirror drifted");
 static_assert(FD_MD_SRC_COUNT == MD_SRC_COUNT,  "mod source mirror drifted");
 /* The matrix. Every one of these is a literal on the C side and an enum on

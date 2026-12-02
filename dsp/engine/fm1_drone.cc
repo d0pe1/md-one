@@ -101,8 +101,23 @@ static_assert(G_MD(FM1_MD_SLOTS - 1, G_MD_AMT) + 1 == G_GAIN,
  *
  * So the pin is re-aimed at the real tail rather than removed. The next
  * person to append still has to come here, which is all it was ever for. */
-static_assert(G_VOICE_MODE == NGPARAM - 1,
-              "the voice mode is not the tail of the global table");
+/* THE TAIL MOVED AGAIN, to the four MACRO knobs, and the question this pin
+ * exists to force has the same answer a second time: no ApplyGlobal arm.
+ *
+ * A macro is not engine state and is never pushed into a device. It is READ
+ * where it is used -- ModSrc, below, reads g_[G_MACRO1 + n] when a matrix
+ * slot names it -- which is the same shape as the channel map and the mix
+ * buses. ApplyGlobal's top-down chain stops at `param >= G_MIX_BASE` and
+ * does nothing, and G_MACRO1 is above that, so it lands in exactly the arm
+ * it should.
+ *
+ * It is also why the macros read g_[] rather than gacc_[]: pushing is what
+ * a slewed global needs an arm for, and there is nothing here to push. */
+static_assert(G_MACRO4 == NGPARAM - 1,
+              "the macro knobs are not the tail of the global table");
+static_assert(G_MACRO1 == G_VOICE_MODE + 1 && G_MACRO4 == G_MACRO1 + 3,
+              "the macro knobs must stay contiguous and in order: "
+              "ModSrc indexes them as G_MACRO1 + (src - MD_SRC_MACRO1)");
 static_assert(G_V1_CH == G_GAIN + 1 && G_V3_CH == G_V1_CH + 2,
               "the channel map must stay contiguous and in voice order: "
               "drone.c indexes it as G_V1_CH + voice");
@@ -1537,6 +1552,21 @@ int32_t Drone::ModSrc(uint8_t src, uint8_t vi) const
     if (src == MD_SRC_RND)  return v_[vi].nrnd;
     if (src == MD_SRC_RNDQ) return v_[vi].nrndq;
 
+    /* THE FOUR MACRO KNOBS. Global, and read straight out of the parameter
+     * table -- there is no state and nothing to advance, because the thing
+     * generating this source is a hand.
+     *
+     * From g_[], the byte, rather than from gacc_[]: a macro has no slew
+     * worth reading here. What the player feels as smooth is the matrix
+     * row's own path, and if a macro ever wants slewing it should get it
+     * the way every other global does, in the slew pass, rather than by a
+     * special case at the one site that reads it.
+     *
+     * 258 is the same unipolar scale VEL uses -- 127 * 258 = 32766, one
+     * short of full scale, monotonic, and no division. */
+    if (src >= MD_SRC_MACRO1 && src <= MD_SRC_MACRO4)
+        return (int16_t)MD_VEL_Q15(g_[G_MACRO1 + (src - MD_SRC_MACRO1)]);
+
     return lfo_out_[src - 1];
 }
 
@@ -2192,6 +2222,21 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
             if (colour > 32767) colour = 32767;
 
             d.OscSetParams((int16_t)timbre, (int16_t)colour);
+
+            /* STRUCT, pushed every block beside the other two so a knob
+             * move is heard at the same latency as TIMBRE's.
+             *
+             * From the BYTE, not from acc[], and not through the matrix.
+             * STRUCT has no MD_* destination: it selects WHICH of String's
+             * two non-linearity branches runs, with a dead zone between
+             * them, so a slow LFO across it would switch between two
+             * different physical behaviours rather than sweep one. That is
+             * the same argument shape_timbre_is_stepped makes about Braids'
+             * quantised TIMBREs, and the same answer -- leave it to a hand.
+             *
+             * OscSetStruct does nothing on the Braids shapes, so this costs
+             * one byte compare a block for forty-eight of the forty-nine. */
+            d.OscSetStruct((int16_t)(d.p[P_STRUCT] * 258));
 
             /* The four filter destinations are the expensive ones: unlike a
              * level or a pitch, which are read straight out of a variable,

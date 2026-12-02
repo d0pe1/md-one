@@ -110,7 +110,11 @@ static const uint8_t FM1_VOICE_MAP[] = {
     P_ATTACK, P_HOLD, P_DECAY, P_SUSTAIN, P_RELEASE,
     P_LEVEL, P_PAN, P_MONO,
     P_F1_POLE, P_F2_POLE,
-    P_ENV_MODE, P_ENV_ACRV, P_ENV_RCRV
+    P_ENV_MODE, P_ENV_ACRV, P_ENV_RCRV,
+    /* STRUCT, the Plaits string's third macro control. Appended, so every
+     * control index already issued keeps its meaning -- which is what the
+     * note at the top of this list is for. */
+    P_STRUCT
 };
 #define FM1_VOICE_NCTL ((int)(sizeof FM1_VOICE_MAP))
 
@@ -126,7 +130,16 @@ static const uint16_t FM1_GLOBAL_MAP[] = {
      * Appended rather than placed by subject, for the reason the comment
      * above already gives: a control index issued once is in somebody's
      * project file, and tidiness is not worth renumbering GAIN. */
-    G_V1_CH, G_V2_CH, G_V3_CH, G_VOICE_MODE
+    G_V1_CH, G_V2_CH, G_V3_CH, G_VOICE_MODE,
+    /* THE FOUR MACRO KNOBS. Singletons with no stride, which is exactly
+     * what this block is for, so they need no block id of their own and a
+     * host reaches them the moment the descriptor walk reports them.
+     *
+     * That matters more here than for most parameters: a macro is useless
+     * to a host it cannot see, and the whole point of one is that something
+     * outside the instrument -- a fader bank, an automation lane -- drives
+     * it. */
+    G_MACRO1, G_MACRO2, G_MACRO3, G_MACRO4
 };
 #define FM1_GLOBAL_NCTL \
     ((int)(sizeof FM1_GLOBAL_MAP / sizeof FM1_GLOBAL_MAP[0]))

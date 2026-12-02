@@ -362,9 +362,30 @@ static void test_reachable(void)
        "OUT GAIN is still global 315",
        "an existing global index moved, so every stored patch is wrong");
 
-    ok(G_V1_CH > G_GAIN && G_VOICE_MODE == NGPARAM - 1,
-       "the channel map was appended after it",
-       "the new globals were inserted, which renumbers everything after");
+    /* AND THE SAME MISTAKE WAS MADE AGAIN, ONE LINE LOWER.
+     *
+     * The paragraph above works out that `G_GAIN == NGPARAM - 1` was a
+     * proxy for "nothing moved" which fails the moment anything is
+     * appended -- and then this line was written as
+     * `G_VOICE_MODE == NGPARAM - 1`, which is the identical proxy aimed at
+     * the identical hazard. It fired when the four MACRO knobs were
+     * appended, with the channel map exactly where it has always been.
+     *
+     * So: literals, the same answer as above. 316..319 is where the channel
+     * map and the voice mode are, and a test that recomputes an index from
+     * the enum agrees with whatever the enum says, including a wrong value.
+     *
+     * The lesson is not about these two lines. ANY assertion of the form
+     * "X is last" is a claim about the FUTURE of the table rather than
+     * about X, and this file now has two scars from it. */
+    ok(G_V1_CH == 316 && G_V2_CH == 317 && G_V3_CH == 318
+           && G_VOICE_MODE == 319,
+       "the channel map and voice mode are still globals 316..319",
+       "an existing global index moved, so every stored patch is wrong");
+
+    ok(G_MACRO1 == 320 && G_MACRO4 == 323,
+       "the macro knobs are still globals 320..323",
+       "an existing global index moved, so every stored patch is wrong");
 
     ok(FM1_MTGLO_NAME[MT_GLO_GAIN] != 0 && MT_GLO_GAIN < MT_GLO_N,
        "the modulation matrix can reach it",

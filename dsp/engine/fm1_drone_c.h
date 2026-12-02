@@ -124,7 +124,10 @@ extern "C" {
  * seven levels are for. */
 #define FD_MD_SRC_RND    13
 #define FD_MD_SRC_RNDQ   14
-#define FD_MD_SRC_COUNT  15
+/* The four MACRO knobs (the GLO > MACRO page). A hand is a source too. */
+#define FD_MD_SRC_MACRO1 15
+#define FD_MD_SRC_MACRO4 18
+#define FD_MD_SRC_COUNT  19
 
 /* What a matrix slot can reach inside ONE voice. Sixteen of these, and the
  * target map below addresses them per voice and all at once.
@@ -156,8 +159,11 @@ extern "C" {
  * them all along and this one did not, though it is the same fm1_env_t. */
 #define FD_P_ENV_ACRV    60
 #define FD_P_ENV_RCRV    61
+/* The Plaits string's STRUCTURE. Only shape 48 reads it; on the other
+ * forty-eight it is stored and ignored. */
+#define FD_P_STRUCT      62
 
-#define FD_NPARAM        62
+#define FD_NPARAM        63
 
 /* Envelope modes, mirroring the ENV_M_* enum in fm1_env.h. DRONE ignores a
  * key release; the other two hand it back to the player. */
@@ -303,7 +309,7 @@ extern "C" {
 #define FD_G_V2_CH       317
 #define FD_G_V3_CH       318
 #define FD_G_VOICE_MODE  319
-#define FD_NGPARAM       320
+#define FD_NGPARAM       324
 
 /* A channel setting: 0 is OFF, 1..16 are the channels, 17 is OMNI. */
 #define FD_MIDICH_OFF    0

@@ -831,7 +831,28 @@ typedef struct {
  * the global table growing by four -- the per-voice MIDI channel map and
  * the voice mode -- so a patch is four bytes longer and every stored file
  * from before this is the wrong length. */
-#define PATCH_MAGIC 0xEA
+/* 0xEB: TWO pure insertions in one bump, so one migration covers both.
+ *
+ *   P_STRUCT    a 63rd per-voice parameter, the Plaits string's STRUCTURE,
+ *               on SHIFT + KNOB1 of the BRAIDS page. `p` and `fine` each
+ *               grow by three bytes -- one per voice.
+ *   G_MACRO1..4 four globals that are also matrix sources, on a new
+ *               GLO > MACRO page. `g` grows by four.
+ *
+ * 699 -> 709 bytes. Both are APPENDED, so no existing index moves and
+ * tools/fm1_patch_ea_to_eb.py is three copies and a magic byte. That is the
+ * whole reason they went in together: the migration cost is per BUMP, not
+ * per feature, and two bumps a week apart would have been two scripts and
+ * two chances to lose a patch.
+ *
+ * What did NOT go in, and the reason is worth keeping: folding FM and MOD
+ * into the matrix to free two knobs. All three of the owner's patches use
+ * FM, at a DIFFERENT DEPTH PER VOICE, so the migration would have had to
+ * synthesise two or three matrix rows per patch and spend slots the player
+ * did not choose to spend. A deletion is not an insertion, and it does not
+ * belong in a bump whose whole selling point is that it cannot lose
+ * anything. */
+#define PATCH_MAGIC 0xEB
 
 static void patch_store(patch_t *q)
 {

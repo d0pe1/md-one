@@ -129,6 +129,27 @@ enum {
      * a tidiness nobody can see. The HOLD page puts them next to their
      * family on screen, which is where it matters. */
     P_ENV_ACRV, P_ENV_RCRV,
+    /* THE PLAITS STRING'S THIRD MACRO CONTROL, and the only parameter in
+     * this table that one shape reads and forty-eight ignore.
+     *
+     * Plaits gives its string harmonics / timbre / morph; this engine's
+     * oscillator interface is Braids' two, so TIMBRE and COLOR carry
+     * brightness and damping and STRUCTURE had nowhere to go. It was fixed
+     * at 0.25 when shape 48 shipped -- deliberately the dead zone where
+     * String takes neither the curved-bridge nor the dispersion branch --
+     * and this is that constant becoming a knob.
+     *
+     * IT LIVES ON SHIFT + KNOB1 of the BRAIDS page, not on a knob of its
+     * own, and the alternatives were worse in ways worth recording. Folding
+     * FM and MOD into the matrix to free two knobs would have rewritten all
+     * three of the owner's patches, which use FM at a DIFFERENT DEPTH PER
+     * VOICE; a PLAITS page would be one control and three empty slots.
+     * fm1_page_shift_knob has been wired since the MOD pages needed it and
+     * every other page leaves ks[] empty.
+     *
+     * Appended, for the reason every other late addition here is: the
+     * indices below are mirrored as literals in fm1_drone_c.h. */
+    P_STRUCT,
     NPARAM
 };
 
@@ -311,10 +332,25 @@ enum {
  * patchbay is not determinism. */
 #define MD_SRC_RND   13
 #define MD_SRC_RNDQ  14
-#define MD_SRC_COUNT 15
+/* THE FOUR MACRO KNOBS (G_MACRO1..4, the MACRO page). A hand is a modulation
+ * source; it is simply a slower one, and the matrix does not care.
+ *
+ * UNIPOLAR, 0..32767, the same shape VEL has. A macro at rest reads zero and
+ * a row reaches full depth at the top of the knob, so turning one up can
+ * only ever add what the row asks for. Bipolar would have put the neutral
+ * position in the middle of the travel, which is right for an attenuverter
+ * and wrong for a hand control -- you would not be able to tell "off" from
+ * "inverted by half" without reading the number. The row's own AMOUNT is
+ * bipolar and that is where an inversion belongs. */
+#define MD_SRC_MACRO1 15
+#define MD_SRC_MACRO2 16
+#define MD_SRC_MACRO3 17
+#define MD_SRC_MACRO4 18
+#define MD_SRC_COUNT 19
 static const char *const FM1_MODSRC_NAME[MD_SRC_COUNT] = {
     "---", "LFO1", "LFO2", "LFO3", "LFO4", "DRIFT", "VCA",
-    "EN1", "EN2", "EN3", "EN4", "VEL", "KEY", "RND", "RNDQ"
+    "EN1", "EN2", "EN3", "EN4", "VEL", "KEY", "RND", "RNDQ",
+    "MACRO1", "MACRO2", "MACRO3", "MACRO4"
 };
 
 /* MIDI 1..127 into unipolar Q15. 127 * 258 = 32766, one short of full scale
@@ -1123,6 +1159,30 @@ enum {
      */
     G_VOICE_MODE,
 
+    /* FOUR KNOBS THAT ARE A MATRIX SOURCE, and the whole feature.
+     *
+     * A macro inverts the one-parameter-one-place rule the UX is built on: a
+     * parameter you care about today gets pointed at a knob, and from then
+     * on it is on the MACRO page for as long as the patch lives. Because a
+     * macro is just a source, one knob reaching many parameters -- each with
+     * its own AMOUNT and CURVE, some inverted -- is a morph, and twenty rows
+     * on one knob is a scene morph. None of that is code here.
+     *
+     * THEY LIVE ON A PAGE, NOT ON SHIFT + KNOB. docs/IDEAS.md proposed
+     * claiming ks[] on all twenty-three pages so the four were always under
+     * your hands. That would have taken the per-page modifier away from
+     * every page forever -- and the Plaits string needed exactly one of
+     * those slots a week later (see P_STRUCT). A page costs one entry in
+     * FM1_PG_GLO and keeps ks[] a per-page thing.
+     *
+     * Values only; no patch-stored names. A name is four strings in the
+     * patch image and a second format decision, and the feature works
+     * without one -- the MATRIX page already shows MACRO1..4 by name.
+     *
+     * Zero DSP: the matrix costs 0.7 of a point at all 32 slots and this
+     * adds no slots, only four more things a slot can name. */
+    G_MACRO1, G_MACRO2, G_MACRO3, G_MACRO4,
+
     NGPARAM
 };
 
@@ -1569,6 +1629,19 @@ static const fm1_pdef_t FM1_PDEF[NPARAM] = {
      * were. */
     [P_ENV_ACRV]   = {"A CURVE",127, 127, K_CURVE,     0},
     [P_ENV_RCRV]   = {"R CURVE",127, 127, K_CURVE,     0},
+    /* STRUCT defaults to 32, and that number is not a rounded middle: it is
+     * 32/127 = 0.2520, which lands inside String::ProcessInternal's DEAD
+     * ZONE of 0.24..0.26 where neither non-linearity branch runs. So the
+     * default is the plain Karplus-Strong string -- the same sound shape 48
+     * shipped with as a compile-time constant, and the cheapest point in
+     * the range, since the dispersion branch adds an all-pass read and a
+     * filtered noise source per sample.
+     *
+     * A plain 0..127 knob rather than K_BIP, because structure is not an
+     * attenuverter: below the dead zone it curves the bridge and above it
+     * disperses, which are two different effects rather than two signs of
+     * one. The screen says STRUCT and the player hears where the middle is. */
+    [P_STRUCT]     = {"STRUCT",  127,  32, K_NUM,      0},
 };
 
 static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
@@ -1859,6 +1932,16 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_V2_CH]      = {"V2 CHAN",  17, 2, K_MIDICH, 0},
     [G_V3_CH]      = {"V3 CHAN",  17, 3, K_MIDICH, 0},
     [G_VOICE_MODE] = {"VOICES", VM_NMODES - 1, VM_UNISON, K_VMODE, 0},
+    /* The four macro knobs. Default ZERO, not 64: a macro is a source, not
+     * an attenuverter, so its rest position is "contributing nothing" and a
+     * patch that has never been touched sounds exactly as it would without
+     * the feature. K_NUM rather than K_PCT because a macro has no unit --
+     * what it means is whatever the matrix rows pointed at it decide, and a
+     * percent sign would imply the instrument knows. */
+    [G_MACRO1]     = {"MACRO1",   127,   0, K_NUM,  0},
+    [G_MACRO2]     = {"MACRO2",   127,   0, K_NUM,  0},
+    [G_MACRO3]     = {"MACRO3",   127,   0, K_NUM,  0},
+    [G_MACRO4]     = {"MACRO4",   127,   0, K_NUM,  0},
 };
 
 /* --- which parameters are slewed -----------------------------------------

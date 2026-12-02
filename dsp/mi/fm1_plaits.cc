@@ -44,6 +44,7 @@ void PlaitsStringVoice::Init()
     f0_         = plaits::NoteToFrequency(45.0f);
     brightness_ = 0.5f;
     damping_    = 0.5f;
+    structure_  = kStringStructure;
     accent_     = 0.5f;
 
     pluck_remaining_ = 0;
@@ -64,6 +65,11 @@ void PlaitsStringVoice::set_parameters(int16_t timbre, int16_t color)
      * sound. */
     brightness_ = t * t;
     damping_    = (float)color * (1.0f / 32767.0f);
+}
+
+void PlaitsStringVoice::set_structure(int16_t structure)
+{
+    structure_ = (float)structure * (1.0f / 32767.0f);
 }
 
 void PlaitsStringVoice::set_accent(uint8_t velocity)
@@ -105,7 +111,7 @@ void PlaitsStringVoice::RenderChunk(size_t n)
     const bool sustain = (pluck_remaining_ == 0);
 
     voice_.Render(sustain, trigger_, accent_, f0_,
-                  kStringStructure, brightness_, damping_,
+                  structure_, brightness_, damping_,
                   temp_, sig_, aux_, n);
 
     trigger_ = false;

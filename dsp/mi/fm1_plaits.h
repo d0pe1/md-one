@@ -106,14 +106,17 @@ const size_t kPlaitsChunk = 24;
 const size_t kPlaitsStringArenaFloats = plaits::kDelayLineSize
                                       + plaits::kDelayLineSize / 4;
 
-/* The bridge non-linearity, fixed. See the three-knobs note above.
+/* The bridge non-linearity's DEFAULT, now that P_STRUCT exists and the
+ * header note above is history.
  *
  * 0.25 is deliberately the DEAD ZONE: String::ProcessInternal treats
  * 0.24..0.26 as exactly zero non-linearity, taking neither the curved-bridge
  * nor the dispersion branch. That is the plain Karplus-Strong string, which
  * is both the most useful single point in the range and the cheapest -- the
  * dispersion branch adds an all-pass read and a filtered noise source per
- * sample. If P_STRUCT ever lands, this constant becomes its default. */
+ * sample. FM1_PDEF[P_STRUCT] defaults to 32, which is 32/127 = 0.2520 and
+ * lands inside that zone, so a patch that never touches the knob sounds
+ * exactly as shape 48 did when it shipped with this as a constant. */
 const float kStringStructure = 0.25f;
 
 /* Pitch is in 1/128 of a semitone, as Braids' is, so that the drone engine's
@@ -133,6 +136,12 @@ class PlaitsStringVoice {
      * TIMBRE is squared on the way in, as upstream's StringEngine squares its
      * own, so the useful part of the range is not crowded into the top third. */
     void set_parameters(int16_t timbre, int16_t color);
+
+    /* STRUCTURE, 0..32767, from P_STRUCT. Below about 0.24 it curves the
+     * bridge; above about 0.26 it disperses; between the two String runs
+     * linear. Those are two different effects rather than two signs of one,
+     * which is why the parameter is a plain 0..127 knob and not bipolar. */
+    void set_structure(int16_t structure);
 
     /* MIDI velocity 0..127 -> Plaits' accent. Accent lifts brightness and
      * damping by a quarter of their remaining range and scales the excitation,
@@ -189,6 +198,7 @@ class PlaitsStringVoice {
     float f0_;                      /* cycles per sample, not Hz */
     float brightness_;
     float damping_;
+    float structure_;
     float accent_;
 
     /* Samples of excitation burst still owed to a Strike(). While this is

@@ -79,7 +79,57 @@ time, as the earlier guess in this document assumed. 32 KB against our
 
 ---
 
-## READ THIS FIRST: Plaits STRING shipped, 2026-12-02
+## READ THIS FIRST: ground truth, 2026-12-02
+
+| | was | **is** |
+| --- | --- | --- |
+| `PATCH_MAGIC` | 0xEA | **0xEB** |
+| params / voice | 62 | **63** (`P_STRUCT`) |
+| globals | 320 | **324** (`G_MACRO1..4`) |
+| parameters | 506 | **513** |
+| patch image | 699 B | **709 B** |
+| matrix sources | 15 | **19** |
+
+**`tools/fm1_patch_ea_to_eb.py` converts, and this is the first bump in the
+family that loses nothing at all** — both changes are pure appends, so no
+existing index moves and the conversion is three copies and a magic byte.
+`--selftest` walks every old byte to its new home; `--in-place DIR` keeps the
+originals as `.ea`. The owner's three patches are converted and Chordster has
+been loaded onto `FM-1_971` and read back with its FM depths intact
+(78/46/52). **Write the migration in the same session as the bump.**
+
+### What landed with it, flashed and verified on `FM-1_971`
+
+- **`P_STRUCT` on SHIFT + KNOB1 of the BRAIDS page** — the Plaits string's
+  third macro control, which was a compile-time 0.25 when shape 48 shipped.
+  Default 32, which is 0.2520 and lands inside `String`'s dead zone, so a
+  converted patch sounds exactly as it did. Proven on hardware by its cost
+  signature: STRUCT 0 and 32 both take the curved-bridge branch at 23.1% of
+  budget, 127 takes dispersion at 22.1%, and returning to 32 reproduces.
+  (Dispersion is *cheaper* — it swaps 4-point Hermite interpolation for a
+  plain read plus an all-pass.)
+- **`MACRO1..4` on a new GLO ▸ MACRO page** — four globals that are also
+  matrix sources. Proven end to end: the device names the source `MACRO1`
+  and the target `ALL LEVEL` itself, and turning the knob moves the
+  instrument between silent and sounding.
+
+> **`ks[]` IS NOT FREE ANY MORE, and that is why the macros got a page.**
+> `docs/IDEAS.md` §2a proposed putting the macros on SHIFT + KNOB1-4 across
+> all twenty-three pages. That would have spent the per-page modifier
+> permanently, everywhere, at once — and `P_STRUCT` wanted exactly one of
+> those slots in the same session. A global claim on a per-page field is
+> free until the first time it is not.
+
+> **FM and MOD were NOT folded into the matrix**, though the outstanding-work
+> list below still proposes it. All three of the owner's patches use FM, at a
+> **different depth per voice**, so the migration would have had to
+> synthesise two or three matrix rows per patch and spend slots the player
+> never chose to spend. Matrix targets *are* per-voice (`MT_VBASE = 1`,
+> V1–V3 with 16 destinations each), so it remains expressible — it is just
+> not an append, and it does not belong in a bump whose selling point is that
+> it cannot lose anything.
+
+## Plaits STRING shipped, 2026-12-02
 
 **Shape 48 is the Plaits string.** `FM1_NSHAPES` is 49, `P_SHAPE`'s max is 48,
 and there is a thirteenth shape category called PLAITS. Not a format change:
@@ -143,10 +193,10 @@ disagree, this wins.
 
 | | was | **is** |
 | --- | --- | --- |
-| `PATCH_MAGIC` | 0xE8 | **0xEA** |
-| globals / parameters | 312 / 498 | **320 / 506** |
-| patch image | 691 B | **699 B** |
-| telemetry rev | 6 | **7** |
+| `PATCH_MAGIC` | 0xE8 | 0xEA (now 0xEB, see the top) |
+| globals / parameters | 312 / 498 | 320 / 506 (now 324 / 513) |
+| patch image | 691 B | 699 B (now 709 B) |
+| telemetry rev | 6 | **7** (now 8) |
 
 **Two format breaks landed, and nobody loses a patch.**
 `tools/fm1_patch_e8_to_ea.py` converts E8/E9 images losslessly —
