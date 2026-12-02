@@ -20,17 +20,58 @@ MEMORY
     /* 48 KiB, up from 24: it holds the flash driver AND the audio path now.
      * RAM gives up the 16 KiB, which it was not using -- .data and .bss
      * come to 16 KiB of the 96 it had. */
-    /* 64 KiB, up from 48: the audio path, the flash driver and core 1's
-     * waiting loop came to 49,068 B of 49,152 -- eighty-four bytes from
-     * .fast_text running into .data, which build.py treats as a brick
-     * check because that is exactly what it would be.
+    /* 80 KiB, up from 64, up from 48. The same move each time and from the
+     * same place: this is one contiguous SRAM from 0x01C00000 and these
+     * boundaries are arithmetic, not hardware.
      *
-     * The 16 KiB comes from RAM, which has 80 and uses 21. */
-    RAMTEXT (rwx): ORIGIN = 0x01C00000, LENGTH = 0x10000
-    RAM    (rwx) : ORIGIN = 0x01C10000, LENGTH = 64K
+     *   48 -> 64  the audio path, the flash driver and core 1's waiting
+     *             loop came to 49,068 B of 49,152 -- eighty-four bytes
+     *             from .fast_text running into .data.
+     *   64 -> 80  Plaits' string left 1,732 B spare, which is not enough
+     *             for another engine -- and engine code has no choice
+     *             about living here: fm1_drone.o is in .fast_text, so a
+     *             call out to XIP is 4 MB and R_PI32V2_LONG_JUMP_23M2
+     *             cannot encode 4 MB. An object left in flash fails the
+     *             LINK; it does not merely run slowly.
+     *
+     * RAM gives up the 16 KiB and still has room: .data + .bss is 26,204 B
+     * of the 49,152 left.
+     *
+     * WHY THIS IS SAFE, which is the only question that matters here --
+     * the first attempt at RAM execution bricked a device and three boots
+     * went to recovery. The PC guard's second window is computed in
+     * fm1_guard.h as _rt_start .. _ft_end, both LINKER SYMBOLS, with no
+     * alignment or power-of-two constraint on either, so growing this
+     * region moves _ft_end and the window follows it. The brick was not
+     * caused by a region size: it was caused by that code reading _rt_end,
+     * which left the audio path outside both windows. That is fixed, and
+     * it is what makes resizing a boundary an ordinary edit.
+     *
+     * THE EMULATOR CANNOT CHECK THIS. It does not model the guard and
+     * reported a clean boot throughout the brick. build.py's checks below
+     * and the reasoning above are the verification; there is no third. */
+    RAMTEXT (rwx): ORIGIN = 0x01C00000, LENGTH = 0x14000    /* 80 KiB */
+    RAM    (rwx) : ORIGIN = 0x01C14000, LENGTH = 0x0C000    /* 48 KiB */
     POOL   (rw)  : ORIGIN = 0x01C20000, LENGTH = 0x54000
     NOINIT (rw)  : ORIGIN = 0x01C7C000, LENGTH = 0x3D50
 }
+
+/* THE REGION BOUNDS, EXPORTED, so build.py's brick checks read the numbers
+ * this file sets instead of carrying their own copy.
+ *
+ * They had their own copy until now -- `0x01C10000` and `64 * 1024`, both
+ * literals -- which is recurring bug family 12 in a place that can brick a
+ * device: a bound written as a literal beside the thing it bounds. Moving
+ * the boundary without moving both would have left the RAM figure reading
+ * 16 KiB high and the RAMTEXT ceiling 16 KiB low -- a false overflow and a
+ * false amount of room, in opposite directions, at the exact moment
+ * somebody was trusting the build not to brick a device. */
+_ramtext_origin = ORIGIN(RAMTEXT);
+_ramtext_limit  = ORIGIN(RAMTEXT) + LENGTH(RAMTEXT);
+_ram_origin     = ORIGIN(RAM);
+_ram_limit      = ORIGIN(RAM) + LENGTH(RAM);
+_pool_origin    = ORIGIN(POOL);
+_pool_limit     = ORIGIN(POOL) + LENGTH(POOL);
 SECTIONS
 {
     /* --- the audio path runs from RAM ------------------------------------

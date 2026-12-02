@@ -364,17 +364,40 @@ def check(img, syms, dis, rt):
     def sym(name):
         mm = re.search(r"^([0-9a-f]+) .*\s" + name + r"$", syms, re.M)
         return int(mm.group(1), 16) if mm else 0
-    ram = sym("_bss_end") - 0x01C10000
-    pool = sym("_pool_end") - 0x01C20000
-    # RAMTEXT holds the flash driver AND the audio path now, so its ceiling
-    # is a brick check too: overflow it and .fast_text runs into .data.
-    ramtext = sym("_ft_end") - 0x01C00000
-    notes.append(f"image {len(img)} B of {APP_SLOT}; RAM .data+.bss {ram} B of 65536; "
-                 f"ramtext {ramtext} B of 65536; pool {pool} B of 344064")
-    if ram > 64 * 1024:
-        errors.append(f"RAM .data+.bss {ram} B > 64 KiB")
-    if ramtext > 64 * 1024:
-        errors.append(f"RAMTEXT {ramtext} B > 64 KiB -- the audio path no longer fits")
+    # THE REGION BOUNDS COME FROM THE LINKER SCRIPT, not from literals here.
+    #
+    # This read `0x01C10000`, `0x01C20000` and `64 * 1024` as constants --
+    # a bound written twice, once in firmware/app.ld where it is SET and
+    # once here where it is ENFORCED. Moving the RAMTEXT/RAM boundary from
+    # 64 to 80 KiB without moving both copies would have made this report a
+    # false overflow and a false amount of room, in opposite directions, at
+    # the one moment somebody was trusting the build not to brick a device.
+    # app.ld exports the bounds now and this reads them.
+    #
+    # A missing symbol reads 0 through sym(), so a failure to export turns
+    # every ceiling into "nothing fits" rather than "everything does. The
+    # loud direction is the right one here.
+    ram_origin, ram_limit = sym("_ram_origin"), sym("_ram_limit")
+    rt_origin, rt_limit = sym("_ramtext_origin"), sym("_ramtext_limit")
+    pool_origin, pool_limit = sym("_pool_origin"), sym("_pool_limit")
+    ram_size, rt_size = ram_limit - ram_origin, rt_limit - rt_origin
+    pool_size = pool_limit - pool_origin
+
+    ram = sym("_bss_end") - ram_origin
+    pool = sym("_pool_end") - pool_origin
+    # RAMTEXT holds the flash driver AND the audio path, so its ceiling is a
+    # brick check too: overflow it and .fast_text runs into .data.
+    ramtext = sym("_ft_end") - rt_origin
+    notes.append(f"image {len(img)} B of {APP_SLOT}; RAM .data+.bss {ram} B of {ram_size}; "
+                 f"ramtext {ramtext} B of {rt_size}; pool {pool} B of {pool_size}")
+    if ram > ram_size:
+        errors.append(f"RAM .data+.bss {ram} B > {ram_size} B")
+    if ramtext > rt_size:
+        errors.append(f"RAMTEXT {ramtext} B > {rt_size} B -- the audio path no longer fits")
+    # The pool was never checked at all, which it should have been: it is
+    # 336 KiB of engine state and overflowing it runs into the stacks.
+    if pool > pool_size:
+        errors.append(f"POOL {pool} B > {pool_size} B -- the engine state runs into the stacks")
     # The PC guard has two execution windows and the first is XIP, so the
     # second must span .ram_text AND .fast_text (fm1_guard.h). If they are
     # not contiguous and in that order, part of the code is unreachable and
