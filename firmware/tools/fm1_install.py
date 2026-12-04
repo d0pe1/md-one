@@ -10,7 +10,15 @@ device asks (SysEx read requests on the logical image) and we answer. Then
 the FM-1 restarts and the installed identity is checked.
 
   fm1_install.py PACKAGE.fwsc [--port NAME] [--yes] [--force]
+  fm1_install.py PACKAGE.fwsc --expect FM-1_971     pin the UNIT
   fm1_install.py --info [--port NAME]
+
+WITH MORE THAN ONE FM-1 PLUGGED IN, PASS --expect. The model check that
+guards an install compares "FM-1" against "FM-1" -- it has to, because
+installing FM-1_971 onto a device still running stock FM-1_906 is the
+ordinary first install. It therefore cannot tell two FM-1s apart, and the
+package goes to whichever answered the handshake first. --info prints the
+identity to pin.
 
 If the FM-1 is still in update mode (an earlier install was cut off), the
 install finishes the write. Needs mido with python-rtmidi.
@@ -350,9 +358,29 @@ class Updater:
         step("done", back.id.text)
         return back.id.text
 
-    def install(self, dev, image, product, step=lambda *a: None):
+    def install(self, dev, image, product, step=lambda *a: None, expect=None):
         """running firmware -> loader -> new firmware; dev from find(). A device already in
         update mode only needs the write."""
+        # --expect PINS THE UNIT, not just the product.
+        #
+        # The model check below compares "FM-1" against "FM-1", and has to:
+        # installing FM-1_971 onto a device still running stock FM-1_906 is
+        # the ordinary first install and must be allowed.
+        #
+        # The consequence is that on a bench with TWO FM-1s running two
+        # different firmwares, nothing here tells them apart. Both are model
+        # FM-1, both pass, and the package goes to whichever answered the
+        # handshake first. The only full-identity comparison is in verify(),
+        # which runs AFTER the write -- it reports the wrong device, it does
+        # not prevent it.
+        #
+        # So the pin is opt-in and exact, and it is checked HERE rather than
+        # in verify() because this is the last moment at which refusing is
+        # free: one line further on, check() starts the update loader.
+        if expect and dev.id.text != expect:
+            dev.link.close()
+            raise InstallError("model",
+                               f"--expect {expect}, but the device is {dev.id.text}")
         if model_of(dev.id.text) != model_of(product):
             dev.link.close()
             raise InstallError("model", f"the device is {dev.id.text}, the package is for {product}")
@@ -486,7 +514,7 @@ def run(a, backend, out, ask):
         return 1
     prog = Progress(out)
     try:
-        up.install(dev, image, product, prog)
+        up.install(dev, image, product, prog, expect=a.expect)
     finally:
         prog.end()
     return 0
@@ -505,6 +533,10 @@ def main(argv=None, backend=None, out=sys.stdout, ask=ask_tty):
     ap.add_argument("--info", action="store_true", help="print the identity of the connected FM-1")
     ap.add_argument("--port", metavar="NAME", help="MIDI port to use (part of its name)")
     ap.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    ap.add_argument("--expect", metavar="IDENT",
+                    help="refuse any unit that does not report exactly this identity "
+                         "(e.g. FM-1_971). The model check alone cannot tell two FM-1s "
+                         "apart; use this whenever more than one is plugged in.")
     ap.add_argument("--force", action="store_true", help="install a package without the Felucca loader marker")
     a = ap.parse_args(argv)
     if bool(a.info) == bool(a.package):

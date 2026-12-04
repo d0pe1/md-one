@@ -352,7 +352,24 @@ def value_text(vsets, ctrl, value, fine=0):
 
 
 class Bridge:
-    def __init__(self, match="FM-1"):
+    """A connection to ONE MD-One.
+
+    THE DEFAULT MATCH IS "MD-One", NOT "FM-1", and that is a safety gate
+    rather than a tidier string.
+
+    An FM-1 running somebody else's firmware -- the stock one, SLOOP, or a
+    build in progress on the next bench over -- also enumerates with "FM-1"
+    in its port name. Matching on that and taking the first hit means every
+    `set` in this tool goes to whichever device Windows happened to list
+    first, with no indication which one that was. The MD-One's port carries
+    its product name ("MD-One FM-1 17"), so matching on that distinguishes
+    the unit by construction.
+
+    `--port FM-1` restores the old behaviour for anyone who needs it, which
+    is the right way round: the loose match is now the thing you ask for.
+    """
+
+    def __init__(self, match="MD-One"):
         import mido
         self.mido = mido
         self.q = queue.Queue()
@@ -361,8 +378,17 @@ class Bridge:
         outs = [n for n in dict.fromkeys(mido.get_output_names()) if match in n]
         if not ins or not outs:
             raise SystemExit(
-                "no MD-One found. ports in: %s / out: %s"
-                % (list(mido.get_input_names()), list(mido.get_output_names())))
+                "no device matching %r. ports in: %s / out: %s"
+                % (match, list(mido.get_input_names()),
+                   list(mido.get_output_names())))
+        # AMBIGUITY IS REFUSED, NOT RESOLVED. This took ins[0] silently, so
+        # two matching devices meant a coin toss nobody saw land. There is no
+        # safe way to pick, and picking wrong writes parameters into the
+        # wrong instrument.
+        if len(ins) > 1:
+            raise SystemExit("%d ports match %r -- narrow it with --port:%s"
+                             % (len(ins), match,
+                                "".join("\n  " + n for n in ins)))
         self.inp = mido.open_input(ins[0], callback=self._rx)
         self.out = mido.open_output(outs[0])
         self.port = ins[0]
@@ -1436,7 +1462,7 @@ def selftest():
     def w(v, n):
         return int(v).to_bytes(n, "little")
 
-    body = (bytes([6])
+    body = (bytes([8])                          # BR_TELE_REV, the frame's own
             + w(109088, 4) + w(118000, 4)       # last / peak block ticks
             + w(256, 2) + w(256, 2)             # frames, frames at the peak
             + w(1723, 4)                        # blocks since the clear
@@ -1488,7 +1514,19 @@ def selftest():
             # programs after it are the rest.
             + w(1, 4) + w(17520, 4)             # saves, the erase
             + w(380, 4) + w(430320, 4)          # the programs, the whole call
-            + w(0, 4))                          # ... and the output was NOT quiet
+            + w(0, 4)                           # ... and the output was NOT quiet
+            # rev 7: eleven modulator readings, signed, source order --
+            # LFO1..4, EN1..4, VCA1..3 (TELE_MODS). Distinct values, and
+            # one of each sign, because the bug this guards against is a
+            # byte read at the wrong offset and equal values would hide it.
+            # 0xC0 is -64 through s8(), which is what makes the signedness
+            # part of the test rather than an assumption.
+            + bytes([10, 0xC0, 30, 0xA0])       # LFO1..4
+            + bytes([127, 64, 0, 1])            # EN1..4
+            + bytes([100, 0, 0xFF])             # VCA1..3
+            # rev 8: the FLOAT bench, in tenths of a MIPS. 1268 is the
+            # 126.8 the owner's FM-1_971 actually reports.
+            + w(1268, 2))
     assert len(body) == TELE_LEN, len(body)
 
     wire = pack7(body)                          # exactly what br_send sends
@@ -1498,7 +1536,20 @@ def selftest():
     assert t["midi_rx"] == 4000 and t["midi_proc"] == 4000
     assert t["midi_drop"] == 0 and t["midi_held"] == 37
     assert t["midi_hw"] == 19 and t["midi_q"] == 64
-    assert t["rev"] == 6 and t["late_blocks"] == 1
+    assert t["late_blocks"] == 1
+    # THE REV IS WHAT THE FRAME'S LENGTH SAYS, and this fixture has carried
+    # every field since rev 5. It asserted 6 while TELE_LEN moved to 7 and
+    # then 8, so it had been failing since 2026-11-24 -- unnoticed, because
+    # nothing ran it. scripts/check-all.sh runs it now.
+    assert t["rev"] == 8, t["rev"]
+    # rev 7, by NAME rather than offset, and including both signs: a byte
+    # read one position out is the failure this is for, and it is invisible
+    # if every modulator reads the same.
+    assert t["mods"]["LFO1"] == 10 and t["mods"]["LFO2"] == -64
+    assert t["mods"]["EN1"] == 127 and t["mods"]["EN4"] == 1
+    assert t["mods"]["VCA1"] == 100 and t["mods"]["VCA3"] == -1
+    # rev 8: 126.8 MIPS of hardware float, as tenths.
+    assert t["fpu_mips_x10"] == 1268
     assert t["erase_us"] == 17520 and t["saves"] == 1
     assert t["pipe"] == 1 and t["pipe_live"] == 1
     assert t["t5_in_audio"] == 99934 and t["uac_missed"] == 0
@@ -1910,7 +1961,10 @@ def main():
                          "device reports (FX, LFO, EQ ...) or its number.")
     ap.add_argument("--full", action="store_true",
                     help="describe: list every control, not instance 0 only")
-    ap.add_argument("--port", default="FM-1", help="substring of the MIDI port name")
+    ap.add_argument("--port", default="MD-One",
+                    help="substring of the MIDI port name. The default matches the "
+                         "MD-One by product name so another FM-1 on the same bench "
+                         "cannot be written to by accident; pass FM-1 to loosen it.")
     ap.add_argument("--clear", action="store_true",
                     help="bench: zero the peaks after reading them")
     ap.add_argument("--watch", action="store_true",

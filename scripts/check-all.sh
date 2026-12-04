@@ -109,6 +109,24 @@ for f in "$R"/dsp/target/probe_*.cc; do
         "$TC/pi32v2/bin/clang++" $PF -c "$f" -o "$W/$p.o"
 done
 
+# --- 4b. the host-side protocol ---------------------------------------------
+#
+# ADDED BECAUSE IT HAD BEEN FAILING SINCE 2026-11-24 AND NOBODY KNEW.
+#
+# tools/fm1_bridge.py carries an offline selftest: it builds a synthetic
+# telemetry frame, packs it exactly as br_send does, parses it back and
+# checks every field. It needs no device, runs in a tenth of a second, and
+# was run by nothing at all -- so when BR_TELE_REV went 6 -> 7 and then
+# 7 -> 8, the fixture stayed at rev 6 and the assertion simply rotted.
+#
+# This is the second time in this tree that an unrun check has gone stale
+# in the dark: compare-braids-ref.sh had not LINKED for a month while
+# `make` reported it up to date. The lesson both times is the same -- a
+# test that nothing runs is documentation with a false claim in it.
+stage "host protocol"
+run "fm1_bridge telemetry selftest (no device)" \
+    python3 "$R/tools/fm1_bridge.py" bench --selftest
+
 # --- 5. the firmware -------------------------------------------------------
 stage "firmware"
 PKG=$R/firmware/build/dinghy.fwsc
