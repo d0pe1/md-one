@@ -207,12 +207,54 @@ void Fm1Bridge::logLine (const juce::String& line)
     sendChangeMessage();
 }
 
+/* WHICH FM-1, WHEN THERE IS MORE THAN ONE.
+ *
+ * This matched "FM-1" and took the first hit, which is a coin toss the
+ * moment a second FM-1 is plugged in -- and there are two on the bench, one
+ * running MD-One and one running R'LYEH. The plugin picked R'LYEH, which is
+ * the funny version of the failure; the unfunny one is that this bridge
+ * WRITES parameters, and it would have written them into another
+ * instrument.
+ *
+ * THE PRODUCT STRING IS THE DISCRIMINATOR. This device enumerates as
+ * "MD-One FM-1" (firmware/src/usb.c STR2) and a foreign firmware does not.
+ *
+ * "FM-1" SURVIVES AS A FALLBACK, but only when EXACTLY ONE port matches it:
+ * a build whose product string differs should still connect on a one-unit
+ * bench, while two candidates is an ambiguity with no safe answer. Refusing
+ * and naming them is the only honest option -- the same rule
+ * tools/fm1_bridge.py now follows, for the same reason.
+ *
+ * The device's USB serial would be a better key still, but a MIDI port name
+ * does not carry it on any host this runs on. */
+static int pickFm1 (const juce::Array<juce::MidiDeviceInfo>& devs, juce::String& why)
+{
+    for (int i = 0; i < devs.size(); ++i)
+        if (devs[i].name.contains ("MD-One"))
+            return i;
+
+    juce::StringArray others;
+    int first = -1;
+    for (int i = 0; i < devs.size(); ++i)
+        if (devs[i].name.contains ("FM-1"))
+        {
+            if (first < 0) first = i;
+            others.add (devs[i].name);
+        }
+
+    if (others.size() == 1)
+        return first;
+    if (others.size() > 1)
+        why = "several FM-1 ports and none of them says \"MD-One\": "
+              + others.joinIntoString (", ")
+              + ". Flash MD-One onto the unit you mean, or unplug the others.";
+    return -1;
+}
+
 bool Fm1Bridge::deviceStillListed() const
 {
-    for (const auto& d : juce::MidiInput::getAvailableDevices())
-        if (d.name.contains ("FM-1"))
-            return true;
-    return false;
+    juce::String why;
+    return pickFm1 (juce::MidiInput::getAvailableDevices(), why) >= 0;
 }
 
 bool Fm1Bridge::openPorts()
@@ -222,19 +264,26 @@ bool Fm1Bridge::openPorts()
     const auto ins = juce::MidiInput::getAvailableDevices();
     const auto outs = juce::MidiOutput::getAvailableDevices();
 
-    juce::MidiDeviceInfo inDev, outDev;
-    for (const auto& d : ins)
-        if (d.name.contains ("FM-1")) { inDev = d; break; }
-    for (const auto& d : outs)
-        if (d.name.contains ("FM-1")) { outDev = d; break; }
+    /* The IN and OUT are picked INDEPENDENTLY and by the same rule, because
+     * a host does not guarantee the two lists are in the same order -- and
+     * opening MD-One's input against another unit's output is a bridge that
+     * looks connected and answers nothing. */
+    juce::String why;
+    const int iIn = pickFm1 (ins, why);
+    const int iOut = pickFm1 (outs, why);
+    const juce::MidiDeviceInfo inDev = iIn >= 0 ? ins[iIn] : juce::MidiDeviceInfo();
+    const juce::MidiDeviceInfo outDev = iOut >= 0 ? outs[iOut] : juce::MidiDeviceInfo();
 
     if (inDev.identifier.isEmpty() || outDev.identifier.isEmpty())
     {
         juce::StringArray names;
         for (const auto& d : ins) names.add (d.name);
         setStatus (Status::searching,
-                   "no MIDI port named \"FM-1\". Ports seen: "
-                       + (names.isEmpty() ? juce::String ("none") : names.joinIntoString (", ")));
+                   why.isNotEmpty()
+                       ? why
+                       : "no MIDI port named \"MD-One\". Ports seen: "
+                             + (names.isEmpty() ? juce::String ("none")
+                                                : names.joinIntoString (", ")));
         return false;
     }
 
@@ -1033,7 +1082,7 @@ void Fm1Bridge::drainChanges (int forMs)
 
 void Fm1Bridge::run()
 {
-    setStatus (Status::searching, "looking for a MIDI port named \"FM-1\"");
+    setStatus (Status::searching, "looking for a MIDI port named \"MD-One\"");
 
     while (! threadShouldExit())
     {
