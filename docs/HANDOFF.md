@@ -79,6 +79,43 @@ time, as the earlier guess in this document assumed. 32 KB against our
 
 ---
 
+## THE DEVICE HAS A USB SERIAL NOW, 2026-12-06
+
+`FM-1_971` identifies itself to the host as
+**`USB\VID_1209&PID_0001\46708C3C3333361500F1D95C`** -- 24 hex digits folded
+from the SPI flash's factory unique ID, not the USB port path it used to be
+(`7&20273A94&0&3`).
+
+**Why it had to change.** Two FM-1s with the same VID:PID and no serial are
+folded into one device container, and the second never gets a MIDI endpoint
+however different the firmwares are -- the host deduplicates before it looks
+at the product string. The old identity also moved with the cable.
+
+The value names the **BOX, not the firmware**: it comes from the flash and
+uses `felucca-bsp`'s fold byte for byte, so a unit keeps one identity across
+MD-One and fm1-base. The update loader reports the same one.
+
+Verified on the bench, before and after flashing, with both forms of
+`Get-PnpDevice`. The owner's other unit (R'LYEH, `FM-1_7700`) reads
+`4670973C333336100073FB5C` -- note the shared `4670…333336…5C`, which is two
+Puya parts off one lot and is the evidence the `0x4B` read is genuine.
+
+> **Windows treats this as a brand-new device.** Anything paired to the old
+> instance ID needs re-selecting once, and the stale `Felucca` friendly name
+> corrected itself to `MD-One FM-1` in the process.
+
+**Two FM-1s on one bench is now an ordinary situation, so pin the unit:**
+> `fm1_install.py --expect FM-1_971` refuses any other unit *before* the
+> loader starts. The plain model check cannot help -- it compares `"FM-1"`
+> with `"FM-1"` and has to, because installing onto a stock `FM-1_906` is the
+> normal first install. `tools/fm1_bridge.py` now defaults its port match to
+> `MD-One` and refuses an ambiguous match outright.
+
+**Not fixed, and it would bite on a newer unit:** `platform.c` and
+`recovery.c` hardcode `flash_ok = (jedec == 0x856014)`. fm1-base also accepts
+`0xB36014`, the UC25HQ80 on a newer FM-1. On one of those, MD-One would have
+no serial *and* no settings storage at all.
+
 ## READ THIS FIRST: ground truth, 2026-12-02
 
 | | was | **is** |
