@@ -237,7 +237,7 @@ static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
 #define USB_NIF (2 + FELUCCA_UAC + 2 * FELUCCA_CDC)
 #if FELUCCA_CDC
 static const uint8_t DEV_DESC[18] = {18, 1, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 0x09, 0x12, 0x01, 0x00,
-                                     0x01 + 0x10 * (FELUCCA_UAC + FELUCCA_UAC_48K), 0x03, 1, 2, 0, 1};   /* misc/IAD */
+                                     0x01 + 0x10 * (FELUCCA_UAC + FELUCCA_UAC_48K), 0x03, 1, 2, 3, 1};   /* misc/IAD */
 static const uint8_t CFG_DESC[] = {
     9, 2, CFG_LEN & 0xFF, CFG_LEN >> 8, USB_NIF, 1, 0, 0x80, 50,
     8, 0x0B, 0, 2 + FELUCCA_UAC, 1, 1, 0, 0,            /* IAD: audio + MIDI (IF 0-1, 0-2) */
@@ -247,7 +247,7 @@ static const uint8_t CFG_DESC[] = {
 #endif
 static const uint8_t DEV_DESC[18] = {18, 1, 0x10, 0x01, 0, 0, 0, 64, 0x09, 0x12, FELUCCA_USB_PID & 0xFF,
                                      FELUCCA_USB_PID >> 8, 0x00 + 0x10 * (FELUCCA_UAC + FELUCCA_UAC_48K), 0x03,
-                                     1, 2, 0, 1};
+                                     1, 2, 3, 1};
 static const uint8_t CFG_DESC[] = {
     9, 2, CFG_LEN & 0xFF, CFG_LEN >> 8, USB_NIF, 1, 0, 0x80, 50,
 #endif
@@ -305,7 +305,7 @@ typedef char cfg_len_ok[sizeof CFG_DESC == CFG_LEN ? 1 : -1];
  * are loaded first), so the host sees one device from the start */
 static uint8_t usb_cdc_on;
 static const uint8_t DEV_DESC_PLAIN[18] = {18, 1, 0x10, 0x01, 0, 0, 0, 64, 0x09, 0x12, 0x01, 0x00,
-                                           0x00 + 0x10 * (FELUCCA_UAC + FELUCCA_UAC_48K), 0x03, 1, 2, 0, 1};
+                                           0x00 + 0x10 * (FELUCCA_UAC + FELUCCA_UAC_48K), 0x03, 1, 2, 3, 1};
 #define CFG_PLAIN_LEN (CFG_LEN - 74)                    /* without the audio IAD (8) and the CDC block (66) */
 static uint8_t cfg_plain[CFG_PLAIN_LEN];
 static const uint8_t *cfg_plain_get(void)
@@ -349,6 +349,60 @@ static const uint8_t STR2[] = {24, 3, 'M', 0, 'D', 0, '-', 0, 'O', 0, 'n', 0, 'e
                                'F', 0, 'M', 0, '-', 0, '1', 0};
 #endif
 
+/* THE SERIAL NUMBER: WHICH FM-1 THIS IS, not which firmware it runs.
+ *
+ * Without one the device enumerates as VID_1209&PID_0001 with no serial and
+ * Windows falls back to the USB PORT PATH as the instance ID. That has two
+ * consequences, and the second is the one that bites: the identity changes
+ * when you move the cable, and TWO FM-1s CANNOT BOTH HAVE IT. Same VID:PID,
+ * no serial, and the host folds them into one device container before it
+ * looks at the product string -- so the second unit never gets a MIDI
+ * endpoint, however different the firmwares are. "MD-One FM-1" and
+ * "R'LYEH FM-1" are not enough on their own.
+ *
+ * THE VALUE IS THE FLASH'S, NOT THE FIRMWARE'S. It comes from the SPI part's
+ * factory unique ID (hal/fm1_flash.h fl_uid_ram), folded 16 bytes into 12 --
+ * the last four XORed over the first four -- and written as 24 hex digits.
+ * The same scheme fm1-base uses, so a unit keeps one identity across
+ * firmwares and a host that remembers a device by serial still recognises
+ * it. That is the right trade: the serial answers "which box is this", and
+ * the product string already answers "what is it running".
+ *
+ * "0" UNTIL THE UID IS READ, and if it is never read it stays "0" -- which
+ * is what felucca-bsp reports in the same situation. A descriptor that
+ * promises index 3 has to answer it, so the fallback is a VALID one-character
+ * string rather than a refusal; bLength is 4 now and 50 once it is filled.
+ *
+ * UTF-16LE, and the first byte is the length INCLUDING itself and the type:
+ * 2 + 2 * characters. The note above STR2 says the same thing and it is just
+ * as true here -- 24 digits is 50, not 48 and not 24. */
+static uint8_t STR3[2u + 24u * 2u] = {4, 3, '0', 0};
+
+/* uid: the 16 bytes fl_uid_ram read, in RAM. Call before usb_start. */
+static void usb_serial_set(const uint8_t *uid)
+{
+    static const char HEX[16] = "0123456789ABCDEF";
+    unsigned i;
+
+    /* A PART THAT DOES NOT IMPLEMENT 0x4B ANSWERS ALL 0xFF OR ALL 0x00 and
+     * reports no error, so the only way to tell is that every byte is the
+     * same. fm1-base's wifi.c makes the identical check before deriving a MAC
+     * from this, and for the identical reason: a serial shared by every unit
+     * is worse than none, because the host would then fold them together
+     * while believing it had told them apart. */
+    for (i = 1; i < 16u && uid[i] == uid[0]; i++) ;
+    if (i == 16u) return;                        /* no usable ID: stay "0" */
+
+    for (i = 0; i < 12u; i++) {
+        uint8_t b = (uint8_t)(uid[i] ^ (i < 4u ? uid[12u + i] : 0u));
+        STR3[2u + 4u * i]      = (uint8_t)HEX[b >> 4];
+        STR3[2u + 4u * i + 1u] = 0;
+        STR3[2u + 4u * i + 2u] = (uint8_t)HEX[b & 15u];
+        STR3[2u + 4u * i + 3u] = 0;
+    }
+    STR3[0] = (uint8_t)sizeof STR3;
+}
+
 static int get_desc(uint32_t wvalue, const uint8_t **d, uint16_t *l)
 {
     switch (wvalue >> 8) {
@@ -383,6 +437,14 @@ static int get_desc(uint32_t wvalue, const uint8_t **d, uint16_t *l)
         case 2:
             *d = STR2;
             *l = sizeof STR2;
+            return 1;
+        case 3:
+            /* STR3[0], not sizeof: the string is "0" until the UID is read
+             * and 24 digits afterwards, and a bLength that does not match
+             * the content is how a host truncates a name or rejects the
+             * descriptor outright. */
+            *d = STR3;
+            *l = STR3[0];
             return 1;
         default:
             return 0;

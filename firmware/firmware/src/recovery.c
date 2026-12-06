@@ -96,6 +96,14 @@ static void recovery_main(void)
     recovery_fraction = fm1_ms = 0;
     /* No persist_boot or OTA cleanup: no flash write just for entering rescue. */
     flash_ok = FL_FAR(fl_jedec_ram)() == 0x856014u;
+    /* The USB serial number, before usb_start: which UNIT this is, so two
+     * FM-1s can share a computer (src/usb.c usb_serial_set). The buffer is
+     * on the stack because the RAM driver cannot read a flash pointer while
+     * it holds the bus. */
+    if (flash_ok) {
+        uint8_t uid[16];
+        if (!FL_FAR(fl_uid_ram)(uid)) usb_serial_set(uid);
+    }
     lcd_init();
     lcd_fill(0, 0, 240, 240, C_BLACK);
     draw_text_box(0, 64, 240, &FONT_S, APP_NAME " USB RESCUE", C_WHITE, 1);

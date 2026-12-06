@@ -81,6 +81,16 @@ void ldr_main(void)
 {
     fm1_wdt_arm(0x0D);                              /* ~8 s, fed by ldr_poll */
     fm1_time_init();
+    /* THE SAME SERIAL IN UPDATE MODE. The loader shows a different product
+     * string and a different PID, so the host already sees another device --
+     * but it is the same BOX, and a unit whose identity changes when it
+     * enters update mode is one an installer cannot pin with --expect. The
+     * value comes from the flash, not the firmware, so it matches the app's
+     * byte for byte. */
+    {
+        uint8_t uid[16];
+        if (ldr_flash_known() && !fl_uid_ram(uid)) usb_serial_set(uid);
+    }
     usb_start();
     for (;;) {
         ldr_poll();

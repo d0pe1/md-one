@@ -154,6 +154,41 @@ static RAMFN uint32_t fl_jedec_ram(void)                 /* expect 0x856014 */
     return id;
 }
 
+/* THE PART'S FACTORY UNIQUE ID: which FM-1 this is.
+ *
+ * Without it the device has no USB serial number, so Windows identifies it by
+ * the PORT PATH it happens to be plugged into -- which changes when you move
+ * the cable, and which two FM-1s cannot both have. Two units with the same
+ * VID:PID and no serial are folded into one device container and the second
+ * never gets a MIDI endpoint, however different their firmwares are: the host
+ * deduplicates before it ever looks at the product string.
+ *
+ * 0x4B, FOUR DUMMY BYTES, THEN 16. The command is standard across SPI NOR but
+ * the dummy count and the ID length are not: Winbond-style parts answer 8
+ * bytes after 4 dummies, the Puya P25Q80 this board carries answers 16. This
+ * reads 16 because fl_jedec_ram's 0x856014 says Puya. Taken from fm1-base's
+ * felucca-bsp, which has shipped it on this hardware, rather than inferred
+ * from a datasheet nobody here has read.
+ *
+ * A PART THAT DOES NOT IMPLEMENT 0x4B RETURNS ALL 0xFF OR ALL 0x00 and says
+ * nothing about it, so the caller checks for every byte being equal rather
+ * than trusting this to fail. usb_serial_set does exactly that.
+ *
+ * dst MUST BE IN RAM, like every other buffer the RAM driver touches -- the
+ * flash is not readable while this runs, so a .rodata or XIP pointer faults.
+ * A stack buffer is fine and is what all three callers use. */
+static RAMFN int fl_uid_ram(uint8_t *dst)
+{
+    fl_saved_t s; uint32_t i;
+    if (fl_enter(&s)) return -1;
+    fl_cs(0);
+    for (i = 0; i < 5u; i++) fl_tx(i ? 0u : 0x4Bu);  /* command, then four dummies */
+    for (i = 0; i < 16u; i++) dst[i] = fl_rx();
+    fl_cs(1);
+    fl_exit(&s);
+    return 0;
+}
+
 static RAMFN uint32_t fl_status_ram(void)                /* SR1 | SR2 << 8 */
 {
     fl_saved_t s; uint32_t v;
