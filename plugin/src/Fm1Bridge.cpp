@@ -2,6 +2,8 @@
 
 #include "Fm1Bridge.h"
 
+#include <algorithm>
+
 namespace fm1
 {
 
@@ -207,85 +209,115 @@ void Fm1Bridge::logLine (const juce::String& line)
     sendChangeMessage();
 }
 
-/* WHICH FM-1, WHEN THERE IS MORE THAN ONE.
+/* WHO IS AT THE OTHER END IS A QUESTION, NOT A LABEL.
  *
- * This matched "FM-1" and took the first hit, which is a coin toss the
- * moment a second FM-1 is plugged in -- and there are two on the bench, one
- * running MD-One and one running R'LYEH. The plugin picked R'LYEH, which is
- * the funny version of the failure; the unfunny one is that this bridge
- * WRITES parameters, and it would have written them into another
- * instrument.
+ * This decided by product string: take the port whose name contains
+ * "MD-One", and failing that the only port containing "FM-1". Both halves
+ * were wrong the same way -- a name is a claim and nobody checked it.
  *
- * THE PRODUCT STRING IS THE DISCRIMINATOR. This device enumerates as
- * "MD-One FM-1" (firmware/src/usb.c STR2) and a foreign firmware does not.
+ * The failure that paid for the rewrite: with only the R'LYEH unit plugged
+ * in, "exactly one FM-1" matched IT. The bridge opened another instrument's
+ * port once a second, fired MD-One's HELLO into it, waited two seconds for
+ * an answer that was never coming, and held the user's patch unsent the
+ * whole time, saying "opened R'LYEH FM-1, asking who it is". The name said
+ * FM-1 and the name was true. It just never said WHOSE.
  *
- * "FM-1" SURVIVES AS A FALLBACK, but only when EXACTLY ONE port matches it:
- * a build whose product string differs should still connect on a one-unit
- * bench, while two candidates is an ambiguity with no safe answer. Refusing
- * and naming them is the only honest option -- the same rule
- * tools/fm1_bridge.py now follows, for the same reason.
+ * SO THE BRIDGE ASKS. Every FM-1 port is a candidate and nothing more. The
+ * HELLO -> INFO handshake that already existed is what identifies the
+ * device now, because an answer in this protocol cannot be a coincidence:
+ * it carries the magic, the proto version and a patch geometry that has to
+ * add up. The first candidate that answers a valid INFO is the MD-One.
+ * Anything silent is someone else's instrument, and is let go of.
  *
- * The device's USB serial would be a better key still, but a MIDI port name
- * does not carry it on any host this runs on. */
-static int pickFm1 (const juce::Array<juce::MidiDeviceInfo>& devs, juce::String& why)
+ * Names keep exactly two jobs, and neither is identity:
+ *
+ *   PAIRING -- a host gives the input and the output separate identifiers
+ *   and no guarantee of matching order, so the two halves of one unit can
+ *   only be recognised by their shared product string. Windows appends a
+ *   running index ("MD-One FM-1 14" in, "MD-One FM-1 15" out), which
+ *   baseName strips.
+ *
+ *   ORDER -- knocking on the door marked MD-One first makes the common case
+ *   one handshake instead of three. A hint about which door, never about who
+ *   is behind it.
+ *
+ * The USB serial would be a better pairing key than the product string, but
+ * a MIDI port name does not carry it on any host this runs on. */
+static juce::String baseName (const juce::String& n)
 {
-    for (int i = 0; i < devs.size(); ++i)
-        if (devs[i].name.contains ("MD-One"))
-            return i;
+    juce::String s = n.trim();
+    while (s.isNotEmpty() && juce::CharacterFunctions::isDigit (s.getLastCharacter()))
+        s = s.dropLastCharacters (1).trimEnd();
+    return s;
+}
 
-    juce::StringArray others;
-    int first = -1;
-    for (int i = 0; i < devs.size(); ++i)
-        if (devs[i].name.contains ("FM-1"))
-        {
-            if (first < 0) first = i;
-            others.add (devs[i].name);
-        }
+/* Every port, both directions, in order. Not an identity -- just "has the
+ * set of things plugged into this machine changed since I last looked". */
+static juce::String portSignature()
+{
+    juce::StringArray all;
+    for (const auto& d : juce::MidiInput::getAvailableDevices())  all.add ("i:" + d.identifier);
+    for (const auto& d : juce::MidiOutput::getAvailableDevices()) all.add ("o:" + d.identifier);
+    return all.joinIntoString ("|");
+}
 
-    if (others.size() == 1)
-        return first;
-    if (others.size() > 1)
-        why = "several FM-1 ports and none of them says \"MD-One\": "
-              + others.joinIntoString (", ")
-              + ". Flash MD-One onto the unit you mean, or unplug the others.";
-    return -1;
+/* For the one message that has to admit there was nothing to ask. */
+static juce::String listedPortNames()
+{
+    juce::StringArray names;
+    for (const auto& d : juce::MidiInput::getAvailableDevices())
+        names.add (d.name);
+    return names.isEmpty() ? juce::String ("none") : names.joinIntoString (", ");
+}
+
+int Fm1Bridge::rank (const Candidate& c) const
+{
+    if (lastGoodId.isNotEmpty() && c.in.identifier == lastGoodId) return 0;
+    if (c.in.name.contains ("MD-One")) return 1;
+    return 2;
+}
+
+std::vector<Fm1Bridge::Candidate> Fm1Bridge::candidates() const
+{
+    const auto ins = juce::MidiInput::getAvailableDevices();
+    const auto outs = juce::MidiOutput::getAvailableDevices();
+    std::vector<Candidate> found;
+
+    /* An output is claimed by one input and then spent. Two units with the
+     * SAME product string -- two stock FM-1s, or two of anything -- otherwise
+     * both pair against the first output, and the second candidate is an
+     * input talking to a device that is not listening. */
+    std::vector<bool> taken ((size_t) outs.size(), false);
+
+    for (const auto& in : ins)
+    {
+        if (! in.name.contains ("FM-1"))
+            continue;
+        for (int i = 0; i < outs.size(); ++i)
+            if (! taken[(size_t) i] && baseName (outs[i].name) == baseName (in.name))
+            {
+                taken[(size_t) i] = true;
+                found.push_back ({ in, outs[i] });
+                break;
+            }
+    }
+
+    std::stable_sort (found.begin(), found.end(),
+                      [this] (const Candidate& a, const Candidate& b)
+                      { return rank (a) < rank (b); });
+    return found;
 }
 
 bool Fm1Bridge::deviceStillListed() const
 {
-    juce::String why;
-    return pickFm1 (juce::MidiInput::getAvailableDevices(), why) >= 0;
+    return ! candidates().empty();
 }
 
-bool Fm1Bridge::openPorts()
+bool Fm1Bridge::openPorts (const Candidate& c)
 {
     closePorts();
 
-    const auto ins = juce::MidiInput::getAvailableDevices();
-    const auto outs = juce::MidiOutput::getAvailableDevices();
-
-    /* The IN and OUT are picked INDEPENDENTLY and by the same rule, because
-     * a host does not guarantee the two lists are in the same order -- and
-     * opening MD-One's input against another unit's output is a bridge that
-     * looks connected and answers nothing. */
-    juce::String why;
-    const int iIn = pickFm1 (ins, why);
-    const int iOut = pickFm1 (outs, why);
-    const juce::MidiDeviceInfo inDev = iIn >= 0 ? ins[iIn] : juce::MidiDeviceInfo();
-    const juce::MidiDeviceInfo outDev = iOut >= 0 ? outs[iOut] : juce::MidiDeviceInfo();
-
-    if (inDev.identifier.isEmpty() || outDev.identifier.isEmpty())
-    {
-        juce::StringArray names;
-        for (const auto& d : ins) names.add (d.name);
-        setStatus (Status::searching,
-                   why.isNotEmpty()
-                       ? why
-                       : "no MIDI port named \"MD-One\". Ports seen: "
-                             + (names.isEmpty() ? juce::String ("none")
-                                                : names.joinIntoString (", ")));
-        return false;
-    }
+    const juce::MidiDeviceInfo inDev = c.in, outDev = c.out;
 
     midiIn = juce::MidiInput::openDevice (inDev.identifier, this);
     midiOut = juce::MidiOutput::openDevice (outDev.identifier);
@@ -311,6 +343,7 @@ bool Fm1Bridge::openPorts()
 
     midiIn->start();
     openedName = inDev.name;
+    openedId = inDev.identifier;
     {
         const juce::ScopedLock sl (lock);
         state.portName = inDev.name;
@@ -326,6 +359,7 @@ void Fm1Bridge::closePorts()
     midiIn.reset();
     midiOut.reset();
     openedName = {};
+    openedId = {};
     subscribedNow = false;
     {
         const juce::ScopedLock sl (lock);
@@ -1082,7 +1116,7 @@ void Fm1Bridge::drainChanges (int forMs)
 
 void Fm1Bridge::run()
 {
-    setStatus (Status::searching, "looking for a MIDI port named \"MD-One\"");
+    setStatus (Status::searching, "looking for an FM-1 to ask");
 
     while (! threadShouldExit())
     {
@@ -1097,20 +1131,69 @@ void Fm1Bridge::run()
                 continue;
             }
             nextProbeAt = now + kProbeIntervalMs;
-            if (! openPorts())
-                continue;
-            if (! doHello())
+
+            /* ASK EACH ONE, KEEP WHOEVER ANSWERS. A silent port is not a
+             * broken MD-One, it is another instrument -- and asking is the
+             * only way to tell those apart. */
             {
-                // Opened but would not answer, or answered with a layout this
-                // host cannot use. Either way: let go of the port so the
-                // Python tool or another host can have it.
+                const auto sig = portSignature();
+                if (sig != portSig)          // something was plugged or pulled
+                {
+                    portSig = sig;
+                    silentIds.clear();       // everyone gets asked again
+                }
+            }
+
+            const auto cands = candidates();
+            juce::StringArray silent;
+            bool connected = false, portHeld = false, spoke = false;
+
+            for (const auto& c : cands)
+            {
+                if (threadShouldExit())
+                    return;
+                if (silentIds.contains (c.in.identifier))
+                    continue;                // asked already; it said nothing
+                if (! openPorts (c))
+                {
+                    portHeld = true;        // openPorts said which port and why
+                    break;
+                }
+                if (doHello())
+                {
+                    lastGoodId = c.in.identifier;
+                    connected = true;
+                    break;
+                }
+                // Would not answer, or answered with a layout this host
+                // cannot use. Either way: let go of the port, so the Python
+                // tool -- or the firmware that port actually belongs to --
+                // can have it back.
                 Status s;
                 { const juce::ScopedLock sl (lock); s = state.status; }
                 closePorts();
-                if (s != Status::mismatch)
+                if (s == Status::mismatch)
+                {
+                    spoke = true;           // it IS one of ours, and it said what is wrong
+                    break;
+                }
+                silent.add (c.in.name);
+                silentIds.add (c.in.identifier);
+            }
+
+            if (! connected)
+            {
+                if (! portHeld && ! spoke && ! silent.isEmpty())
                     setStatus (Status::searching,
-                               "the port opened but nothing answered HELLO -- "
-                               "is this really an MD-One running the bridge firmware?");
+                               "asked " + silent.joinIntoString (", ")
+                                   + " and got no answer. A port can say FM-1 and be running "
+                                     "somebody else's firmware; this one is not an MD-One. "
+                                     "Plug one in, or flash this one -- I will ask again the "
+                                     "moment anything is plugged or pulled.");
+                else if (! portHeld && ! spoke && cands.empty())
+                    setStatus (Status::searching,
+                               "no MIDI port whose name contains \"FM-1\". Ports seen: "
+                                   + listedPortNames());
                 continue;
             }
             consecutiveTimeouts = 0;

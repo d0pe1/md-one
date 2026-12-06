@@ -220,7 +220,16 @@ private:
     void post (Job job);
     bool takeJob (Job& out);
 
-    bool openPorts();
+    /* One device, both halves. A host hands out an input and an output with
+     * separate identifiers and no promise about order, so the two ends of one
+     * unit can only be recognised by their shared product string -- that is
+     * the one job a port name still has here, besides deciding what order to
+     * knock in. WHO is at the other end is decided by the HELLO handshake. */
+    struct Candidate { juce::MidiDeviceInfo in, out; };
+
+    std::vector<Candidate> candidates() const;
+    int  rank (const Candidate& c) const;        // try-order only, never identity
+    bool openPorts (const Candidate& c);
     void closePorts();
     bool deviceStillListed() const;
 
@@ -259,6 +268,20 @@ private:
     std::unique_ptr<juce::MidiInput> midiIn;
     std::unique_ptr<juce::MidiOutput> midiOut;
     juce::String openedName;
+    juce::String openedId;
+    /* The identifier that last answered INFO. Tried first on the next probe,
+     * so a reconnect costs one handshake and not one per unit on the bench.
+     * A hint, like the name: it is still asked before it is believed. */
+    juce::String lastGoodId;
+
+    /* ASKED ONCE, NOT ONCE A SECOND. A port that stayed silent is another
+     * firmware, and re-opening it every probe seizes a MIDI port somebody
+     * else is working on -- which is exactly what this bridge was doing to
+     * the R'LYEH unit. Forgotten the moment the device list changes, so a
+     * unit that was merely rebooting is asked again as soon as it comes back
+     * (its port leaves the list and returns, which is the same event). */
+    juce::StringArray silentIds;
+    juce::String portSig;
 
     std::atomic<bool> teleOn { true };
     std::atomic<int>  teleIntervalMs { 1000 };
