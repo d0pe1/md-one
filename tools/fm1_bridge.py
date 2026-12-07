@@ -2114,6 +2114,17 @@ def main():
             print("  wrote %d bytes, applied" % len(p))
 
         elif a.action == "verify":
+            # IT TAKES NO FILE, AND SAYING SO IS WORTH FOUR LINES. The
+            # positional is shared with load and dump, so `verify foo.mdpatch`
+            # parsed, ran, ignored the name and printed "identical after a
+            # restore" -- which reads as a statement about foo.mdpatch and is
+            # a statement about the device's own bytes. Read that way during
+            # a diagnosis it answers a question nobody asked, convincingly.
+            if a.file:
+                raise SystemExit("verify takes no file: it dumps the device, "
+                                 "loads that dump back and compares. To check "
+                                 "a file against the device, dump to a second "
+                                 "file and diff the two.")
             # The round trip that matters: what comes back after a restore
             # has to be what went in, or patch management is built on sand.
             before = br.dump()

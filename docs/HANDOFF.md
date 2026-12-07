@@ -103,6 +103,22 @@ Puya parts off one lot and is the evidence the `0x4B` read is genuine.
 > **Windows treats this as a brand-new device.** Anything paired to the old
 > instance ID needs re-selecting once, and the stale `Felucca` friendly name
 > corrected itself to `MD-One FM-1` in the process.
+>
+> **WHAT THAT COSTS A DAW, observed 2026-12-07 and worth more than the
+> sentence above gave it.** Ableton keys its MIDI preferences to the device,
+> so the new identity arrived with **Track / Sync / Remote unticked** on both
+> halves of the port. The instrument then does exactly what it is told and
+> none of what is expected: a clip plays and nothing triggers, and the PLAY
+> button's LED -- which is `st.on[ui_voice()]`, the gate of the selected
+> voice (`drone.c:1412`) -- starts and stops with the transport, because the
+> only note-ons still reaching the engine are the ones the transport sends.
+> Three symptoms, no firmware change behind any of them: five commits
+> separate the last happy build from this one and not one touches MIDI,
+> voices, gates or LEDs.
+>
+> This is a ONE-TIME cost and it lands on **every FM-1 that installs this
+> firmware**, because the serial appears where the unit had none. Re-tick the
+> port in Preferences -> Link/MIDI after the first boot and it never recurs.
 
 **Two FM-1s on one bench is now an ordinary situation, so pin the unit:**
 > `fm1_install.py --expect FM-1_971` refuses any other unit *before* the
