@@ -92,7 +92,19 @@ juce_add_plugin(MDOneBridge
     NEEDS_MIDI_OUTPUT           FALSE
     IS_MIDI_EFFECT              FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
-    COPY_PLUGIN_AFTER_BUILD     FALSE)
+    # TRUE SINCE 2026-12-07, AND IT COST FIVE WEEKS TO LEARN WHY.
+    #
+    # This was FALSE, so every build landed in plugin/build/ and nowhere else.
+    # The VST3 the DAW actually loaded stayed at the 2026-10-31 build for the
+    # next eight plugin commits -- including both device-selection fixes --
+    # and the owner spent an evening unable to send a patch or move a control
+    # from a plugin whose source had been fixed twice. A binary that is not
+    # where the host looks for it is not built; it is only compiled.
+    #
+    # If a DAW holds the .vst3 the copy fails and the build fails with it.
+    # That is the intended behaviour: a loud failure that says "close Live"
+    # beats a silent success that ships nothing.
+    COPY_PLUGIN_AFTER_BUILD     TRUE)
 
 juce_generate_juce_header(MDOneBridge)
 

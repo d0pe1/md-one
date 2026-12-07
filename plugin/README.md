@@ -59,6 +59,13 @@ plugin/build/MDOneBridge_artefacts/Release/VST3/MD-One Bridge.vst3
 plugin/build/MDOneBridge_artefacts/Release/Standalone/MD-One Bridge.exe
 ```
 
+The VST3 is **also copied to the system folder** by the build
+(`COPY_PLUGIN_AFTER_BUILD`), because for five weeks it was not: the DAW went
+on loading a 2026-10-31 binary while eight commits' worth of fixes sat in
+`plugin/build/` looking finished. If a DAW is holding the `.vst3`, the copy
+fails and takes the build down with it — close the DAW and build again. The
+standalone has no system location and is run from where it is built.
+
 Copy the `.vst3` folder to `C:\Program Files\Common Files\VST3\` for a DAW to
 find it, or point the DAW's scanner at the build tree.
 
