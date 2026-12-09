@@ -163,7 +163,13 @@ extern "C" {
  * forty-eight it is stored and ignored. */
 #define FD_P_STRUCT      62
 
-#define FD_NPARAM        63
+/* The glide's shape, K_CURVE: 0 logarithmic, 64 linear, 127 exponential.
+ * Appended beside STRUCT rather than beside GLIDE for the reason every late
+ * addition here is appended -- these are literals and renumbering them
+ * renumbers the patch. */
+#define FD_P_GLIDE_CRV   63
+
+#define FD_NPARAM        64
 
 /* Envelope modes, mirroring the ENV_M_* enum in fm1_env.h. DRONE ignores a
  * key release; the other two hand it back to the player. */
@@ -309,7 +315,27 @@ extern "C" {
 #define FD_G_V2_CH       317
 #define FD_G_V3_CH       318
 #define FD_G_VOICE_MODE  319
-#define FD_NGPARAM       324
+
+/* THE NOTE MODES AND THE NOTE PRIORITY, appended after the four macros
+ * (320..323). Contiguous and in voice order for the same reason the channel
+ * map is: drone.c indexes them as FD_G_V1_NOTE + voice, and fm1_drone.cc
+ * static_asserts that it may. */
+#define FD_G_V1_NOTE     324
+#define FD_G_V2_NOTE     325
+#define FD_G_V3_NOTE     326
+#define FD_G_NOTE_PRIO   327
+#define FD_NGPARAM       328
+
+/* What a voice does with a note that arrives while one is still held.
+ * Mirrors NM_* in fm1_params.h. */
+#define FD_NM_RETRIG     0
+#define FD_NM_LEGATO     1
+#define FD_NM_SLIDE      2
+
+/* Which held note comes back when another is released. Mirrors NP_*. */
+#define FD_NP_LAST       0
+#define FD_NP_LOW        1
+#define FD_NP_HIGH       2
 
 /* A channel setting: 0 is OFF, 1..16 are the channels, 17 is OMNI. */
 #define FD_MIDICH_OFF    0

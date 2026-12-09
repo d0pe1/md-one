@@ -237,8 +237,13 @@ static const fm1_page_t FM1_PG_EDIT[] = {
      * here: FM and MOD on page 1 are attenuverters scaling the drift, and
      * this is the drift they scale. The UX document leaves this knob empty
      * and leaves the parameter homeless, which cannot both be right. */
+    /* GLIDE CRV sits on SHIFT + KNOB3 -- the shifted face of the knob it
+     * shapes. A curve is not a thing you reach for while playing; it is set
+     * once beside the time it bends, and the alternative was a fifth knob
+     * this page does not have. The other three shift slots stay empty: a
+     * page never borrows a knob for something unrelated. */
     { "PITCH",  { P_OCTAVE, P_DETUNE, P_GLIDE, P_DRIFT_RATE },
-      { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
+      { PG_NONE, PG_NONE, P_GLIDE_CRV, PG_NONE },
       PG_NONE, SUBJ_VOICE, 0, 0, 0, 0, 0, PB_PITCH },
 
     /* Both filters run the same mode list, so these two pages are identical
@@ -564,9 +569,27 @@ static const fm1_page_t FM1_PG_GLO[] = {
      * setting, where ALGORITHM on the pages that use it APPLIES something to
      * the live patch; a persistent choice there would be the only
      * reversible ALGORITHM on the instrument. */
+    /* TWO ROWS NOW, and the second one is the other half of the sentence:
+     * row 1 says which part reaches which voice, row 2 says how that voice
+     * answers a part that plays legato. They belong on one page because
+     * nobody sets one without thinking about the other, and the page already
+     * had the mechanism -- SHIFT + PRESETS moves the box, exactly as it does
+     * on EFFECT, and ui_body_rows draws both rows at once so the table is
+     * visible rather than discovered by scrolling.
+     *
+     * bstride is 8 and that is not a coincidence to be re-derived: the four
+     * MACRO knobs sit between the channel map (316..319) and these
+     * (324..327), so bank 1 + 8 lands on exactly the four controls wanted,
+     * in order. fm1_drone.cc static_asserts the arithmetic rather than
+     * leaving it to be noticed when the page turns out to drive the macros.
+     *
+     * NOT a per-voice parameter, which is where this nearly went. Note
+     * behaviour is addressed the same way a channel is -- V1, V2, V3 -- so
+     * it costs one byte a voice as a global instead of six as a voice
+     * parameter, and it sits where a player already looks for it. */
     { "MIDI",   { G_V1_CH, G_V2_CH, G_V3_CH, G_VOICE_MODE },
       { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
-      PG_NONE, SUBJ_NONE, 0, 0, 0, 0, 0, PB_AUTO },
+      PG_NONE, SUBJ_NONE, 0, 0, 2, 8, FM1_KNOBS, PB_AUTO },
     /* FOUR KNOBS THAT ARE MATRIX SOURCES. Exactly four controls, one per
      * knob, which is what a page is -- like MIDI above, this one did not
      * have to be squeezed or split.

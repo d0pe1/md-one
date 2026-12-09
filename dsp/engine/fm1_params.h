@@ -150,6 +150,24 @@ enum {
      * Appended, for the reason every other late addition here is: the
      * indices below are mirrored as literals in fm1_drone_c.h. */
     P_STRUCT,
+
+    /* HOW THE GLIDE BENDS, and the other half of GLIDE becoming a TIME.
+     *
+     * A fixed-time glide is a straight line in pitch unless something shapes
+     * it, and a straight line is the one shape a portamento rarely wants:
+     * it leaves at full speed and arrives at full speed, so both ends are
+     * audible as corners. The knob is the SAME ONE the envelopes carry --
+     * K_CURVE, log below the centre, linear at 64, exponential above -- and
+     * it converts through fm1_env_curve_signed() rather than a second
+     * definition of where a curve's middle is.
+     *
+     * 64 (linear) is the default because that is what the constant-rate
+     * glide it replaces did between two notes, so a patch that says nothing
+     * about its curve keeps the shape it had.
+     *
+     * Appended, for the reason every other late addition here is: the
+     * indices below are mirrored as literals in fm1_drone_c.h. */
+    P_GLIDE_CRV,
     NPARAM
 };
 
@@ -1183,6 +1201,56 @@ enum {
      * adds no slots, only four more things a slot can name. */
     G_MACRO1, G_MACRO2, G_MACRO3, G_MACRO4,
 
+    /* WHAT A VOICE DOES WITH A NOTE THAT ARRIVES WHILE ONE IS STILL HELD.
+     *
+     * Beside the channel map because that is what this is: the other half of
+     * "which part reaches which voice" is "how that voice answers a part
+     * that plays legato". Every voice here is ALREADY monophonic -- one
+     * st.note, one gate -- so none of this is a mono mode. It is what a mono
+     * voice has always needed and this one never had.
+     *
+     * RETRIG  every note strikes the oscillator and restarts the envelope.
+     *         What the instrument did before these existed.
+     * LEGATO  a note that overlaps the one before it moves the pitch and
+     *         nothing else: no strike, no envelope retrigger.
+     * SLIDE   LEGATO, and the pitch GLIDES to the new note instead of
+     *         jumping -- while a note played from silence still lands
+     *         instantly. Fingered portamento, the way a TD-3 does it.
+     *
+     * SLIDE IMPLIES LEGATO rather than being orthogonal to it. Two flags
+     * would be four combinations, two of which nobody asks for, on a knob
+     * that then reads as a truth table instead of a list of three ways to
+     * play. The owner called this one.
+     *
+     * Per voice, like the channels and like ENV MODE, for the same reason
+     * ENV MODE gives: a latched bed under a part you play on top needs both
+     * behaviours at once.
+     *
+     * THE STRIKE IS WHY LEGATO CANNOT BE UNCONDITIONAL. Fourteen of Braids'
+     * shapes are silent without it -- a plucked string that is never
+     * plucked is a delay line full of nothing -- so a voice that never
+     * re-strikes is a voice that stops existing. RETRIG stays the default. */
+    G_V1_NOTE, G_V2_NOTE, G_V3_NOTE,
+
+    /* WHICH HELD NOTE COMES BACK when the one you just released was not the
+     * only one down.
+     *
+     * A monophonic voice that forgets the keys still under your fingers is
+     * the bug this shipped with: a voice remembered exactly one note, so
+     * holding C, playing E and releasing E left SILENCE with C still held,
+     * and releasing C then did nothing at all because the voice had stopped
+     * believing in it. The stack fixes that; this says which of the notes on
+     * it wins.
+     *
+     * LAST  the most recently pressed. What a keyboard player expects.
+     * LOW   the lowest held note -- a bass line under a trill.
+     * HIGH  the highest -- the lead on top of a held root.
+     *
+     * One setting for the instrument rather than three. Note priority is a
+     * property of how a person plays, not of a sound, and the row has four
+     * knobs. */
+    G_NOTE_PRIO,
+
     NGPARAM
 };
 
@@ -1428,7 +1496,11 @@ enum {
      * a line from "nothing" through the channels to "everything". */
     K_MIDICH,
     /* HOW VOICES SHARING A CHANNEL DIVIDE A NOTE. FM1_VMODE_NAME below. */
-    K_VMODE
+    K_VMODE,
+    /* WHAT A VOICE DOES WITH AN OVERLAPPING NOTE. FM1_NOTEMODE_NAME below. */
+    K_NOTEMODE,
+    /* WHICH HELD NOTE WINS WHEN ONE IS RELEASED. FM1_PRIO_NAME below. */
+    K_PRIO
 };
 
 /* The eighteen channel settings, spelled as the panel spells them. Written
@@ -1444,6 +1516,18 @@ static const char *const FM1_MIDICH_NAME[18] = {
 enum { VM_UNISON = 0, VM_CYCLE, VM_RANDOM, VM_NMODES };
 static const char *const FM1_VMODE_NAME[VM_NMODES] = {
     "UNISON", "CYCLE", "RANDOM"
+};
+
+/* RETRIG FIRST, so zero is what the instrument already did and a patch
+ * migrated from a format that had never heard of these plays the same. */
+enum { NM_RETRIG = 0, NM_LEGATO, NM_SLIDE, NM_NMODES };
+static const char *const FM1_NOTEMODE_NAME[NM_NMODES] = {
+    "RETRIG", "LEGATO", "SLIDE"
+};
+
+enum { NP_LAST = 0, NP_LOW, NP_HIGH, NP_NMODES };
+static const char *const FM1_PRIO_NAME[NP_NMODES] = {
+    "LAST", "LOW", "HIGH"
 };
 
 typedef struct {
@@ -1515,7 +1599,16 @@ static const fm1_pdef_t FM1_PDEF[NPARAM] = {
      * the engine gave it +-50 -- so the number was 28% larger than the
      * detuning, and a click was 0.78 of the unit printed on the screen. */
     [P_DETUNE]     = {"DETUNE", 100,  50, K_CENTS,   0},
-    [P_GLIDE]      = {"GLIDE",  127,   0, K_NUM,     0},
+    /* A TIME, NOT A RATE, AND THE KIND SAYS SO. It was K_NUM -- a bare 0..127
+     * over a constant-rate slew, where an octave took eight times as long as
+     * a semitone and the knob could not say how long anything would take.
+     * K_MS with the HOLD context is a plain duration: the glide takes exactly
+     * this long whatever the interval, and the panel reads it in ms.
+     *
+     * Safe to redefine because it was MEASURED safe: all four patches in the
+     * owner's library hold GLIDE = 0 on all three voices, so no stored sound
+     * changes. The day that is not true, this needs a migration arm. */
+    [P_GLIDE]      = {"GLIDE",  127,   0, K_MS,      0},
     /* Both filters default to OFF, which is a true bypass. A patch that wants
      * the old comb character sets F1 TYPE to COMB explicitly -- the previous
      * default was a comb at mix 0, which was the same silence reached by a
@@ -1642,6 +1735,9 @@ static const fm1_pdef_t FM1_PDEF[NPARAM] = {
      * disperses, which are two different effects rather than two signs of
      * one. The screen says STRUCT and the player hears where the middle is. */
     [P_STRUCT]     = {"STRUCT",  127,  32, K_NUM,      0},
+    /* 64 is LIN, which is what the constant-rate slew this replaces did
+     * between two notes -- so a migrated patch keeps the shape it had. */
+    [P_GLIDE_CRV]  = {"GLIDE CRV",127, 64, K_CURVE,    0},
 };
 
 static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
@@ -1942,6 +2038,12 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_MACRO2]     = {"MACRO2",   127,   0, K_NUM,  0},
     [G_MACRO3]     = {"MACRO3",   127,   0, K_NUM,  0},
     [G_MACRO4]     = {"MACRO4",   127,   0, K_NUM,  0},
+    /* RETRIG is the default on all three: it is what the instrument did
+     * before these existed, so a migrated patch plays unchanged. */
+    [G_V1_NOTE]    = {"V1 NOTE", NM_NMODES - 1, NM_RETRIG, K_NOTEMODE, 0},
+    [G_V2_NOTE]    = {"V2 NOTE", NM_NMODES - 1, NM_RETRIG, K_NOTEMODE, 0},
+    [G_V3_NOTE]    = {"V3 NOTE", NM_NMODES - 1, NM_RETRIG, K_NOTEMODE, 0},
+    [G_NOTE_PRIO]  = {"PRIORITY", NP_NMODES - 1, NP_LAST,  K_PRIO,     0},
 };
 
 /* --- which parameters are slewed -----------------------------------------

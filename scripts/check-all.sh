@@ -127,6 +127,17 @@ stage "host protocol"
 run "fm1_bridge telemetry selftest (no device)" \
     python3 "$R/tools/fm1_bridge.py" bench --selftest
 
+# AND THE PATCH MIGRATIONS, for the same reason and with a worse consequence.
+# The telemetry selftest rotting cost a wrong number on a screen. A migration
+# that rots costs somebody their patches -- it is run ONCE, by a person who
+# has just flashed a firmware that will not load their library, and there is
+# no second attempt if it is wrong. Each one walks a synthetic image of its
+# own old format and needs no device.
+for m in "$R"/tools/fm1_patch_*_to_*.py; do
+    [ -f "$m" ] || continue
+    run "$(basename "$m" .py) selftest (no device)" python3 "$m" --selftest
+done
+
 # --- 5. the firmware -------------------------------------------------------
 stage "firmware"
 PKG=$R/firmware/build/dinghy.fwsc

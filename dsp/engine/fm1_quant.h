@@ -205,7 +205,13 @@ static inline uint32_t fm1_note_mhz(int32_t note)
  * P_HOLD: the VCA envelope's, plus one per modulation envelope. */
 static inline uint8_t fm1_quant_ms_ctx(int voice_scope, uint16_t idx)
 {
-    if (voice_scope) return (uint8_t)(idx == (uint16_t)P_HOLD);
+    /* GLIDE JOINS HOLD, and for the same reason: both are a stated length,
+     * not a settle. A glide crosses the interval in this many milliseconds
+     * and stops; nothing about it is asymptotic, so reading it against the
+     * 4.6-time-constant table would print a number the instrument never
+     * takes. */
+    if (voice_scope) return (uint8_t)(idx == (uint16_t)P_HOLD
+                                      || idx == (uint16_t)P_GLIDE);
     if (idx >= (uint16_t)G_EN_BASE) {
         uint16_t off = (uint16_t)(idx - (uint16_t)G_EN_BASE);
         if (off < (uint16_t)(FM1_MOD_ENVS * G_EN_STRIDE))

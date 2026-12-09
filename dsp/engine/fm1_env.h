@@ -255,10 +255,20 @@ static inline void fm1_env_set_sustain(fm1_env_t *e, uint8_t v)
  * segments use -- which means HOLD's knob feels like theirs, for free. The
  * divide is 32-bit and happens on a knob turn, not per sample; only 64-bit
  * division is forbidden (docs/RULES.md). */
-static inline void fm1_env_set_hold_q8(fm1_env_t *e, int32_t q8)
+/* THE KNOB AS A LENGTH IN SAMPLES, pulled out of the setter below because
+ * the GLIDE wants exactly this and a second copy of it would be a second
+ * answer to "how long is a knob". Zero below the first step, so a control at
+ * 0 is instant rather than merely brief -- a portamento knob at zero that
+ * still smears is a knob that is broken, and the same is true of HOLD. */
+static inline uint32_t fm1_env_hold_samples(int32_t q8)
 {
     uint32_t a = fm1_env_rate_q8(q8);
-    e->hold_len = (q8 >= 256) ? (uint32_t)FM1_ENV_ONE / a : 0u;
+    return (q8 >= 256 && a) ? (uint32_t)FM1_ENV_ONE / a : 0u;
+}
+
+static inline void fm1_env_set_hold_q8(fm1_env_t *e, int32_t q8)
+{
+    e->hold_len = fm1_env_hold_samples(q8);
 }
 static inline void fm1_env_set_hold(fm1_env_t *e, uint8_t v)
 { fm1_env_set_hold_q8(e, (int32_t)(v & 127) << 8); }

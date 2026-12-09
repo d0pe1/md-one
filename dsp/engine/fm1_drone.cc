@@ -113,8 +113,27 @@ static_assert(G_MD(FM1_MD_SLOTS - 1, G_MD_AMT) + 1 == G_GAIN,
  *
  * It is also why the macros read g_[] rather than gacc_[]: pushing is what
  * a slewed global needs an arm for, and there is nothing here to push. */
-static_assert(G_MACRO4 == NGPARAM - 1,
-              "the macro knobs are not the tail of the global table");
+/* THE TAIL MOVED A THIRD TIME, to the note modes and the note priority, and
+ * the question this pin exists to force has the same answer it has had every
+ * time: no ApplyGlobal arm.
+ *
+ * These are read ON THE NOTE PATH -- NoteOn asks g_[G_V1_NOTE + v] what to do
+ * with an overlapping note, and the note stack asks g_[G_NOTE_PRIO] which
+ * held note comes back -- which is the same shape as the channel map two
+ * paragraphs up. Nothing is pushed into a device, so nothing slews, so there
+ * is nothing for an arm to do; ApplyGlobal's chain stops at
+ * `param >= G_MIX_BASE` and these sit above it.
+ *
+ * Worth saying once, because it is the thing that would make this wrong: if
+ * a note mode ever grows a SOUND -- a per-mode glide offset, say -- it stops
+ * being routing and this answer changes. */
+static_assert(G_NOTE_PRIO == NGPARAM - 1,
+              "the note priority is not the tail of the global table");
+static_assert(G_V1_NOTE == G_MACRO4 + 1 && G_V3_NOTE == G_V1_NOTE + 2
+                  && G_NOTE_PRIO == G_V3_NOTE + 1,
+              "the note modes must stay contiguous and in voice order: "
+              "the note path indexes them as G_V1_NOTE + voice, and the MIDI "
+              "page's second bank is G_V1_CH + 8");
 static_assert(G_MACRO1 == G_VOICE_MODE + 1 && G_MACRO4 == G_MACRO1 + 3,
               "the macro knobs must stay contiguous and in order: "
               "ModSrc indexes them as G_MACRO1 + (src - MD_SRC_MACRO1)");
@@ -654,7 +673,25 @@ uint8_t Drone::ApplyNoteCtl(uint32_t e)
     DroneVoice &d = v_[voice];
 
     switch (kind) {
-    case NEV_NOTE_ON:
+    case NEV_NOTE_ON: {
+        /* WAS THIS VOICE ALREADY SOUNDING? Read before d.gate is written,
+         * because that one bit is the whole of what LEGATO and SLIDE mean:
+         * a note that overlaps the one before it is played differently from
+         * a note that starts out of silence. The mode is per voice and
+         * lives beside the channel map, so a latched bed and a lead that
+         * slides can be two voices of the same patch. */
+        const uint8_t nmode  = NoteMode(voice);
+        const uint8_t lapped = d.gate;
+        /* LEGATO: move the pitch and nothing else. No strike, so a plucked
+         * Braids shape is not re-plucked; no gate, so the envelope keeps
+         * running rather than restarting its attack (fm1_env_gate always
+         * restarts -- it has no edge test, by design). */
+        const uint8_t legato = (uint8_t)(lapped && nmode != NM_RETRIG);
+        /* SLIDE glides INTO an overlapping note only. A note from silence
+         * jumps, which is the difference between a slide and a portamento
+         * that swoops up to the first thing you play. */
+        d.glide_skip = (uint8_t)(nmode == NM_SLIDE && !lapped);
+
         d.note = (int16_t)arg;
         /* SAMPLED HERE, with the note, which is the whole contract of
          * MD_SRC_VEL: the matrix reads it in the block prologue a few lines
@@ -679,7 +716,12 @@ uint8_t Drone::ApplyNoteCtl(uint32_t e)
          * same voice inside one window are two entries and so two bumps --
          * the envelope sees one restart, which is what the counter's own
          * comment in fm1_drone.h already promises for that case. */
-        d.strikes++;
+        /* NOT ON A LEGATO NOTE, and this is the half of legato that is easy
+         * to forget: `strikes` is what the four modulation envelopes compare
+         * against to find a new note, so bumping it here would restart every
+         * one of them while the VCA envelope sailed on. Legato that
+         * retriggers the filter envelope is not legato. */
+        if (!legato) d.strikes++;
         /* THE NOTE'S RANDOM, drawn HERE -- in the drain, on NEV_NOTE_ON, one
          * line below the strike counter and for exactly the same reason.
          * This is the note-on EDGE: a note repeated at the same pitch takes
@@ -689,7 +731,7 @@ uint8_t Drone::ApplyNoteCtl(uint32_t e)
          * further down Render, so a value drawn here is in force on exactly
          * the block its note is applied to -- not a block early, which is
          * what drawing in the producer would have given. */
-        NoteRandomDraw(d);
+        if (!legato) NoteRandomDraw(d);
         /* A voice that has never sounded has nowhere to glide FROM, and
          * sliding up from note 0 on the first keypress is not portamento,
          * it is a swoop nobody asked for. */
@@ -700,7 +742,12 @@ uint8_t Drone::ApplyNoteCtl(uint32_t e)
          * touches the envelope at no point. The gate and the strike leave
          * here as NA_* bits so the renderer can place them. */
         ApplyPitch(voice);
+        /* The pitch has already moved by the time this returns. A legato
+         * note has nothing else to do, so it asks the renderer for nothing:
+         * no gate edge, no strike. */
+        if (legato) return 0;
         return (uint8_t)(NA_GATE | NA_GATEV | NA_STRIKE);
+    }
 
     case NEV_NOTE_OFF:
         d.gate = 0;
@@ -2147,34 +2194,80 @@ void Drone::RenderVoiceRange(uint32_t chunk, uint8_t lo, uint8_t hi,
              * broken. Snap-on-stall for the same reason the parameter slew
              * needs one: a shift-based one-pole never arrives. */
             {
-                uint8_t gl = d.p[P_GLIDE];
                 int32_t base = (int32_t)d.pitch_base;
-                if (gl == 0) {
+                /* A NEW TARGET STARTS A SEGMENT. Noticed here rather than
+                 * announced by the note path, because pitch_base moves for
+                 * reasons that are not notes -- OCTAVE, DETUNE, SPREAD --
+                 * and all of them should glide. The note path's only say in
+                 * this is `glide_skip`, which SLIDE sets for a note played
+                 * from silence. */
+                if (base != d.glide_to) {
+                    uint32_t len = d.glide_skip
+                                 ? 0u
+                                 : fm1_env_hold_samples(d.acc[P_GLIDE]);
+                    d.glide_to   = base;
+                    d.glide_from = d.pitch_now;
+                    d.glide_phase = 0;
+                    /* Q31 of the whole move per sample. The divide is 32-bit
+                     * and happens once per segment, which is once per note at
+                     * worst -- docs/RULES.md forbids the 64-bit one, and a
+                     * position/length divide on the audio path would be
+                     * exactly that: 308,700 << 15 does not fit in 32 bits. */
+                    d.glide_inc = len ? (uint32_t)(0x80000000u / len) : 0u;
+                    d.glide_skip = 0;
+                }
+                if (!d.glide_inc) {
                     d.pitch_now = base;
-                } else if (d.pitch_now != base) {
-                    /* A CONSTANT RATE, so glide time is proportional to the
-                     * interval -- which is what portamento means, and what a
-                     * one-pole does not do.
+                } else {
+                    /* A FIXED TIME, SO THE KNOB CAN SAY HOW LONG.
                      *
-                     * The one-pole here had two faults, both reported as the
-                     * knob not doing what it says. It shifted by `1 + gl>>4`,
-                     * so a 0..127 control addressed EIGHT speeds and most of
-                     * its travel changed nothing. And its step rounded to
-                     * zero for small intervals, where snap-on-stall then sent
-                     * the pitch straight to the target -- so at the SLOWEST
-                     * setting a semitone snapped instantly while an octave
-                     * glided. Slower settings made short moves faster.
+                     * It was a constant RATE: a step per block, so an octave
+                     * took eight times as long as a semitone. That is one
+                     * defensible reading of portamento and it is not the one
+                     * this instrument wanted -- a slide that lands on the
+                     * beat whatever you played is a rhythmic value, and the
+                     * owner asked for the TD-3's behaviour by name. The knob
+                     * is now read against the same length table HOLD uses
+                     * (fm1_env_hold_samples), so it reads in milliseconds and
+                     * means them.
                      *
-                     * Exponential in the knob, interpolated between the
-                     * octaves so every value is a distinct speed: ~1 ms for
-                     * an octave at the fast end, ~1.8 s at the slow one. */
-                    int32_t hi   = 1024 >> (gl >> 4);
-                    int32_t rate = hi - ((hi >> 1) * (int32_t)(gl & 15)) / 16;
-                    int32_t diff = base - d.pitch_now;
-                    if (rate < 1) rate = 1;
-                    if (diff > rate)       d.pitch_now += rate;
-                    else if (diff < -rate) d.pitch_now -= rate;
-                    else                   d.pitch_now = base;
+                     * THE CURVE IS ONE EXPRESSION AND THAT IS NOT AN
+                     * ACCIDENT. Linear is t; "fast then slow" is 2t - t^2;
+                     * "slow then fast" is t^2. Both bends are the SAME term
+                     * t - t^2 with a sign, so the blend is
+                     *
+                     *     shaped = t + cv * (t - t^2) / 127
+                     *
+                     * -- exact at the centre, reaching each pure quadratic at
+                     * its end, monotonic throughout because the derivative
+                     * never drops below 1 - |cv|/127. cv comes from
+                     * fm1_env_curve_signed, which is where the envelopes get
+                     * theirs: one definition of where a curve's middle is.
+                     *
+                     * Sign convention follows the envelope's: above the
+                     * centre is EXPONENTIAL and means fast then slow, which
+                     * is what an exponential approach does. */
+                    uint64_t ph = (uint64_t)d.glide_phase
+                                + (uint64_t)d.glide_inc * chunk;
+                    if (ph >= 0x80000000ull) {
+                        /* ARRIVES EXACTLY. A segment that merely got close
+                         * would leave the voice a few thousandths of a
+                         * semitone flat for ever, and the next note would
+                         * start its glide from there. */
+                        d.glide_phase = 0x80000000u;
+                        d.pitch_now   = base;
+                    } else {
+                        d.glide_phase = (uint32_t)ph;
+                        int32_t t  = (int32_t)(d.glide_phase >> 16);  /* Q15 */
+                        int32_t cv = fm1_env_curve_signed(d.p[P_GLIDE_CRV]);
+                        int32_t bend = (int32_t)(((int64_t)t * (32768 - t)) >> 15);
+                        int32_t s = t + (cv * bend) / 127;
+                        if (s < 0) s = 0;
+                        if (s > 32768) s = 32768;
+                        d.pitch_now = d.glide_from
+                            + (int32_t)((((int64_t)(d.glide_to - d.glide_from))
+                                         * s) >> 15);
+                    }
                 }
             }
 

@@ -103,6 +103,13 @@ $(BUILD)/test_comb: tests/test_comb.c $(ENG_HDR) | $(BUILD)
 $(BUILD)/test_env: tests/test_env.cc $(ENG_HDR) | $(BUILD)
 	$(CXX) $(MI_FLAGS) -o $@ tests/test_env.cc
 
+# The held-key list. Header only, for the same reason test_env is: the claim
+# is inside fm1_notestack.h and linking the engine would put Braids between
+# the question and the answer. It is in `test:` below as well -- a test that
+# builds and never runs is how the telemetry selftest rotted for a month.
+$(BUILD)/test_notestack: tests/test_notestack.cc $(ENG_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) -o $@ tests/test_notestack.cc
+
 # Unlike the two C tests, this one links the whole engine: the bus and the
 # limiter exist only inside Drone::Render, and having no test that went
 # through it is what let the per-voice saturation defect survive this long.
@@ -174,12 +181,14 @@ test-race: $(BUILD)/test_par_tsan $(BUILD)/test_split_tsan
 	@echo
 	./$(BUILD)/test_split_tsan
 
-test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_env $(BUILD)/test_mix $(BUILD)/test_level $(BUILD)/test_pages $(BUILD)/test_ccmap $(BUILD)/test_blocks $(BUILD)/test_jitter $(BUILD)/test_par $(BUILD)/test_split
+test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_env $(BUILD)/test_notestack $(BUILD)/test_mix $(BUILD)/test_level $(BUILD)/test_pages $(BUILD)/test_ccmap $(BUILD)/test_blocks $(BUILD)/test_jitter $(BUILD)/test_par $(BUILD)/test_split
 	./$(BUILD)/test_osc
 	@echo
 	./$(BUILD)/test_comb
 	@echo
 	./$(BUILD)/test_env
+	@echo
+	./$(BUILD)/test_notestack
 	@echo
 	./$(BUILD)/test_mix
 	@echo

@@ -125,10 +125,12 @@ static void test_bijection(void)
      * line are the two places that have to be revisited together. It was
      * 494 until the LFOs took a ninth control, then 498, then 502 when the
      * channel map and voice mode landed, then 506 when the modulation
-     * envelopes took a tenth control -- POLARITY. It is 513 now: P_STRUCT
-     * is three (one per voice) and the four MACRO knobs are four. */
-    sprintf(msg, "%d, and HOST_CONTROL.md section 1 says 513", total);
-    ok("... which is 513", total == 513, msg);
+     * envelopes took a tenth control -- POLARITY. Then 513: P_STRUCT is
+     * three (one per voice) and the four MACRO knobs are four. It is 520
+     * now: P_GLIDE_CRV is another three, and the three note modes plus the
+     * note priority are four. */
+    sprintf(msg, "%d, and HOST_CONTROL.md section 1 says 520", total);
+    ok("... which is 520", total == 520, msg);
 
     walk_marks();
 
@@ -1128,14 +1130,16 @@ static void test_patch_offsets(void)
 
     sprintf(msg, "%d bytes, and the firmware's sizeof(patch_t) is what INFO "
                  "reports", PT_SIZE);
-    /* 709, up from 699, and this one grew at BOTH ends: P_STRUCT adds a
-     * byte per voice to p[] AND to fine[], six in all, and the four MACRO
-     * knobs add four to g[]. (699 was up from 695 when the modulation
-     * envelopes took a tenth control; 695 from 691 when the channel map and
-     * voice mode landed; 691 from 687 when G_LFO_STRIDE went 8 -> 9.)
-     * A literal, because the whole point of this assertion is that the
-     * image size is a number a host is TOLD and must not discover. */
-    ok("the image is 709 bytes", PT_SIZE == 709, msg);
+    /* 719, up from 709, and it grew the same way that one did: P_GLIDE_CRV
+     * adds a byte per voice to p[] AND to fine[], six in all, and the three
+     * note modes plus the note priority add four to g[]. (709 was up from
+     * 699 when P_STRUCT and the MACRO knobs landed; 699 from 695 when the
+     * modulation envelopes took a tenth control; 695 from 691 when the
+     * channel map and voice mode landed; 691 from 687 when G_LFO_STRIDE
+     * went 8 -> 9.) A literal, because the whole point of this assertion is
+     * that the image size is a number a host is TOLD and must not
+     * discover. */
+    ok("the image is 719 bytes", PT_SIZE == 719, msg);
     printf("\n");
 }
 

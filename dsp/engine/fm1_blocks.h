@@ -114,7 +114,12 @@ static const uint8_t FM1_VOICE_MAP[] = {
     /* STRUCT, the Plaits string's third macro control. Appended, so every
      * control index already issued keeps its meaning -- which is what the
      * note at the top of this list is for. */
-    P_STRUCT
+    P_STRUCT,
+    /* GLIDE's shape. Appended beside STRUCT and not beside GLIDE, which is
+     * the same discipline: the list's ORDER is the control index a host has
+     * already been told, so a new parameter goes on the end wherever it
+     * belongs by subject. */
+    P_GLIDE_CRV
 };
 #define FM1_VOICE_NCTL ((int)(sizeof FM1_VOICE_MAP))
 
@@ -139,7 +144,12 @@ static const uint16_t FM1_GLOBAL_MAP[] = {
      * to a host it cannot see, and the whole point of one is that something
      * outside the instrument -- a fader bank, an automation lane -- drives
      * it. */
-    G_MACRO1, G_MACRO2, G_MACRO3, G_MACRO4
+    G_MACRO1, G_MACRO2, G_MACRO3, G_MACRO4,
+    /* THE NOTE MODES AND THE NOTE PRIORITY. Singletons again, appended
+     * again, and they land next to the channel map in the only place that
+     * matters to a player -- the MIDI page's second bank -- without having
+     * to sit next to it here. */
+    G_V1_NOTE, G_V2_NOTE, G_V3_NOTE, G_NOTE_PRIO
 };
 #define FM1_GLOBAL_NCTL \
     ((int)(sizeof FM1_GLOBAL_MAP / sizeof FM1_GLOBAL_MAP[0]))

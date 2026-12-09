@@ -158,6 +158,28 @@ struct DroneVoice {
      * slide with the portamento -- a resonator chasing the note is a
      * different instrument from one the note slides against. */
     int32_t      pitch_now;
+    /* THE GLIDE AS A SEGMENT, which is what a fixed TIME needs and a speed
+     * does not. A constant rate needs no memory at all -- step toward the
+     * target and stop when you arrive -- but then the arrival time is the
+     * interval divided by the rate, and the knob cannot say how long
+     * anything takes. A segment remembers where it set out from, where it
+     * is going, and how far through it is.
+     *
+     * `inc` is Q31 of the whole move per sample, so `phase` reaches 1<<31 at
+     * the end: one 32-bit divide when a note starts, a multiply-add per
+     * block, and no division on the audio path at all. 1<<31 rather than
+     * 1<<15 because a seven-second glide is 308,700 samples and a Q15
+     * increment would round to zero and stall.
+     *
+     * `skip` is SLIDE's whole implementation: the note path sets it when a
+     * note arrives that must NOT glide -- one played from silence -- and the
+     * segment it starts is instant. Nothing else in the engine knows what
+     * mode the voice is in. */
+    int32_t      glide_from;
+    int32_t      glide_to;
+    uint32_t     glide_phase;
+    uint32_t     glide_inc;
+    uint8_t      glide_skip;
     int32_t      drift_now;     /* this block's drift, Q15, for the matrix */
     /* This voice's Braids noise stream, swapped into stmlib::Random around
      * its render. Per voice so three noisy voices are three noises, and so
@@ -826,6 +848,17 @@ class Drone {
     /* Put the CONTROL half of one queued event into force, and return the
      * AUDIO half as NA_* bits for the renderer to apply at its sample. The
      * ISR side, and the only place a note reaches a DSP structure. */
+    /* WHAT THIS VOICE DOES WITH AN OVERLAPPING NOTE, read where it is used.
+     * A global rather than a voice parameter, so it is not in p[] and not
+     * slewed -- there is nothing continuous between RETRIG and LEGATO to
+     * slew through. Clamped, because a patch from a format that did not
+     * have this carries a zero and a corrupt one could carry anything. */
+    uint8_t NoteMode(uint8_t voice) const
+    {
+        uint8_t m = voice < FM1_VOICES ? g_[G_V1_NOTE + voice] : (uint8_t)NM_RETRIG;
+        return m < NM_NMODES ? m : (uint8_t)NM_RETRIG;
+    }
+
     uint8_t ApplyNoteCtl(uint32_t e);
 
     /* The audio half: the envelope gate and the oscillator strike. Called

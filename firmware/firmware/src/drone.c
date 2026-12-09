@@ -40,6 +40,10 @@
 #include "platform.c"
 
 #include "fm1_drone_c.h"
+/* The held-key list, from dsp/ so that `make test` covers it rather than
+ * only the emulator. Header-only, integer-only, MIT: the GPL side is a
+ * caller and never a dependency. */
+#include "../../../dsp/engine/fm1_notestack.h"
 
 /* ---- the sound (the audio ISR: short, no flash, no screen) */
 
@@ -201,6 +205,25 @@ static struct {
     uint8_t on[NV];                    /* the user's mute state */
     uint8_t solo;                      /* voice index, or SOLO_NONE */
 } st;
+
+/* THE KEYS STILL UNDER YOUR FINGERS, one list per voice.
+ *
+ * st.note above is the note a voice is SOUNDING, and for a long time it was
+ * also the only note a voice remembered -- which is why holding C, playing E
+ * and releasing E left silence with C still held. The list is what a
+ * monophonic voice needs and never had; st.note is now derived from it by
+ * the PRIORITY setting rather than being the whole of the instrument's
+ * memory. See dsp/engine/fm1_notestack.h, where the logic lives so that
+ * `make test` can reach it. */
+static fm1_nstack_t nstk[NV];
+
+/* LAST / LOW / HIGH, clamped. A rig setting rather than a per-voice one:
+ * note priority is a property of how a person plays. */
+static uint8_t note_prio(void)
+{
+    uint8_t p = fm1_drone_get_global((fm1_gidx_t)FD_G_NOTE_PRIO);
+    return p <= FD_NP_HIGH ? p : (uint8_t)FD_NP_LAST;
+}
 
 /* What the HOME page needs from the instrument that is not a parameter.
  *
@@ -852,7 +875,28 @@ typedef struct {
  * did not choose to spend. A deletion is not an insertion, and it does not
  * belong in a bump whose whole selling point is that it cannot lose
  * anything. */
-#define PATCH_MAGIC 0xEB
+/* 0xEB -> 0xEC, 709 -> 719 bytes, and it is the same shape of bump again:
+ *
+ *   P_GLIDE_CRV   the glide's shape, K_CURVE, on PITCH's SHIFT + KNOB3.
+ *                 A byte per voice in `p` AND in `fine`, so six.
+ *   G_V1_NOTE..3  RETRIG / LEGATO / SLIDE, per voice, on the MIDI page's
+ *   G_NOTE_PRIO   second row with LAST / LOW / HIGH. `g` grows by four.
+ *
+ * WHAT CHANGED THAT IS NOT A NEW BYTE: P_GLIDE is now a TIME. It was a
+ * constant rate -- an octave took eight times as long as a semitone -- and
+ * it is now read against the same length table HOLD uses, so the knob reads
+ * in milliseconds and the glide takes that long whatever the interval.
+ *
+ * That is a redefinition of a byte already in the format, which is normally
+ * exactly the thing a migration cannot express. It needs no arm here because
+ * it was MEASURED not to matter: all four patches in the owner's library
+ * hold GLIDE = 0 on all three voices, so no stored sound changes meaning.
+ * The day somebody arrives with a 0xEB patch that glides, this note is the
+ * record of what their knob used to mean.
+ *
+ * All four new bytes are APPENDED, so no existing index moves and
+ * tools/fm1_patch_eb_to_ec.py is three copies and a magic byte. */
+#define PATCH_MAGIC 0xEC
 
 static void patch_store(patch_t *q)
 {
@@ -1015,7 +1059,11 @@ static void midi_service(void)
         n++;
         uint8_t ch = stt & 0x0Fu, msg = stt & 0xF0u;
         if (msg == 0xB0u && d1 == 123u) {
-            for (v = 0; v < NV; v++) st.on[v] = 0;
+            /* ALL NOTES OFF CLEARS THE LISTS TOO. A gate closed under a
+             * stack that still believes four keys are down is a voice that
+             * speaks again the moment one of them is released -- which is
+             * exactly the hanging note CC 123 is sent to end. */
+            for (v = 0; v < NV; v++) { st.on[v] = 0; fm1_nstack_clear(&nstk[v]); }
             st.solo = SOLO_NONE;
             apply_gates();
             redraw_req = 1;
@@ -1024,9 +1072,22 @@ static void midi_service(void)
             midi_dirty = 1;             /* coalesced below, not drawn here */
         } else if (msg == 0x90u && d2 && voices_on_channel(ch)) {
             uint8_t hit = pick_voices(ch, d1);
+            uint8_t prio = note_prio();
             for (v = 0; v < NV; v++) {
+                uint8_t top;
                 if (!(hit & (uint8_t)(1u << v))) continue;
-                st.note[v] = d1;
+                /* THE KEY GOES ON THE LIST WHETHER OR NOT IT SOUNDS. Under
+                 * LOW or HIGH a note that loses to one already held changes
+                 * nothing you can hear -- but it is still down, and it has
+                 * to be there to come back when the winner is released. */
+                fm1_nstack_push(&nstk[v], d1, d2);
+                top = fm1_nstack_top(&nstk[v], prio);
+                /* This key lost and the sounding note is unchanged: nothing
+                 * to do, and in particular NOT a retrigger. Note that a key
+                 * pressed twice is not this case -- top == d1 then, and it
+                 * retriggers exactly as it always did. */
+                if (top != d1 && st.on[v] && st.note[v] == top) continue;
+                st.note[v] = top;
                 st.on[v] = 1;
                 /* d2 IS THE VELOCITY, and this is the one call site that
                  * has a real one. It was read into d2 and thrown away;
@@ -1056,12 +1117,46 @@ static void midi_service(void)
              *
              * A note-off silences the voice only in a releasing mode. In
              * DRONE it is still ignored -- holding a key is not how that
-             * instrument is played, and MUTE or CC 123 is how you stop it. */
+             * instrument is played, and MUTE or CC 123 is how you stop it.
+             *
+             * MATCHING ON st.note IS WHAT THE BUG WAS. The test used to be
+             * `st.note[v] != d1` -- release the note a voice is sounding and
+             * it stops, release any other and nothing happens. Hold C, play
+             * E, release E: silence, with C still down and no way to get it
+             * back, because the voice had forgotten C existed. The list
+             * remembers; the release asks it what should be sounding now. */
             uint8_t on_ch = voices_on_channel(ch);
+            uint8_t prio = note_prio();
             for (v = 0; v < NV; v++) {
+                uint8_t top;
                 if (!(on_ch & (uint8_t)(1u << v))) continue;
-                if (!voice_releases(v) || st.note[v] != d1) continue;
-                st.on[v] = 0;
+                /* THE LIST IS KEPT EVEN FOR A VOICE THAT CANNOT RELEASE, so
+                 * that switching ENV MODE out of DRONE mid-performance does
+                 * not inherit a stack full of keys let go of minutes ago. */
+                if (!fm1_nstack_drop(&nstk[v], d1)) continue;
+                if (!voice_releases(v)) continue;
+
+                top = fm1_nstack_top(&nstk[v], prio);
+                if (top == (uint8_t)FM1_NSTACK_NONE) {
+                    st.on[v] = 0;               /* the last key came up */
+                } else if (top != st.note[v]) {
+                    /* BACK TO A KEY STILL HELD. Sounded through the same
+                     * note-on path a played note takes, so whether it
+                     * re-strikes is the voice's NOTE MODE talking and not a
+                     * second policy living here: RETRIG restrikes, LEGATO
+                     * and SLIDE move the pitch under the envelope, and SLIDE
+                     * glides into it -- all because the gate is still open,
+                     * which is exactly what distinguishes this from a note
+                     * played from silence.
+                     *
+                     * At the velocity THAT key was played at, not the one
+                     * just released: the list carries it for this moment. */
+                    st.note[v] = top;
+                    fm1_drone_note_on_at(v, top, fm1_nstack_vel(&nstk[v], top),
+                                         t_rx);
+                } else {
+                    continue;           /* a key that was not sounding came up */
+                }
                 apply_gates_at(t_rx);
                 if (ui_page_shows_note()) midi_dirty = 1;
             }
