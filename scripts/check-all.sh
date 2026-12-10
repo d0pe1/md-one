@@ -138,6 +138,14 @@ for m in "$R"/tools/fm1_patch_*_to_*.py; do
     run "$(basename "$m" .py) selftest (no device)" python3 "$m" --selftest
 done
 
+# AND THE PROGRAM-CHANGE SENDER'S ARITHMETIC. It places a program change a
+# given number of milliseconds past a bar line, which is a pulse index and a
+# remainder -- and getting that split wrong moves the event a whole 17 ms
+# pulse without anything looking wrong. The firmware would then be blamed for
+# a boundary the test never actually aimed at.
+run "fm1_pc_test selftest (no device)" \
+    python3 "$R/tools/fm1_pc_test.py" --selftest
+
 # --- 5. the firmware -------------------------------------------------------
 stage "firmware"
 PKG=$R/firmware/build/dinghy.fwsc
