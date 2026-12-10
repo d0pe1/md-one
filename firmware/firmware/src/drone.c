@@ -961,28 +961,47 @@ static void patch_apply(const patch_t *q)
  * note stacks are untouched for the same reason -- the keys under your
  * fingers did not move because the sound changed.
  *
- * IT DOES NOT TOUCH THE CHANNEL MAP. G_V1_CH..G_V3_CH are the only globals
- * skipped, and the rule behind that is worth stating plainly: a program
- * change changes the SOUND, never the WIRING. Every other global travels
- * with the patch, including the note modes and the priority -- those are
- * musical choices a patch is entitled to carry, and the worst they can do is
- * sound different, which is what a program change is for. The channel map is
- * the one setting whose failure mode is not "sounds wrong" but "the
- * instrument stops answering the rig", silently, in the middle of a set,
- * with no indication of why. Nothing is worth that.
+ * IT CARRIES THE WIRING TOO, channel map included, and that is a decision
+ * taken with its teeth showing.
+ *
+ * This function first shipped skipping G_V1_CH..G_V3_CH, on the rule that a
+ * program change should change the sound and never the wiring -- because the
+ * channel map is the one setting whose failure mode is not "sounds wrong"
+ * but "the instrument stops answering", silently, mid-set. The owner
+ * overruled it, and was right to: in a mutation stack the routing IS part of
+ * the state. One row wants three voices stacked on channel 1, the next wants
+ * them split across 1/2/3, another wants two of them off. A patch change
+ * that could not express that would make the FM-1 the one box in the rack
+ * whose state is only half switchable, and the rig would have to carry the
+ * other half somewhere else -- which is worse, because then the two halves
+ * can disagree.
+ *
+ * So every global travels. The risk is real and is accepted knowingly: a
+ * patch saved with a map that does not match the rig WILL silence the
+ * instrument when it lands. What makes that liveable is that it is now
+ * deliberate rather than incidental -- the map is part of what you save, it
+ * is on the MIDI page where you can see it, and a commit sets redraw_req so
+ * the page shows what just arrived.
+ *
+ * Checked before changing it, because "it might break your presets" is an
+ * empirical claim and not a rhetorical one: all four patches in the owner's
+ * library hold V1=ch1, V2=ch2, V3=ch3. Nothing had to be re-saved.
  *
  * IT DOES NOT WRITE FLASH. Nothing here calls settings_save or patch_store.
  * A set may fire thousands of these.
  */
 static void patch_apply_pc(const patch_t *q)
 {
-    uint8_t v, i;
+    uint8_t v, i, was_ch[NV];
     uint16_t gi;
-    for (gi = 0; gi < FD_NGPARAM; gi++) {
-        if (gi >= (uint16_t)FD_G_V1_CH && gi <= (uint16_t)FD_G_V3_CH)
-            continue;                   /* the wiring; see above */
+
+    /* Read BEFORE the globals are written: the question at the end is which
+     * voices moved, and after the write there is nothing left to compare. */
+    for (v = 0; v < NV; v++)
+        was_ch[v] = fm1_drone_get_global((fm1_gidx_t)(FD_G_V1_CH + v));
+
+    for (gi = 0; gi < FD_NGPARAM; gi++)
         fm1_drone_set_global(gi, q->g[gi]);
-    }
     for (v = 0; v < NV; v++) {
         for (i = 0; i < FD_NPARAM; i++) {
             fm1_drone_set_param(v, i, q->p[v][i]);
@@ -994,6 +1013,39 @@ static void patch_apply_pc(const patch_t *q)
      * patch change, it would be a morph -- and an unrepeatable one, since
      * where each slew started would depend on the patch being left. */
     fm1_drone_snap_params();
+
+    /* A VOICE WHOSE CHANNEL MOVED HAS TO BE LET GO OF, and this is the debt
+     * that carrying the wiring incurs.
+     *
+     * A key held on channel 2 is sounding on the voice that answers channel
+     * 2. Move that voice to channel 1 underneath it and the note-off, when
+     * it comes, is still addressed to channel 2 -- where nothing now answers.
+     * The voice drones for ever, and no amount of releasing the key that
+     * started it will stop it. That is a hanging note caused by a patch
+     * change, which is precisely what "no stuck notes" rules out.
+     *
+     * So a voice that was rerouted is released: its held-key list is dropped
+     * and its gate closed. The sound stopping there is honest -- the voice
+     * was pointed somewhere else -- and it is the only outcome that cannot
+     * strand a note.
+     *
+     * ONLY THE VOICES THAT ACTUALLY MOVED, which is why the map is read
+     * before the globals are written rather than compared against the patch.
+     * The overwhelmingly common case is a patch whose map matches the one
+     * already set, and in that case this loop touches nothing at all: no
+     * gate is re-asserted, no stack is cleared, and held notes carry through
+     * the new sound exactly as the rest of this function promises. Calling
+     * apply_gates() here instead would re-assert every gate including the
+     * ones still sounding, and fm1_env_gate restarts the attack with no edge
+     * test -- so the tidy-looking version of this is a retrigger on every
+     * bar line. */
+    for (v = 0; v < NV; v++) {
+        if (fm1_drone_get_global((fm1_gidx_t)(FD_G_V1_CH + v)) == was_ch[v])
+            continue;
+        fm1_nstack_clear(&nstk[v]);
+        st.on[v] = 0;
+        fm1_drone_set_gate_at(v, 0u, 0u);
+    }
 }
 
 /* ---- the keyboard strip */
