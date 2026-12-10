@@ -3293,6 +3293,14 @@ Fm1BridgeEditor::Fm1BridgeEditor (Fm1BridgeProcessor& p)
     libraryPage = new LibraryPage (proc);
     tabs.addTab ("LIBRARY", bg, libraryPage, true);
 
+    // AND THE BANK AFTER IT, for the reason the library sits where it does:
+    // the bar reads left to right as "the instrument, then the patches, then
+    // the order they answer to". A bank slot names a patch in the library, so
+    // the two belong adjacent -- but arranging is not browsing, and the
+    // library's toolbar is already full.
+    bankPage = new fm1::BankPage (proc);
+    tabs.addTab ("BANK", bg, bankPage, true);
+
     // Above the pages, and the drawer goes above it the moment it opens.
     overlay = std::make_unique<ProvenanceOverlay> (proc, tabs);
     addAndMakeVisible (*overlay);
@@ -3509,7 +3517,14 @@ void Fm1BridgeEditor::recallFromLibrary (const File& f)
 
 void Fm1BridgeEditor::changeListenerCallback (ChangeBroadcaster*) { refresh(); }
 
-void Fm1BridgeEditor::timerCallback() { refresh(); }
+void Fm1BridgeEditor::timerCallback()
+{
+    refresh();
+    // The bank page is cheap to tick and repaints only when the live slot or
+    // the fill count actually moved -- see BankPage::refresh.
+    if (bankPage != nullptr)
+        bankPage->refresh();
+}
 
 // The walk itself lives in Fm1LookAndFeel.cpp, which already includes
 // Fm1Controls.h for exactly this reason -- drawRotarySlider has to know what

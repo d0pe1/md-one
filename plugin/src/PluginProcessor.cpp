@@ -675,6 +675,12 @@ void Fm1BridgeProcessor::sendProjectPatchToDevice()
 // written from here.
 void Fm1BridgeProcessor::handleProgramChange (int program)
 {
+    // RECORDED BEFORE THE SLOT IS JUDGED, so the bank page can show which
+    // slot the instrument asked for even when the answer is "that one is
+    // empty". Seeing the request land on an empty row is how somebody
+    // discovers the bank needs filling; showing nothing teaches nothing.
+    lastProg.store (program);
+
     const juce::String slotName (bnk.slot (program));
     if (slotName.isEmpty())
     {

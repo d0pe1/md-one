@@ -114,6 +114,7 @@ target_sources(MDOneBridge PRIVATE
     src/Fm1Bridge.cpp
     src/Fm1Librarian.cpp
     src/Fm1Bank.cpp
+    src/Fm1BankPage.cpp
     src/Fm1DeviceProfile.cpp
     src/Fm1LookAndFeel.cpp
     src/Fm1ModPage.cpp
@@ -165,6 +166,7 @@ target_sources(mdone_automation_test PRIVATE
     src/Fm1Bridge.cpp
     src/Fm1Librarian.cpp
     src/Fm1Bank.cpp
+    src/Fm1BankPage.cpp
     src/Fm1DeviceProfile.cpp
     src/Fm1LookAndFeel.cpp
     src/Fm1ModPage.cpp

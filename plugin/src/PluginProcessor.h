@@ -144,6 +144,12 @@ public:
     int  commitQuantize() const { return commitQ.load(); }
     void setCommitQuantize (int q) { commitQ.store (juce::jlimit (0, 4, q)); }
 
+    // The slot the instrument last asked for, or -1. Set on the bridge's
+    // thread and read by the editor's timer, so it is atomic rather than
+    // guarded: one int, written once per program change, and a reader that
+    // is a frame late is a highlight that is a frame late.
+    int lastProgram() const { return lastProg.load(); }
+
     std::vector<uint8_t> projectPatch() const;
     juce::String projectPatchName() const;
     void setProjectPatchName (const juce::String&);
@@ -286,6 +292,7 @@ private:
     fm1::Librarian lib;
     fm1::Bank      bnk;
     std::atomic<int> commitQ { fm1::cqBar };   // the rig asked for NEXT BAR
+    std::atomic<int> lastProg { -1 };          // -1 until one arrives
 
     // A program change reached the instrument. Resolves the slot, reads the
     // patch and pushes it. Runs on the bridge's thread, not the message

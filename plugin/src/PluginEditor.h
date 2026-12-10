@@ -59,6 +59,7 @@
 
 #pragma once
 
+#include "Fm1BankPage.h"
 #include "Fm1Layout.h"
 #include "Fm1SynthPages.h"
 #include "PluginProcessor.h"
@@ -147,6 +148,7 @@ private:
 
     DevicePage* devicePage = nullptr;
     LibraryPage* libraryPage = nullptr;
+    fm1::BankPage* bankPage = nullptr;      // owned by the TabbedComponent
     TelemetryPage* telemetryPage = nullptr;
     ParameterPage* parameterPage = nullptr;
 
