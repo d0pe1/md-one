@@ -279,6 +279,20 @@ private:
     void drainChanges (int forMs);
     void applyChangeFrame (const std::vector<uint8_t>& body);
 
+    /// Deal with a frame the device sent WITHOUT being asked, and say whether
+    /// it was one. True means the frame is dealt with and the caller must step
+    /// over it -- never treat it as the reply it was waiting for.
+    ///
+    /// EVERY RECEIVE PATH MUST CALL THIS. There are three of them -- the stale
+    /// drain, the reply wait, and the idle poll -- and an unsolicited frame can
+    /// arrive in any of them, because the device pushes on its own schedule and
+    /// has no idea what this plugin is in the middle of. The 0x49 PC reply was
+    /// added to one path only and was therefore dropped by the idle poll, which
+    /// is where it almost always lands: the instrument asked for a patch and
+    /// the plugin never heard. One function, three callers, so the next
+    /// unsolicited reply cannot be half-wired the same way.
+    bool handleUnsolicited (uint8_t cmd, const std::vector<uint8_t>& body);
+
     void setStatus (Status s, const juce::String& detail);
     void logLine (const juce::String& line);
 

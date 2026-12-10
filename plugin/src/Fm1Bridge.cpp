@@ -405,32 +405,43 @@ void Fm1Bridge::discardStaleFrames()
         if (! parseFrame (raw.data(), raw.size(), cmd, body))
             continue;
         { const juce::ScopedLock sl (lock); ++state.framesIn; }
-        if (cmd == repChange)
-            applyChangeFrame (body);
-        else if (cmd == repPc)
-        {
-            // THE ONE REPLY THAT IS A QUESTION. Everything else the device
-            // sends is news; this is the instrument asking for a patch it
-            // cannot reach, because the library lives in this plugin.
-            //
-            // Length-checked rather than trusted: this arrives unsolicited
-            // from a port that two protocols share, and a short frame here
-            // would index past the body.
-            if (body.size() >= 2)
-            {
-                logLine ("program change " + juce::String ((int) body[0])
-                         + " on channel " + juce::String ((int) body[1] + 1));
-                if (onProgramChange)
-                    onProgramChange ((int) body[0], (int) body[1]);
-            }
-            else
-                logLine ("a 0x49 PC reply carried " + juce::String ((int) body.size())
-                         + " bytes, wanted 2 -- ignored");
-        }
-        else
+        if (! handleUnsolicited (cmd, body))
             logLine ("discarded a late 0x" + juce::String::toHexString (cmd)
                      + " reply (something timed out earlier)");
     }
+}
+
+bool Fm1Bridge::handleUnsolicited (uint8_t cmd, const std::vector<uint8_t>& body)
+{
+    if (cmd == repChange)
+    {
+        applyChangeFrame (body);
+        return true;
+    }
+
+    if (cmd == repPc)
+    {
+        // THE ONE REPLY THAT IS A QUESTION. Everything else the device sends
+        // is news; this is the instrument asking for a patch it cannot reach,
+        // because the library lives in this plugin.
+        //
+        // Length-checked rather than trusted: this arrives unsolicited from a
+        // port that two protocols share, and a short frame here would index
+        // past the body.
+        if (body.size() >= 2)
+        {
+            logLine ("program change " + juce::String ((int) body[0])
+                     + " on channel " + juce::String ((int) body[1] + 1));
+            if (onProgramChange)
+                onProgramChange ((int) body[0], (int) body[1]);
+        }
+        else
+            logLine ("a 0x49 PC reply carried " + juce::String ((int) body.size())
+                     + " bytes, wanted 2 -- ignored");
+        return true;
+    }
+
+    return false;
 }
 
 void Fm1Bridge::send (uint8_t cmd, const uint8_t* body, size_t n)
@@ -467,14 +478,14 @@ bool Fm1Bridge::await (uint8_t& cmd, std::vector<uint8_t>& body, int timeoutMs)
                     const juce::ScopedLock sl (lock);
                     ++state.framesIn;
                 }
-                // A CHANGE can land in the middle of anything -- the device
-                // pushes them on its own 25 ms scan -- so it is applied and
-                // stepped over rather than treated as the reply.
-                if (cmd == repChange)
-                {
-                    applyChangeFrame (body);
+                // AN UNSOLICITED FRAME CAN LAND IN THE MIDDLE OF ANYTHING --
+                // the device pushes CHANGE on its own 25 ms scan and a PC
+                // report the instant one arrives -- so it is dealt with and
+                // stepped over rather than mistaken for the reply. Returning
+                // one as the reply would both lose it and answer the pending
+                // command with the wrong frame.
+                if (handleUnsolicited (cmd, body))
                     continue;
-                }
                 return true;
             }
             continue;
@@ -1143,8 +1154,11 @@ void Fm1Bridge::drainChanges (int forMs)
                     const juce::ScopedLock sl (lock);
                     ++state.framesIn;
                 }
-                if (cmd == repChange)
-                    applyChangeFrame (body);
+                // THIS IS WHERE A PROGRAM CHANGE ACTUALLY LANDS. The plugin
+                // spends almost all its time here, idle, so a path that knows
+                // only about CHANGE drops every PC report the instrument
+                // sends -- which is exactly what happened.
+                handleUnsolicited (cmd, body);
             }
             continue;
         }
