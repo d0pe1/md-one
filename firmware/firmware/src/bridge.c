@@ -1836,7 +1836,7 @@ static void br_subscribe(const uint8_t *b, uint32_t n)
 /* 7: the eleven modulator readings at the end. Append-only, and the rev is
  * how a host knows whether to look -- an older plugin reads rev 6, stops
  * where rev 6 stopped, and never sees them. */
-#define BR_TELE_REV  8u
+#define BR_TELE_REV  9u
 #define BR_T_CLEAR   0x01u          /* zero the peaks AFTER sampling them */
 
 static uint32_t br_tele_ticks;      /* what the last TELEMETRY call cost */
@@ -1998,6 +1998,50 @@ static void br_telemetry(const uint8_t *b, uint32_t n)
      * "append" means at the end of the FRAME, not next to the related
      * thing. The host joins them back up; the wire does not have to. */
     w = br_w16(br_body, w, drone_bench_fpu_x10());   /* float loop, tenths */
+
+    /* --- rev 9: THE PROGRAM CHANGE PATH, AND WHETHER IT IS SYNCED --------
+     *
+     * This exists because the rig asked for two numbers at 145 BPM: where a
+     * program change landed relative to the bar line, and where the COMMIT
+     * landed. The point of the pair is that the second should hold still
+     * however much the first moves -- that is the entire claim quantised
+     * commit makes, and it is not a claim anybody can hear being wrong by a
+     * few milliseconds.
+     *
+     * BOTH ARE IN TICKS FROM A PULSE, not in milliseconds, because a pulse
+     * is 17.2 ms at 145 BPM and the jitter being measured is smaller than
+     * that. FM1_TICKS_PER_US is already in this frame; the host divides,
+     * like everywhere else here.
+     *
+     *   arrive_phase  pulses into the bar when the PC landed, 0..95
+     *   arrive_lag    ticks past that pulse
+     *   commit_lag    ticks from the FIRING pulse to the patch being applied.
+     *                 The commit's phase is not sent because it is zero by
+     *                 construction: it happens inside the pulse handler.
+     *
+     * THE FLAGS BYTE IS THE DIAGNOSTIC THAT MATTERS MOST, and it is here
+     * rather than inferred because the predicted first failure on the rig is
+     * not a bug in any of this -- it is Sync left unticked for the device's
+     * port in the DAW, which costs the instrument its clock and silently
+     * demotes every quantised change to immediate. `synced` clear with a
+     * patch landing instantly is that story in one byte, and without it the
+     * symptom is indistinguishable from the feature not working.
+     *
+     * AND THE FRAME IS NOW 186 OF 192 BYTES. The next field added here does
+     * not fit: br_body is BR_BODY_MAX and is shared with the receive path,
+     * so whoever needs rev 10 has to raise that first and re-check what else
+     * reads it. Appended at the end of the FRAME, per the rev-8 lesson
+     * directly above -- not next to the MIDI counters it belongs with by
+     * meaning. */
+    w = br_w32(br_body, w, pc_commits);      /* commits landed since the clear */
+    br_body[w++] = pc_last;                  /* the program last asked for */
+    br_body[w++] = (uint8_t)pc_arrive_phase; /* pulses into the bar, 0..95 */
+    w = br_w32(br_body, w, pc_arrive_lag);   /* ticks past that pulse */
+    w = br_w32(br_body, w, pc_commit_lag);   /* firing pulse -> applied, ticks */
+    br_body[w++] = (uint8_t)((xport.running ? 1u : 0u)
+                             | (xport.synced ? 2u : 0u)
+                             | (xport.armed  ? 4u : 0u)
+                             | (br_staged    ? 8u : 0u));
 
     /* CLEARED AFTER SAMPLING, never instead of it. One round trip is then
      * both "what did the last window cost" and "start a new window", which

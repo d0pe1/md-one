@@ -138,6 +138,24 @@ static uint32_t midi_burst_peak;        /* most events one drain absorbed */
  * tail -- including, when the clear arrived over the bridge, the cost of the
  * bridge frame that asked for it. That is precisely the figure a host is
  * about to quote, so it has to be honest. */
+/* WHAT THE DELIVERY REPORT IS MADE OF, and it lives up here with the other
+ * telemetry counters rather than beside the code that writes it, for one
+ * reason: telemetry_clear is directly below, and a counter declared after it
+ * is a counter the clear cannot reach. That is how a window stops measuring
+ * one window.
+ *
+ * The rig asked for two numbers at 145 BPM: where a program change landed
+ * relative to the bar line, and where the COMMIT landed -- the pair being
+ * the point, since the second should hold still however much the first
+ * moves. Both are kept in TICKS FROM A PULSE, because a pulse is 17.2 ms at
+ * 145 BPM and the jitter being measured is smaller than a pulse. */
+static uint32_t xport_pulse_t;      /* fm1_ticks() at the last pulse */
+static uint32_t pc_arrive_phase;    /* pulses into the bar when the PC landed */
+static uint32_t pc_arrive_lag;      /* ticks past that pulse */
+static uint32_t pc_commit_lag;      /* ticks from the firing pulse to applied */
+static uint32_t pc_commits;         /* commits landed since the clear */
+static uint8_t  pc_last;            /* the program last asked for */
+
 static void telemetry_clear(void)
 {
     load_peak = 0;
@@ -157,6 +175,12 @@ static void telemetry_clear(void)
     midi_proc = 0;
     midi_svc_peak = 0;
     midi_burst_peak = 0;
+    /* The program change path's count, so "commits in this window" means
+     * what it says. The three LAG figures are deliberately NOT cleared: they
+     * describe the most recent program change, not a window, and zeroing
+     * them would replace the last real measurement with a reading that looks
+     * like a commit that happened instantly. */
+    pc_commits = 0;
     /* And the schedule counters, which platform.c owns because an interrupt
      * handler in that file is what writes them. Called from HERE and not only
      * from the bridge's clear, so that the GLO/BENCH clear on the instrument
@@ -1158,19 +1182,6 @@ static fm1_transport_t xport;
  *                 from without putting the jitter back. */
 static void br_pc_arrived(uint8_t ch, uint8_t pgm);
 static void br_commit_staged(void);
-
-/* What the delivery report is made of. The rig asked for two numbers at
- * 145 BPM: where the program change landed relative to the bar line, and
- * where the COMMIT landed -- the point being that the second should hold
- * still however much the first moves. Both are kept in ticks from the most
- * recent pulse, because a pulse is 17.2 ms at 145 BPM and the jitter being
- * measured is smaller than that. */
-static uint32_t xport_pulse_t;      /* fm1_ticks() at the last pulse */
-static uint32_t pc_arrive_phase;    /* pulses into the bar when PC landed */
-static uint32_t pc_arrive_lag;      /* ticks past that pulse */
-static uint32_t pc_commit_lag;      /* ticks from the firing pulse to apply */
-static uint32_t pc_commits;         /* how many have landed since boot */
-static uint8_t  pc_last;            /* the program last asked for */
 
 static void midi_service(void)
 {

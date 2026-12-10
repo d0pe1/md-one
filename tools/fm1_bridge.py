@@ -801,7 +801,8 @@ def where(off, nfo, state=None):
 # written down here, so this tool cannot drift away from the firmware the way
 # a mirrored constant does.
 
-TELE_LEN = 171                   # BR_TELE_REV 8; a longer frame is a newer one
+TELE_LEN = 186                   # BR_TELE_REV 9; a longer frame is a newer one
+TELE_LEN_REV8 = 171              # what a rev-8 instrument sends
 TELE_LEN_REV7 = 169              # what a rev-7 instrument sends
 TELE_LEN_REV6 = 158              # what a rev-6 instrument sends
 TELE_LEN_REV5 = 138              # what a rev-5 instrument sends
@@ -923,8 +924,34 @@ def parse_tele(b):
     # rev 8: the FLOAT bench loop. The chip has an FPU -- it was switched
     # off by a missing compiler flag rather than absent -- and this is the
     # only number that says whether that is worth anything.
-    if len(b) >= TELE_LEN:
+    if len(b) >= TELE_LEN_REV8:
         t["fpu_mips_x10"] = int.from_bytes(b[169:171], "little")
+    # rev 9: the program change path. Two measurements and a diagnosis.
+    #
+    # pc_arrive_* says where a program change landed relative to the bar
+    # line; pc_commit_lag says where the COMMIT landed. The pair is the whole
+    # point -- the second should hold still however much the first moves,
+    # which is the claim quantised commit makes and the thing nobody can hear
+    # going wrong by a few milliseconds.
+    #
+    # The commit's own bar phase is not in the frame because it is zero by
+    # construction: the firmware commits inside the pulse handler.
+    #
+    # `synced` is the field to read first when the feature "doesn't work".
+    # Clear, with patches landing instantly, means the device is getting no
+    # usable clock -- on the rig, almost always Sync left unticked for its
+    # port in the DAW -- and not that any of this is broken.
+    if len(b) >= TELE_LEN:
+        f = b[185]
+        t["pc_commits"] = int.from_bytes(b[171:175], "little")
+        t["pc_last"] = b[175]
+        t["pc_arrive_phase"] = b[176]
+        t["pc_arrive_lag"] = int.from_bytes(b[177:181], "little")
+        t["pc_commit_lag"] = int.from_bytes(b[181:185], "little")
+        t["xport_running"] = bool(f & 1)
+        t["xport_synced"] = bool(f & 2)
+        t["xport_armed"] = bool(f & 4)
+        t["pc_staged"] = bool(f & 8)
     return t
 
 
@@ -1014,6 +1041,8 @@ def bench_table(t, bench_names=None):
     out.append("")
     out.append(midi_block(t))
     out.append("")
+    out.append(pc_block(t))
+    out.append("")
     out.append(sched_block(t))
     out.append("")
     out.append("  measured CPU: mixed loop %s MIPS, ALU loop %s MIPS "
@@ -1022,6 +1051,56 @@ def bench_table(t, bench_names=None):
     if "fpu_mips_x10" in t:
         out.append("  hardware FLOAT: %s MIPS on the same dependency chain, "
                    "8 ops a pass" % fmt_x10(t["fpu_mips_x10"]))
+    return "\n".join(out)
+
+
+def pc_block(t):
+    """The program change path, and the two numbers the rig asked for.
+
+    THE WHOLE TABLE IS ONE COMPARISON. The arrival figure is where the DAW
+    actually got the message out -- jittery by design, because ClyphX sends
+    from a Remote Script on Live's main thread. The commit figure is where
+    the patch landed. If quantised commit works, the first wanders over tens
+    of milliseconds and the second does not move at all.
+
+    SYNC IS PRINTED FIRST AND IN WORDS when it is missing, because that is
+    the failure this tool will be opened for. No clock means no bar line,
+    which the firmware handles by committing immediately -- correct, silent,
+    and indistinguishable from "the feature is broken" unless something says
+    so out loud.
+    """
+    if "pc_commits" not in t:
+        return "  program change: not reported (firmware older than telemetry rev 9)"
+
+    out = ["  program change        value     note"]
+
+    if not t["xport_running"]:
+        sync = "transport stopped -- commits land immediately"
+    elif not t["xport_synced"]:
+        sync = ("NO BAR LINE: clock but no Start/SPP -- commits land "
+                "immediately. Tick Sync for this port in the DAW.")
+    else:
+        sync = "clock running and synced: boundaries are real"
+    out.append("    sync               %8s   %s"
+               % ("ok" if t["xport_synced"] else "NO", sync))
+
+    pending = ("staged, waiting for the boundary" if t["pc_staged"]
+               else "armed, nothing staged yet" if t["xport_armed"]
+               else "idle")
+    out.append("    pending            %8s   %s"
+               % ("yes" if t["pc_staged"] or t["xport_armed"] else "no", pending))
+    out.append("    commits            %8d   since the last clear"
+               % t["pc_commits"])
+    out.append("    last program       %8d   slot asked for" % t["pc_last"])
+
+    # The pair. Arrival is quoted as pulses-into-the-bar PLUS the lag past
+    # that pulse, because at 24 ppqn a pulse is most of the answer and the
+    # lag is the part that moves.
+    out.append("    arrived            %8s   pulses into the bar + ms"
+               % ("%d+%s" % (t["pc_arrive_phase"],
+                             fmt_ms(t["pc_arrive_lag"], t))))
+    out.append("    commit lag         %8s   ms past the pulse that fired it"
+               % fmt_ms(t["pc_commit_lag"], t))
     return "\n".join(out)
 
 
@@ -1462,7 +1541,7 @@ def selftest():
     def w(v, n):
         return int(v).to_bytes(n, "little")
 
-    body = (bytes([8])                          # BR_TELE_REV, the frame's own
+    body = (bytes([9])                          # BR_TELE_REV, the frame's own
             + w(109088, 4) + w(118000, 4)       # last / peak block ticks
             + w(256, 2) + w(256, 2)             # frames, frames at the peak
             + w(1723, 4)                        # blocks since the clear
@@ -1526,7 +1605,23 @@ def selftest():
             + bytes([100, 0, 0xFF])             # VCA1..3
             # rev 8: the FLOAT bench, in tenths of a MIPS. 1268 is the
             # 126.8 the owner's FM-1_971 actually reports.
-            + w(1268, 2))
+            + w(1268, 2)
+            # rev 9: the program change path, and the numbers are chosen so
+            # the claim they exist to prove is legible in the fixture itself.
+            #
+            # The program arrived 61 pulses into the bar and 300 ticks past
+            # that pulse -- 12.5 us, deep inside a bar, nowhere near a
+            # boundary. The COMMIT then cost 48 ticks, 2 us, measured from
+            # the pulse that fired it. That is the whole argument on one
+            # line: arrival is wherever the DAW felt like, the commit is two
+            # microseconds off a pulse.
+            #
+            # Flags 0x0B = running | synced | staged, and NOT armed: a patch
+            # has been received and is held, which is the state between
+            # LOAD_END and the boundary.
+            + w(7, 4) + bytes([42, 61])         # commits, last program, phase
+            + w(300, 4) + w(48, 4)              # arrival lag, commit lag
+            + bytes([0x0B]))
     assert len(body) == TELE_LEN, len(body)
 
     wire = pack7(body)                          # exactly what br_send sends
@@ -1541,7 +1636,7 @@ def selftest():
     # every field since rev 5. It asserted 6 while TELE_LEN moved to 7 and
     # then 8, so it had been failing since 2026-11-24 -- unnoticed, because
     # nothing ran it. scripts/check-all.sh runs it now.
-    assert t["rev"] == 8, t["rev"]
+    assert t["rev"] == 9, t["rev"]
     # rev 7, by NAME rather than offset, and including both signs: a byte
     # read one position out is the failure this is for, and it is invisible
     # if every modulator reads the same.
@@ -1550,6 +1645,18 @@ def selftest():
     assert t["mods"]["VCA1"] == 100 and t["mods"]["VCA3"] == -1
     # rev 8: 126.8 MIPS of hardware float, as tenths.
     assert t["fpu_mips_x10"] == 1268
+    # rev 9. The two readings the rig asked for, and the one that explains a
+    # feature that looks broken.
+    assert t["pc_commits"] == 7 and t["pc_last"] == 42
+    assert t["pc_arrive_phase"] == 61 and t["pc_arrive_lag"] == 300
+    assert t["pc_commit_lag"] == 48
+    assert t["xport_running"] and t["xport_synced"] and t["pc_staged"]
+    assert not t["xport_armed"]
+    # And the claim stated as arithmetic rather than as a sentence: the
+    # program change landed 61 pulses plus 12.5 us into the bar, and the
+    # commit landed 2 us off a pulse. 12500 us against 2 us.
+    assert ms_x1000(t["pc_arrive_lag"], t) // 1000 == 12
+    assert ms_x1000(t["pc_commit_lag"], t) // 1000 == 2
     assert t["erase_us"] == 17520 and t["saves"] == 1
     assert t["pipe"] == 1 and t["pipe_live"] == 1
     assert t["t5_in_audio"] == 99934 and t["uac_missed"] == 0
