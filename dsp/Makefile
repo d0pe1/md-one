@@ -110,6 +110,14 @@ $(BUILD)/test_env: tests/test_env.cc $(ENG_HDR) | $(BUILD)
 $(BUILD)/test_notestack: tests/test_notestack.cc $(ENG_HDR) | $(BUILD)
 	$(CXX) $(MI_FLAGS) -o $@ tests/test_notestack.cc
 
+# The MIDI transport, same deal: a pulse counter and a boundary, no audio and
+# no instrument. The property it guards -- that arrival jitter does not move
+# the commit -- is one nobody can hear going wrong by a few milliseconds, only
+# by a whole bar, so it has to be arithmetic a test can read rather than
+# something checked by ear on a rig.
+$(BUILD)/test_transport: tests/test_transport.cc $(ENG_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) -o $@ tests/test_transport.cc
+
 # Unlike the two C tests, this one links the whole engine: the bus and the
 # limiter exist only inside Drone::Render, and having no test that went
 # through it is what let the per-voice saturation defect survive this long.
@@ -181,7 +189,7 @@ test-race: $(BUILD)/test_par_tsan $(BUILD)/test_split_tsan
 	@echo
 	./$(BUILD)/test_split_tsan
 
-test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_env $(BUILD)/test_notestack $(BUILD)/test_mix $(BUILD)/test_level $(BUILD)/test_pages $(BUILD)/test_ccmap $(BUILD)/test_blocks $(BUILD)/test_jitter $(BUILD)/test_par $(BUILD)/test_split
+test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_env $(BUILD)/test_notestack $(BUILD)/test_transport $(BUILD)/test_mix $(BUILD)/test_level $(BUILD)/test_pages $(BUILD)/test_ccmap $(BUILD)/test_blocks $(BUILD)/test_jitter $(BUILD)/test_par $(BUILD)/test_split
 	./$(BUILD)/test_osc
 	@echo
 	./$(BUILD)/test_comb
@@ -189,6 +197,8 @@ test: $(BUILD)/test_osc $(BUILD)/test_comb $(BUILD)/test_env $(BUILD)/test_notes
 	./$(BUILD)/test_env
 	@echo
 	./$(BUILD)/test_notestack
+	@echo
+	./$(BUILD)/test_transport
 	@echo
 	./$(BUILD)/test_mix
 	@echo

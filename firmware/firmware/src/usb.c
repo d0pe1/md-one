@@ -884,6 +884,20 @@ static void midi_in_event(uint32_t pkt)
         midi_in_push(0xFu | st << 8);
         return;
     }
+    /* SONG POSITION POINTER, the only system common message this instrument
+     * has any use for. CIN 3, three bytes, a 14-bit position in SIXTEENTHS.
+     *
+     * It is here because Continue does not state a position. A DAW starting
+     * from anywhere other than the top sends SPP and then Continue, so
+     * without this the device resumes knowing the transport is running and
+     * NOT knowing where the bar line is -- which fm1_transport.h reports as
+     * unsynced, and which costs every quantised patch change its boundary.
+     * Dropped before the ring until now, and not even counted as bad: the
+     * `cin >= 8` guard below means a malformed one is still ignored. */
+    if (cin == 0x3u && st == 0xF2u) {
+        midi_in_push(pkt);
+        return;
+    }
     if (cin >= 8u && cin <= 0xEu && (st >> 4) == cin && !((pkt >> 16) & 0x80u) &&
         (cin == 0xCu || cin == 0xDu || !(pkt & 0x80000000u))) {
         midi_in_push(pkt);

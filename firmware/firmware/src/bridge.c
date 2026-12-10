@@ -125,6 +125,17 @@
 #define BR_R_DESC       0x47u
 #define BR_R_PARAM      0x48u
 
+/* 49 PC -- "a program change arrived, send me that slot".
+ *
+ * UNSOLICITED, like 45 CHANGE, and for the same reason: the device is the
+ * only one that can see the message. The librarian lives in the plugin, so
+ * the device cannot answer a program change by itself; it reports the number
+ * and waits for a LOAD carrying a commit policy. Body is [program, channel].
+ *
+ * A host that does not know this opcode ignores it, which is exactly the old
+ * behaviour -- program changes did nothing at all before today. */
+#define BR_R_PC         0x49u
+
 /* What this instrument can do beyond the original six commands, reported as
  * the ninth byte of INFO. A host that reads eight bytes and stops is a host
  * that sees proto 1 and the original surface, which is correct for it. */
@@ -191,6 +202,33 @@ static patch_t  br_stage;
 static uint32_t br_got;             /* bytes staged so far */
 static uint8_t  br_seq;             /* the chunk we expect next */
 static uint8_t  br_loading;
+
+/* --- THE STAGED LOAD -----------------------------------------------------
+ *
+ * br_stage was always a staging buffer -- a LOAD has assembled the whole
+ * image there and checked its CRC before a byte of it reached the
+ * instrument, since long before any of this. A quantised patch change is
+ * therefore not a new buffer, it is a DEFERRED APPLY: hold the bytes that
+ * are already held, and land them on a pulse instead of on arrival.
+ *
+ * THE POLICY RIDES ON LOAD_BEGIN rather than living in a global or on a
+ * page. It is a rig decision ("my clips launch on the bar, land it there"),
+ * not a property of a sound, so storing it in the patch would mean a patch
+ * could change the timing of the next patch change -- and would have cost a
+ * PATCH_MAGIC bump on the same day as the last one. The plugin owns it,
+ * keeps it with the DAW session where the rest of the bank state lives, and
+ * sends it with every push.
+ *
+ * 0xFF MEANS THE HOST DID NOT SAY, which is how every build before this one
+ * speaks. That path is bit-for-bit the old behaviour: patch_apply, notes and
+ * gates and all. A policy byte present is the host declaring "this is a live
+ * patch change", and only then does the no-restrike path run. An old plugin
+ * therefore cannot accidentally acquire new semantics. */
+#define BR_Q_ABSENT 0xFFu
+static uint8_t  br_commit_q = BR_Q_ABSENT;
+static uint8_t  br_staged;          /* br_stage holds a patch awaiting a pulse */
+static uint8_t  br_pc_req;          /* 0 = none, else 1 + program */
+static uint8_t  br_pc_req_ch;
 static uint32_t br_t_load;      /* fm1_ms at the last LOAD frame, for BR_LOAD_MS */
 
 /* WHAT THE HOST LAST SAW, and what the instrument holds now. The difference
@@ -315,6 +353,17 @@ static void br_load_begin(const uint8_t *b, uint32_t n)
      * only safe answer is to refuse -- the bytes would land in the wrong
      * parameters and sound like a patch, which is the worst way to fail. */
     if (want != sizeof(patch_t)) { br_ack(BR_E_SIZE); return; }
+    /* An optional third byte: the commit policy for this load. Absent is how
+     * every host before today speaks, and means "apply it the moment it
+     * lands", which is what they have always got. */
+    /* PRESENCE decides which semantics apply; the VALUE only decides when.
+     * An out-of-range policy is a host bug, and the safe reading of it is
+     * "now" -- not "absent", which would quietly promote a live patch change
+     * back to the restriking path and make a buggy host sound broken in a
+     * way that points nowhere near the bug. */
+    br_commit_q = n < 3u                        ? BR_Q_ABSENT
+                : b[2] < (uint8_t)FM1_CQ_NMODES ? b[2]
+                                                : (uint8_t)FM1_CQ_NOW;
     br_got = 0;
     br_seq = 0;
     br_loading = 1;
@@ -359,7 +408,31 @@ static void br_load_end(const uint8_t *b, uint32_t n)
      * patch from another firmware version has its bytes in other places. */
     if (br_stage.magic != PATCH_MAGIC) { br_ack(BR_E_SIZE); return; }
 
-    patch_apply(&br_stage);
+    /* THREE OUTCOMES, and which one runs is decided by the host's policy
+     * byte and by whether the transport can actually name a bar line.
+     *
+     *   absent        patch_apply, notes and gates and all. The old path,
+     *                 untouched, for every host that predates this.
+     *   present, armed    hold it. The pulse handler in drone.c lands it.
+     *   present, not armed  land it now, but through patch_apply_pc: a live
+     *                 patch change that happens to be immediate is still a
+     *                 live patch change and must not restrike.
+     *
+     * fm1_transport_arm answers the middle question honestly: it refuses to
+     * arm when the policy is IMMEDIATE, when the transport is stopped, or
+     * when no Start or SPP has ever said where the bar is. That last case is
+     * the device plugged in mid-set, and committing immediately is the right
+     * answer to it -- quantising to a phase nobody else shares would be
+     * worse than not quantising at all. */
+    if (br_commit_q == BR_Q_ABSENT) {
+        br_staged = 0;
+        patch_apply(&br_stage);
+    } else if (fm1_transport_arm(&xport, br_commit_q)) {
+        br_staged = 0;
+        patch_apply_pc(&br_stage);
+    } else {
+        br_staged = 1;                  /* the next boundary lands it */
+    }
     redraw_req = 1;
 
     /* The shadow becomes WHAT THE HOST SENT, not what the instrument ended
@@ -376,6 +449,43 @@ static void br_load_end(const uint8_t *b, uint32_t n)
         for (i = 0; i < sizeof(patch_t); i++) d[i] = s[i];
     }
     br_ack(BR_OK);
+}
+
+/* Land a patch that has been held waiting for a boundary.
+ *
+ * Called from the clock handler in drone.c, on the pulse that crossed the
+ * line -- which is the only place it can be called from without handing back
+ * the arrival jitter that counting pulses was for.
+ *
+ * Idempotent on purpose: Stop fires any pending commit, and a Stop arriving
+ * in the same drain as the pulse that was already due would otherwise apply
+ * the same patch twice. The second call finds br_staged clear and does
+ * nothing. */
+static void br_commit_staged(void)
+{
+    if (!br_staged)
+        return;
+    br_staged = 0;
+    patch_apply_pc(&br_stage);
+    redraw_req = 1;
+}
+
+/* A program change arrived. Record it; br_scan sends it.
+ *
+ * NOT SENT FROM HERE, and that matters. This is called from inside the MIDI
+ * drain, and br_send blocks while the USB queue empties -- so sending here
+ * would stall the drain, which is the one loop that must not stall: it is
+ * what places note timing. The report instead goes out at the top of
+ * br_scan on the next poll, a fraction of a millisecond later, which costs
+ * nothing when the thing it is asking for has a whole bar to arrive.
+ *
+ * A second program change before the first has been answered REPLACES it.
+ * Somebody who presses two pads wants the second patch, and a queue of
+ * stale requests is a queue of patches nobody asked for any more. */
+static void br_pc_arrived(uint8_t ch, uint8_t pgm)
+{
+    br_pc_req = (uint8_t)(pgm + 1u);
+    br_pc_req_ch = ch;
 }
 
 /* Throw the FX pipeline from the host.
@@ -428,8 +538,18 @@ static void br_save(void)
  *             unitlen, unit..., value x n
  *
  * THE BYTE OFFSET, AND WHY IT IS IN HERE. A host's model of this instrument
- * is the 687-byte patch image: DUMP returns it, LOAD takes it, and 45 CHANGE
- * reports movement as OFFSETS INTO IT. A descriptor that named a control and
+ * is the patch image: DUMP returns it, LOAD takes it, and 45 CHANGE
+ * reports movement as OFFSETS INTO IT.
+ *
+ * THE SIZE IS NOT WRITTEN HERE ANY MORE, and that is the point. This comment
+ * said "the 687-byte patch image" for three format bumps after it stopped
+ * being true (687 -> 699 -> 709 -> 719), and on 2026-12-10 a spec written
+ * for the program-change work read it and budgeted RAM per slot from it. A
+ * stale number in prose is not harmless: it is indistinguishable from a
+ * current one to anybody who was not there. INFO reports sizeof(patch_t) and
+ * is the only thing allowed to answer the question -- a host that hardcodes
+ * the size gets BR_E_SIZE, which is exactly the service that check exists to
+ * perform. A descriptor that named a control and
  * could not say which byte of that image it is would leave the host deriving
  * the mapping from fm1_blocks.h -- a mirrored constant, which is the exact
  * thing this whole address exists to delete. So each CTRL record carries the
@@ -1923,8 +2043,8 @@ static void br_scan(void)
      * plugin that reconnects and waits for CHANGE would hang on a device
      * that looks perfectly healthy from every other angle.
      *
-     * A host sends 687 bytes in a few milliseconds, so seconds of silence
-     * means it is gone. Abandoning costs only the staging buffer, which the
+     * A host sends a whole patch in a few milliseconds, so seconds of
+     * silence means it is gone. Abandoning costs only the staging buffer, which the
      * next LOAD_BEGIN resets anyway along with br_got and br_seq, and the
      * live patch was never at risk: nothing reaches patch_apply until
      * LOAD_END has checked the CRC over a complete image. */
@@ -1933,6 +2053,29 @@ static void br_scan(void)
 
     if (!br_sub || br_loading)
         return;
+
+    /* THE PROGRAM CHANGE REPORT GOES FIRST, ahead of the scan interval.
+     *
+     * Everything below this is a 25 ms rate limit on parameter deltas, which
+     * is right for a knob being turned and wrong for this: the report is the
+     * message that STARTS the exchange, and every millisecond it waits comes
+     * out of the bar the host has to find the patch and push it back. Sent
+     * on the next poll instead, which is a fraction of a millisecond.
+     *
+     * Cleared before the send, not after. A send that fails drops the
+     * subscription anyway, and a request left set would be re-sent for ever
+     * to a host that is no longer listening. */
+    if (br_pc_req) {
+        uint8_t pgm = (uint8_t)(br_pc_req - 1u);
+        br_pc_req = 0;
+        br_body[0] = pgm;
+        br_body[1] = br_pc_req_ch;
+        if (br_send(BR_R_PC, br_body, 2u) < 0) {
+            br_sub = 0;
+            return;
+        }
+    }
+
     if (fm1_ms - br_t_scan < BR_SCAN_MS)
         return;
     br_t_scan = fm1_ms;

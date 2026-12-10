@@ -44,6 +44,7 @@
  * only the emulator. Header-only, integer-only, MIT: the GPL side is a
  * caller and never a dependency. */
 #include "../../../dsp/engine/fm1_notestack.h"
+#include "../../../dsp/engine/fm1_transport.h"
 
 /* ---- the sound (the audio ISR: short, no flash, no screen) */
 
@@ -944,6 +945,57 @@ static void patch_apply(const patch_t *q)
     apply_gates();
 }
 
+/* A PATCH CHANGE WHILE THE INSTRUMENT IS BEING PLAYED.
+ *
+ * patch_apply above is for boot and for an explicit load: it restores a
+ * whole moment, notes and gates included, and re-strikes every voice so the
+ * patch sounds as it was saved. That is exactly wrong for a program change
+ * arriving mid-set. The differences are the whole of this function:
+ *
+ * IT DOES NOT TOUCH THE KEYBOARD. No st.note, no st.on, no note_on, no
+ * apply_gates. Held notes keep sounding and release tails keep decaying --
+ * through the NEW sound, which is the point. Re-striking three voices on
+ * every bar line is the click this design exists to avoid, and asserting the
+ * gates again would do it too: fm1_env_gate restarts the attack with no edge
+ * test, so re-sending "open" to an already-open gate is a retrigger. The
+ * note stacks are untouched for the same reason -- the keys under your
+ * fingers did not move because the sound changed.
+ *
+ * IT DOES NOT TOUCH THE CHANNEL MAP. G_V1_CH..G_V3_CH are the only globals
+ * skipped, and the rule behind that is worth stating plainly: a program
+ * change changes the SOUND, never the WIRING. Every other global travels
+ * with the patch, including the note modes and the priority -- those are
+ * musical choices a patch is entitled to carry, and the worst they can do is
+ * sound different, which is what a program change is for. The channel map is
+ * the one setting whose failure mode is not "sounds wrong" but "the
+ * instrument stops answering the rig", silently, in the middle of a set,
+ * with no indication of why. Nothing is worth that.
+ *
+ * IT DOES NOT WRITE FLASH. Nothing here calls settings_save or patch_store.
+ * A set may fire thousands of these.
+ */
+static void patch_apply_pc(const patch_t *q)
+{
+    uint8_t v, i;
+    uint16_t gi;
+    for (gi = 0; gi < FD_NGPARAM; gi++) {
+        if (gi >= (uint16_t)FD_G_V1_CH && gi <= (uint16_t)FD_G_V3_CH)
+            continue;                   /* the wiring; see above */
+        fm1_drone_set_global(gi, q->g[gi]);
+    }
+    for (v = 0; v < NV; v++) {
+        for (i = 0; i < FD_NPARAM; i++) {
+            fm1_drone_set_param(v, i, q->p[v][i]);
+            fm1_drone_set_fine(v, i, q->fine[v][i]);
+        }
+    }
+    /* Land it all on one block, exactly as a load does. A patch change that
+     * let 64 parameters per voice slew into place over 45 ms would not be a
+     * patch change, it would be a morph -- and an unrepeatable one, since
+     * where each slew started would depend on the patch being left. */
+    fm1_drone_snap_params();
+}
+
 /* ---- the keyboard strip */
 
 static int black_key(uint32_t note) { return (0x54Au >> (note % 12u)) & 1u; }
@@ -1031,6 +1083,43 @@ static void ui_touched(void)
  * it is NOT safe and never was: LFO1 AMOUNT holds CC 123 there and has never
  * once received it. That parameter now has a working address on page 1, and
  * the channel-16 collision stays as a documented legacy limitation. */
+/* --- THE TRANSPORT, AND THE PROGRAM CHANGE WAITING ON IT -----------------
+ *
+ * The pulse counter lives in dsp/engine/fm1_transport.h so that `make test`
+ * can hold it to the one property the rig is buying: that a program change
+ * arriving anywhere inside a bar commits on the same pulse. Everything here
+ * is the wiring between that arithmetic and the instrument.
+ */
+static fm1_transport_t xport;
+
+/* Both are defined in bridge.c, which drone.c #includes further down -- one
+ * translation unit, so a declaration is all that is needed. They are here
+ * rather than there because midi_service is the thing that has to call them
+ * and it is written first.
+ *
+ * br_pc_arrived   tell a subscribed host a program change landed. The patch
+ *                 is not on the device: the librarian is in the plugin, so
+ *                 the device's whole job on PC is to say "slot n, please"
+ *                 and wait for the bytes.
+ * br_commit_staged  land a patch already received and held. Called from the
+ *                 pulse handler, which is the only place it can be called
+ *                 from without putting the jitter back. */
+static void br_pc_arrived(uint8_t ch, uint8_t pgm);
+static void br_commit_staged(void);
+
+/* What the delivery report is made of. The rig asked for two numbers at
+ * 145 BPM: where the program change landed relative to the bar line, and
+ * where the COMMIT landed -- the point being that the second should hold
+ * still however much the first moves. Both are kept in ticks from the most
+ * recent pulse, because a pulse is 17.2 ms at 145 BPM and the jitter being
+ * measured is smaller than that. */
+static uint32_t xport_pulse_t;      /* fm1_ticks() at the last pulse */
+static uint32_t pc_arrive_phase;    /* pulses into the bar when PC landed */
+static uint32_t pc_arrive_lag;      /* ticks past that pulse */
+static uint32_t pc_commit_lag;      /* ticks from the firing pulse to apply */
+static uint32_t pc_commits;         /* how many have landed since boot */
+static uint8_t  pc_last;            /* the program last asked for */
+
 static void midi_service(void)
 {
     uint8_t stt, d1, d2, v;
@@ -1058,6 +1147,55 @@ static void midi_service(void)
     while (midi_get_at(&stt, &d1, &d2, &t_rx)) {
         n++;
         uint8_t ch = stt & 0x0Fu, msg = stt & 0xF0u;
+
+        /* SYSTEM MESSAGES FIRST, and they leave through `continue` because
+         * none of them has a channel -- the 0x0F of a 0xF8 is part of the
+         * status, not an address, and letting one reach the channel
+         * branches below would have it answered by whichever voice happened
+         * to sit on channel 8.
+         *
+         * THE COMMIT HAPPENS HERE, inside the handler for the pulse that
+         * crossed the boundary, and not by setting a flag for the main loop
+         * to notice. A flag would hand back exactly the jitter the pulse
+         * counting was for. */
+        if (msg == 0xF0u) {
+            switch (stt) {
+            case 0xF8u:                                     /* clock */
+                xport_pulse_t = t_rx;
+                if (fm1_transport_tick(&xport)) {
+                    br_commit_staged();
+                    pc_commit_lag = fm1_ticks() - t_rx;
+                    pc_commits++;
+                }
+                break;
+            case 0xFAu:                                     /* start */
+                fm1_transport_start(&xport);
+                break;
+            case 0xFBu:                                     /* continue */
+                fm1_transport_continue(&xport);
+                break;
+            case 0xFCu:                                     /* stop */
+                /* A patch still waiting when the transport stops is landed,
+                 * not dropped: the boundary it wanted is never coming, and
+                 * quietly discarding what somebody asked for is how an
+                 * instrument stops being trusted. */
+                if (fm1_transport_stop(&xport)) {
+                    br_commit_staged();
+                    pc_commits++;
+                }
+                break;
+            case 0xF2u:                                     /* song position */
+                /* 14 bits, LSB first, counted in SIXTEENTHS. */
+                fm1_transport_spp(&xport,
+                                  (uint16_t)((uint16_t)d1
+                                             | (uint16_t)((uint16_t)d2 << 7)));
+                break;
+            default:
+                break;
+            }
+            continue;
+        }
+
         if (msg == 0xB0u && d1 == 123u) {
             /* ALL NOTES OFF CLEARS THE LISTS TOO. A gate closed under a
              * stack that still believes four keys are down is a voice that
@@ -1160,6 +1298,24 @@ static void midi_service(void)
                 apply_gates_at(t_rx);
                 if (ui_page_shows_note()) midi_dirty = 1;
             }
+        } else if (msg == 0xC0u) {
+            /* PROGRAM CHANGE. d1 is the program, 0..127.
+             *
+             * THE DEVICE DOES NOT HAVE THE PATCH. It holds one in flash and
+             * the library lives in the plugin's librarian, which is the
+             * whole reason this path exists at all -- so the entire job here
+             * is to note WHERE IN THE BAR this landed and ask the host for
+             * the bytes. The host pushes them into br_stage with a commit
+             * policy, and the pulse handler above lands them.
+             *
+             * Recorded before anything is sent, because br_pc_arrived
+             * blocks while the USB queue drains and the measurement is
+             * supposed to describe when the message ARRIVED, not when we
+             * got round to telling anyone about it. */
+            pc_last = d1;
+            pc_arrive_phase = fm1_transport_bar_phase(&xport);
+            pc_arrive_lag = t_rx - xport_pulse_t;
+            br_pc_arrived(ch, d1);
         }
     }
 
