@@ -3,9 +3,11 @@
 """Fire program changes at an MD-One with a clock running, and report what the
 instrument says it did with them.
 
-THIS TOOL ONLY SENDS. It sends MIDI clock, Start/Stop, Song Position and
-Program Change, and it reads telemetry. It never writes a patch and it never
-touches flash, so it is safe to point at an instrument you care about.
+IT NEVER TOUCHES FLASH. It sends MIDI clock, Start/Stop, Song Position and
+Program Change, reads telemetry, and -- with --patch -- sends ONE patch into
+the instrument's live state, which is what the plugin does when it answers a
+program change. That is a sound change and nothing more: the stored patch is
+untouched, and power-cycling restores it. Nothing here writes the flash.
 
 WHY IT EXISTS. The commit path -- a program change lands, the instrument waits
 for the next bar line, and the patch takes effect there -- has four pieces that
@@ -32,6 +34,7 @@ with no packet path, so there is nothing to send to. Hardware or nothing.
 import argparse
 import os
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -42,6 +45,18 @@ PULSES_PER_BAR = PPQN * BEATS_PER_BAR           # 96
 PULSES_PER_SPP = 6              # a Song Position unit is a sixteenth
 
 MAGIC_WITH_TRANSPORT = 0xEC     # the first patch format shipped with it
+
+# The commit policies, as LOAD_BEGIN's optional third byte spells them.
+# Keep in step with FM1_CQ_* in dsp/engine/fm1_transport.h.
+POLICY = {"now": 0, "beat": 1, "bar": 2, "2bar": 3, "4bar": 4}
+
+# ONE LOCK ON THE OUTPUT PORT. The clock runs on its own thread so that
+# pulses keep flowing while a 719-byte patch goes out in seven acknowledged
+# chunks -- which is what Live does, and the only way the commit boundary
+# means anything. Two threads writing one rtmidi port is not safe, so every
+# write takes this. Both critical sections are a single message long, so the
+# clock and the transfer interleave instead of blocking each other.
+PORT_LOCK = threading.Lock()
 
 
 def pulse_seconds(bpm):
@@ -79,6 +94,32 @@ def schedule(bpm, bars, pc_bar, pc_offset_ms):
     return at + whole, extra - whole * per, bars * PULSES_PER_BAR
 
 
+def stage(br, fb, patch, policy):
+    """Send a patch with a commit policy, as the plugin does.
+
+    THE POLICY BYTE IS THE WHOLE DIFFERENCE. fm1_bridge's own load() sends a
+    two-byte LOAD_BEGIN, which the firmware reads as "Send" and answers by
+    applying the patch at once, notes and gates re-struck. A third byte says
+    "this is a live patch change": the image is held in the staging buffer
+    and applied on the boundary the byte names, without restriking anything.
+    Absent and present are different operations, which is why the policy is
+    not a sentinel value in the two-byte form.
+    """
+    with PORT_LOCK:
+        br.send(fb.C_LOAD_BEGIN,
+                bytes([len(patch) & 0xFF, len(patch) >> 8, policy]))
+    br.expect_ack("begin")
+    for seq, off in enumerate(range(0, len(patch), fb.CHUNK)):
+        part = patch[off:off + fb.CHUNK]
+        with PORT_LOCK:
+            br.send(fb.C_LOAD_DATA, bytes([seq, len(part)]) + part)
+        br.expect_ack("chunk %d" % seq)
+    c = fb.crc16(patch)
+    with PORT_LOCK:
+        br.send(fb.C_LOAD_END, bytes([c & 0xFF, c >> 8]))
+    br.expect_ack("apply")
+
+
 def run(args):
     import fm1_bridge as fb
 
@@ -114,38 +155,74 @@ def run(args):
         print("  program %d on channel %d, %g ms into bar %d of %d"
               % (args.pc, args.channel, args.offset_ms, args.bar, args.bars))
 
+        patch = None
+        if args.patch:
+            patch = open(args.patch, "rb").read()
+            if not patch or patch[0] != MAGIC_WITH_TRANSPORT:
+                print("  %s is not a 0x%02X patch (first byte 0x%02X) -- "
+                      "migrate it first"
+                      % (os.path.basename(args.patch), MAGIC_WITH_TRANSPORT,
+                         patch[0] if patch else 0))
+                return 2
+            print("  staging %s (%d bytes) with commit policy %r"
+                  % (os.path.basename(args.patch), len(patch), args.commit))
+
         br.telemetry(clear=True)
 
-        # Start, then clocks. Start is what gives the instrument its phase:
-        # clock alone leaves it running but unsynced, and an unsynced commit
-        # fires immediately rather than on a boundary. That is deliberate in
-        # the firmware -- see fm1_transport.h -- and it is why this sends
-        # Start rather than only clocking.
-        out.send(mido.Message("start"))
-        t0 = time.perf_counter()
+        # Start, then clocks, ON THEIR OWN THREAD. Start is what gives the
+        # instrument its phase: clock alone leaves it running but unsynced,
+        # and an unsynced commit fires immediately rather than on a boundary.
+        # That is deliberate in the firmware -- see fm1_transport.h -- and it
+        # is why this sends Start rather than only clocking.
+        stop_flag = threading.Event()
+        state = {}
 
-        sent_at = None
-        for i in range(total + 1):
-            spin_until(t0 + i * per)
-            out.send(mido.Message("clock"))
-            if i == pc_pulse:
-                spin_until(t0 + i * per + pc_extra)
-                out.send(mido.Message("program_change",
-                                      program=args.pc,
-                                      channel=args.channel - 1))
-                sent_at = time.perf_counter() - t0
+        def clocker():
+            with PORT_LOCK:
+                out.send(mido.Message("start"))
+            t0 = time.perf_counter()
+            state["t0"] = t0
+            i = 0
+            while not stop_flag.is_set() and i <= total:
+                spin_until(t0 + i * per)
+                with PORT_LOCK:
+                    out.send(mido.Message("clock"))
+                i += 1
+            with PORT_LOCK:
+                out.send(mido.Message("stop"))
 
-        out.send(mido.Message("stop"))
+        th = threading.Thread(target=clocker, daemon=True)
+        th.start()
+        while "t0" not in state:
+            time.sleep(0.0005)
+        t0 = state["t0"]
 
-        if sent_at is not None:
-            bar_of = sent_at / (per * PULSES_PER_BAR)
-            print("  sent the program change %.1f ms in, %.3f bars"
-                  % (sent_at * 1000.0, bar_of))
+        # The program change, at its offset past the bar line.
+        spin_until(t0 + pc_pulse * per + pc_extra)
+        with PORT_LOCK:
+            out.send(mido.Message("program_change",
+                                  program=args.pc,
+                                  channel=args.channel - 1))
+        sent_at = time.perf_counter() - t0
+        print("  sent the program change %.1f ms in, %.3f bars"
+              % (sent_at * 1000.0, sent_at / (per * PULSES_PER_BAR)))
+
+        # Then the patch, exactly as the plugin would answer a 49 PC report:
+        # immediately, while the clock keeps running underneath it.
+        if patch is not None:
+            stage(br, fb, patch, POLICY[args.commit])
+            done_at = time.perf_counter() - t0
+            print("  staged it by %.1f ms in, %.3f bars"
+                  % (done_at * 1000.0, done_at / (per * PULSES_PER_BAR)))
+
+        th.join(timeout=total * per + 5.0)
 
         t = br.telemetry()
         print()
-        for line in fb.pc_block(t):
-            print(line)
+        # pc_block returns ONE joined string, not lines. Iterating it printed
+        # the report one character to a line, which looked like a protocol
+        # fault rather than a display bug and cost a confusing first run.
+        print(fb.pc_block(t))
         return 0
     finally:
         br.close()
@@ -225,6 +302,10 @@ def main():
                     dest="offset_ms",
                     help="how late after the bar line to send it "
                          "(ClyphX is a few to tens of ms)")
+    ap.add_argument("--patch", help="a .mdpatch to stage, standing in for the "
+                                    "plugin's answer to the program change")
+    ap.add_argument("--commit", default="bar", choices=sorted(POLICY),
+                    help="when the staged patch takes effect (default: bar)")
     a = ap.parse_args()
 
     if a.selftest:
