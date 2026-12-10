@@ -89,6 +89,7 @@
 #include "Fm1Bridge.h"
 #include "Fm1DeviceProfile.h"
 #include "Fm1Librarian.h"
+#include "Fm1Bank.h"
 #include "Fm1Loop.h"
 #include "Fm1Parameter.h"
 
@@ -129,6 +130,19 @@ public:
 
     fm1::Fm1Bridge& bridge() { return br; }
     fm1::Librarian& librarian() { return lib; }
+
+    // The program-change map. One per plugin instance and saved with the
+    // session, so a Live set carries its own bank: the whole point is that
+    // opening last week's set does not depend on a file somewhere else
+    // having stayed the same.
+    fm1::Bank& bank() { return bnk; }
+    const fm1::Bank& bank() const { return bnk; }
+
+    // Which boundary a program change lands on. Lives here rather than on
+    // the device because it is a property of the rig, not of a sound -- see
+    // the LOAD_BEGIN policy byte in Fm1Protocol.h.
+    int  commitQuantize() const { return commitQ.load(); }
+    void setCommitQuantize (int q) { commitQ.store (juce::jlimit (0, 4, q)); }
 
     std::vector<uint8_t> projectPatch() const;
     juce::String projectPatchName() const;
@@ -270,6 +284,14 @@ private:
 
     fm1::Fm1Bridge br;
     fm1::Librarian lib;
+    fm1::Bank      bnk;
+    std::atomic<int> commitQ { fm1::cqBar };   // the rig asked for NEXT BAR
+
+    // A program change reached the instrument. Resolves the slot, reads the
+    // patch and pushes it. Runs on the bridge's thread, not the message
+    // thread, which is why Bank is locked and Librarian is only asked for
+    // its folder.
+    void handleProgramChange (int program);
 
     juce::File profilePath { fm1::defaultProfileFile() };
     fm1::DeviceProfile profile;

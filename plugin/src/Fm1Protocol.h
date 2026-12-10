@@ -59,6 +59,32 @@ enum Reply : uint8_t
     repTele   = 0x46,
     repDesc   = 0x47,   // descriptor records, seq + len + payload, CRC at the end
     repParam  = 0x48,
+
+    // UNSOLICITED, like repChange, and for the same reason: the device is the
+    // only one that can see a MIDI program change arrive. It has no library
+    // to answer with -- that is here -- so it reports the number and waits.
+    // Body is [program, channel]. See BR_R_PC in firmware/src/bridge.c.
+    repPc     = 0x49,
+};
+
+// WHEN A PUSHED PATCH TAKES EFFECT, as the optional third byte of LOAD_BEGIN.
+// Mirrors FM1_CQ_* in dsp/engine/fm1_transport.h.
+//
+// ITS ABSENCE IS NOT THE SAME AS cqNow. Sending no byte at all is how every
+// build before 2026-12-10 speaks, and the device answers it the old way:
+// patch_apply, which restores notes and gates and re-strikes every voice.
+// That is right for "the user pressed Send" and wrong for a program change
+// landing mid-performance. Sending a byte -- ANY of these, cqNow included --
+// declares "this is a live patch change", and the device applies it without
+// touching the keyboard. So a program change pushes cqNow rather than
+// pushing nothing, and the difference is audible.
+enum CommitQuantize : uint8_t
+{
+    cqNow   = 0,
+    cqBeat  = 1,
+    cqBar   = 2,        // the default, and what the rig asked for
+    cq2Bar  = 3,
+    cq4Bar  = 4,
 };
 
 // INFO byte 8, appended the way every telemetry rev is. A device without it

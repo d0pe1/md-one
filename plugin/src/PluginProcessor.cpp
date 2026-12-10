@@ -28,6 +28,7 @@ Fm1BridgeProcessor::Fm1BridgeProcessor()
     { wholePatchArrived (p, whole); };
     br.onDeviceValue = [this] (const fm1::Address& a, uint8_t v, bool fine)
     { deviceValueArrived (a, v, fine); };
+    br.onProgramChange = [this] (int program, int) { handleProgramChange (program); };
     br.onDescriptorsChanged = [this] (bool renamed) { descriptorsChanged (renamed); };
     br.onPumpWrites = [this] (int budget) { return pumpWrites (budget); };
 
@@ -40,6 +41,7 @@ Fm1BridgeProcessor::~Fm1BridgeProcessor()
     removeListener (this);
     cancelPendingUpdate();
     br.onPatchChanged = nullptr;
+    br.onProgramChange = nullptr;
     br.onDeviceValue = nullptr;
     br.onDescriptorsChanged = nullptr;
     br.onPumpWrites = nullptr;
@@ -655,6 +657,59 @@ void Fm1BridgeProcessor::sendProjectPatchToDevice()
 
 // --- state ------------------------------------------------------------------
 
+// A PROGRAM CHANGE REACHED THE INSTRUMENT, which cannot answer it: the
+// library is here, in this plugin, and that asymmetry is the whole reason
+// this function exists.
+//
+// EVERY FAILURE SAYS SO. A program change that quietly does nothing is the
+// worst outcome available here -- it happens mid-set, there is no screen to
+// look at, and "the pad did nothing" points at the pad, the DAW, the cable
+// and the firmware equally. So an empty slot, a deleted patch and a patch
+// from the wrong firmware each produce a line in the log naming which of
+// those it was. The only silent path is success.
+//
+// IT RUNS ON THE BRIDGE'S THREAD, not the message thread. That is why the
+// bank is locked internally, why the librarian is asked only for its folder
+// (a plain accessor, not the message-thread-only folder scan), and why the
+// patch is handed to requestLiveLoad -- which queues it -- rather than being
+// written from here.
+void Fm1BridgeProcessor::handleProgramChange (int program)
+{
+    const juce::String slotName (bnk.slot (program));
+    if (slotName.isEmpty())
+    {
+        br.log ("program " + juce::String (program) + ": slot is empty in bank \""
+                + juce::String (bnk.name()) + "\" -- nothing sent");
+        return;
+    }
+
+    // Bank owns no filesystem, so the join happens here. See Fm1Bank.h: the
+    // map is pure precisely so protocol_selftest can hold it to its rules
+    // without a plugin host.
+    const auto file = lib.folder().getChildFile (juce::String (bnk.fileNameFor (program)));
+    if (! file.existsAsFile())
+    {
+        br.log ("program " + juce::String (program) + ": bank names \"" + slotName
+                + "\" but no such patch is in " + lib.folder().getFullPathName()
+                + " -- renamed or deleted?");
+        return;
+    }
+
+    juce::String err;
+    const auto patch = lib.read (file, err);
+    if (patch.empty())
+    {
+        br.log ("program " + juce::String (program) + ": " + slotName
+                + " would not read -- " + err);
+        return;
+    }
+
+    // doLoad checks the size and the magic against INFO and refuses a patch
+    // from another firmware, so this does not second-guess it here -- one
+    // gate, in the place that owns the device's own idea of the format.
+    br.requestLiveLoad (patch, static_cast<uint8_t> (commitQ.load()));
+}
+
 void Fm1BridgeProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     std::vector<uint8_t> p;
@@ -680,6 +735,14 @@ void Fm1BridgeProcessor::getStateInformation (juce::MemoryBlock& dest)
     tree.setProperty ("teleInterval", br.telemetryIntervalMs(), nullptr);
     tree.setProperty ("writeBudget", br.writeBudget(), nullptr);
     tree.setProperty ("library", lib.folder().getFullPathName(), nullptr);
+    // THE BANK TRAVELS WITH THE SET, as its own text rather than as a path to
+    // a .mdbank. A path would make opening last week's Live set depend on a
+    // file somewhere else having survived -- which is exactly the dependency
+    // a performance set should not have. The same text is what writeTo puts
+    // on disk, so a bank exported to a file and one carried in a session
+    // cannot drift into two formats.
+    tree.setProperty ("bank", juce::String (bnk.toText()), nullptr);
+    tree.setProperty ("commitQ", commitQ.load(), nullptr);
     if (! p.empty())
         tree.setProperty ("patch", juce::var (juce::MemoryBlock (p.data(), p.size())), nullptr);
 
@@ -700,6 +763,14 @@ void Fm1BridgeProcessor::setStateInformation (const void* data, int size)
     const auto libPath = tree.getProperty ("library", juce::String()).toString();
     if (libPath.isNotEmpty())
         lib.setFolder (juce::File (libPath));
+
+    // Absent in a session saved before banks existed, which reads back as an
+    // empty bank at the default boundary -- the behaviour that set already
+    // had, since a program change did nothing at all then.
+    const auto bankText = tree.getProperty ("bank", juce::String()).toString();
+    if (bankText.isNotEmpty())
+        bnk.fromText (bankText.toStdString());
+    setCommitQuantize ((int) tree.getProperty ("commitQ", fm1::cqBar));
 
     br.setTelemetryEnabled ((bool) tree.getProperty ("telemetry", true));
     br.setTelemetryIntervalMs ((int) tree.getProperty ("teleInterval", 1000));

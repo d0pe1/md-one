@@ -131,6 +131,17 @@ void Fm1Bridge::requestLoad (const std::vector<uint8_t>& patch)
     post ({ Job::Type::load, patch, false });
 }
 
+// The same job with the policy byte attached. It reuses Job's existing `flag`
+// and `a` rather than growing the struct: `flag` is already "the bool this
+// job type needs" for subscribe, and a second load entry point with its own
+// payload type would duplicate the queue's only interesting property -- that
+// writes to the instrument happen one at a time, in order, off the message
+// thread.
+void Fm1Bridge::requestLiveLoad (const std::vector<uint8_t>& patch, uint8_t commitQ)
+{
+    post ({ Job::Type::load, patch, true, static_cast<int> (commitQ) });
+}
+
 void Fm1Bridge::requestSave() { post ({ Job::Type::save, {}, false }); }
 
 void Fm1Bridge::setSubscribed (bool on)
@@ -396,6 +407,26 @@ void Fm1Bridge::discardStaleFrames()
         { const juce::ScopedLock sl (lock); ++state.framesIn; }
         if (cmd == repChange)
             applyChangeFrame (body);
+        else if (cmd == repPc)
+        {
+            // THE ONE REPLY THAT IS A QUESTION. Everything else the device
+            // sends is news; this is the instrument asking for a patch it
+            // cannot reach, because the library lives in this plugin.
+            //
+            // Length-checked rather than trusted: this arrives unsolicited
+            // from a port that two protocols share, and a short frame here
+            // would index past the body.
+            if (body.size() >= 2)
+            {
+                logLine ("program change " + juce::String ((int) body[0])
+                         + " on channel " + juce::String ((int) body[1] + 1));
+                if (onProgramChange)
+                    onProgramChange ((int) body[0], (int) body[1]);
+            }
+            else
+                logLine ("a 0x49 PC reply carried " + juce::String ((int) body.size())
+                         + " bytes, wanted 2 -- ignored");
+        }
         else
             logLine ("discarded a late 0x" + juce::String::toHexString (cmd)
                      + " reply (something timed out earlier)");
@@ -601,7 +632,7 @@ bool Fm1Bridge::doDump()
     return true;
 }
 
-bool Fm1Bridge::doLoad (const std::vector<uint8_t>& patch)
+bool Fm1Bridge::doLoad (const std::vector<uint8_t>& patch, bool live, uint8_t commitQ)
 {
     DeviceInfo nfo;
     {
@@ -631,9 +662,19 @@ bool Fm1Bridge::doLoad (const std::vector<uint8_t>& patch)
         return false;
     }
 
-    const uint8_t beg[2] = { static_cast<uint8_t> (patch.size() & 0xFF),
-                             static_cast<uint8_t> (patch.size() >> 8) };
-    send (cmdLoadBegin, beg, 2);
+    // THE THIRD BYTE IS PRESENT OR IT IS NOT, and that is what the device
+    // reads first. Absent means "the user pressed Send": apply it whole, notes
+    // and gates included, which is what every build before this one asked for
+    // and still gets. Present means "this is a live patch change": the device
+    // leaves the keyboard alone and lands the sound on the named boundary.
+    //
+    // So this sends 2 bytes or 3, never a sentinel in a third byte -- a value
+    // meaning "no value" would have to be one the enum can never take, and the
+    // protocol already has a way to say nothing: say nothing.
+    const uint8_t beg[3] = { static_cast<uint8_t> (patch.size() & 0xFF),
+                             static_cast<uint8_t> (patch.size() >> 8),
+                             static_cast<uint8_t> (commitQ) };
+    send (cmdLoadBegin, beg, live ? 3 : 2);
     if (! awaitAck ("load begin"))
         return false;
 
@@ -1277,7 +1318,10 @@ void Fm1Bridge::run()
             switch (job.type)
             {
                 case Job::Type::dump:      ok = doDump(); break;
-                case Job::Type::load:      ok = doLoad (job.payload); break;
+                case Job::Type::load:
+                    ok = doLoad (job.payload, job.flag,
+                                 static_cast<uint8_t> (juce::jmax (0, job.a)));
+                    break;
                 case Job::Type::save:      ok = doSave(); break;
                 case Job::Type::subscribe: ok = doSubscribe (job.flag); break;
                 case Job::Type::describe:  ok = doDescribe (job.a, job.b); break;

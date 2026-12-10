@@ -121,6 +121,11 @@ public:
     // button and never a timer.
     void requestLoad (const std::vector<uint8_t>& patch);
 
+    // A patch change under someone's hands: the sound is replaced, the
+    // keyboard is left alone, and the device lands it on `commitQ`. Queued
+    // like every other write, so it cannot overlap a dump or a Send.
+    void requestLiveLoad (const std::vector<uint8_t>& patch, uint8_t commitQ);
+
     // THE EXPENSIVE ONE. settings_save erases a 4 KiB sector with the
     // interrupts off; the measured cost is in the telemetry frame and the
     // sound breaks for the duration. Only ever from a deliberate press.
@@ -130,6 +135,13 @@ public:
 
     void setTelemetryEnabled (bool shouldPoll);
     bool telemetryEnabled() const { return teleOn.load(); }
+
+    // The log is the only place a player can find out WHY something did not
+    // happen, so anything that can refuse an instruction needs to be able to
+    // write to it -- including code outside this class, like the
+    // program-change handler, which has four distinct ways to fail and no
+    // other way to tell them apart.
+    void log (const juce::String& line) { logLine (line); }
 
     // Clamped to at least kMinTelemetryIntervalMs: a telemetry round trip runs
     // between two midi_service calls and therefore widens the next MIDI gap by
@@ -197,6 +209,13 @@ public:
     // bytes reported by onDeviceValue moved.
     std::function<void (const std::vector<uint8_t>&, bool wholeImage)> onPatchChanged;
 
+    // A MIDI program change reached the instrument, which cannot answer it:
+    // the library is here. (program, channel), both as they came off the
+    // wire. Called on the bridge's own thread, like onPatchChanged -- the
+    // handler is responsible for getting to the message thread if it needs
+    // to, and for not blocking this one while it reads a file.
+    std::function<void (int program, int channel)> onProgramChange;
+
     // Called on the bridge thread for every patch byte the device pushed, so
     // the host's parameters can follow the panel. `isFine` marks the Q8
     // fraction, which must not be written into a coarse host parameter.
@@ -240,7 +259,16 @@ private:
 
     bool doHello();
     bool doDump();
-    bool doLoad (const std::vector<uint8_t>& patch);
+    // `live` false is the old two-byte LOAD_BEGIN and the old device
+    // behaviour: the whole patch, notes and gates, re-struck. That is what
+    // "Send" means, and it is the default so no existing caller changes.
+    //
+    // `live` true adds the policy byte, which is the device's signal that
+    // this is a patch change under someone's hands: the sound is replaced,
+    // the keyboard is not touched, and commitQ says on which boundary.
+    bool doLoad (const std::vector<uint8_t>& patch,
+                 bool live = false,
+                 uint8_t commitQ = cqNow);
     bool doSave();
     bool doSubscribe (bool on);
     bool doTelemetry (bool clear);

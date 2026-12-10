@@ -12,6 +12,7 @@
 // It proves the offsets, the packing and the arithmetic agree end to end. It
 // proves nothing whatsoever about the instrument.
 
+#include "../src/Fm1Bank.h"
 #include "../src/Fm1Layout.h"
 #include "../src/Fm1Loop.h"
 #include "../src/Fm1ParameterDirectory.h"
@@ -1893,6 +1894,103 @@ static void testTelemetry()
     CHECK (! fm1::parseTelemetry ({ 6, 0, 0 }).valid);
 }
 
+// --- THE BANK -------------------------------------------------------------
+//
+// A bank is what makes a MIDI program change mean something: 128 ordered
+// slots naming patches in the librarian's folder. Everything here is pure --
+// no disk, no device -- because the file format and the in-session format
+// are the same text, so exercising toText/fromText exercises both.
+static void testBank()
+{
+    fm1::Bank b;
+
+    CHECK (fm1::Bank::kSlots == 128);          // MIDI's limit, not a taste
+    CHECK (b.filled() == 0);
+    CHECK (b.firstEmpty() == 0);
+    CHECK (b.slot (0).empty());
+
+    b.setSlot (0, "Chordster");
+    b.setSlot (1, "DS SW Bassliner");
+    b.setSlot (7, "DS SQ Plonker");
+    CHECK (b.filled() == 3);
+    CHECK (b.firstEmpty() == 2);               // not 3: the gap is real
+    CHECK (b.slot (7) == "DS SQ Plonker");
+
+    // Out of range is answered, never asserted into: a program change is
+    // 0..127 by construction, but this is fed from a wire.
+    b.setSlot (-1, "nowhere");
+    b.setSlot (128, "nowhere");
+    CHECK (b.slot (-1).empty() && b.slot (128).empty());
+    CHECK (b.filled() == 3);
+
+    // MOVE SHUFFLES, IT DOES NOT SWAP. Dragging slot 7 to slot 0 should put
+    // it first and push the other two down -- a swap would have dumped
+    // "Chordster" into slot 7, scattering a bank somebody had just ordered.
+    b.move (7, 0);
+    CHECK (b.slot (0) == "DS SQ Plonker");
+    CHECK (b.slot (1) == "Chordster");
+    CHECK (b.slot (2) == "DS SW Bassliner");
+    CHECK (b.filled() == 3);
+
+    // And the length is preserved, so PC 127 stays reachable.
+    b.setSlot (127, "last");
+    CHECK (b.slot (127) == "last");
+    b.move (0, 127);
+    CHECK (b.slot (127) == "DS SQ Plonker");
+
+    // --- the text form, which is both the file and the session -----------
+    fm1::Bank c;
+    c.setSlot (0, "Chordster");
+    c.setSlot (42, "DS SQ Plonker");
+    c.setName ("Mutation A");
+
+    const auto text = c.toText();
+    // SPARSE: a bank with two patches looks like two patches to a human.
+    CHECK (text.find ("bank: Mutation A") != std::string::npos);
+    CHECK (text.find ("0\tChordster") != std::string::npos);
+    CHECK (text.find ("42\tDS SQ Plonker") != std::string::npos);
+    CHECK (std::count (text.begin(), text.end(), '\n') == 3);
+
+    fm1::Bank d;
+    CHECK (d.fromText (text));
+    CHECK (d.slot (0) == "Chordster");
+    CHECK (d.slot (42) == "DS SQ Plonker");
+    CHECK (d.slot (41).empty());
+    CHECK (d.name() == "Mutation A");
+    CHECK (d.filled() == 2);
+
+    // A LINE THIS BUILD DOES NOT UNDERSTAND IS IGNORED, NOT FATAL -- the same
+    // rule the librarian's sidecars follow. A future field, or a line someone
+    // typed in Notepad, must not make a bank unopenable mid-set.
+    fm1::Bank e;
+    CHECK (e.fromText ("bank: Odd\n"
+                       "colour: red\n"
+                       "0\tChordster\n"
+                       "this line is nonsense\n"
+                       "3\tDS SQ Plonker\n"));
+    CHECK (e.slot (0) == "Chordster" && e.slot (3) == "DS SQ Plonker");
+    CHECK (e.filled() == 2);
+
+    // Nothing understood is reported as such, because an empty bank and a
+    // file of noise look identical from the outside otherwise.
+    fm1::Bank f;
+    CHECK (! f.fromText ("bank: Empty\nnothing here\n"));
+    CHECK (f.filled() == 0);
+
+    // A patch name may contain a tab-free oddity; split on the FIRST tab so a
+    // name is never truncated by one inside it.
+    fm1::Bank g;
+    CHECK (g.fromText ("0\tname\twith a tab\n"));
+    CHECK (g.slot (0) == "name\twith a tab");
+
+    // Round trip, which is the property the session relies on.
+    fm1::Bank h;
+    CHECK (h.fromText (d.toText()));
+    CHECK (h.toText() == d.toText());
+
+    std::printf ("  bank: 128 slots, shuffle-move, sparse text, odd lines survived\n");
+}
+
 int main()
 {
     std::printf ("  MD-One protocol selftest -- a SYNTHETIC frame, not a device.\n");
@@ -1917,6 +2015,7 @@ int main()
     testNoFeedbackLoop();
     testChangeFrame();
     testTelemetry();
+    testBank();
 
     if (failures == 0)
         std::printf ("  all checks passed.\n");
