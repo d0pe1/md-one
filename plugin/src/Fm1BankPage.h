@@ -57,6 +57,12 @@ private:
 
     void showSlotMenu (int row);
     void assign (int row);
+
+    /// Send the selected slot now, down the program-change path itself.
+    /// Without this the bank can only be tested by a DAW that is already
+    /// sending program changes -- which is the thing being tested.
+    void recallSelected();
+
     void fillFromLibrary();
     void clearAll();
     void saveBank();
@@ -71,7 +77,7 @@ private:
 
     juce::ListBox list;
     juce::TextEditor nameBox;
-    juce::TextButton fillBtn, clearBtn, saveBtn, loadBtn, upBtn, downBtn;
+    juce::TextButton recallBtn, fillBtn, clearBtn, saveBtn, loadBtn, upBtn, downBtn;
     juce::ComboBox commitBox;
     juce::Label countLabel, hintLabel;
 

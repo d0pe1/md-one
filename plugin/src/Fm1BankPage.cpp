@@ -34,6 +34,17 @@ BankPage::BankPage (Fm1BridgeProcessor& p) : proc (p)
     { proc.bank().setName (nameBox.getText().toStdString()); };
     addAndMakeVisible (nameBox);
 
+    recallBtn.setButtonText ("Recall");
+    recallBtn.setTooltip (
+        "Send the selected slot to the instrument now, exactly as a program "
+        "change for that slot would.\n\n"
+        "It obeys the commit setting beside it, so with Next bar the patch "
+        "is held until the bar line just as it would be on stage. This is "
+        "the same code a program change runs: if this works, the pedal "
+        "works, and if this says the slot is empty, so will the pedal.");
+    recallBtn.onClick = [this] { recallSelected(); };
+    addAndMakeVisible (recallBtn);
+
     fillBtn.setButtonText ("Fill from library");
     fillBtn.setTooltip ("Put the library's patches into the empty slots, in the "
                         "order the library is showing them.\n\n"
@@ -94,7 +105,8 @@ BankPage::BankPage (Fm1BridgeProcessor& p) : proc (p)
 
     hintLabel.setFont (captionFont());
     hintLabel.setColour (Label::textColourId, colour::textSecondary);
-    hintLabel.setText ("Double-click a slot to put a patch in it.",
+    hintLabel.setText ("Double-click a slot to put a patch in it. "
+                       "Select one and press Recall to send it by hand.",
                        dontSendNotification);
     addAndMakeVisible (hintLabel);
 
@@ -114,6 +126,7 @@ void BankPage::resized()
 
     r.removeFromTop (8);
     auto bar = r.removeFromTop (26);
+    recallBtn.setBounds (bar.removeFromLeft (80));  bar.removeFromLeft (14);
     fillBtn .setBounds (bar.removeFromLeft (120));  bar.removeFromLeft (6);
     clearBtn.setBounds (bar.removeFromLeft (80));   bar.removeFromLeft (6);
     upBtn   .setBounds (bar.removeFromLeft (80));   bar.removeFromLeft (6);
@@ -253,6 +266,8 @@ void BankPage::assign (int row)
 void BankPage::showSlotMenu (int row)
 {
     PopupMenu m;
+    m.addItem (5, "Recall this slot now", ! proc.bank().slot (row).empty());
+    m.addSeparator();
     m.addItem (1, "Put a patch here...");
     m.addItem (2, "Clear this slot", ! proc.bank().slot (row).empty());
     m.addSeparator();
@@ -272,9 +287,37 @@ void BankPage::showSlotMenu (int row)
                                      break;
                              case 3: selected = row; moveSelected (-1); break;
                              case 4: selected = row; moveSelected (1);  break;
+                             case 5: selected = row;
+                                     list.selectRow (row);
+                                     recallSelected();
+                                     break;
                              default: break;
                          }
                      });
+}
+
+// RECALL, BY HAND. Everything below the first two lines belongs to the
+// processor, deliberately: this does not read a patch, does not check a
+// magic and does not choose a commit policy. It names a slot, the same way
+// the instrument does when a pedal is pressed.
+//
+// IT REFUSES TO GUESS WHICH SLOT. With nothing selected there is no obvious
+// answer -- slot 0 is as arbitrary as the last one touched -- and sending
+// the wrong patch to a running instrument is worse than sending none. So it
+// says what to do instead, in the log, where every other answer to a
+// program change already goes.
+void BankPage::recallSelected()
+{
+    if (selected < 0 || selected >= Bank::kSlots)
+    {
+        proc.bridge().log ("bank: no slot is selected -- click a row first, "
+                           "then press Recall.");
+        return;
+    }
+
+    proc.bridge().log ("bank: recalling slot " + String (selected)
+                       + " by hand, as program " + String (selected));
+    proc.recallProgram (selected);
 }
 
 void BankPage::fillFromLibrary()

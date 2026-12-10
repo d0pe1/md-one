@@ -150,6 +150,22 @@ public:
     // is a frame late is a highlight that is a frame late.
     int lastProgram() const { return lastProg.load(); }
 
+    // SEND A SLOT BY HAND, down exactly the path a program change takes.
+    //
+    // THE POINT IS THAT IT IS THE SAME PATH. A separate "load this patch"
+    // button would prove nothing: the thing worth testing is the bank
+    // lookup, the missing-patch message, the magic check and the commit
+    // policy, and a second implementation of those would be a second place
+    // for them to be wrong. So this is one line, and the line is the real
+    // one. If the button works, a program change works, and if the button
+    // reports an empty slot so will the pedal at the gig.
+    //
+    // Called from the message thread (a button) as well as the bridge's
+    // thread (a 49 PC frame). Everything it touches is safe for both: the
+    // bank locks internally, Librarian is asked only for its folder, and
+    // the patch is queued rather than written.
+    void recallProgram (int program) { handleProgramChange (program); }
+
     std::vector<uint8_t> projectPatch() const;
     juce::String projectPatchName() const;
     void setProjectPatchName (const juce::String&);

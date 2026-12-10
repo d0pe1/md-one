@@ -93,12 +93,15 @@ Exact commands and their real output: **`docs/BUILD_AND_TEST.md`**.
 and where it stands, and [`docs/UX_DESIGN.md`](docs/UX_DESIGN.md) for the
 control surface. [`docs/BRAIDS_SHAPES.md`](docs/BRAIDS_SHAPES.md) is the
 player's reference: what TIMBRE and COLOR do on each of the 48 oscillators,
-derived from the vendored renderers.
+derived from the vendored renderers. For the wire -- the SysEx a host speaks
+to the device, and the program-change path a DAW drives it through -- see
+[`docs/BRIDGE_PROTOCOL.md`](docs/BRIDGE_PROTOCOL.md).
 
 ```
 docs/          roadmap, UX design, environment, repo map, hardware,
                build+test, safety, licences, platform survey, Braids port,
-               shape reference, MIDI spec, drone engine, open questions,
+               shape reference, MIDI spec, bridge protocol, drone engine,
+               open questions,
                SIGNAL_FLOW.html -- the diagrams, open in a browser
 references/    upstream clones, read-only, pinned (gitignored)
 firmware/      our firmware -- empty, deliberately

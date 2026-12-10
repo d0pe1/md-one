@@ -44,6 +44,12 @@ C_HELLO, C_DUMP, C_LOAD_BEGIN, C_LOAD_DATA, C_LOAD_END, C_SUBSCRIBE = 1, 2, 3, 4
 C_TELEMETRY, C_PIPE, C_SAVE = 7, 8, 9
 C_DESCRIBE, C_PARAM_GET, C_PARAM_SET = 0x0A, 0x0B, 0x0C
 R_INFO, R_DATA, R_END, R_ACK, R_CHANGE, R_TELE = 0x41, 0x42, 0x43, 0x44, 0x45, 0x46
+# The instrument's own report that a program change arrived. It is
+# UNSOLICITED, like 45 CHANGE: it lands whenever the DAW sends one, so it
+# interleaves with command replies and every reply path has to step over
+# it. The plugin shipped a bug here -- it handled 49 on one of its three
+# receive paths -- and this file had the same hole.
+R_PC = 0x49
 R_DESC, R_PARAM = 0x47, 0x48
 
 T_CLEAR = 0x01                   # zero the peaks AFTER sampling them
@@ -374,6 +380,7 @@ class Bridge:
         self.mido = mido
         self.q = queue.Queue()
         self.pushed = []             # CHANGE frames that arrived mid-reply
+        self.pcs = []                # 49 PC frames that arrived mid-reply
         ins = [n for n in dict.fromkeys(mido.get_input_names()) if match in n]
         outs = [n for n in dict.fromkeys(mido.get_output_names()) if match in n]
         if not ins or not outs:
@@ -436,12 +443,15 @@ class Bridge:
         end = time.time() + timeout
         while True:
             cmd, body = self.recv(max(end - time.time(), 0.01))
-            if cmd != R_CHANGE:
+            if cmd == R_CHANGE:
+                self.pushed.append(body)
+            elif cmd == R_PC:
+                self.pcs.append(body)
+            else:
                 return cmd, body
-            self.pushed.append(body)
 
     def expect_ack(self, what):
-        cmd, body = self.recv()
+        cmd, body = self.reply()
         if cmd != R_ACK or not body:
             raise SystemExit("%s: expected an ack, got command 0x%02X" % (what, cmd))
         if body[0] != 0:
@@ -449,7 +459,7 @@ class Bridge:
 
     def info(self):
         self.send(C_HELLO)
-        cmd, b = self.recv()
+        cmd, b = self.reply()
         if cmd != R_INFO or len(b) < 8:
             raise SystemExit("not an INFO reply (command 0x%02X)" % cmd)
         # Byte 8 onward is appended, so `len(b) >= 8` stays the gate and a
@@ -550,7 +560,7 @@ class Bridge:
         self.send(C_DUMP)
         buf, want = bytearray(), None
         while True:
-            cmd, b = self.recv()
+            cmd, b = self.reply()
             if cmd == R_DATA:
                 seq, n = b[0], b[2]
                 if seq != len(buf) // CHUNK:
@@ -569,7 +579,7 @@ class Bridge:
     def telemetry(self, clear=False):
         """One TELE frame, parsed. `clear` zeroes the peaks after sampling."""
         self.send(C_TELEMETRY, bytes([T_CLEAR if clear else 0]))
-        cmd, b = self.recv()
+        cmd, b = self.reply()
         if cmd != R_TELE:
             raise SystemExit("expected telemetry, got command 0x%02X" % cmd)
         return parse_tele(b)
