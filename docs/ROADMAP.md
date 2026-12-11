@@ -2,23 +2,48 @@
 
 ## The instrument
 
-A four-voice drone machine for the M-VAVE FM-1, built on Mutable Instruments'
-Braids, delivered into a DAW over USB audio.
+A **three-voice** synthesiser for the M-VAVE FM-1, built on Mutable
+Instruments' Braids and Plaits, delivered into a DAW over USB audio.
 
-**What it is for.** Making evolving textures and drones that get recorded. It
-is a studio instrument, not a performance box and not a standalone toy — the
-built-in speaker is irrelevant to it. One USB-C cable carries MIDI in and a
-16-bit stereo audio input, so the exact samples the engine writes arrive in
-Ableton, with no D/A → A/D round trip.
+**It was designed as a drone machine. It is being played as a live stab
+synth.** That is recorded here rather than quietly edited away, because the
+gap decides what gets built next.
 
-**What it is not.** Not a groovebox: no sequencer, no pattern memory, no song
-mode. Not a reverb box: the DAW has better reverb for free, so the device
-spends its memory on tuned resonance instead. Not a polysynth: four voices
-that stay on, not twelve that come and go.
+### What it turned out to be, 2026-12-10
 
-**The shape of it.** Four always-on voices, each a Braids macro oscillator
-through a tuned comb, with slow drift and four shared LFOs. Voices are
-latched, not held. Notes are decisions, not gestures.
+The owner's working patch is **triple saw + chorus + a little reverb and
+delay**, playing housey stab chords alongside a TD-3-MO and a mostly-808
+TR-8S. It goes through a Xone 96 and — in his words — sits in a mix better
+than a Digitone II.
+
+Three things that were designed for drones turned out to serve this instead:
+
+- **TRIPLE SAW is a chord generator**, not a detune stack: TIMBRE and COLOR
+  are `NOTE 2` and `NOTE 3`, read from a 65-entry table spanning ±24
+  semitones. One key is one voice is a full triad — so three voices are three
+  independent chords, or a chord plus a bass plus a lead on three MIDI
+  channels.
+- **Three voices, not sixteen**, each monophonic and each narrow. The
+  constraint that cost a `PATCH_MAGIC` bump to accept is what makes the thing
+  seat in a dense mix without fighting for the stereo field.
+- **Program change on the bar line** (2026-12-10) makes patch switching an
+  arrangement tool rather than a studio convenience.
+
+**What this means for the backlog.** FX quality, chord ergonomics and mix-fit
+earn their place ahead of long-evolution work. The Lorenz LFO and the drift
+machinery are not cancelled, but they are no longer the point.
+
+**What has not changed.** It is a studio instrument reached over one USB-C
+cable — MIDI in and a 16-bit stereo audio input, so the exact samples the
+engine writes arrive in Ableton with no D/A → A/D round trip. The built-in
+speaker is irrelevant to it. It is not a groovebox: no sequencer, no pattern
+memory, no song mode.
+
+**Two claims from the original concept are now false** and are left here
+struck rather than deleted, because both were load-bearing for a while:
+~~four voices~~ (three since the DB→DC bump) and ~~not a reverb box, the DAW
+has better reverb for free~~ (a reverb shipped, and it is part of the sound
+the instrument is actually used for).
 
 ---
 

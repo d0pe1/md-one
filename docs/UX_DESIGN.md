@@ -729,12 +729,21 @@ problems with three different fixes and a silent voice looks identical in all
 of them. Underneath: headroom, and the unsaved marker in words.
 
 **STORE** is the decision, not a file browser — there is one slot, because a
-patch is ~687 bytes and the settings sector is 256 (section 10, open decision
-4). It says whether the sound on the instrument right now survives the power
+patch is **719 bytes** and the settings sector is 256 (section 10, open
+decision 4). It says whether the sound on the instrument right now survives the power
 being pulled, how to make it survive, and **why that is not automatic**: a
 flash erase masks interrupts for 17.4 ms and a drone never stops to let it
 happen, so the write is audible every time. A player who knows that saves
 between phrases; one who does not thinks the instrument glitched.
+
+**A program change does not appear on this menu, and that is correct.** Since
+2026-12-10 the device reports an incoming MIDI program change to the host and
+the host answers with a patch, which lands on a clock-counted boundary. There
+is no slot on the instrument to show and no decision for the player to make at
+the panel: the bank lives in the plugin, the choice was made when the set was
+built, and the only thing the device contributes is *when*. HOME shows the
+result the same way it shows any other patch change. See
+`docs/BRIDGE_PROTOCOL.md`.
 
 > **HOME and SAVE used to be two buttons.** HOME spent one on a single page of
 > text; SAVE spent one on a page that drew nothing whatsoever. See section 4.

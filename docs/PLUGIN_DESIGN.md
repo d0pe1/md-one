@@ -573,6 +573,61 @@ GLOBAL tab.
 
 ---
 
+### 5.6 `BANK` — where a program number becomes a patch
+
+**128 slots, and the one place a MIDI program number means something.**
+
+The device has one patch in flash. The library is in this plugin. So a program
+change cannot be answered by the instrument: the firmware reports it as an
+unsolicited `0x49 PC` and waits for the host to push a patch. BANK is the map
+that turns the number into a file.
+
+**A slot holds a NAME, not bytes.** The library stays the one place a patch
+lives, so a patch edited once is edited everywhere. The cost is visible rather
+than hidden: a slot whose patch has been renamed or deleted paints amber and
+says `not in library` **in the row**, before a program change ever asks for it
+at a moment when nobody can look at a screen.
+
+**It is a tab beside LIBRARY, not a panel inside it.** The library is a place
+you browse; the bank is a place you arrange. Side by side they read as what
+they are: the patches, then the order they answer to.
+
+| Control | What it does |
+| --- | --- |
+| **Recall** | Send the selected slot now, down the program-change path itself |
+| **Fill from library** | Put the library's patches into the **empty** slots, in order. Never rearranges; safe to press twice |
+| **Clear all** | Empty every slot. The patches are untouched |
+| **Move up / down** | Reorder, shifting the rest — the bank is a sequence, not a sparse map |
+| **Save… / Load…** | A `.mdbank` file, for carrying a bank between sets |
+| commit combo | `Immediate / Next beat / Next bar / Next 2 bars / Next 4 bars` |
+
+**Recall exists because the bank could otherwise only be tested by the thing
+it was meant to test.** Filling a slot was possible; firing one needed a DAW
+already sending program changes, which is exactly what nobody could confirm
+worked. So Recall is one line calling `handleProgramChange` itself — the
+button and the pedal are one code path and cannot drift apart. If Recall
+works the pedal works; if Recall says the slot is empty, so will the pedal.
+It refuses to guess which slot: with nothing selected it says so in the log
+rather than picking one, because sending the wrong patch to a running
+instrument is worse than sending none.
+
+**The live slot is marked on the left edge** in the device accent, driven by
+`lastProgram()` — which the processor records *before* it judges the slot, so
+a program change landing on an empty row is visible. Seeing the request arrive
+somewhere empty is how somebody discovers the bank needs filling; showing
+nothing teaches nothing.
+
+**The commit setting is a property of the rig, not of a sound**, so it lives
+here and not in the patch. It becomes `LOAD_BEGIN`'s third byte. Its *absence*
+is a different message entirely — see `BRIDGE_PROTOCOL.md`.
+
+**The bank is saved with the session.** A Live set carries its own bank: the
+whole point is that opening last week's set does not depend on a file
+somewhere else having stayed the same. `Load…` restores the previous bank if
+the file turns out not to be one, rather than silently emptying it.
+
+---
+
 ## 6. The visual language
 
 ### Colour

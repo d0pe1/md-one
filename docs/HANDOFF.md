@@ -132,7 +132,104 @@ Puya parts off one lot and is the evidence the `0x4B` read is genuine.
 `0xB36014`, the UC25HQ80 on a newer FM-1. On one of those, MD-One would have
 no serial *and* no settings storage at all.
 
-## READ THIS FIRST: ground truth, 2026-12-02
+## READ THIS FIRST: ground truth, 2026-12-10
+
+| | was | **is** |
+| --- | --- | --- |
+| `PATCH_MAGIC` | 0xEB | **0xEC** |
+| params / voice | 63 | **64** |
+| globals | 324 | **328** |
+| parameters | 513 | **520** |
+| patch image | 709 B | **719 B** |
+| telemetry rev | 8 | **9** |
+| descriptor revision | 2312 | **7AD8** |
+
+`tools/fm1_patch_eb_to_ec.py` converts and keeps the originals as `.eb`. All
+four of the owner's patches are migrated and the device is flashed and
+verified. **Write the migration in the same session as the bump.**
+
+### PROGRAM CHANGE WORKS, END TO END, PROVEN ON HARDWARE
+
+This is the headline of 2026-12-10 and the feature the 0xEC bump was for.
+
+```
+ClyphX / a clip   Program Change n on the MD-One FM-1 port, any channel
+     |
+     v
+ firmware         49 PC [program, channel] -- unsolicited; the box has no
+     |            library, so it reports the number and waits
+     v
+ plugin           slot n of the session's bank -> a file in the librarian
+     |
+     v
+ firmware         03 LOAD_BEGIN [len_lo, len_hi, POLICY] + 7 chunks + 05 END
+     |
+     v
+ the bar line     the patch takes effect
+```
+
+Written up properly in **`docs/BRIDGE_PROTOCOL.md`** — the protocol's only
+prose record, new this session. `docs/MIDI_SPEC.md` is an unimplemented CC
+proposal for a different layer and is not it.
+
+**Three things to carry forward:**
+
+1. **The commit policy byte's ABSENCE is not the same as 0.** No third byte on
+   `LOAD_BEGIN` means the old `patch_apply`, which restores notes and gates and
+   re-strikes every voice. That is right for "the user pressed Send" and wrong
+   for a program change landing mid-performance. A program change therefore
+   pushes `0` rather than pushing nothing, and the difference is audible.
+2. **Quantised commit needs MIDI clock on that port**, or every commit lands
+   immediately — correct, silent, and indistinguishable from "the feature is
+   broken". Telemetry reports `xport_synced` so a host can say so out loud. In
+   Live it is the **Sync** tick for the `MD-One FM-1` output port, which is not
+   on by default and has been lost once already when the USB serial changed.
+3. **Unsolicited frames arrive on every receive path.** `0x45 CHANGE` and
+   `0x49 PC` interleave with command replies. **Both hosts in this repository
+   shipped the same bug** — the plugin handled `0x49` on one of its three
+   paths, so the idle poll where it spends all its time dropped every program
+   change silently; `fm1_bridge.py` had the hole in `info()`, `expect_ack()`,
+   `telemetry()` and `dump()`, and it only surfaced once the plugin was alive
+   on the port at the same time. Both are fixed with one funnel called from
+   every path that reads. **If a third host is ever written, start there.**
+
+### A fourth thing, about measuring
+
+**The MIDI port accepts several hosts at once.** The plugin and a
+command-line tool can both hold `MD-One FM-1` open, which is how the plugin
+was tested with Live running — and it means ClyphX and the plugin are not in
+contention. But **a reply carries no sender and no sequence number**, so two
+hosts asking the same question read each other's answers. Observed directly:
+`fm1_pc_test` printing `last program 0` on a run that sent program 1.
+
+Telemetry read while another host is on the port is **advisory**. The reliable
+check is a `DUMP` before and after, compared byte for byte. That is how the
+feature was proven: programs 0, 1 and 2 each rewrote 24-51 of the 719 bytes at
+named controls.
+
+### What the plugin gained
+
+- **`BANK` tab** — 128 slots, names not bytes, fill / clear / reorder /
+  save / load, the commit policy, the live slot marked, missing patches amber
+  in the row. Designed in `docs/PLUGIN_DESIGN.md` §5.6.
+- **A `Recall` button** — sends the selected slot down
+  `handleProgramChange` itself, so the button and the pedal are one path.
+  **Installed 2026-12-10 23:26 and not yet pressed by a human**; the host load
+  test passes and the feature is otherwise proven, but that specific gesture
+  is unverified.
+
+### Still open from this session
+
+- Timing was measured against **Python's clock**, not Live's. The device-side
+  lags are sound either way (they are measured on the instrument against the
+  pulse it last received), but the absolute placement wants a run with Live as
+  the clock source.
+- Whether the FX sends are **per voice** — decides whether a dub delay throw
+  on one stab is a mapping job or a build.
+
+---
+
+## Superseded: ground truth, 2026-12-02
 
 | | was | **is** |
 | --- | --- | --- |
