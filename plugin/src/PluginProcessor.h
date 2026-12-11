@@ -314,7 +314,80 @@ private:
     // patch and pushes it. Runs on the bridge's thread, not the message
     // thread, which is why Bank is locked and Librarian is only asked for
     // its folder.
-    void handleProgramChange (int program);
+    //
+    // moveFader is false only when the FADER ITSELF is the caller: it is
+    // already at the value, and writing it back would start an echo the
+    // poll below then has to wait out for nothing.
+    void handleProgramChange (int program, bool moveFader = true);
+
+    // --- the program fader -------------------------------------------------
+    //
+    // ONE PUBLISHED PARAMETER, 0..127, that selects a bank slot.
+    //
+    // It exists because the program-change path costs the rig two things an
+    // automation lane does not: the device's own MIDI port has to be routed
+    // in the DAW, and the sender has to be a clip or a ClyphX action rather
+    // than a line you can draw. The Bridge is already an insert on a track,
+    // so a clip envelope on this parameter changes the sound with no MIDI
+    // plumbing at all -- and it is visible, which a program change buried in
+    // a clip's properties is not.
+    //
+    // IT IS NOT A SECOND IMPLEMENTATION. It ends in handleProgramChange,
+    // the same call a 49 PC frame and the Recall button make, for the reason
+    // given above recallProgram: the bank lookup, the empty-slot message and
+    // the commit policy are worth having in exactly one place.
+    //
+    // Polled from the bridge thread rather than listened to, deliberately.
+    // A host delivers automation on the audio thread, and the one thing
+    // this must never do is read a bank or touch a file there. Polling costs
+    // one atomic load per bridge cycle and cannot be called from anywhere
+    // dangerous, because nothing calls it -- it asks.
+    void pollProgramFader();
+
+    // The fader's value is taken as already answered. See the .cpp: the two
+    // callers are construction and a project restore.
+    void adoptFaderWithoutSending();
+
+    // What the host should SAY the fader is on: "12 ACID STAB", not "12".
+    // Reads the bank live, so renaming a slot renames the automation lane's
+    // readout -- which a fixed choice list could not do.
+    juce::String programText (int slot) const;
+
+    juce::AudioParameterInt* progParam = nullptr;
+
+    // WHY A DEBOUNCE, and why it is not optional. A fader is continuous and
+    // a patch push is seven acknowledged SysEx chunks. Dragging from slot 0
+    // to slot 40 without one would put forty patches on the wire, of which
+    // thirty-nine are already wrong before they arrive -- and the quantized
+    // commit does NOT save us, because it decides when a patch sounds, not
+    // whether it was sent.
+    //
+    // 80 ms is long enough that no drag or automation ramp survives it, and
+    // short enough to vanish against the 1655 ms bar it lands on at 145 BPM.
+    // The boundary decides when the sound changes; this only decides when
+    // the wire gets used.
+    static constexpr uint32_t kProgSettleMs = 80;
+
+    // If a host never adopts a value we wrote, resume watching rather than
+    // going deaf for the rest of the set. Nothing is expected to need this.
+    static constexpr uint32_t kProgEchoTimeoutMs = 500;
+
+    // ATOMIC BECAUSE handleProgramChange HAS TWO CALLERS ON TWO THREADS --
+    // the bridge's, for a 49 PC frame and for the poll, and the message
+    // thread's, for the Recall button. The fader parameter itself is only
+    // ever written through the single door in handleAsyncUpdate.
+    std::atomic<int>      progSeen    { -1 };   // what the last poll read
+    std::atomic<int>      progActed   { -1 };   // what was last turned into a load
+    std::atomic<int>      progEcho    { -1 };   // a value WE wrote; wait for it to show
+    std::atomic<uint32_t> progMovedAt { 0 };
+    std::atomic<uint32_t> progEchoAt  { 0 };
+    std::atomic<int>      progToHost  { -1 };   // queued for the message thread
+
+    // WHICH owned[] ENTRY A HOST PARAMETER INDEX MEANS, or -1 for one that is
+    // not a device control. Built once in buildParametersFromProfile and read
+    // on the audio thread, so it is sized and filled before any host can move
+    // anything and never resized afterwards.
+    std::vector<int> hostToOwned;
 
     juce::File profilePath { fm1::defaultProfileFile() };
     fm1::DeviceProfile profile;

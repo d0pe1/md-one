@@ -192,6 +192,26 @@ static void testParamIds()
     std::printf ("  %zu addresses hashed to %zu VST3 ParamIDs, %zu collisions\n",
                  ids.size(), ids.size() - dupes, dupes);
     CHECK (dupes == 0);
+
+    // AND THE ONE PARAMETER THAT IS NOT AN ADDRESS.
+    //
+    // The PROGRAM fader selects a bank slot, so nothing on the device answers
+    // to it and it has no triple -- it is published under the literal id
+    // "program", which parseParamStringId rejects as malformed. But the
+    // argument above proves the address space is injective WITHIN ITSELF; it
+    // says nothing about a string from outside landing on one of its values.
+    //
+    // PluginProcessor.cpp refuses to publish anything at all if it does, which
+    // is the right failure but a drastic one to discover with an instrument
+    // plugged in. The list is already built and already sorted, so proving it
+    // here instead costs one lookup -- and proves it for every firmware, not
+    // just the one on the bench, because the set swept is every address three
+    // bytes can hold.
+    const uint32_t progId = fm1::juceStringHash ("program") & 0x7FFFFFFFu;
+    const bool progClashes = std::binary_search (ids.begin(), ids.end(), progId);
+    std::printf ("  the PROGRAM fader hashes to %u, which is %s any address\n",
+                 progId, progClashes ? "TAKEN BY" : "not");
+    CHECK (! progClashes);
 }
 
 // --- the descriptor stream --------------------------------------------------

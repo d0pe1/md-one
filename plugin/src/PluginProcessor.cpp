@@ -12,6 +12,20 @@ namespace
 // firmware is.
 constexpr const char* kStateTag = "MDONE_BRIDGE";
 constexpr int         kStateVer = 2;
+
+// JUCE'S AudioParameterInt REPORTS ITSELF CONTINUOUS, and for this one that
+// is wrong in a way you can see: Live draws a continuous lane, so putting a
+// clip envelope on slot 12 becomes an exercise in aim instead of a click,
+// and a lane that lands a hair off reads back as slot 11 at the gig.
+//
+// Every other parameter this plugin publishes already says isDiscrete --
+// Fm1Parameter.h:196 -- and this is the one a human actually draws by hand,
+// so it says so too. 128 steps, one per slot.
+struct ProgramParameter final : juce::AudioParameterInt
+{
+    using juce::AudioParameterInt::AudioParameterInt;
+    bool isDiscrete() const override { return true; }
+};
 } // namespace
 
 Fm1BridgeProcessor::Fm1BridgeProcessor()
@@ -19,6 +33,38 @@ Fm1BridgeProcessor::Fm1BridgeProcessor()
                                 .withInput ("In", juce::AudioChannelSet::stereo(), true)
                                 .withOutput ("Out", juce::AudioChannelSet::stereo(), true))
 {
+    // THE PROGRAM FADER IS PUBLISHED FIRST, and the order is the point: it
+    // puts the one parameter a performer reaches for at the top of a list of
+    // five hundred and twenty they will scroll past. Live shows parameters in
+    // the order the plugin adds them.
+    //
+    // IT ALSO HAS TO EXIST WITHOUT A DEVICE. Everything below comes from the
+    // cached descriptor walk and there is none on a first run -- but the bank
+    // and the librarian are this plugin's own, so slot selection works on a
+    // machine the instrument has never been plugged into. Automation drawn
+    // there still means something when it reaches the stage.
+    //
+    // POSITION IS FREE TO A SAVED SET, AND NOT FREE INSIDE THIS CLASS.
+    // VST3 and AU both key automation on the ID -- hashed from the string
+    // below -- so a session restored into a future build finds its lanes
+    // wherever they sit. What is NOT free is the host index, which arrives
+    // in audioProcessorParameterChanged and used to be treated as an index
+    // into owned[]. Publishing anything ahead of the device's controls
+    // breaks that silently; hostToOwned exists because of it.
+    addParameter (progParam = new ProgramParameter (
+        juce::ParameterID ("program", 1), "PROGRAM",
+        0, fm1::Bank::kSlots - 1, 0,
+        juce::AudioParameterIntAttributes()
+            .withStringFromValueFunction ([this] (int v, int) { return programText (v); })));
+
+    // A FADER NOBODY HAS TOUCHED IS NOT A REQUEST. Without this the poll
+    // finds the parameter sitting at its default, sees that no slot has been
+    // acted on, decides it has been asked for slot 0 -- and loads slot 0 over
+    // whatever the performer had on the instrument, a second after the plugin
+    // appears. Adopting the value here makes the FIRST MOVE the first
+    // request, which is what a fader means.
+    adoptFaderWithoutSending();
+
     // THE PARAMETERS COME FIRST, before anything can be asked about them. A
     // host reads this list once; see the argument in Fm1DeviceProfile.h.
     buildParametersFromProfile();
@@ -77,6 +123,15 @@ void Fm1BridgeProcessor::buildParametersFromProfile()
     // automation lane -- is silent, and a plugin with no parameters is a far
     // better outcome than a plugin with wrong ones.
     std::set<uint32_t> ids;
+
+    // THE FADER IS IN THE PROOF TOO. "program" is not a well-formed device id
+    // -- those are 'p' followed by six letters in A..P, and parseParamStringId
+    // rejects this one -- but the guard is about the HASH, not the spelling,
+    // and a string outside the space can still land on a triple's value. It
+    // is seeded first so a collision is reported against the fader, which is
+    // the one that would have to be renamed.
+    ids.insert (fm1::juceStringHash ("program") & 0x7FFFFFFFu);
+
     for (const auto& e : dir.all())
         if (! ids.insert (fm1::vst3ParamId (e.addr)).second)
         {
@@ -122,6 +177,22 @@ void Fm1BridgeProcessor::buildParametersFromProfile()
         const int off = dir[static_cast<int> (i)].patchOffset;
         if (off >= 0 && off < static_cast<int> (paramForOffset.size()))
             paramForOffset[static_cast<size_t> (off)] = static_cast<int> (i);
+    }
+
+    // HOST INDEX -> OWNED INDEX, built once, read on the audio thread.
+    //
+    // Not every published parameter is a device control: PROGRAM selects a
+    // bank slot and answers to nothing on the instrument. The listener is
+    // handed the HOST's index and has to find the owned one, and doing that
+    // by arithmetic is what broke the pump the first time -- see the comment
+    // in audioProcessorParameterChanged. A table costs one array read and
+    // cannot be wrong about an ordering it did not assume.
+    hostToOwned.assign (static_cast<size_t> (getParameters().size()), -1);
+    for (size_t i = 0; i < owned.size(); ++i)
+    {
+        const int h = owned[i]->getParameterIndex();
+        if (h >= 0 && h < static_cast<int> (hostToOwned.size()))
+            hostToOwned[static_cast<size_t> (h)] = static_cast<int> (i);
     }
 
     profileNote = juce::String (owned.size()) + " parameters, from the cached "
@@ -247,17 +318,123 @@ void Fm1BridgeProcessor::audioProcessorParameterChanged (juce::AudioProcessor*, 
     // ANY THREAD, including the audio thread. Atomics only: no lock, no
     // allocation, no MIDI. The decision about whether this is worth a frame is
     // made by the pump, which knows what the device holds.
-    if (index < 0 || index >= static_cast<int> (dirty.size()))
+    //
+    // THE INDEX IS THE HOST'S, NOT OURS, and conflating the two was a real
+    // bug: publishing PROGRAM ahead of the device's controls shifted every
+    // host index by one, so each knob marked its NEIGHBOUR dirty. The pump
+    // then found that neighbour already holding the value it was asked to
+    // send, wrote nothing, and counted an echo -- a drag that moved the
+    // instrument not at all while every counter said the plugin was working.
+    // The last control fell off the end of the array and was dropped outright.
+    //
+    // So the mapping is a table rather than arithmetic. An offset would have
+    // fixed this one case and left the same trap set for the next parameter
+    // that is not a device control.
+    if (index < 0 || index >= static_cast<int> (hostToOwned.size()))
         return;                         // the bypass parameter, or a stale index
+    const int owner = hostToOwned[static_cast<size_t> (index)];
+    if (owner < 0)
+        return;                         // PROGRAM: it has no device address
     writesRequested.fetch_add (1);
-    if (dirty[static_cast<size_t> (index)].exchange (1) == 0)
+    if (dirty[static_cast<size_t> (owner)].exchange (1) == 0)
         if (dirtyCount.fetch_add (1) == 0)
             br.wake();                  // only on the 0 -> 1 edge
+}
+
+juce::String Fm1BridgeProcessor::programText (int slot) const
+{
+    const juce::String name (bnk.slot (slot));
+    // AN EMPTY SLOT SAYS SO IN THE HOST. Live shows this string in the
+    // automation lane's value readout, which is the only place somebody
+    // drawing a lane will look -- so a slot with nothing in it has to be
+    // visible there, not only in the bank page they are not looking at.
+    return juce::String (slot) + (name.isEmpty() ? " --" : " " + name);
+}
+
+// TAKE THE FADER'S CURRENT VALUE AS ALREADY ANSWERED.
+//
+// Used at construction and after a project restore, which are the two moments
+// the parameter acquires a value nobody asked for -- a default, or a number
+// the session saved. Pushing a patch at either would overwrite the sound the
+// performer actually has: on restore the plugin already reloads the project's
+// own patch, which carries any tweaking they did after choosing the slot, and
+// the slot would silently throw that away.
+void Fm1BridgeProcessor::adoptFaderWithoutSending()
+{
+    if (progParam == nullptr)
+        return;
+    const int v = progParam->get();
+    progSeen.store (v);
+    progActed.store (v);
+    progEcho.store (-1);
+    progMovedAt.store (juce::Time::getMillisecondCounter());
+}
+
+// SETTLE, THEN SEND. Called once per bridge cycle, on the bridge thread.
+//
+// The whole problem is that a fader is continuous and a patch is not. See
+// kProgSettleMs in the header for why that is not negotiable.
+void Fm1BridgeProcessor::pollProgramFader()
+{
+    if (progParam == nullptr)
+        return;
+
+    const int      want = progParam->get();
+    const uint32_t now  = juce::Time::getMillisecondCounter();
+
+    // A VALUE WE WROTE IS NOT A REQUEST, and this is the subtle one.
+    //
+    // When a 49 PC frame or the Recall button picks a slot, the fader is
+    // moved to match -- but that write lands on the message thread a moment
+    // later, and until it does the fader still reads the PREVIOUS slot. A
+    // poll that ran in that window would see a settled fader disagreeing
+    // with progActed and dutifully load the patch the program change had
+    // just replaced. The instrument would answer a program change by
+    // reverting it.
+    //
+    // So after writing, the poll stops watching until it sees its own value
+    // come back. Nothing here is racy: every field is touched on this
+    // thread, and the fader is the only thing read across one.
+    if (const int echo = progEcho.load(); echo >= 0)
+    {
+        if (want == echo || now - progEchoAt.load() > kProgEchoTimeoutMs)
+        {
+            progEcho.store (-1);
+            progSeen.store (want);
+        }
+        return;
+    }
+
+    // STILL MOVING. Every new value restarts the clock, so a drag across the
+    // whole bank -- or an automation ramp drawn as a line rather than steps
+    // -- sends exactly nothing until it comes to rest.
+    if (want != progSeen.exchange (want))
+    {
+        progMovedAt.store (now);
+        return;
+    }
+
+    if (want == progActed.load())
+        return;                     // at rest on the slot that is already loaded
+
+    if (now - progMovedAt.load() < kProgSettleMs)
+        return;                     // at rest, but not yet for long enough
+
+    br.log ("bank: the PROGRAM fader settled on slot " + juce::String (want));
+    handleProgramChange (want, false);
 }
 
 int Fm1BridgeProcessor::pumpWrites (int budget)
 {
     // Runs on the bridge thread, inside Fm1Bridge::onPumpWrites.
+
+    // BEFORE THE EARLY RETURN BELOW, which fires whenever no parameter is
+    // dirty -- that is to say, almost always, and certainly whenever the
+    // only thing that has moved is the fader. It also has to run when there
+    // is no device profile at all, because selecting a slot does not need
+    // one.
+    pollProgramFader();
+
     const int n = static_cast<int> (owned.size());
     if (n == 0 || dirtyCount.load() == 0)
         return 0;
@@ -405,6 +582,19 @@ void Fm1BridgeProcessor::deviceValueArrived (const fm1::Address& a, uint8_t v, b
 
 void Fm1BridgeProcessor::handleAsyncUpdate()
 {
+    // THE FADER FOLLOWS THE INSTRUMENT. A 49 PC frame or the Recall button
+    // chose a slot, so the parameter has to agree -- otherwise the host and
+    // the device hold different opinions about what is loaded, and the next
+    // automation block silently reverts the one that was played.
+    //
+    // Through the same door as every other host write, and for the same
+    // reason: setValueNotifyingHost on the message thread is where a VST3
+    // host expects performEdit to come from. If Live has automation playing
+    // on this lane it will overwrite this on the next block, which is right
+    // -- a written lane outranks a pedal.
+    if (const int toHost = progToHost.exchange (-1); toHost >= 0 && progParam != nullptr)
+        progParam->setValueNotifyingHost (progParam->convertTo0to1 ((float) toHost));
+
     if (namesMoved.exchange (false))
     {
         // VST3: this becomes restartComponent (kParamTitlesChanged). Reaper,
@@ -673,13 +863,28 @@ void Fm1BridgeProcessor::sendProjectPatchToDevice()
 // (a plain accessor, not the message-thread-only folder scan), and why the
 // patch is handed to requestLiveLoad -- which queues it -- rather than being
 // written from here.
-void Fm1BridgeProcessor::handleProgramChange (int program)
+void Fm1BridgeProcessor::handleProgramChange (int program, bool moveFader)
 {
     // RECORDED BEFORE THE SLOT IS JUDGED, so the bank page can show which
     // slot the instrument asked for even when the answer is "that one is
     // empty". Seeing the request land on an empty row is how somebody
     // discovers the bank needs filling; showing nothing teaches nothing.
     lastProg.store (program);
+
+    // AND SO IS THE FADER'S BOOKKEEPING, before any of the early returns
+    // below. A fader resting on an empty slot has been answered -- badly,
+    // but answered -- and if progActed were only set on success the poll
+    // would ask again every cycle and write that same complaint into the log
+    // ten times a second.
+    progActed.store (program);
+
+    if (moveFader)
+    {
+        progEcho.store (program);
+        progEchoAt.store (juce::Time::getMillisecondCounter());
+        progToHost.store (program);
+        triggerAsyncUpdate();
+    }
 
     const juce::String slotName (bnk.slot (program));
     if (slotName.isEmpty())
@@ -777,6 +982,17 @@ void Fm1BridgeProcessor::setStateInformation (const void* data, int size)
     if (bankText.isNotEmpty())
         bnk.fromText (bankText.toStdString());
     setCommitQuantize ((int) tree.getProperty ("commitQ", fm1::cqBar));
+
+    // THE RESTORED FADER IS NOT A REQUEST EITHER. A session reopening is not
+    // somebody asking for a slot -- and the project's own patch, restored
+    // below, is the better answer anyway: it carries whatever was tweaked
+    // after the slot was chosen, which the slot itself does not.
+    //
+    // Ordering is the host's: if it sets parameters AFTER this, one load
+    // lands on the slot the session saved. That is the right sound by a
+    // different route, not a wrong one, which is why it is left alone rather
+    // than guarded against.
+    adoptFaderWithoutSending();
 
     br.setTelemetryEnabled ((bool) tree.getProperty ("telemetry", true));
     br.setTelemetryIntervalMs ((int) tree.getProperty ("teleInterval", 1000));

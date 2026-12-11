@@ -621,6 +621,58 @@ nothing teaches nothing.
 here and not in the patch. It becomes `LOAD_BEGIN`'s third byte. Its *absence*
 is a different message entirely — see `BRIDGE_PROTOCOL.md`.
 
+#### The `PROGRAM` fader — a slot you can draw
+
+**One published parameter, `0..127`, and it is the first one in the list.**
+A program change costs the rig two things an automation lane does not: the
+instrument's own MIDI port has to be routed in the DAW, and the sender has to
+be a clip or a ClyphX action rather than a line you can see. The Bridge is
+already an insert on a track, so a clip envelope on `PROGRAM` changes the
+sound with **no MIDI plumbing at all** — and it is visible, which a program
+number buried in a clip's properties is not.
+
+It is not a second implementation. It ends in `handleProgramChange`, the same
+call `0x49 PC` and Recall make, for the reason Recall exists at all.
+
+**It reads out as `12 ACID STAB`, not `12`.** The value-to-text function asks
+the bank, so renaming a slot renames the automation lane's readout. A fixed
+choice list could not do that. An empty slot says `--` right there in the
+lane, which is the only place somebody drawing one is looking.
+
+**It declares itself discrete, 128 steps.** JUCE's `AudioParameterInt` does
+not by default, and the difference shows: a continuous lane turns "put this
+clip on slot 12" into an exercise in aim, and a lane that lands a hair off
+reads back as slot 11 on stage.
+
+Three things had to be true for it to be safe:
+
+- **A sweep must send one patch, not a hundred.** A fader is continuous and a
+  patch push is seven acknowledged SysEx chunks. The poll waits for the value
+  to stop moving — 80 ms, long enough that no drag or ramp survives it, short
+  enough to vanish against the 1655 ms bar it lands on. Quantized commit does
+  *not* help here: it decides when a patch sounds, not whether it was sent.
+- **A program change must move the fader without the fader answering it
+  back.** The host adopts a written value a moment later, on the message
+  thread, so for an instant the fader still reads the *previous* slot. A poll
+  acting on that would answer a program change by reverting it. So after
+  writing, the poll waits to see its own value return before watching again.
+- **A fader nobody has touched is not a request.** Its value at construction
+  and after a project restore is adopted silently. Otherwise the plugin loads
+  slot 0 over whatever the performer had, a second after it appears — and on
+  restore the project's own patch is the better answer anyway, because it
+  carries whatever was tweaked after the slot was chosen.
+
+> **The trap this set, and it is worth keeping.** Publishing `PROGRAM` ahead
+> of the device's controls shifted every *host* parameter index by one, and
+> `audioProcessorParameterChanged` had been using that index to address
+> `owned[]` directly. Every knob began marking its neighbour dirty. The pump
+> found the neighbour already holding the value it was asked to send, wrote
+> nothing, and counted an echo — so a drag moved the instrument not at all
+> while every counter claimed the plugin was working, and the last control
+> fell off the end of the array entirely. `hostToOwned` is a table rather
+> than an offset because an offset would have fixed this one case and left
+> the same trap set for the next parameter that is not a device control.
+
 **The bank is saved with the session.** A Live set carries its own bank: the
 whole point is that opening last week's set does not depend on a file
 somewhere else having stayed the same. `Load…` restores the previous bank if

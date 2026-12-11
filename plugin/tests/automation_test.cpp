@@ -564,7 +564,133 @@ int main()
         }
     }
 
-    std::printf ("\n  --- 6. putting the instrument back ---\n");
+    std::printf ("\n  --- 6. the PROGRAM fader ---\n");
+    //
+    // THE FADER ENDS IN handleProgramChange, which is what a 49 PC frame
+    // calls, so the bank lookup and the push are already covered by the
+    // program-change proof. What is new, and what this tests, is the part
+    // in front of it:
+    //
+    //   THE SETTLE. A fader is continuous and a patch is seven acknowledged
+    //   chunks. A lane ramping from 0 to 9 passes through eight slots that
+    //   are wrong, and every one of them would be a patch on the wire.
+    //
+    //   THE ECHO GUARD. When a program change moves the fader, the host
+    //   adopts the new value a moment LATER, on the message thread -- so
+    //   for a moment the fader still reads the previous slot. A poll that
+    //   acted on it would answer a program change by reverting it.
+    //
+    // Both are counted from the bridge's own log rather than inferred: the
+    // poll writes one line per accepted move, so "did it send once or nine
+    // times" is a question with a literal answer.
+    {
+        auto settleLines = [&]
+        {
+            int n = 0;
+            for (const auto& l : br.snapshot().log)
+                if (l.contains ("PROGRAM fader settled"))
+                    ++n;
+            return n;
+        };
+
+        // A FRESH PROCESSOR HAS AN EMPTY BANK -- it is session state, not
+        // something inherited from the plugin running in a DAW -- so two
+        // real patches go in by hand.
+        auto patches = proc->librarian().folder()
+                           .findChildFiles (File::findFiles, false, "*.mdpatch");
+        patches.sort();
+
+        AudioProcessorParameter* fader = nullptr;
+        for (auto* p : proc->getParameters())
+            if (p->getName (32) == "PROGRAM")
+                fader = p;
+        check (fader != nullptr, "the host sees a PROGRAM parameter");
+
+        if (fader == nullptr || patches.size() < 2)
+            std::printf ("    only %d patch(es) in the library -- skipping the rest.\n",
+                         patches.size());
+        else
+        {
+            constexpr int slotA = 7, slotB = 9;
+            proc->bank().setSlot (slotA, patches[0].getFileNameWithoutExtension().toStdString());
+            proc->bank().setSlot (slotB, patches[1].getFileNameWithoutExtension().toStdString());
+            std::printf ("    slot %d = \"%s\", slot %d = \"%s\"\n",
+                         slotA, proc->bank().slot (slotA).c_str(),
+                         slotB, proc->bank().slot (slotB).c_str());
+
+            auto toNorm = [] (int v) { return (float) v / 127.0f; };
+
+            // IMMEDIATE, FOR THIS TEST ONLY. The rig's default is NEXT BAR,
+            // and with a clock running that parks the patch in the staging
+            // buffer until a bar line -- which is correct, and which this
+            // test has no deterministic way to wait for. The boundary has
+            // its own measurement; what is being proven here is that the
+            // fader reaches the instrument at all.
+            const int savedQ = proc->commitQuantize();
+            proc->setCommitQuantize (fm1::cqNow);
+
+            const int before = settleLines();
+
+            // THE SWEEP, at five milliseconds a step -- faster than a hand
+            // and far faster than an automation ramp, which is the point.
+            for (int v = 0; v <= slotB; ++v)
+            {
+                fader->setValueNotifyingHost (toNorm (v));
+                pump (5);
+            }
+            waitFor ([&] { return false; }, 1500);   // settle, then a bridge cycle
+
+            const int sent = settleLines() - before;
+            std::printf ("    swept 0 -> %d (%d values); the poll accepted %d\n",
+                         slotB, slotB + 1, sent);
+            check (sent == 1, "a sweep across the bank sends ONE patch, not ten");
+
+            // AND IT IS THE RIGHT ONE, through the independent DUMP path.
+            // Compared at the control offsets only: a live patch change
+            // deliberately leaves the notes and gates alone, so the bytes
+            // that carry them are not expected to match the file.
+            String err;
+            const auto wantPatch = proc->librarian().read (patches[1], err);
+            br.requestDump();
+            waitFor ([&] { return false; }, 2500);
+            const auto img = br.snapshot().patch;
+
+            int offsets = 0, agree = 0;
+            if (! wantPatch.empty() && img.size() == wantPatch.size())
+                for (size_t i = 0; i < img.size(); ++i)
+                    if (dir.indexForOffset ((int) i) >= 0)
+                    {
+                        ++offsets;
+                        if (img[i] == wantPatch[i])
+                            ++agree;
+                    }
+            std::printf ("    %d of %d control bytes on the instrument match \"%s\"\n",
+                         agree, offsets, proc->bank().slot (slotB).c_str());
+            check (offsets > 0 && agree == offsets,
+                   "THE FADER MOVED THE INSTRUMENT, to the slot it came to rest on");
+
+            // THE ECHO GUARD. A program change arrives for the OTHER slot.
+            // The fader has to follow it -- otherwise the host and the
+            // device disagree about what is loaded -- and, having followed
+            // it, must not then be read as a fresh request for the slot it
+            // was on a moment ago.
+            const int beforeEcho = settleLines();
+            proc->recallProgram (slotA);
+            waitFor ([&] { return false; }, 1500);
+
+            const int faderNow = (int) std::lround (fader->getValue() * 127.0f);
+            std::printf ("    recalled slot %d; the fader now reads %d, "
+                         "and the poll accepted %d more\n",
+                         slotA, faderNow, settleLines() - beforeEcho);
+            check (faderNow == slotA, "a program change moves the fader to match");
+            check (settleLines() == beforeEcho,
+                   "and the fader does not bounce it back to the old slot");
+
+            proc->setCommitQuantize (savedQ);
+        }
+    }
+
+    std::printf ("\n  --- 7. putting the instrument back ---\n");
     {
         br.requestLoad (backup);
         waitFor ([&] { return false; }, 2500);

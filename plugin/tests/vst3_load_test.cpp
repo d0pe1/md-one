@@ -259,11 +259,29 @@ int main (int argc, char** argv)
                 // The honest assertion is a RELATIONSHIP rather than a number:
                 // everything the instrument says it has is published, and
                 // nothing else is.
-                const int wantParams = voices * params + globals;
-                std::printf ("    %d published, and the same shape implies %d\n",
-                             ours, wantParams);
+                // PLUS EXACTLY ONE THAT THE DEVICE DOES NOT HAVE. PROGRAM is
+                // a bank slot selector, published so a DAW can automate preset
+                // changes without routing MIDI to the instrument's own port;
+                // it has no block/inst/ctl address and nothing on the device
+                // answers to it.
+                //
+                // The +1 is NAMED rather than merely counted. A bare
+                // `wantParams + 1` would pass just as happily if the extra
+                // parameter were an accident -- a stray, a duplicate, a
+                // control published twice -- which is the exact failure this
+                // check exists to catch. Asserting that the extra one is the
+                // fader, and that it is first, keeps the invariant as strong
+                // as it was: everything the instrument reports is published,
+                // one deliberate addition leads the list, and nothing else
+                // is there.
+                const int wantParams = voices * params + globals + 1;
+                std::printf ("    %d published, and the same shape implies %d"
+                             " (%d device + 1 PROGRAM)\n",
+                             ours, wantParams, wantParams - 1);
                 check (ours == wantParams,
-                       "every control the device reports is published, and no others");
+                       "every control the device reports is published, plus PROGRAM");
+                check (firstName == "PROGRAM",
+                       "the one parameter with no device address is the bank fader");
 
                 // The magic is not asserted against a literal for the same
                 // reason. Non-zero proves a patch was captured rather than a
