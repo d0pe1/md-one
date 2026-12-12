@@ -78,12 +78,32 @@ Fm1BridgeProcessor::Fm1BridgeProcessor()
     br.onDescriptorsChanged = [this] (bool renamed) { descriptorsChanged (renamed); };
     br.onPumpWrites = [this] (int budget) { return pumpWrites (budget); };
 
+    // THE MIDI REMOTE, on a port of its own. Fm1Remote.h has the argument
+    // for why this does not go through the host's MIDI graph, and the list
+    // of what it deliberately cannot reach.
+    rem.onSelectSlot   = [this] (int p) { remoteSelectSlot (p); };
+    rem.onNudgeSlot    = [this] (int d) { remoteNudgeSlot (d); };
+    rem.onCommitPolicy = [this] (int q) { setCommitQuantize (q); };
+    rem.onResend       = [this] { remoteResend.store (true); br.wake(); };
+    rem.onLog          = [this] (const juce::String& l) { br.log (l); };
+
     addListener (this);
     br.startBridge();
+    rem.start();
 }
 
 Fm1BridgeProcessor::~Fm1BridgeProcessor()
 {
+    // THE REMOTE GOES FIRST. Its callbacks reach into this object, so the
+    // port has to be shut and its MIDI thread joined before anything they
+    // touch starts being torn down -- stop() does both.
+    rem.stop();
+    rem.onSelectSlot = nullptr;
+    rem.onNudgeSlot = nullptr;
+    rem.onCommitPolicy = nullptr;
+    rem.onResend = nullptr;
+    rem.onLog = nullptr;
+
     removeListener (this);
     cancelPendingUpdate();
     br.onPatchChanged = nullptr;
@@ -351,6 +371,42 @@ juce::String Fm1BridgeProcessor::programText (int slot) const
     return juce::String (slot) + (name.isEmpty() ? " --" : " " + name);
 }
 
+// --- the MIDI remote --------------------------------------------------------
+//
+// BOTH RUN ON THE MIDI THREAD, so both do the same two things: store a number
+// and wake somebody else. A MIDI callback that reads a file is a MIDI callback
+// that can stall, and this one shares a thread with nothing it can afford to
+// delay.
+//
+// Neither loads a patch. They move the PROGRAM parameter, and the poll that
+// already watches it does the rest -- see the note in the header.
+
+void Fm1BridgeProcessor::remoteSelectSlot (int program)
+{
+    if (program < 0 || program >= fm1::Bank::kSlots)
+        return;
+    remoteFaderTo.store (program);
+    triggerAsyncUpdate();
+}
+
+void Fm1BridgeProcessor::remoteNudgeSlot (int delta)
+{
+    if (progParam == nullptr)
+        return;
+
+    // FROM WHATEVER IS ALREADY QUEUED, not from the parameter, so two stomps
+    // in quick succession step twice. Reading the parameter would read a
+    // value the message thread has not been given yet, and the second press
+    // would land on the same slot as the first.
+    const int from = remoteFaderTo.load();
+    const int base = from >= 0 ? from : progParam->get();
+
+    // CLAMPED, NOT WRAPPED. A bank is a sequence someone arranged, and the
+    // last slot rolling round to the first mid-set is a jump nobody asked
+    // for -- holding at the end is the behaviour a performer can predict.
+    remoteSelectSlot (juce::jlimit (0, fm1::Bank::kSlots - 1, base + delta));
+}
+
 // TAKE THE FADER'S CURRENT VALUE AS ALREADY ANSWERED.
 //
 // Used at construction and after a project restore, which are the two moments
@@ -378,6 +434,24 @@ void Fm1BridgeProcessor::pollProgramFader()
 {
     if (progParam == nullptr)
         return;
+
+    // SEND THE CURRENT SLOT AGAIN, asked for from the remote port. The slot
+    // has not changed, so there is nothing for the settle to watch and the
+    // request goes straight through -- it is a deliberate press, not a value
+    // sliding past. lastProgram() rather than the fader, because that is the
+    // slot the instrument was actually given: if it is -1 nothing has been
+    // chosen yet and there is nothing to repeat.
+    if (remoteResend.exchange (false))
+    {
+        const int again = lastProg.load();
+        if (again < 0)
+            br.log ("remote: resend asked for, but no slot has been sent yet.");
+        else
+        {
+            br.log ("remote: sending slot " + juce::String (again) + " again");
+            handleProgramChange (again, false);
+        }
+    }
 
     const int      want = progParam->get();
     const uint32_t now  = juce::Time::getMillisecondCounter();
@@ -594,6 +668,26 @@ void Fm1BridgeProcessor::handleAsyncUpdate()
     // -- a written lane outranks a pedal.
     if (const int toHost = progToHost.exchange (-1); toHost >= 0 && progParam != nullptr)
         progParam->setValueNotifyingHost (progParam->convertTo0to1 ((float) toHost));
+
+    // A FOOT SWITCH OR A PROGRAM CHANGE ON THE REMOTE PORT MOVED THE FADER.
+    //
+    // WRAPPED IN A GESTURE, unlike the write above. That one is the plugin
+    // telling the host what the instrument did; this one is a real edit, and
+    // a host in automation-write mode should record it as one. Without the
+    // gesture Live has a value change with no beginning and no end, and
+    // whether it writes a lane is anyone's guess.
+    //
+    // Not suppressed by the echo guard, deliberately: this IS a request, so
+    // the poll should see the fader move, debounce it with everything else
+    // and answer it exactly as it answers a mouse.
+    if (const int fromRemote = remoteFaderTo.exchange (-1);
+        fromRemote >= 0 && progParam != nullptr)
+    {
+        const float norm = progParam->convertTo0to1 ((float) fromRemote);
+        progParam->beginChangeGesture();
+        progParam->setValueNotifyingHost (norm);
+        progParam->endChangeGesture();
+    }
 
     if (namesMoved.exchange (false))
     {
@@ -954,6 +1048,7 @@ void Fm1BridgeProcessor::getStateInformation (juce::MemoryBlock& dest)
     // cannot drift into two formats.
     tree.setProperty ("bank", juce::String (bnk.toText()), nullptr);
     tree.setProperty ("commitQ", commitQ.load(), nullptr);
+    tree.setProperty ("remotePort", rem.portFragment(), nullptr);
     if (! p.empty())
         tree.setProperty ("patch", juce::var (juce::MemoryBlock (p.data(), p.size())), nullptr);
 
@@ -993,6 +1088,11 @@ void Fm1BridgeProcessor::setStateInformation (const void* data, int size)
     // different route, not a wrong one, which is why it is left alone rather
     // than guarded against.
     adoptFaderWithoutSending();
+
+    // DEFAULTS TO THE STOCK NAME for a set saved before the remote existed,
+    // so an old project gains it rather than ending up with no port at all.
+    rem.setPortFragment (tree.getProperty ("remotePort",
+                                           fm1::Fm1Remote::kDefaultPortFragment).toString());
 
     br.setTelemetryEnabled ((bool) tree.getProperty ("telemetry", true));
     br.setTelemetryIntervalMs ((int) tree.getProperty ("teleInterval", 1000));

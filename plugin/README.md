@@ -624,6 +624,7 @@ plugin/
     Fm1SynthPages.{h,cpp}          the tabs and the matrix table, drawn.
     Fm1DeviceProfile.{h,cpp}       the cached walk, and why it has to exist.
     Fm1Bridge.{h,cpp}              MIDI ports, the thread, the state machine.
+    Fm1Remote.{h,cpp}              a MIDI input of its own, for a foot switch.
     Fm1Librarian.{h,cpp}           .mdpatch files on disk.
     PluginProcessor.{h,cpp}        project state, the parameters, and the loop.
     PluginEditor.{h,cpp}           Device / Parameters / Librarian / Telemetry.
@@ -634,6 +635,6 @@ plugin/
     automation_test.cpp            parameters AND widgets against the real instrument.
 ```
 
-`.mdpatch` files are the 687 raw bytes and nothing else — byte-for-byte what
+`.mdpatch` files are the 719 raw bytes and nothing else — byte-for-byte what
 `fm1_bridge.py dump` writes and what `fm1_bridge.py load` takes, so the two
 tools hand files to each other.

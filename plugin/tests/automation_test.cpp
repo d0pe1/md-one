@@ -690,7 +690,143 @@ int main()
         }
     }
 
-    std::printf ("\n  --- 7. putting the instrument back ---\n");
+    std::printf ("\n  --- 7. the MIDI remote ---\n");
+    //
+    // A REAL MIDI PORT, MADE HERE. teVirtualMIDI -- the driver loopMIDI is
+    // built on -- lets a process create a port that every other application
+    // sees as an ordinary MIDI input. So this makes one called "MD-One
+    // Remote", which is the name Fm1Remote looks for, waits for the plugin
+    // to find it, and then plays it. Nothing is mocked: the bytes go through
+    // the Windows MIDI stack and come back up through
+    // juce::MidiInput::openDevice, exactly as a foot controller's would.
+    //
+    // The port lives only as long as this test. The user's own loopMIDI
+    // configuration is not read, changed, or restarted.
+    {
+        using CreateFn = void* (*) (const wchar_t*, void*, void*, uint32_t, uint32_t);
+        using SendFn   = int   (*) (void*, const uint8_t*, uint32_t);
+        using CloseFn  = void  (*) (void*);
+
+        juce::DynamicLibrary vm;
+        void* port = nullptr;
+        CreateFn create = nullptr; SendFn send = nullptr; CloseFn closep = nullptr;
+
+        if (vm.open ("teVirtualMIDI64.dll"))
+        {
+            create = (CreateFn) vm.getFunction ("virtualMIDICreatePortEx2");
+            send   = (SendFn)   vm.getFunction ("virtualMIDISendData");
+            closep = (CloseFn)  vm.getFunction ("virtualMIDIClosePort");
+        }
+
+        if (create == nullptr || send == nullptr)
+            std::printf ("  teVirtualMIDI is not on this machine -- skipping.\n"
+                         "  (Install loopMIDI, or make a port named \"MD-One Remote\" by hand.)\n");
+        else
+        {
+            // PARSE_RX | INSTANTIATE_BOTH, and no callback: nothing is being
+            // received from the port, only sent into it.
+            port = create (L"MD-One Remote", nullptr, nullptr, 512, 1u | 12u);
+            if (port == nullptr)
+                check (false, "a virtual MIDI port could be created");
+        }
+
+        if (port != nullptr)
+        {
+            auto sendBytes = [&] (std::initializer_list<uint8_t> b)
+            {
+                std::vector<uint8_t> v (b);
+                send (port, v.data(), (uint32_t) v.size());
+            };
+
+            // The remote rescans every two seconds, so the port cannot be
+            // there the instant it is made.
+            const bool found = waitFor ([&] { return proc->remote().isConnected(); }, 8000);
+            std::printf ("    the plugin opened \"%s\"\n",
+                         proc->remote().connectedPortName().toRawUTF8());
+            check (found, "the remote found the port by name, with no configuration");
+
+            AudioProcessorParameter* fader = nullptr;
+            for (auto* p : proc->getParameters())
+                if (p->getName (32) == "PROGRAM")
+                    fader = p;
+
+            if (found && fader != nullptr)
+            {
+                const int savedQ = proc->commitQuantize();
+
+                // A PROGRAM CHANGE ON THE REMOTE PORT. Channel 1, slot 7.
+                // This is the gesture a foot controller makes.
+                sendBytes ({ 0xC0, 7 });
+                waitFor ([&] { return false; }, 1800);
+                const int afterPc = (int) std::lround (fader->getValue() * 127.0f);
+                std::printf ("    program change 7 -> the fader reads %d\n", afterPc);
+                check (afterPc == 7, "MIDI MOVED THE FADER, and the host saw it move");
+
+                // NEXT SLOT. CC 104, past halfway.
+                sendBytes ({ 0xB0, 104, 127 });
+                waitFor ([&] { return false; }, 1800);
+                const int afterNext = (int) std::lround (fader->getValue() * 127.0f);
+                std::printf ("    CC 104 -> the fader reads %d\n", afterNext);
+                check (afterNext == 8, "CC 104 steps to the next slot");
+
+                // AND THE RELEASE IS NOT A SECOND PRESS. A momentary switch
+                // sends 127 then 0; taking the 0 would make every stomp two.
+                sendBytes ({ 0xB0, 104, 0 });
+                waitFor ([&] { return false; }, 1200);
+                const int afterRelease = (int) std::lround (fader->getValue() * 127.0f);
+                std::printf ("    CC 104 value 0 (the release) -> still %d\n", afterRelease);
+                check (afterRelease == 8, "a switch releasing is not a second press");
+
+                // PREVIOUS SLOT.
+                sendBytes ({ 0xB0, 105, 127 });
+                waitFor ([&] { return false; }, 1800);
+                const int afterPrev = (int) std::lround (fader->getValue() * 127.0f);
+                std::printf ("    CC 105 -> the fader reads %d\n", afterPrev);
+                check (afterPrev == 7, "CC 105 steps back");
+
+                // COMMIT POLICY, which is the one command that does not go
+                // through the fader at all.
+                sendBytes ({ 0xB0, 102, 0 });
+                waitFor ([&] { return false; }, 800);
+                std::printf ("    CC 102 value 0 -> commit quantize is %d\n",
+                             proc->commitQuantize());
+                check (proc->commitQuantize() == fm1::cqNow,
+                       "CC 102 sets the commit boundary");
+
+                // CLAMPED, NOT WRAPPED, at the far end. 9 is past every
+                // policy there is.
+                sendBytes ({ 0xB0, 102, 9 });
+                waitFor ([&] { return false; }, 800);
+                check (proc->commitQuantize() == fm1::cq4Bar,
+                       "an out-of-range policy clamps instead of wrapping");
+
+                // AND THE BANK IS OUT OF REACH. Fill, Clear, Save and Load
+                // are UI-only on purpose; no control number reaches them.
+                // Sweeping every CC the remote claims, and a few it does
+                // not, must not empty a single slot.
+                const auto before7 = proc->bank().slot (7);
+                const auto before9 = proc->bank().slot (9);
+                for (int cc = 100; cc <= 110; ++cc)
+                    for (int v : { 0, 1, 64, 127 })
+                        sendBytes ({ 0xB0, (uint8_t) cc, (uint8_t) v });
+                waitFor ([&] { return false; }, 1200);
+                check (proc->bank().slot (7) == before7 && proc->bank().slot (9) == before9,
+                       "no control number can edit the bank");
+
+                proc->setCommitQuantize (savedQ);
+            }
+
+            if (closep != nullptr)
+                closep (port);
+
+            // AND IT NOTICES THE PORT GOING AWAY, rather than holding a
+            // handle that will never call back again.
+            const bool letGo = waitFor ([&] { return ! proc->remote().isConnected(); }, 8000);
+            check (letGo, "the remote lets go when the port disappears");
+        }
+    }
+
+    std::printf ("\n  --- 8. putting the instrument back ---\n");
     {
         br.requestLoad (backup);
         waitFor ([&] { return false; }, 2500);

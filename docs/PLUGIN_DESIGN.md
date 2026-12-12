@@ -673,6 +673,53 @@ Three things had to be true for it to be safe:
 > than an offset because an offset would have fixed this one case and left
 > the same trap set for the next parameter that is not a device control.
 
+#### The MIDI remote — a port of its own
+
+**A foot switch can drive the bank, and the DAW never finds out.** `Fm1Remote`
+opens a MIDI input *directly*, the same way `Fm1Bridge` opens the instrument's
+port. That matters more than it sounds: `MD-ONE-BRIEF.md` argues at length
+against putting the Bridge in Live's MIDI graph, because changing a plugin's
+I/O configuration moves delay compensation and a PDC change desynchronises
+every externally clocked box on this rig. A directly opened port has no bus,
+no routing, no MIDI track and no PDC — there is nothing to wire up in the DAW
+at all.
+
+**It moves the fader; it does not load a patch.** A stomp, a program change
+and a drawn automation lane therefore all arrive at the same place, debounced
+by the same poll and answered by the same `handleProgramChange`. The lane
+visibly follows the pedal, because the pedal really did move the parameter.
+The cost is the settle — a stomp is answered about a tenth of a second later,
+which is nothing against the bar it commits on.
+
+| Message | What it does |
+| --- | --- |
+| **Program Change** `n` | Select slot `n` |
+| **CC 102** `0..4` | Commit policy — now / beat / bar / 2 bars / 4 bars, clamped |
+| **CC 103** `>= 64` | Send the current slot again |
+| **CC 104** `>= 64` | Next slot |
+| **CC 105** `>= 64` | Previous slot |
+
+Any channel. `102..119` is the range the MIDI specification leaves undefined,
+so claiming four of them collides with no standard meaning. A CC counts as a
+press only past halfway: a momentary switch sends `127` then `0`, and taking
+the `0` would make every stomp a double stomp. Next and previous **clamp
+rather than wrap** — the last slot rolling round to the first mid-set is a
+jump nobody asked for.
+
+**The bank's editing commands are deliberately out of reach.** Fill, Clear,
+Save, Load and Move exist only in the UI. A bank is built once, with a mouse,
+before the set; the cost of a stray CC during the set is losing it, and no
+foot controller is worth that. The test sweeps every control number the remote
+claims and several it does not, and asserts the bank is untouched.
+
+**The port is found by name, not chosen in a dialog** — any input whose name
+contains `MD-One Remote`, matched loosely so Windows' appended index does not
+matter. Windows has no native virtual MIDI, so this expects a loopback port
+(loopMIDI or equivalent). If none exists the remote is simply off and says so
+once, which is the right default for a machine that has never heard of it. A
+selector would be more UI to maintain and one more setting to lose the way the
+MD-One port's Sync tick was lost when its USB serial changed.
+
 **The bank is saved with the session.** A Live set carries its own bank: the
 whole point is that opening last week's set does not depend on a file
 somewhere else having stayed the same. `Load…` restores the previous bank if

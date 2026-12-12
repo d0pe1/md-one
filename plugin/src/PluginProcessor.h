@@ -92,6 +92,7 @@
 #include "Fm1Bank.h"
 #include "Fm1Loop.h"
 #include "Fm1Parameter.h"
+#include "Fm1Remote.h"
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
@@ -129,6 +130,10 @@ public:
     // --- what the editor drives --------------------------------------------
 
     fm1::Fm1Bridge& bridge() { return br; }
+    // The MIDI remote, for a test that needs to point it at a port of its
+    // own making, and for a UI that wants to say whether it is listening.
+    fm1::Fm1Remote& remote() { return rem; }
+
     fm1::Librarian& librarian() { return lib; }
 
     // The program-change map. One per plugin instance and saved with the
@@ -347,6 +352,33 @@ private:
     // The fader's value is taken as already answered. See the .cpp: the two
     // callers are construction and a project restore.
     void adoptFaderWithoutSending();
+
+    // --- the MIDI remote ----------------------------------------------------
+    //
+    // THE REMOTE MOVES THE FADER. It does not load a patch, and that is the
+    // whole design: a foot switch, a program change and a drawn automation
+    // lane then all arrive at the same place, debounced by the same poll and
+    // answered by the same handleProgramChange. The DAW's lane visibly
+    // follows the pedal, because the pedal really did move the parameter.
+    //
+    // The cost is the settle -- a stomp is answered about a tenth of a
+    // second later, which is nothing against the bar it commits on, and the
+    // commit boundary is what decides when the sound changes anyway.
+    //
+    // Called on the MIDI thread, so both are a store and a wake.
+    void remoteSelectSlot (int program);
+    void remoteNudgeSlot (int delta);
+
+    fm1::Fm1Remote rem;
+
+    // Queued for the message thread, which owns every write to a host
+    // parameter. -1 is "nothing waiting".
+    std::atomic<int> remoteFaderTo { -1 };
+
+    // Queued for the bridge thread: send the current slot again, unchanged.
+    // Useful when the instrument was power-cycled mid-set and the plugin's
+    // idea of what is loaded is now the only correct one.
+    std::atomic<bool> remoteResend { false };
 
     // What the host should SAY the fader is on: "12 ACID STAB", not "12".
     // Reads the bank live, so renaming a slot renames the automation lane's

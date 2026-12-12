@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// MIDI REMOTE CONTROL, ON A PORT OF ITS OWN.
+//
+// WHY NOT THE HOST'S MIDI GRAPH. The Bridge is an audio-effect insert
+// (IS_SYNTH FALSE, NEEDS_MIDI_INPUT FALSE) sitting on a return track whose
+// latency is hand-tuned, and docs/MD-ONE-BRIEF.md argues at length against
+// putting it in Live's MIDI graph: changing a plugin's I/O configuration
+// moves delay compensation, and on this rig a PDC change desynchronises
+// every externally clocked box on the bench.
+//
+// None of that applies here, because this opens a MIDI input DIRECTLY --
+// the same thing Fm1Bridge already does for the instrument's own port. The
+// host never sees it. No MIDI track, no routing, no bus, no PDC, nothing
+// for the user to wire up in the DAW at all.
+//
+// WHAT IT CONTROLS, AND WHAT IT DELIBERATELY DOES NOT.
+//
+// Everything here either selects a slot or says when a slot lands. The
+// bank's EDITING commands -- Fill from library, Clear all, Save, Load,
+// Move up/down -- are reachable only from the UI, on purpose. A bank is
+// built once, with a mouse, before the set; the cost of a stray CC during
+// the set is losing it, and no foot controller is worth that. If they are
+// ever wanted here they should arrive behind something deliberate, not as
+// four more control numbers.
+//
+// THE CONTROL NUMBERS come from 102..119, which the MIDI specification
+// leaves undefined precisely so a device can claim some without colliding
+// with a standard meaning.
+//
+//   Program Change n   select slot n              (0..127)
+//   CC 102  value      commit policy              (0 now, 1 beat, 2 bar,
+//                                                  3 two bars, 4 four bars;
+//                                                  anything higher clamps)
+//   CC 103  >= 64      send the current slot again
+//   CC 104  >= 64      next slot
+//   CC 105  >= 64      previous slot
+//
+// Any channel. Everything else on the port is ignored, including SysEx:
+// this is not a second way into the instrument and does not speak its
+// protocol.
+//
+// THE PORT IS FOUND BY NAME, not chosen in a dialog. Windows has no native
+// virtual MIDI, so this expects a loopback port -- loopMIDI or equivalent --
+// whose name contains "MD-One Remote". Making one is two clicks and then it
+// is permanent; a port selector in the plugin would be more UI to maintain
+// and one more setting to lose the way the MD-One port's Sync tick was lost
+// when its USB serial changed. If no such port exists, the remote is simply
+// off, which is the right default for a machine that has never heard of it.
+
+#pragma once
+
+#include <juce_audio_devices/juce_audio_devices.h>
+
+#include <functional>
+#include <memory>
+
+namespace fm1
+{
+
+class Fm1Remote final : private juce::MidiInputCallback,
+                        private juce::Timer
+{
+public:
+    Fm1Remote() = default;
+    ~Fm1Remote() override;
+
+    // THE DEFAULT NAME. A fragment, matched case-insensitively, so
+    // "MD-One Remote", "MD-One Remote 3" and whatever index Windows appends
+    // all answer to it.
+    static constexpr const char* kDefaultPortFragment = "MD-One Remote";
+
+    // The undefined-range control numbers this claims. Named rather than
+    // spelled inline so the documentation and the parser cannot drift.
+    enum ControlNumber
+    {
+        ccCommitPolicy = 102,
+        ccResend       = 103,
+        ccNextSlot     = 104,
+        ccPrevSlot     = 105
+    };
+
+    // A CC is a switch when it is past halfway. Momentary foot switches send
+    // 127 then 0, and taking the 0 as a second press would make every stomp
+    // a double stomp.
+    static constexpr int kSwitchThreshold = 64;
+
+    // ALL FOUR ARE CALLED ON THE MIDI THREAD. Keep them to atomics and
+    // queues: no file reads, no locks held long, nothing that can block a
+    // MIDI callback. See the note in PluginProcessor.h on why the remote
+    // moves the PROGRAM parameter instead of loading a patch itself.
+    std::function<void (int program)> onSelectSlot;
+    std::function<void (int delta)>   onNudgeSlot;
+    std::function<void (int policy)>  onCommitPolicy;
+    std::function<void()>             onResend;
+
+    // Said on the message thread, from the rescan timer, never from MIDI.
+    std::function<void (const juce::String&)> onLog;
+
+    void start();
+    void stop();
+
+    bool         isConnected() const;
+    juce::String connectedPortName() const;
+
+    // Persisted with the session so a rig that renamed its port keeps
+    // working. Changing it closes any open port and looks again.
+    void         setPortFragment (const juce::String& fragment);
+    juce::String portFragment() const;
+
+private:
+    void timerCallback() override;
+    void handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMessage&) override;
+
+    void openIfPresent();
+    void closePort();
+
+    juce::CriticalSection            lock;
+    std::unique_ptr<juce::MidiInput> midiIn;
+    juce::String                     fragment { kDefaultPortFragment };
+    juce::String                     openName;
+    bool                             everSaidMissing = false;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Fm1Remote)
+};
+
+} // namespace fm1
