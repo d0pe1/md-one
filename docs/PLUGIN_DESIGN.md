@@ -707,6 +707,43 @@ reach the instrument from somewhere that is not this host — a hardware
 sequencer on the DIN chain — and the firmware is the only thing that can see
 those.
 
+#### A note on channel 16 is the slot — and this is the route that matters
+
+Program change was the wrong primary route, for a reason that only shows up
+when you try to drive the bank from a *clip*:
+
+**Live's clip can hold a program change, but nothing can put one there except
+a human.** The Bank/Sub-Bank/Pgm fields live in the clip's Notes box and are
+not in the Live Object Model at all — every property of a real `Clip` was
+enumerated to check. Notes, by contrast, are first-class: a clip holds them
+and the LOM writes them. So a bank that answered only to program change could
+never be *driven from* a clip, only played at from somewhere else — which
+defeats the point of putting the bank on an automatable lane.
+
+So **a note-on selects the slot**, and the rules are borrowed wholesale from
+TR-8S Total Command, which already solved this for the drum machine in the
+same rack:
+
+| | |
+|---|---|
+| **Note number** | the slot. Both count 0..127 and there are exactly 128 slots — no table, no offset. |
+| **Channel 16** | and only 16. Fifteen channels of ordinary playing must not reach the bank, or holding a chord would change patch. |
+| **Velocity ≥ 64** | load **now**. |
+| **Velocity < 64** | load at the commit boundary the bank page is set to. |
+
+Velocity picks *when*, not *how loud* — a soft note is how a player asks for
+"next bar" without reaching for a menu mid-set.
+
+The setup is one menu: route a MIDI track's output to **`16-MD-One Bridge`**
+and draw notes. Live's `MIDI To` list offers each loaded plugin per channel,
+so picking the channel and picking the destination are the same gesture.
+
+The "when" cannot travel *in* the request, because the request reaches the
+bank as a fader move and a fader carries a number, not an intent. It travels
+beside it in `remoteCommitNow`, which `handleProgramChange` reads and clears —
+cleared on read so a stomp's urgency is not inherited by the next request from
+the fader, the Recall button, or the instrument's own panel.
+
 #### The second door: a MIDI port of its own
 
 **A foot switch can drive the bank with no DAW at all.** `Fm1Remote` opens a

@@ -79,6 +79,18 @@ struct RemoteCommand
 
     Kind kind  = nothing;
     int  value = 0;
+
+    // VELOCITY PICKS WHEN, NOT HOW LOUD -- selectSlot from a note only.
+    //
+    // A hard note cuts to the slot immediately; a soft one waits for the
+    // commit boundary the bank page is set to. That is how a player asks for
+    // "next bar" without reaching for a menu mid-set, and it is the rule
+    // TR-8S Total Command already uses for its pattern changes, so the two
+    // instruments in this rack do not need two explanations.
+    //
+    // A program change carries no velocity, so it leaves this false and
+    // takes the boundary the bank page is set to.
+    bool immediate = false;
 };
 
 RemoteCommand decodeRemote (const juce::MidiMessage& m);
@@ -109,6 +121,28 @@ public:
     // 127 then 0, and taking the 0 as a second press would make every stomp
     // a double stomp.
     static constexpr int kSwitchThreshold = 64;
+
+    // THE BANK'S OWN CHANNEL, so playing the instrument never changes patch.
+    //
+    // A NOTE, NOT A PROGRAM CHANGE, is how a preset change gets into a clip.
+    // Live's clip holds notes and the Live Object Model can write them; its
+    // Bank/Sub-Bank/Pgm field is in the Notes box and is not scriptable at
+    // all. A program change can only be played AT the plugin from somewhere
+    // else, which is no use to anyone drawing a set in the Session view.
+    //
+    // But notes are also what a performer plays, and a bank that answered to
+    // every note would change patch every time somebody held a chord. So it
+    // answers on one channel and ignores the other fifteen: pick
+    // "16-MD-One Bridge" in a MIDI To menu and the setup is done.
+    //
+    // Sixteen, matching TR-8S Total Command's kit channel, so one convention
+    // covers both instruments.
+    static constexpr int kBankChannel = 16;
+
+    // Past halfway is "now", below it is "at the boundary" -- the same split
+    // as kSwitchThreshold, for the same reason: 64 is the middle of a 7-bit
+    // range and every controller can land on either side of it deliberately.
+    static constexpr int kImmediateVelocity = 64;
 
     // CALLED ON THE MIDI THREAD. Keep it to atomics and queues: no file
     // reads, no locks held long, nothing that can block a MIDI callback.

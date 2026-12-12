@@ -723,6 +723,72 @@ int main()
                "A PROGRAM CHANGE FROM THE HOST MOVES THE FADER -- no device round trip");
     }
 
+    // DOOR ONE, THE WAY A CLIP ACTUALLY SPEAKS: NOTES.
+    //
+    // This is the route that matters, and it is not a stylistic choice. A
+    // Live clip holds notes and the Live Object Model can write them; the
+    // clip's own Bank/Sub-Bank/Pgm field lives in the Notes box and is not
+    // scriptable at all. A bank that answered only to program change could
+    // therefore never be driven FROM a clip -- only played at from
+    // somewhere else -- which defeats the point of putting it on a lane.
+    {
+        AudioProcessorParameter* fader = nullptr;
+        for (auto* p : proc->getParameters())
+            if (p->getName (32) == "PROGRAM")
+                fader = p;
+
+        auto faderSlot = [&]
+        {
+            return fader == nullptr ? -1
+                                    : (int) std::lround (fader->getValue() * 127.0f);
+        };
+
+        auto play = [&] (int channel, int note, int velocity)
+        {
+            AudioBuffer<float> b (2, 256);
+            b.clear();
+            MidiBuffer mb;
+            mb.addEvent (MidiMessage::noteOn (channel, note, (uint8) velocity), 0);
+            proc->processBlock (b, mb);
+            waitFor ([&] { return false; }, 1800);
+        };
+
+        play (fm1::Fm1Remote::kBankChannel, 5, 100);
+        std::printf ("    note 5 on channel %d -> the fader reads %d\n",
+                     fm1::Fm1Remote::kBankChannel, faderSlot());
+        check (faderSlot() == 5, "A NOTE ON THE BANK CHANNEL SELECTS THAT SLOT");
+
+        // THE CHECK THAT KEEPS THE INSTRUMENT PLAYABLE. Fifteen channels of
+        // ordinary playing must not reach into the bank; a plugin that
+        // changed patch every time somebody held a chord would be useless.
+        play (1, 9, 100);
+        std::printf ("    note 9 on channel 1 -> the fader still reads %d\n", faderSlot());
+        check (faderSlot() == 5, "a note on any other channel is somebody playing");
+
+        // Velocity 0 is how most gear spells a note-off. A release is not a
+        // request, and reading it as one would load slot 0 on every lift.
+        play (fm1::Fm1Remote::kBankChannel, 11, 0);
+        std::printf ("    note 11 velocity 0 -> the fader still reads %d\n", faderSlot());
+        check (faderSlot() == 5, "a note-off is not a request");
+
+        // VELOCITY PICKS WHEN, NOT HOW LOUD -- checked on the pure decoder,
+        // because "which commit byte went out" is not visible from here and
+        // the rule is worth stating where it cannot drift.
+        {
+            const auto hard = fm1::decodeRemote (
+                MidiMessage::noteOn (fm1::Fm1Remote::kBankChannel, 12, (uint8) 127));
+            const auto soft = fm1::decodeRemote (
+                MidiMessage::noteOn (fm1::Fm1Remote::kBankChannel, 12, (uint8) 20));
+
+            check (hard.kind == fm1::RemoteCommand::selectSlot
+                       && hard.value == 12 && hard.immediate,
+                   "a hard note asks for the slot NOW");
+            check (soft.kind == fm1::RemoteCommand::selectSlot
+                       && soft.value == 12 && ! soft.immediate,
+                   "a soft note waits for the commit boundary");
+        }
+    }
+
     // DOOR TWO: a MIDI port of the plugin's own, for when there is no host.
     //
     // A REAL MIDI PORT, MADE HERE. teVirtualMIDI -- the driver loopMIDI is

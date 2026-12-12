@@ -378,7 +378,7 @@ private:
     void handleRemoteMidi (const juce::MidiMessage& m);
 
     // Called on the MIDI thread, so both are a store and a wake.
-    void remoteSelectSlot (int program);
+    void remoteSelectSlot (int program, bool immediate);
     void remoteNudgeSlot (int delta);
 
     fm1::Fm1Remote rem;
@@ -391,6 +391,12 @@ private:
     // Useful when the instrument was power-cycled mid-set and the plugin's
     // idea of what is loaded is now the only correct one.
     std::atomic<bool> remoteResend { false };
+
+    // Set by a hard note, read and cleared by handleProgramChange: load this
+    // one at cqNow rather than at the boundary the bank page is set to.
+    // Separate from the slot because the slot travels as a fader move and a
+    // fader carries a number, not an intent. See remoteSelectSlot.
+    std::atomic<bool> remoteCommitNow { false };
 
     // What the host should SAY the fader is on: "12 ACID STAB", not "12".
     // Reads the bank live, so renaming a slot renames the automation lane's

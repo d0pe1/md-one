@@ -180,12 +180,32 @@ void Fm1Remote::openIfPresent()
 // about -- and tested -- without a port, a host or an instrument.
 RemoteCommand decodeRemote (const juce::MidiMessage& m)
 {
+    // A NOTE ON THE BANK CHANNEL IS THE SLOT, and this is the route that
+    // matters: it is the only one a clip can carry. Note number is the slot
+    // because both count 0..127 and there are exactly 128 slots -- no table,
+    // no offset, nothing to get wrong.
+    //
+    // isNoteOn() is false for a note-on of velocity 0, which is how most
+    // gear spells a note-off. That is wanted: a release is not a request.
+    if (m.isNoteOn())
+    {
+        if (m.getChannel() != Fm1Remote::kBankChannel)
+            return {};          // somebody playing; not addressed to the bank
+
+        return { RemoteCommand::selectSlot,
+                 m.getNoteNumber(),
+                 m.getVelocity() >= Fm1Remote::kImmediateVelocity };
+    }
+
     // JUCE numbers program changes from 0, which is what a bank slot is.
+    // Kept beside the note: a hardware sequencer on the DIN chain sends
+    // these, and taking it away would break a route that already works.
+    // No velocity, so no "now" -- it takes the boundary that is set.
     if (m.isProgramChange())
         return { RemoteCommand::selectSlot, m.getProgramChangeNumber() };
 
     if (! m.isController())
-        return {};              // notes, clock, SysEx, aftertouch: not ours
+        return {};              // note-offs, clock, SysEx, aftertouch
 
     const int val = m.getControllerValue();
     const bool pressed = val >= Fm1Remote::kSwitchThreshold;

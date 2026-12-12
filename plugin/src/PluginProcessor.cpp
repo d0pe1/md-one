@@ -381,7 +381,7 @@ void Fm1BridgeProcessor::handleRemoteMidi (const juce::MidiMessage& m)
 
     switch (cmd.kind)
     {
-        case fm1::RemoteCommand::selectSlot:   remoteSelectSlot (cmd.value); break;
+        case fm1::RemoteCommand::selectSlot:   remoteSelectSlot (cmd.value, cmd.immediate); break;
         case fm1::RemoteCommand::nudgeSlot:    remoteNudgeSlot (cmd.value); break;
         case fm1::RemoteCommand::commitPolicy: setCommitQuantize (cmd.value); break;
 
@@ -396,10 +396,21 @@ void Fm1BridgeProcessor::handleRemoteMidi (const juce::MidiMessage& m)
     }
 }
 
-void Fm1BridgeProcessor::remoteSelectSlot (int program)
+void Fm1BridgeProcessor::remoteSelectSlot (int program, bool immediate)
 {
     if (program < 0 || program >= fm1::Bank::kSlots)
         return;
+
+    // THE "WHEN" TRAVELS BESIDE THE SLOT, not inside it. The request reaches
+    // the bank as a fader move, and a fader has room for a slot number and
+    // nothing else -- so a hard note's "now" is left here for
+    // handleProgramChange to pick up when the poll gets to it.
+    //
+    // Last one wins if two notes land in the same block, which is the rule
+    // the slot number itself already follows: somebody who sent two requests
+    // inside a millisecond has said which one they meant last.
+    remoteCommitNow.store (immediate);
+
     remoteFaderTo.store (program);
     triggerAsyncUpdate();
 }
@@ -419,7 +430,10 @@ void Fm1BridgeProcessor::remoteNudgeSlot (int delta)
     // CLAMPED, NOT WRAPPED. A bank is a sequence someone arranged, and the
     // last slot rolling round to the first mid-set is a jump nobody asked
     // for -- holding at the end is the behaviour a performer can predict.
-    remoteSelectSlot (juce::jlimit (0, fm1::Bank::kSlots - 1, base + delta));
+    // A SWITCH HAS NO VELOCITY, so it cannot ask for "now" and does not try.
+    // A stomp takes the boundary the bank page is set to, which is what a
+    // performer who set that boundary is expecting it to do.
+    remoteSelectSlot (juce::jlimit (0, fm1::Bank::kSlots - 1, base + delta), false);
 }
 
 // TAKE THE FADER'S CURRENT VALUE AS ALREADY ANSWERED.
@@ -1054,7 +1068,19 @@ void Fm1BridgeProcessor::handleProgramChange (int program, bool moveFader)
     // doLoad checks the size and the magic against INFO and refuses a patch
     // from another firmware, so this does not second-guess it here -- one
     // gate, in the place that owns the device's own idea of the format.
-    br.requestLiveLoad (patch, static_cast<uint8_t> (commitQ.load()));
+    // THE NOTE'S OWN ANSWER TO "WHEN", if it had one. A hard note asked to
+    // cut immediately; everything else takes the boundary the bank page is
+    // set to.
+    //
+    // Cleared as it is read, so it cannot colour the next request. The next
+    // one may well come from somewhere with no opinion at all -- the fader,
+    // the Recall button, or the instrument's own panel via 49 PC -- and
+    // those must not inherit a stomp's urgency.
+    const uint8_t policy = remoteCommitNow.exchange (false)
+                         ? static_cast<uint8_t> (fm1::cqNow)
+                         : static_cast<uint8_t> (commitQ.load());
+
+    br.requestLiveLoad (patch, policy);
 }
 
 void Fm1BridgeProcessor::getStateInformation (juce::MemoryBlock& dest)
