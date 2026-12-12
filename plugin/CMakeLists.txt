@@ -85,10 +85,26 @@ juce_add_plugin(MDOneBridge
     VST3_CATEGORIES             Fx Analyzer
     # The instrument is class-compliant USB audio and the DAW already has its
     # output as an ordinary input, so this is an insert that passes audio
-    # through untouched. It never asks the host for MIDI: the device is
-    # reached over its own SysEx port, not the host's MIDI graph.
+    # through untouched. The DEVICE is still reached over its own SysEx port
+    # rather than the host's MIDI graph, and that does not change.
     IS_SYNTH                    FALSE
-    NEEDS_MIDI_INPUT            FALSE
+    #
+    # TRUE SINCE 2026-12-12, and the old reasoning was wrong.
+    #
+    # This said FALSE because "it never asks the host for MIDI". But a
+    # program change means "load a bank slot", and the bank is in THIS
+    # PLUGIN -- the instrument holds one patch in flash. So the program
+    # change was being played at the hardware's port purely so the firmware
+    # could turn round and tell the plugin about it (49 PC). The round trip
+    # bought nothing and cost the device's port having to be routed and
+    # enabled in the DAW.
+    #
+    # The objection recorded against this was that changing the plugin's I/O
+    # configuration would move delay compensation and desynchronise the
+    # externally clocked gear. That was a conflation: PDC follows
+    # getLatencySamples(), which is zero here and unaffected by an event
+    # input bus. Nothing about the audio configuration moves.
+    NEEDS_MIDI_INPUT            TRUE
     NEEDS_MIDI_OUTPUT           FALSE
     IS_MIDI_EFFECT              FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
@@ -124,6 +140,19 @@ target_sources(MDOneBridge PRIVATE
 target_compile_definitions(MDOneBridge PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
+    # OFF, AND THE DAY MIDI INPUT WAS TURNED ON IT HAD TO BE.
+    #
+    # JUCE's VST3 wrapper defaults this to 1, which publishes every MIDI
+    # controller as an automatable parameter: 16 channels x 130 of them,
+    # 2080 extra lanes that appeared the moment NEEDS_MIDI_INPUT became
+    # TRUE. The published count went from 521 to 2601 and 2080 of them were
+    # continuous, which is how the host load test noticed.
+    #
+    # They are not wanted. This plugin reads MIDI to pick a bank slot; it
+    # does not want the host automating controllers at it, and burying the
+    # 520 controls that ARE real under four times as many that are not would
+    # undo the whole point of publishing them.
+    JUCE_VST3_EMULATE_MIDI_CC_WITH_PARAMETERS=0
     JUCE_VST3_CAN_REPLACE_VST2=0
     JUCE_DISPLAY_SPLASH_SCREEN=0
     JUCE_STRICT_REFCOUNTEDPOINTER=1)

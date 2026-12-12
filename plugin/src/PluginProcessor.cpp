@@ -81,11 +81,8 @@ Fm1BridgeProcessor::Fm1BridgeProcessor()
     // THE MIDI REMOTE, on a port of its own. Fm1Remote.h has the argument
     // for why this does not go through the host's MIDI graph, and the list
     // of what it deliberately cannot reach.
-    rem.onSelectSlot   = [this] (int p) { remoteSelectSlot (p); };
-    rem.onNudgeSlot    = [this] (int d) { remoteNudgeSlot (d); };
-    rem.onCommitPolicy = [this] (int q) { setCommitQuantize (q); };
-    rem.onResend       = [this] { remoteResend.store (true); br.wake(); };
-    rem.onLog          = [this] (const juce::String& l) { br.log (l); };
+    rem.onMessage = [this] (const juce::MidiMessage& m) { handleRemoteMidi (m); };
+    rem.onLog     = [this] (const juce::String& l) { br.log (l); };
 
     addListener (this);
     br.startBridge();
@@ -98,10 +95,7 @@ Fm1BridgeProcessor::~Fm1BridgeProcessor()
     // port has to be shut and its MIDI thread joined before anything they
     // touch starts being torn down -- stop() does both.
     rem.stop();
-    rem.onSelectSlot = nullptr;
-    rem.onNudgeSlot = nullptr;
-    rem.onCommitPolicy = nullptr;
-    rem.onResend = nullptr;
+    rem.onMessage = nullptr;
     rem.onLog = nullptr;
 
     removeListener (this);
@@ -380,6 +374,27 @@ juce::String Fm1BridgeProcessor::programText (int slot) const
 //
 // Neither loads a patch. They move the PROGRAM parameter, and the poll that
 // already watches it does the rest -- see the note in the header.
+
+void Fm1BridgeProcessor::handleRemoteMidi (const juce::MidiMessage& m)
+{
+    const auto cmd = fm1::decodeRemote (m);
+
+    switch (cmd.kind)
+    {
+        case fm1::RemoteCommand::selectSlot:   remoteSelectSlot (cmd.value); break;
+        case fm1::RemoteCommand::nudgeSlot:    remoteNudgeSlot (cmd.value); break;
+        case fm1::RemoteCommand::commitPolicy: setCommitQuantize (cmd.value); break;
+
+        case fm1::RemoteCommand::resend:
+            remoteResend.store (true);
+            br.wake();
+            break;
+
+        case fm1::RemoteCommand::nothing:
+        default:
+            break;
+    }
+}
 
 void Fm1BridgeProcessor::remoteSelectSlot (int program)
 {
@@ -818,13 +833,40 @@ bool Fm1BridgeProcessor::isBusesLayoutSupported (const BusesLayout& layouts) con
         && ! layouts.getMainOutputChannelSet().isDisabled();
 }
 
-void Fm1BridgeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+void Fm1BridgeProcessor::processBlock (juce::AudioBuffer<float>& buffer,
+                                       juce::MidiBuffer& midi)
 {
-    // Deliberately empty. The buffer passes through untouched; the only thing
-    // to do is clear channels the host gave us as output but not input.
+    // THE AUDIO PASSES THROUGH UNTOUCHED. The only thing to do is clear
+    // channels the host gave us as output but not input.
     juce::ScopedNoDenormals noDenormals;
     for (int ch = getTotalNumInputChannels(); ch < getTotalNumOutputChannels(); ++ch)
         buffer.clear (ch, 0, buffer.getNumSamples());
+
+    // THE HOST'S OWN MIDI, which is the short way round.
+    //
+    // A program change means "load a slot", and the slots are HERE -- the
+    // instrument holds one patch in flash and the library is the plugin's.
+    // So the only reason a program change ever went to the hardware was that
+    // this plugin could not be sent one: the DAW played it at the device's
+    // port, the firmware noticed, and reported it back as 49 PC purely so
+    // the plugin could be told. That round trip bought nothing and cost the
+    // device's port having to be routed and enabled in the DAW.
+    //
+    // Both routes still work, and they end in the same place. The 49 PC path
+    // stays because a program change can reach the instrument from somewhere
+    // that is not this host at all -- a hardware sequencer on the DIN chain
+    // -- and the firmware is the only thing that can see those.
+    //
+    // NOTHING IS CONSUMED. The buffer is passed on exactly as it arrived: a
+    // program change this plugin acted on may well also be meant for
+    // something further down the chain, and silently eating other devices'
+    // mail is not this one's business.
+    //
+    // REALTIME-SAFE. handleRemoteMidi is an atomic store and at most a wake,
+    // which is what audioProcessorParameterChanged already does from here.
+    // No allocation, no lock, no file.
+    for (const auto meta : midi)
+        handleRemoteMidi (meta.getMessage());
 }
 
 juce::AudioProcessorEditor* Fm1BridgeProcessor::createEditor()

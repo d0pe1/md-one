@@ -690,7 +690,40 @@ int main()
         }
     }
 
-    std::printf ("\n  --- 7. the MIDI remote ---\n");
+    std::printf ("\n  --- 7. MIDI in, by both doors ---\n");
+    //
+    // DOOR ONE: THE HOST'S OWN MIDI BUFFER, which is the short way round and
+    // needs no port, no loopback and no device. A program change means "load
+    // a bank slot" and the bank is in this plugin, so this is where one
+    // should have been going all along.
+    {
+        AudioBuffer<float> mbuf (2, 256);
+        mbuf.clear();
+        MidiBuffer mb;
+        mb.addEvent (MidiMessage::programChange (1, 9), 0);
+
+        proc->processBlock (mbuf, mb);
+
+        // PASSED ON, NOT EATEN. A program change this plugin acted on may
+        // also be meant for something further down the chain.
+        check (mb.getNumEvents() == 1, "the MIDI buffer is passed on untouched");
+
+        waitFor ([&] { return false; }, 1800);
+
+        AudioProcessorParameter* f = nullptr;
+        for (auto* p : proc->getParameters())
+            if (p->getName (32) == "PROGRAM")
+                f = p;
+
+        const int afterHostPc = f == nullptr ? -1
+                                             : (int) std::lround (f->getValue() * 127.0f);
+        std::printf ("    program change 9 through processBlock -> the fader reads %d\n",
+                     afterHostPc);
+        check (afterHostPc == 9,
+               "A PROGRAM CHANGE FROM THE HOST MOVES THE FADER -- no device round trip");
+    }
+
+    // DOOR TWO: a MIDI port of the plugin's own, for when there is no host.
     //
     // A REAL MIDI PORT, MADE HERE. teVirtualMIDI -- the driver loopMIDI is
     // built on -- lets a process create a port that every other application
@@ -744,6 +777,16 @@ int main()
             std::printf ("    the plugin opened \"%s\"\n",
                          proc->remote().connectedPortName().toRawUTF8());
             check (found, "the remote found the port by name, with no configuration");
+
+            // A BEAT BETWEEN OPENING THE PORT AND PLAYING IT. isConnected()
+            // goes true the instant MidiInput::start() returns, and bytes
+            // written in that same instant can be gone before the Windows
+            // MIDI stack has the subscription wired up -- it cost four
+            // failing checks once, with the first message swallowed and
+            // every later one fine. No foot controller stomps in the
+            // microsecond the plugin opens a port; this is the test being
+            // faster than reality, not the code being wrong.
+            waitFor ([&] { return false; }, 600);
 
             AudioProcessorParameter* fader = nullptr;
             for (auto* p : proc->getParameters())

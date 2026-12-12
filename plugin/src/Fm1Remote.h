@@ -58,6 +58,31 @@
 namespace fm1
 {
 
+// WHAT A MIDI MESSAGE MEANS TO THE BANK, decided in exactly one place.
+//
+// TWO DOORS, ONE TABLE. The same messages arrive by two routes -- the host's
+// own MIDI buffer, when the plugin is on a track that feeds it, and the
+// remote port below, which bypasses the host entirely. Those are different
+// threads and different code, and the one thing that must NOT differ is what
+// a message means. So neither of them reads a control number: they both call
+// decodeRemote and act on what comes back.
+struct RemoteCommand
+{
+    enum Kind
+    {
+        nothing,        // not ours -- notes, clock, SysEx, an unclaimed CC
+        selectSlot,     // value is the slot
+        nudgeSlot,      // value is +1 or -1
+        commitPolicy,   // value is the raw CC value; the processor clamps it
+        resend          // value unused
+    };
+
+    Kind kind  = nothing;
+    int  value = 0;
+};
+
+RemoteCommand decodeRemote (const juce::MidiMessage& m);
+
 class Fm1Remote final : private juce::MidiInputCallback,
                         private juce::Timer
 {
@@ -85,14 +110,11 @@ public:
     // a double stomp.
     static constexpr int kSwitchThreshold = 64;
 
-    // ALL FOUR ARE CALLED ON THE MIDI THREAD. Keep them to atomics and
-    // queues: no file reads, no locks held long, nothing that can block a
-    // MIDI callback. See the note in PluginProcessor.h on why the remote
-    // moves the PROGRAM parameter instead of loading a patch itself.
-    std::function<void (int program)> onSelectSlot;
-    std::function<void (int delta)>   onNudgeSlot;
-    std::function<void (int policy)>  onCommitPolicy;
-    std::function<void()>             onResend;
+    // CALLED ON THE MIDI THREAD. Keep it to atomics and queues: no file
+    // reads, no locks held long, nothing that can block a MIDI callback.
+    // See the note in PluginProcessor.h on why a command moves the PROGRAM
+    // parameter instead of loading a patch itself.
+    std::function<void (const juce::MidiMessage&)> onMessage;
 
     // Said on the message thread, from the rescan timer, never from MIDI.
     std::function<void (const juce::String&)> onLog;

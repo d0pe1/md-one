@@ -365,6 +365,18 @@ private:
     // second later, which is nothing against the bar it commits on, and the
     // commit boundary is what decides when the sound changes anyway.
     //
+    // THE ONE DOOR FOR A MIDI COMMAND, whichever route it arrived by.
+    //
+    // Two sources call this: the host's own MIDI buffer in processBlock --
+    // the audio thread -- and Fm1Remote's port, on a MIDI thread. Both hand
+    // over the raw message and let decodeRemote say what it means, so there
+    // is exactly one statement of that anywhere.
+    //
+    // REALTIME-SAFE, because one of its callers is the audio thread: every
+    // branch is an atomic store plus, at most, the same wake the parameter
+    // listener already performs from that thread.
+    void handleRemoteMidi (const juce::MidiMessage& m);
+
     // Called on the MIDI thread, so both are a store and a wake.
     void remoteSelectSlot (int program);
     void remoteNudgeSlot (int delta);

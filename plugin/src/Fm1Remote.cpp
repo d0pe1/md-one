@@ -174,53 +174,53 @@ void Fm1Remote::openIfPresent()
     }
 }
 
-void Fm1Remote::handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMessage& m)
+// PURE, AND ON PURPOSE. No state, no callbacks, no thread: this is the only
+// statement anywhere of what a MIDI message means to the bank, and both the
+// host's buffer and the remote port read it. It can therefore be reasoned
+// about -- and tested -- without a port, a host or an instrument.
+RemoteCommand decodeRemote (const juce::MidiMessage& m)
 {
-    // THE MIDI THREAD. Every handler below is an atomic store or a queue;
-    // see the header. Nothing here reads a file or waits for anything.
-
+    // JUCE numbers program changes from 0, which is what a bank slot is.
     if (m.isProgramChange())
-    {
-        // JUCE numbers program changes from 0, which is what a bank slot is.
-        if (onSelectSlot)
-            onSelectSlot (m.getProgramChangeNumber());
-        return;
-    }
+        return { RemoteCommand::selectSlot, m.getProgramChangeNumber() };
 
     if (! m.isController())
-        return;                 // notes, clock, SysEx, aftertouch: not ours
+        return {};              // notes, clock, SysEx, aftertouch: not ours
 
-    const int cc  = m.getControllerNumber();
     const int val = m.getControllerValue();
+    const bool pressed = val >= Fm1Remote::kSwitchThreshold;
 
-    switch (cc)
+    switch (m.getControllerNumber())
     {
-        case ccCommitPolicy:
+        case Fm1Remote::ccCommitPolicy:
             // CLAMPED BY THE PROCESSOR, not here: setCommitQuantize already
             // owns the legal range, and a second opinion about it is a
             // second place for it to be wrong when a policy is added.
-            if (onCommitPolicy)
-                onCommitPolicy (val);
-            break;
+            return { RemoteCommand::commitPolicy, val };
 
-        case ccResend:
-            if (val >= kSwitchThreshold && onResend)
-                onResend();
-            break;
+        case Fm1Remote::ccResend:
+            return pressed ? RemoteCommand { RemoteCommand::resend, 0 }
+                           : RemoteCommand {};
 
-        case ccNextSlot:
-            if (val >= kSwitchThreshold && onNudgeSlot)
-                onNudgeSlot (+1);
-            break;
+        case Fm1Remote::ccNextSlot:
+            return pressed ? RemoteCommand { RemoteCommand::nudgeSlot, +1 }
+                           : RemoteCommand {};
 
-        case ccPrevSlot:
-            if (val >= kSwitchThreshold && onNudgeSlot)
-                onNudgeSlot (-1);
-            break;
+        case Fm1Remote::ccPrevSlot:
+            return pressed ? RemoteCommand { RemoteCommand::nudgeSlot, -1 }
+                           : RemoteCommand {};
 
         default:
-            break;              // every other controller on the port
+            return {};          // every other controller
     }
+}
+
+void Fm1Remote::handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMessage& m)
+{
+    // THE MIDI THREAD. The handler is an atomic store or a queue; see the
+    // header. Nothing here reads a file or waits for anything.
+    if (onMessage)
+        onMessage (m);
 }
 
 } // namespace fm1

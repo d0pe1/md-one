@@ -673,23 +673,60 @@ Three things had to be true for it to be safe:
 > than an offset because an offset would have fixed this one case and left
 > the same trap set for the next parameter that is not a device control.
 
-#### The MIDI remote — a port of its own
+#### MIDI in, by two doors
 
-**A foot switch can drive the bank, and the DAW never finds out.** `Fm1Remote`
-opens a MIDI input *directly*, the same way `Fm1Bridge` opens the instrument's
-port. That matters more than it sounds: `MD-ONE-BRIEF.md` argues at length
-against putting the Bridge in Live's MIDI graph, because changing a plugin's
-I/O configuration moves delay compensation and a PDC change desynchronises
-every externally clocked box on this rig. A directly opened port has no bus,
-no routing, no MIDI track and no PDC — there is nothing to wire up in the DAW
-at all.
+**A program change means "load a bank slot", and the bank is here.** The
+instrument holds one patch in flash; the library is the plugin's. So the
+plugin is the thing that should receive a program change — and for a long
+time it was the one thing that could not.
 
-**It moves the fader; it does not load a patch.** A stomp, a program change
-and a drawn automation lane therefore all arrive at the same place, debounced
-by the same poll and answered by the same `handleProgramChange`. The lane
-visibly follows the pedal, because the pedal really did move the parameter.
-The cost is the settle — a stomp is answered about a tenth of a second later,
-which is nothing against the bar it commits on.
+The plugin now declares `NEEDS_MIDI_INPUT TRUE` and reads the host's MIDI
+buffer in `processBlock`. **The buffer is passed on untouched**: a program
+change this plugin acted on may also be meant for something further down the
+chain, and eating other devices' mail is not its business.
+
+> **The argument this replaced was wrong, and the shape of the error is worth
+> keeping.** `NEEDS_MIDI_INPUT` was `FALSE` because "it never asks the host
+> for MIDI" — so a program change had to be played at the *hardware's* port
+> so that the firmware could turn round and report it back as `0x49 PC` to
+> the plugin sitting in the same process as the bank. The round trip bought
+> nothing and cost the device's port having to be routed and enabled in the
+> DAW. The objection on record was that changing the plugin's I/O
+> configuration would move delay compensation and desynchronise externally
+> clocked gear; that conflated an event input bus with audio latency. PDC
+> follows `getLatencySamples()`, which is zero here and unaffected.
+>
+> Turning it on did have one real side effect, caught by the host load test
+> rather than by reading: JUCE's VST3 wrapper defaults to publishing every
+> MIDI controller as an automatable parameter, and the published count went
+> from 521 to **2601** — 16 channels × 130 extra lanes, 2080 of them
+> continuous. `JUCE_VST3_EMULATE_MIDI_CC_WITH_PARAMETERS=0` turns it off.
+
+**The `0x49 PC` path stays, and is not redundant.** A program change can
+reach the instrument from somewhere that is not this host — a hardware
+sequencer on the DIN chain — and the firmware is the only thing that can see
+those.
+
+#### The second door: a MIDI port of its own
+
+**A foot switch can drive the bank with no DAW at all.** `Fm1Remote` opens a
+MIDI input *directly*, the same way `Fm1Bridge` opens the instrument's port —
+no bus, no routing, no MIDI track, nothing for the host to cooperate with.
+It is what makes the plugin drivable by anything that can send MIDI,
+including an agent with no hands, and it works when Live is not running.
+
+**One decoder, two doors.** The host's buffer and the port are different
+threads and different code; the one thing that must not differ is what a
+message *means*. So neither reads a control number — both call
+`decodeRemote`, which is pure and can be reasoned about without a port, a
+host or an instrument.
+
+**A command moves the fader; it does not load a patch.** A stomp, a program
+change and a drawn automation lane therefore all arrive at the same place,
+debounced by the same poll and answered by the same `handleProgramChange`.
+The lane visibly follows the pedal, because the pedal really did move the
+parameter. The cost is the settle — a stomp is answered about a tenth of a
+second later, which is nothing against the bar it commits on.
 
 | Message | What it does |
 | --- | --- |

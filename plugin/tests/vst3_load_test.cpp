@@ -122,6 +122,16 @@ int main (int argc, char** argv)
         check (booleans > 0, "two-value controls cross as two-step switches");
     }
 
+    // THE MIDI INPUT BUS, which is what makes a host offer this plugin MIDI
+    // at all. Checked through the wrapper rather than the CMake flag: the
+    // flag is an intention, and this is whether it survived into the bundle
+    // the DAW actually loads. Without it a program change can only reach the
+    // bank by the long way round, through the instrument's own port.
+    std::printf ("  the plugin reports acceptsMidi %s, producesMidi %s\n",
+                 plugin->acceptsMidi() ? "true" : "false",
+                 plugin->producesMidi() ? "true" : "false");
+    check (plugin->acceptsMidi(), "the bundle declares a MIDI input");
+
     plugin->prepareToPlay (48000.0, 512);
     plugin->setPlayConfigDetails (2, 2, 48000.0, 512);
 
