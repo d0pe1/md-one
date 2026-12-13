@@ -615,9 +615,16 @@ bool Fm1Bridge::doHello()
      *
      * A valid INFO proves the thing at the other end speaks this protocol.
      * It does NOT prove it is OUR instrument, and on this bench that
-     * distinction is somebody else's project. Both FM-1s share VID:PID
-     * 1209:0001 and both answer to a port whose name contains "FM-1"; what
-     * separates them is the identity baked into the firmware image.
+     * distinction is somebody else's project. Both FM-1s answer to a port
+     * whose name contains "FM-1"; what separates them is the identity baked
+     * into the firmware image, which is what this asks for.
+     *
+     * They also SHARED VID:PID 1209:0001 until 2026-12-13, when MD-One moved
+     * to 0x0971 and R'LYEH to 0x7700 -- because Ableton Live keys a port by
+     * VID:PID and an enumeration ordinal and never looks at the serial. That
+     * fixes the HOST's confusion and changes nothing here: a PID is a claim
+     * the firmware makes about itself, exactly like a port name, and this
+     * gate exists because such claims are not evidence.
      *
      * A unit that will not say who it is gets let go of exactly like one
      * that never answered at all. */

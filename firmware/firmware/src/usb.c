@@ -5,7 +5,8 @@
  * so INDEX is never shared and no USB IRQ is needed. MIDI in goes to a ring
  * the audio ISR drains; MIDI out comes from a ring the audio ISR fills.
  * SysEx F0 22 24 35 7D F7 (soft key) asks the main loop to enter UBOOT.
- * VID 0x1209 / PID 0x0001 is the pid.codes test id.
+ * VID 0x1209 is pid.codes; the PID is FELUCCA_USB_PID, 0x0971 for MD-One
+ * (0x0002 is the update loader, 0x0001 the test id neither now uses).
  * FELUCCA_CDC=1 adds a CDC-ACM serial function (IAD composite: EP2 notify,
  * EP3 bulk data) for the console in console.c.
  * FELUCCA_UAC=1 adds a USB audio input (UAC1, class compliant): the master
@@ -235,16 +236,48 @@ static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
 #define UAC_AS_IF 2u
 #define CFG_LEN (101 + 74 * FELUCCA_CDC + 74 * FELUCCA_UAC + 3 * FELUCCA_UAC_48K)
 #define USB_NIF (2 + FELUCCA_UAC + 2 * FELUCCA_CDC)
+/* WHICH INSTRUMENT, TO A HOST THAT NEVER READS THE SERIAL.
+ *
+ * 0x0971 is MD-One, after the firmware identity FM-1_971. R'LYEH takes
+ * 0x7700, after FM-1_7700. The update loader keeps 0x0002, and 0x0001 --
+ * the pid.codes TEST id -- is now used by neither.
+ *
+ * THIS IS NOT COSMETIC, AND THE SERIAL DOES NOT COVER IT. Ableton Live keys
+ * a MIDI port as name{VID-PID-ordinal-direction-port}, e.g.
+ *
+ *     MidiOut/External.Dev:MD-One FM-1{1209-0001-0-out-0}/0
+ *
+ * -- no serial anywhere in it. With both instruments on 1209:0001 the only
+ * thing telling them apart is that ordinal, which is assigned by ENUMERATION
+ * ORDER and moves whenever either unit is replugged or reflashed. Live then
+ * resolves a saved routing to whichever FM-1 currently holds that slot,
+ * regardless of the name in front of it: on 2026-12-13 a reflash of MD-One
+ * left a set playing into nothing, and clearing Live's remembered devices
+ * did not fix it, because nothing remembered was wrong.
+ *
+ * The serial descriptor below is correct, unique, and was never the problem.
+ * A host that ignores it needs the VID:PID pair to differ, so it does.
+ *
+ * NOT REGISTERED. VID 0x1209 is pid.codes and these two PIDs are not
+ * allocated to this project; they are picked to be unique ON THIS BENCH.
+ * Anything that ships asks pid.codes for a real one.
+ */
+#ifndef FELUCCA_USB_PID
+#define FELUCCA_USB_PID 0x0971   /* the update loader is 0x0002 */
+#endif
+
 #if FELUCCA_CDC
-static const uint8_t DEV_DESC[18] = {18, 1, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 0x09, 0x12, 0x01, 0x00,
+/* The PID comes from the macro HERE TOO. It was spelled out as 0x01, 0x00 in
+ * this branch alone, so enabling the console would have quietly put the
+ * instrument back on the test id and brought the whole confusion back with
+ * it -- in the one configuration nobody tests. */
+static const uint8_t DEV_DESC[18] = {18, 1, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 0x09, 0x12,
+                                     FELUCCA_USB_PID & 0xFF, FELUCCA_USB_PID >> 8,
                                      0x01 + 0x10 * (FELUCCA_UAC + FELUCCA_UAC_48K), 0x03, 1, 2, 3, 1};   /* misc/IAD */
 static const uint8_t CFG_DESC[] = {
     9, 2, CFG_LEN & 0xFF, CFG_LEN >> 8, USB_NIF, 1, 0, 0x80, 50,
     8, 0x0B, 0, 2 + FELUCCA_UAC, 1, 1, 0, 0,            /* IAD: audio + MIDI (IF 0-1, 0-2) */
 #else
-#ifndef FELUCCA_USB_PID
-#define FELUCCA_USB_PID 0x0001   /* the update loader is 0x0002 */
-#endif
 static const uint8_t DEV_DESC[18] = {18, 1, 0x10, 0x01, 0, 0, 0, 64, 0x09, 0x12, FELUCCA_USB_PID & 0xFF,
                                      FELUCCA_USB_PID >> 8, 0x00 + 0x10 * (FELUCCA_UAC + FELUCCA_UAC_48K), 0x03,
                                      1, 2, 3, 1};
