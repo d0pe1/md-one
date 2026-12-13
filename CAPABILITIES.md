@@ -32,6 +32,49 @@ receives MIDI on an audio track perfectly well — see §3.
 
 There is a second FM-1 on this machine. See §5.
 
+### How the unit is identified — NOT by port name
+
+**A port name is a claim, and the Bridge does not trust it.** This was settled
+by an incident, not by argument: with only the R'LYEH unit plugged in, the old
+rule "the only port containing FM-1" matched **it**, and the Bridge opened
+another instrument's port once a second and fired MD-One's `HELLO` into it.
+The name said `FM-1` and the name was true — it just never said *whose*.
+
+Since that rewrite, every FM-1 port is a **candidate and nothing more**, and
+identity comes from the `HELLO → INFO` handshake. Names keep exactly two jobs,
+neither of them identity:
+
+- **Pairing** — a host hands out input and output identifiers separately with
+  no guaranteed order, so the two halves of one unit are matched by their
+  shared product string (Windows appends a running index, which `baseName`
+  strips). The USB serial would be a better key, but a MIDI port name does not
+  carry it on any host this runs on.
+- **Ordering** — knocking on the door marked `MD-One` first makes the common
+  case one handshake instead of three. A hint about which door, never about
+  who is behind it.
+
+**The limit of that check, stated plainly.** `parseInfo` validates *protocol
+conformance and internal consistency* — magic, proto version, and that
+voices × params + globals equals the reported byte count. It does **not**
+compare an identity string against an expected unit, and it adapts to whatever
+magic and geometry the device reports. So the Bridge binds to **the first
+FM-1-protocol responder**, which with both units plugged in is an ordering
+question, not an identity one.
+
+What limits the damage, and it is partly luck rather than design: a patch whose
+size or magic does not match the bound device is refused by `doLoad` and now
+says so in the UI (§6). Parameter edits carry no such check — they are built
+from the directory the bound device itself reported.
+
+**The identity string exists.** The firmware carries `PRODUCT = "FM-1_971"`
+(`firmware/tools/build.py:86`) and reports it over SysEx as `dev.id.text`. The
+flasher can pin on it with `--expect`. The plugin does not read it. See §7.
+
+**Observed, 2026-12-13:** ports enumerated as `MD-One FM-1`, `R'LYEH FM-1` and
+`R'LYEH FM-1 #2`, distinct and correctly labelled. No swapped or stale name has
+been observed on this machine — but absence of a sighting is not stability, and
+nothing above depends on the names being stable.
+
 ---
 
 ## 2. Command surface
@@ -176,6 +219,14 @@ device round-trips byte for byte — the gate asserts 0 of 719 bytes differing.
    port `R'LYEH FM-1` belongs to R'LYEH** and must never be written to. Before
    any write, pin the unit explicitly — the installer's `--info` must say
    `FM-1_971`. Never flash either unit without asking.
+   **When flashing, always pass `--expect FM-1_971`.** It is an optional flag
+   and the check only runs when you pass it (`fm1_install.py:380`). Without it
+   the installer falls back to a model check which its own help says "cannot
+   tell two FM-1s apart". `--info` is something you read; `--expect` is
+   something the machine enforces. Prefer the one that does not depend on you
+   reading carefully at 2am.
+   **Do not identify a unit by its port name.** See §1 — the Bridge does not,
+   and neither should you.
    **Track `58-MIDI` in the current set has its output set to `R'LYEH FM-1/Ch. 1`.
    Do not send anything to that track.**
 2. **Never overwrite the user's presets.** Write new files. The patch library is
@@ -255,4 +306,6 @@ Nothing is written to disk. Live's own crash reports are minidumps under
 | **CC 102–105 through the host door** | **INFERRED.** Shares a decoder with the proven path; never exercised through Live. |
 | **Remote-port intermittency** | **Open.** Six checks failed then passed with no change to that path. Timing dependent, cause unknown. |
 | **Other `doLoad` refusal paths** | **BACKLOG.** Only the held-banner path surfaces a reason; the rest still log only. |
+| **SAFETY — the plugin does not pin the unit** | **BACKLOG, safety.** The Bridge binds to the first FM-1-protocol responder and never checks the identity string, although the firmware reports one (`FM-1_971`) and the flasher can pin on it with `--expect`. With both units plugged in, which one it binds to is an ordering question. A wrong-size patch is refused and now says so, but **parameter edits have no equivalent guard**. The fix is to read the identity in the handshake and refuse anything that is not `FM-1_971`, with the expected identity configurable. Not attempted in this pass: it touches the write path on a machine with a second instrument attached, which is exactly the change not to make while reasoning from documentation alone. |
+| **SAFETY — `--expect` is optional when flashing** | **BACKLOG, safety.** `fm1_install.py --expect` is the only mechanism that pins a unit, and it is an opt-in flag (`:380`). A flash with it omitted falls back to a model check that cannot distinguish two FM-1s. Making it mandatory whenever more than one FM-1 is present would close this; it is a small change but it is on the firmware write path, so it wants a deliberate session and a test, not a drive-by. |
 | **Live crash attribution** | **Best-supported, not proven.** Both faults were inside Live's own executable on the WinMM/WDM MIDI layer, with both plugins absent from the faulting stacks. Stack scanning was unsymbolised. See rule 3. |
