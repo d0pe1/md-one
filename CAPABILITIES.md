@@ -53,22 +53,58 @@ neither of them identity:
   case one handshake instead of three. A hint about which door, never about
   who is behind it.
 
-**The limit of that check, stated plainly.** `parseInfo` validates *protocol
-conformance and internal consistency* — magic, proto version, and that
-voices × params + globals equals the reported byte count. It does **not**
-compare an identity string against an expected unit, and it adapts to whatever
-magic and geometry the device reports. So the Bridge binds to **the first
-FM-1-protocol responder**, which with both units plugged in is an ordering
-question, not an identity one.
+**The Bridge asks who, before what — since 2026-12-13.** `doHello` sends the
+Felucca identity query (`00 59 11`) before anything else and accepts only a
+unit reporting **`FM-1_971`**. Anything else — R'LYEH's `FM-1_7700`, stock
+`FM-1_906`, a unit that answers nothing — is named, logged and let go of, and
+the search carries on to the next candidate rather than stopping. **Nothing is
+written to a unit that has not identified itself.**
 
-What limits the damage, and it is partly luck rather than design: a patch whose
-size or magic does not match the bound device is refused by `doLoad` and now
-says so in the UI (§6). Parameter edits carry no such check — they are built
-from the directory the bound device itself reported.
+The firmware answers that query from `ota_service()`, which runs in the **main
+loop outside an update session** (`firmware/firmware/src/ota.c`), so a running
+instrument identifies itself and not only one sitting in the update loader.
 
-**The identity string exists.** The firmware carries `PRODUCT = "FM-1_971"`
-(`firmware/tools/build.py:86`) and reports it over SysEx as `dev.id.text`. The
-flasher can pin on it with `--expect`. The plugin does not read it. See §7.
+A valid INFO was never proof of *whose* instrument this is. `parseInfo`
+validates protocol conformance and internal consistency — magic, proto, and
+that voices × params + globals equals the reported byte count — and **both
+units on this bench pass it**.
+
+**Per-build, not per-unit.** `PRODUCT` is baked into the firmware image
+(`firmware/tools/build.py:86`), so two MD-Ones flashed from one build report
+the same string. That is enough to keep MD-One's patches away from another
+project's instrument, and **not** enough to tell two MD-Ones apart. The
+per-unit key is the flash part's factory UID. See §7.
+
+### The flash UID, and the evidence it is real
+
+Measured **2026-12-13** by reading Windows PnP device instance paths —
+read-only, no device interaction:
+
+```
+MD-One FM-1   USB\VID_1209&PID_0001\46708C3C3333361500F1D95C
+R'LYEH FM-1   USB\VID_1209&PID_0001\4670973C333336100073FB5C
+```
+
+Two physical boxes, two distinct, non-degenerate values. Confirmed three ways:
+this reading; an independent reading by the R'LYEH agent with both units
+attached at once; and `docs/HANDOFF.md`, which recorded the same R'LYEH value
+on **2026-12-07** and read the shared `4670…333336…5C` as *two Puya parts off
+one lot* — evidence the `0x4B` read is genuine rather than a stub.
+
+The firmware already reads this UID at boot and sets the **USB serial** from it
+(`hal/fm1_flash.h` `fl_uid_ram`, `src/platform.c:741` `usb_serial_set`),
+precisely so two FM-1s can share a computer. It names the **box, not the
+firmware**, and survives a reflash.
+
+> **So the "both units share a USB serial" concern does not apply here.** It is
+> real for firmware that sets no serial — such a device is identified by the
+> port path it happens to be plugged into, and two of them are folded into one
+> PnP container where the second never gets a MIDI endpoint. MD-One sets one,
+> and so does R'LYEH.
+
+**The plugin still cannot see it.** The UID is not in the SysEx identity reply,
+and a MIDI port name does not carry a USB serial on any host this runs on.
+Putting it in the reply is a firmware change and therefore a flash. See §7.
 
 **Observed, 2026-12-13:** ports enumerated as `MD-One FM-1`, `R'LYEH FM-1` and
 `R'LYEH FM-1 #2`, distinct and correctly labelled. No swapped or stale name has
@@ -219,12 +255,11 @@ device round-trips byte for byte — the gate asserts 0 of 719 bytes differing.
    port `R'LYEH FM-1` belongs to R'LYEH** and must never be written to. Before
    any write, pin the unit explicitly — the installer's `--info` must say
    `FM-1_971`. Never flash either unit without asking.
-   **When flashing, always pass `--expect FM-1_971`.** It is an optional flag
-   and the check only runs when you pass it (`fm1_install.py:380`). Without it
-   the installer falls back to a model check which its own help says "cannot
-   tell two FM-1s apart". `--info` is something you read; `--expect` is
-   something the machine enforces. Prefer the one that does not depend on you
-   reading carefully at 2am.
+   **When flashing, pass `--expect FM-1_971`.** Since 2026-12-13 the installer
+   **refuses** without it when more than one FM-1 is plugged in, before it
+   reads the package and before it opens a port. It is still worth passing
+   with a single unit attached: `--info` is something you read, `--expect` is
+   something the machine enforces, and only one of those survives 2am.
    **Do not identify a unit by its port name.** See §1 — the Bridge does not,
    and neither should you.
    **Track `58-MIDI` in the current set has its output set to `R'LYEH FM-1/Ch. 1`.
@@ -306,6 +341,8 @@ Nothing is written to disk. Live's own crash reports are minidumps under
 | **CC 102–105 through the host door** | **INFERRED.** Shares a decoder with the proven path; never exercised through Live. |
 | **Remote-port intermittency** | **Open.** Six checks failed then passed with no change to that path. Timing dependent, cause unknown. |
 | **Other `doLoad` refusal paths** | **BACKLOG.** Only the held-banner path surfaces a reason; the rest still log only. |
-| **SAFETY — the plugin does not pin the unit** | **BACKLOG, safety.** The Bridge binds to the first FM-1-protocol responder and never checks the identity string, although the firmware reports one (`FM-1_971`) and the flasher can pin on it with `--expect`. With both units plugged in, which one it binds to is an ordering question. A wrong-size patch is refused and now says so, but **parameter edits have no equivalent guard**. The fix is to read the identity in the handshake and refuse anything that is not `FM-1_971`, with the expected identity configurable. Not attempted in this pass: it touches the write path on a machine with a second instrument attached, which is exactly the change not to make while reasoning from documentation alone. |
-| **SAFETY — `--expect` is optional when flashing** | **BACKLOG, safety.** `fm1_install.py --expect` is the only mechanism that pins a unit, and it is an opt-in flag (`:380`). A flash with it omitted falls back to a model check that cannot distinguish two FM-1s. Making it mandatory whenever more than one FM-1 is present would close this; it is a small change but it is on the firmware write path, so it wants a deliberate session and a test, not a drive-by. |
+| **SAFETY-1 — the Bridge pins the unit** | **IMPLEMENTED 2026-12-13, INFERRED until the bench run.** `doHello` reads the identity before anything is written and accepts only `FM-1_971`; everything else is named and let go of. Covered by the gate without a device (`unitpick_selftest`: R'LYEH refused, stock refused, silence refused, no prefix match). **Not yet exercised against hardware.** The one thing to check first on the bench: that a *running* unit answers the identity query — `ota_service()` says it does, and that has been read, not run. |
+| **SAFETY-2 — `--expect` is compulsory with two units** | **IMPLEMENTED 2026-12-13, INFERRED until the bench run.** `fm1_install.py` refuses an install when more than one FM-1 is present and `--expect` was not given, before reading the package and before opening a port. Covered by `fm1_install.py --selftest` in the gate. Its unit counting strips the host's running index, and **must** require whitespace to do it: "FM-1" ends in a digit, so a careless pattern turns `MD-One FM-1` into `MD-One FM-`, counts one instrument as two, and refuses a legitimate install. That bug was written and caught by the new test. |
+| **Picking between two MD-Ones** | **PARTLY IMPLEMENTED.** The decision layer exists and is tested (`fm1::pickUnit`, 33 checks, no device): a saved unit that is absent is reported rather than silently replaced, two indistinguishable units are referred to a person, degenerate and duplicate UIDs are not treated as identities, and one unit with nothing saved binds exactly as before. **Not yet wired:** the search loop still binds to the first verified MD-One, the choice is not persisted in the `.als`, and there is no picker in the UI. Wiring it means handshaking every candidate on every scan rather than stopping at the first answer — more port traffic, on the behaviour implicated in this week's Live crashes — so it wants deliberate design. |
+| **The UID is not in the identity reply** | **BACKLOG, needs a flash.** The per-unit key exists on the device and is already used for the USB serial, but the plugin cannot see it: it is absent from the SysEx identity reply, and a MIDI port name carries no USB serial on any host this runs on. Until a firmware change ships it, every selection path falls back to the port name, used **only** to tell apart units already verified as MD-Ones. |
 | **Live crash attribution** | **Best-supported, not proven.** Both faults were inside Live's own executable on the WinMM/WDM MIDI layer, with both plugins absent from the faulting stacks. Stack scanning was unsymbolised. See rule 3. |
