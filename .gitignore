@@ -49,3 +49,6 @@ __pycache__/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# local archive of old C:\temp work (device dumps, measurements) -- not versioned
+/archive/

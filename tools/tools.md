@@ -1,0 +1,57 @@
+# tools/ — index
+
+Every script or small program written for this repo lives under `tools/` and gets a row here. That covers one-time
+probes too, so the next person can find what was measured and how. Columns: **Kind** = `reusable` (run it again)
+or `one-time` (kept as a record of an investigation, may not build against today's tree).
+
+## from-c-temp-2026-10/: rescued from `C:\temp` on 2026-12-13
+
+Written Oct 2026 during the FM-1 DSP and protocol work, left in `C:\temp`, then moved here. All are **one-time**:
+paths and headers point at the October tree (e.g. `vscratch/*.cc` include `../../temp/GitHub/fm1-laboratory/...`),
+so expect to fix includes before rebuilding. Build output and binaries were deleted, not kept. Device dumps and
+measurement scripts from the same period are in `archive/c-temp-2026-10/` (git-ignored).
+
+| Tool | Kind | What it did |
+|---|---|---|
+| `fm1_probe.py` | one-time | Bench harness: drives MIDI at the FM-1 and reads its own counters around it. Imported by the other `fm1_*.py`. |
+| `fm1_attack.py` | one-time | Samples block load through a long ATTACK, to price the envelope stage live. |
+| `fm1_decay.py` | one-time | Strikes three notes, then watches block load settle. |
+| `fm1_sustain.py` | one-time | Holds voices sounding with zero MIDI traffic and reads the load. |
+| `fm1_envstage.py` | one-time | Prices the VCA envelope stage, with no MIDI inside either measurement window. |
+| `fm1_bisect.py`, `fm1_bisect2.py` | one-time | Bisects the ~4-point post-note load transient: voice vs. rack, then by voice and knob. |
+| `fm1_cc.py` | one-time | Rebuilds the voice CC map from `fm1_params.h` (same rule as `fm1_ccmap_build`). |
+| `blocksweep.sh`, `blocksweep2.sh` | one-time | Cycles per block as a function of where in the run the block sits. |
+| ~~`inst_dbg.py`~~ | — | **Moved to `archive/c-temp-2026-10/`. It is not a debug script — see the note below.** |
+| `fm1_base_check/`, `fm1_wt_check/`, `fm1check/` | one-time | Snapshots of the host-side protocol selftest (no device) against the base and wavetable builds, plus a patched variant. Superseded by the in-tree selftest. |
+| `fm1-loop-test/loop_sim_test.cpp` | one-time | Reproduces, without Ableton, the two Bridge bugs that Ableton found. |
+| `fm1geom/geom.cpp` | one-time | Geometry probe linking `mdone_protocol`, reporting the patch layout. |
+| `librarian_proof/` | one-time | Proof harness: drives `fm1::Librarian` against a temp folder (tagging, round-trips). |
+| `tabproof/` | one-time | Reuses the selftest's synthetic descriptor stream to prove the tab layout. |
+| `scratch_fm1/damp_knob.cc`, `damp_probe.cc`, `dly_probe.cc` | one-time | Delay DSP: the damping one-pole's real corner, plus feedback-path response and TIME glide. |
+| `vscratch/*.cc` | one-time | Drone engine probes (`fm1_drone.h`): reverb cost (`cyc`, `hall`), oscillators (`saw`, `saw2`, `freq`, `noise`), model, scan, settle. |
+| `slewprobe/hw.cc` | one-time | Toolchain smoke test (22 bytes). |
+
+### `inst_dbg.py` — why it is in `archive/` and not here
+
+The name reads as "instrument debug". It is not. It is **`inst`all `d`e`b`u`g`: a
+copy of the FM-1 firmware installer**, with the same docstring, the same
+`--info` / `--expect` / `--force` arguments and the same OTA write loop as
+`firmware/tools/fm1_install.py`. It writes firmware.
+
+It was moved out for two reasons, and the licence is not one of them:
+
+- **It is a stale duplicate of a live tool** — 541 lines against the in-tree
+  installer's 560. Two installers in one repo, one of them nineteen lines
+  behind, sitting on the only path that can brick a unit, is a footgun. The
+  original is `firmware/tools/fm1_install.py`; use that one.
+- **The "third-party, keep it on the GPL side" warning was a false alarm.**
+  `firmware/tools/fm1_install.py` carries the *identical* copyright line —
+  GPL-3.0-only, © Leo Kuroshita (@kurogedelic), Hügelton Instruments. This
+  author's work is already first-class in this repo, inherited through Dinghy
+  and Felucca (`docs/LICENSE_REGISTER.md`). The repo is **GPL-3.0-only
+  throughout**, so a GPL-3.0 tool under `tools/` was never a boundary problem.
+  The boundary that does exist is `dsp/`, which stays MIT and GPL-free; no
+  Python tool goes near it.
+
+If you want the October copy for archaeology it is in
+`archive/c-temp-2026-10/inst_dbg.py` (git-ignored). **Do not run it.**
