@@ -35,6 +35,14 @@ Licensing is **GPL-3.0-only**, inherited from Dinghy, with `dsp/` deliberately
 MIT and free of GPL code so the engine stays reusable — see
 [LICENSING.md](LICENSING.md).
 
+**Driving the instrument from an agent or a DAW:** start at
+[CAPABILITIES.md](CAPABILITIES.md). It is the contract for anything automating
+the MD-One Bridge — the full command surface with a proven/inferred status on
+every row, the exact Ableton routing recipe, what is saved where, and the hard
+rules. One of those rules protects a **second physical FM-1** on this bench
+that must never be written to, so read it before sending the instrument
+anything.
+
 ## Status
 
 | Layer | State |

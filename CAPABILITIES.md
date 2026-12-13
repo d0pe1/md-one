@@ -1,0 +1,258 @@
+# MD-One Bridge — capabilities for agents
+
+**Audience:** agents driving Ableton Live through LOM-MCP.
+**Scope:** the MD-One Bridge plugin and the MD-One FM-1 firmware. Nothing else in this repo.
+**Last verified:** 2026-12-13.
+
+Read §5 Hard rules before you do anything. One of them protects a second
+physical instrument that this plugin must never touch.
+
+Every claim below carries a status. Treat `INFERRED` as "probably true, nobody
+has checked" and do not report it to a user as fact.
+
+---
+
+## 1. Identity
+
+| | |
+| --- | --- |
+| Device | **FM-1_971** (M-VAVE FM-1, JieLi AC7911B8) |
+| MIDI port | **`MD-One FM-1`** |
+| Patch format | **719 bytes, magic `0xEC`** (`PATCH_MAGIC`, `firmware/firmware/src/drone.c:924`) |
+| Device INFO | proto 1, magic `0xEC`, 3 voices × 64 params, 328 globals |
+| Plugin | **MD-One Bridge**, VST3 + Standalone, audio-effect (`Fx|Analyzer`) |
+| Install path | `C:\Program Files\Common Files\VST3\MD-One Bridge.vst3` |
+| Host track | **`59-Audio`** — an **audio** track, device slot 0 |
+| Plugin parameters | **521** = 520 device controls + `PROGRAM` at plugin index 0 |
+
+**The plugin lives on an audio track and that is correct.** It is built
+`IS_SYNTH FALSE` / `IS_MIDI_EFFECT FALSE` with `NEEDS_MIDI_INPUT TRUE`, so Live
+will not host it on a MIDI track without an instrument in front of it. It
+receives MIDI on an audio track perfectly well — see §3.
+
+There is a second FM-1 on this machine. See §5.
+
+---
+
+## 2. Command surface
+
+| Command | Transport | Channel | Values | Effect | Timing | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| Select slot | **Note On** | **16 only** | note `0..127` = slot; velocity ≥ 64 / < 64 | selects that bank slot and loads its patch | vel ≥ 64 = **now**; vel < 64 = **boundary** | **VERIFIED** 2026-12-13, in Live via LOM: note 3 vel 100 → slot 003; note 7 vel 40 → slot 007 |
+| Select slot | Program Change | any | `0..127` | same as above | boundary (bank page policy) | **VERIFIED** 2026-12-10, on hardware, end to end |
+| Commit policy | CC **102** | any | `0`=now `1`=beat `2`=bar `3`=2 bars `4`=4 bars; higher clamps | sets when later requests land | applies immediately | **VERIFIED** 2026-12-13, bench, remote port |
+| Resend current slot | CC **103** | any | ≥ 64 | re-sends the current slot | current policy | **VERIFIED** 2026-12-13, bench, remote port |
+| Next slot | CC **104** | any | ≥ 64 | slot + 1 | current policy | **VERIFIED** 2026-12-13, bench, remote port |
+| Previous slot | CC **105** | any | ≥ 64 | slot − 1 | current policy | **VERIFIED** 2026-12-13, bench, remote port |
+| Select slot | plugin param `PROGRAM` | — | `0..127` | selects that slot | boundary (bank page policy) | **VERIFIED** 2026-12-13, bench |
+| Edit a device control | plugin param (520 of them) | — | per control | writes the control to the instrument | immediate | **VERIFIED**, pre-existing |
+| Patch dump / load | SysEx on `MD-One FM-1` | — | 719 B, magic `0xEC` | plugin ↔ device only | — | **VERIFIED** |
+| Note On on channels 1–15 | Note On | 1–15 | any | **nothing** — treated as somebody playing | — | **VERIFIED** 2026-12-13, bench |
+| Note Off / velocity 0 | Note Off | 16 | — | **nothing** — not a request | — | **VERIFIED** 2026-12-13, bench |
+| CC 102–105 over the **host** door | CC | any | as above | expected identical to the remote port | as above | **INFERRED** — both doors share `decodeRemote`, but only notes have been exercised through Live |
+| Note timing, now vs boundary, **in Live** | Note On | 16 | velocity | — | — | **INFERRED** — the split is proven in the decoder and on the bench; in Live the bank marker follows the *request*, not the send, so it cannot distinguish them, and the transport was never started |
+| Program change inside a **Live clip** | clip Bank/Sub-Bank/Pgm | — | — | — | — | **VERIFIED-NEGATIVE** — those fields live in the Notes box and are **not in the Live Object Model**. No agent can author one. Use a note. |
+| `MD-One Bridge` as `output_routing_type` | — | — | — | — | — | **VERIFIED-NEGATIVE** — it never appears in `available_output_routing_types`. It is a **channel**. See §3. |
+| Hosting the plugin on a MIDI track | — | — | — | — | — | **INFERRED** negative — it is an audio effect; Live requires an instrument before one on a MIDI track. Not tested. |
+| Bank editing: Fill / Clear / Save / Load / Move | **UI only** | — | — | — | — | **VERIFIED-NEGATIVE by design.** Deliberately unreachable over MIDI: a stray CC mid-set would destroy a bank built before the set. Do not add it without asking. |
+
+### Two doors, one meaning
+
+The same messages arrive by two independent routes, and both call the single
+decoder `fm1::decodeRemote`, so a message means the same thing either way:
+
+- **Host door** — Live's own MIDI, routed to the plugin. This is the primary
+  path and the one an LOM agent uses. See §3.
+- **Remote door** — a loopback MIDI port whose name contains `MD-One Remote`,
+  opened directly by the plugin. The host never sees it.
+
+> **Reliability note on the remote door.** On 2026-12-13 six of its checks
+> failed and then passed with no change to that code path. It is **timing
+> dependent and intermittent, cause unknown**. Prefer the host door.
+
+---
+
+## 3. LOM recipe
+
+### Send any command to the plugin
+
+`MD-One Bridge` is **not** a routing *type*. It is a routing *channel*, and it
+only exists once the type is set to the **host track**. An agent that looks
+only at `available_output_routing_types` will conclude the plugin is
+unreachable and be wrong.
+
+1. Create a MIDI track: `live_set` → `create_midi_track` `[-1]`.
+2. Set `output_routing_type` to the **host track**:
+   `display_name = "59-Audio"` (category 4). Pass the object, not a string —
+   `{"$path": "live_set tracks <n> available_output_routing_types <i>"}`.
+3. Set `output_routing_channel` to **`16-MD-One Bridge`**. The channel list for
+   that track is `1-MD-One Bridge` … `16-MD-One Bridge` (plus `1-kHs Limiter`).
+   There is no `Track In`, because the host is an audio track.
+4. Write notes into a clip on that track:
+   `add_new_notes` with `{"$new": "Live.Clip.MidiNoteSpecification",
+   "kwargs": {"pitch": <slot>, "start_time": 0, "duration": 0.5,
+   "velocity": 100}}`.
+
+**`pitch` is the slot. `velocity` is the timing.** ≥ 64 loads now, < 64 waits
+for the commit boundary. The track's output channel is what makes it channel
+16; the note's own channel is irrelevant and is rewritten by Live.
+
+### Without starting the transport
+
+Firing a Session clip starts Live's **global transport**, which starts every
+externally synced box on this rig. See §5. To exercise the path without that:
+
+1. Set the track's `input_routing_type` to an **existing** loopback port.
+2. Set `current_monitoring_state` to `0` (In).
+3. Play notes into that port from outside Live. They pass through live.
+
+This is how §2's note rows were verified.
+
+### Automatable plugin parameters
+
+Live exposes only **configured** VST3 parameters to the LOM. On the current set
+`lom_children` on the device returns **2**:
+
+- `Device On`
+- `V1 F1 CUT`
+
+`PluginDevice.get_parameter_names(begin, end)` returns all **521**, but naming
+one does not make it readable or writable through the LOM.
+
+**`PROGRAM`** (plugin index 0, parameter id `program`) is the slot selector.
+It is **not configured** by default, so it has **no automation lane and cannot
+be read or set over the LOM** until somebody adds it by hand with Live's
+Configure button. There is no LOM call that configures a parameter.
+
+> **Do not use `V1 F1 CUT` to detect a slot change.** Selecting a slot calls
+> `requestLiveLoad` and never touches published parameters. A null reading
+> there means nothing.
+
+To observe a slot change, read the BANK page's row marker in the plugin editor
+(`is_editor_open` is writable over the LOM), or ask the user.
+
+---
+
+## 4. State & persistence
+
+| What | Where | Notes |
+| --- | --- | --- |
+| **The bank** (128 slots) | inside the `.als` | plugin state, per project. Not a file. |
+| Held project patch | inside the `.als` | 719 B image + its name, restored by `setStateInformation` |
+| Patch library | `C:\Users\<user>\Documents\MD-One\Patches\` | `.mdpatch` files, plus `.e8`/`.ea`/`.eb` migration siblings |
+| Parameter descriptor cache | `C:\Users\<user>\Documents\MD-One\device-profile.mdprofile` | rewritten by the plugin on connect |
+| The live patch | **on the device, in flash** | one patch. The device has no library. |
+| Bridge log | **memory only** | not written to disk. Read it in the plugin's drawer. |
+
+### Migrations
+
+The format has moved `e7 → e8 → ea → eb → ec`. Each step has a migration script
+under `tools/`, each with a self-test in the gate:
+
+```
+fm1_patch_e7_to_e8   fm1_patch_e8_to_ea   fm1_patch_ea_to_eb   fm1_patch_eb_to_ec
+```
+
+**The chain ends at `ec` (719 bytes).** Any document or agent describing 709 B /
+`0xEB`, or 691 B / `0xE8`, as what this firmware wants is reading from an
+earlier state of the world. 691 B / `0xE7` **is** correct for the *stock*
+M-VAVE firmware and appears legitimately in `docs/dsp/HOST_CONTROL.md`.
+
+Migrations were run across the library on 2026-12-02. They could not reach
+patch state embedded **inside** `.als` project files.
+
+### Backups and restore
+
+Patches are plain files; copy the `Patches` folder. A patch pulled off the
+device round-trips byte for byte — the gate asserts 0 of 719 bytes differing.
+**Flashing firmware is a separate, dangerous operation. See §5.**
+
+---
+
+## 5. Hard rules
+
+1. **Never write to `FM-1_7700`.** There are two FM-1 units on this machine.
+   `FM-1_971` on port `MD-One FM-1` belongs to this project. **`FM-1_7700` on
+   port `R'LYEH FM-1` belongs to R'LYEH** and must never be written to. Before
+   any write, pin the unit explicitly — the installer's `--info` must say
+   `FM-1_971`. Never flash either unit without asking.
+   **Track `58-MIDI` in the current set has its output set to `R'LYEH FM-1/Ch. 1`.
+   Do not send anything to that track.**
+2. **Never overwrite the user's presets.** Write new files. The patch library is
+   the only copy of sounds a person made.
+3. **No virtual MIDI port create/destroy while Live is running.** Creating and
+   destroying a port makes Live tear down and re-enumerate its WinMM/WDM MIDI
+   subsystem; a failed close strands a handle and Live faults the next time it
+   touches that subsystem. This is the best-supported explanation for two Live
+   crashes on 2026-12-12/13. If you need a port, **create it once and hold it**.
+   Use existing ports in preference.
+4. **Do not fire Session clips without the user's explicit OK.** Firing a clip
+   starts Live's global transport, which starts every externally clocked box on
+   this rig. Use the no-transport recipe in §3 instead.
+5. **Gateway tracks are untouchable.** Do not route to, retarget or modify them.
+6. **Do not route notes to the `TR Command` track.** Another agent's note log
+   depends on it staying clean.
+7. **Do not add bank editing to the MIDI surface** (Fill, Clear all, Save, Load,
+   Move). It is absent on purpose; see §2.
+8. **Check the transport is stopped** before any structural call. Device and
+   track changes block Live's main thread ~0.2–0.3 s each and can shift delay
+   compensation, which desynchronises externally clocked gear.
+9. **Remove temporary tracks and clips** you created, unless the user says to
+   keep them.
+
+---
+
+## 6. Diagnostics
+
+### `HOLD PROJECT` and the held banner
+
+```
+"Chordster 2" is HELD and has not been sent. 719 bytes.
+```
+
+**This is a mode working, not a fault.** `HOLD PROJECT` means the project keeps
+its own patch and the instrument is left alone. The banner says so every time.
+Do **not** report it as "Send is broken". Pressing **Send** pushes the held
+patch; **Follow device** discards it and tracks the instrument instead.
+
+### A refusal, when the instrument turns a patch away
+
+`Fm1Bridge::doLoad` refuses a patch whose size or magic does not match the
+firmware. Since 2026-12-13 the reason is appended to the held banner:
+
+```
+"X" is HELD and has not been sent. 691 bytes.
+  The instrument refused it -- this patch is 691 bytes, the firmware wants 719 -- refused
+```
+
+Before that change the refusal existed only in the in-memory log, and the
+symptom was a Send button that appeared to do nothing. If you see this banner,
+the patch came from another firmware — see §4 Migrations. **Other refusal paths
+still log only.**
+
+### Connection state
+
+The header reads `MD-ONE  ● LIVE` when the device is connected, and carries the
+current patch name. The BANK page shows `<filled> / 128` and marks the
+last-requested slot with a left-edge accent bar — that marker follows the
+**request**, not the send.
+
+### Logs
+
+The Bridge log is **in memory only**; open the plugin's drawer to read it.
+Nothing is written to disk. Live's own crash reports are minidumps under
+`%APPDATA%\Ableton\Live Reports\Usage\*.crashlog`.
+
+---
+
+## 7. Open questions / backlog
+
+| Item | State |
+| --- | --- |
+| **Fix 2 — migrate-on-load** | **BACKLOG, conditional.** When `setStateInformation` restores a patch from an older format, warn and offer a one-click migration. **Never silently rewrite** — a project file is the only copy of a sound somebody made. Ships **only if a real pre-Dec-2 set actually turns up**; no such set has been produced. |
+| **The template bank is empty** | **Open.** The current default template carries `0 / 128`. Slot selection works and moves the marker, but there is nothing in the slots to load, so nothing reaches the instrument. Filling it is the user's call; it is saved in the `.als`, so it must be filled and then saved. |
+| **Now-vs-boundary in Live** | **INFERRED.** Needs the transport running and a detector that distinguishes request from send. The bank marker cannot. |
+| **CC 102–105 through the host door** | **INFERRED.** Shares a decoder with the proven path; never exercised through Live. |
+| **Remote-port intermittency** | **Open.** Six checks failed then passed with no change to that path. Timing dependent, cause unknown. |
+| **Other `doLoad` refusal paths** | **BACKLOG.** Only the held-banner path surfaces a reason; the rest still log only. |
+| **Live crash attribution** | **Best-supported, not proven.** Both faults were inside Live's own executable on the WinMM/WDM MIDI layer, with both plugins absent from the faulting stacks. Stack scanning was unsymbolised. See rule 3. |

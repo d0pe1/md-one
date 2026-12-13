@@ -115,6 +115,23 @@ field this host does not know about, and every offset after it is wrong.
 
 This is the part that is new, and the reason this document exists.
 
+> **A CLIP CANNOT DO THIS. Corrected 2026-12-13.**
+>
+> The diagram below says "ClyphX / a clip". The clip half is wrong and was
+> never tested. A Live clip *can* hold a program change — Bank/Sub-Bank/Pgm
+> in the Notes box — but those fields are **not in the Live Object Model at
+> all**, so nothing but a human hand can put one there. Every property of a
+> real `Clip` was enumerated against a running Live to confirm it.
+>
+> **A note on channel 16 is the route that works from a clip**, and it is the
+> primary path now: note number is the slot, velocity ≥ 64 loads now and
+> below waits for the commit boundary. Verified in Live on 2026-12-13.
+> See `CAPABILITIES.md` §2–3.
+>
+> Program change still works exactly as described below, and remains the
+> right route for a hardware sequencer on the DIN chain — the firmware is
+> the only thing that sees those.
+
 **The device cannot answer a program change by itself.** It has one patch in
 flash. The library lives in the plugin. So the device reports the number and
 waits.

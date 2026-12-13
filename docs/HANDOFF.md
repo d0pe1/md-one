@@ -152,8 +152,16 @@ verified. **Write the migration in the same session as the bump.**
 
 This is the headline of 2026-12-10 and the feature the 0xEC bump was for.
 
+> **Still true, but no longer the primary path. Corrected 2026-12-13.**
+> "a clip" below is wrong: Live's clip Bank/Sub-Bank/Pgm fields are not in
+> the Live Object Model, so nothing but a hand can author one. A **note on
+> channel 16** is how a preset change gets into a clip — note = slot,
+> velocity ≥ 64 now / below at the boundary — verified in Live on
+> 2026-12-13. See `CAPABILITIES.md`. Program change remains correct for a
+> hardware sequencer on the DIN chain.
+
 ```
-ClyphX / a clip   Program Change n on the MD-One FM-1 port, any channel
+ClyphX / a sequencer   Program Change n on the MD-One FM-1 port, any channel
      |
      v
  firmware         49 PC [program, channel] -- unsolicited; the box has no

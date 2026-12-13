@@ -56,7 +56,7 @@ arrives. Automate on channels 5–7; use 16 for a knob box.
 docs/dsp/HOST_CONTROL.md §2 has the full write-up.
 
 What CC still cannot do, and what SysEx is therefore for: a patch dump or
-load (691 bytes, and it needs to be atomic), the sub-step `fine[]` fraction
+load (719 bytes at magic `0xEC`, and it needs to be atomic), the sub-step `fine[]` fraction
 that 7 bits cannot carry, and a **descriptor dump** — the device reporting
 its own parameter table so a host never hardcodes an index, what each step of
 an enumeration is *called*, and what each position of a numeric control is

@@ -2,14 +2,30 @@
 //
 // MIDI REMOTE CONTROL, ON A PORT OF ITS OWN.
 //
-// WHY NOT THE HOST'S MIDI GRAPH. The Bridge is an audio-effect insert
-// (IS_SYNTH FALSE, NEEDS_MIDI_INPUT FALSE) sitting on a return track whose
-// latency is hand-tuned, and docs/MD-ONE-BRIEF.md argues at length against
-// putting it in Live's MIDI graph: changing a plugin's I/O configuration
-// moves delay compensation, and on this rig a PDC change desynchronises
-// every externally clocked box on the bench.
+// WHY A PORT OF ITS OWN, WHEN THE HOST'S MIDI GRAPH ALSO WORKS.
 //
-// None of that applies here, because this opens a MIDI input DIRECTLY --
+// SUPERSEDED, 2026-12-13. This comment used to say the Bridge was
+// NEEDS_MIDI_INPUT FALSE and that the host's MIDI graph was closed to it,
+// because accepting MIDI would move delay compensation and a PDC change
+// desynchronises every externally clocked box on this bench. Both halves
+// turned out to be wrong, and leaving them here would send the next reader
+// down a route that was never blocked:
+//
+//   - the plugin is NEEDS_MIDI_INPUT TRUE (plugin/CMakeLists.txt), and
+//   - it reports latency_in_samples 0 in Live, so nothing moved. The PDC
+//     fear was reasonable and did not survive measurement.
+//
+// The host door is now the PRIMARY route and the one an agent scripts:
+// a note on channel 16 from any track whose output is "16-MD-One Bridge".
+// Verified in Live on 2026-12-13. See CAPABILITIES.md.
+//
+// This port still earns its place as the door that does NOT depend on the
+// host: no MIDI track, no routing, no bus, nothing to wire up in the DAW,
+// and it works when the plugin is not in a session at all. It is also,
+// honestly, the less reliable of the two -- see the intermittency note in
+// CAPABILITIES.md §2.
+//
+// It opens a MIDI input DIRECTLY --
 // the same thing Fm1Bridge already does for the instrument's own port. The
 // host never sees it. No MIDI track, no routing, no bus, no PDC, nothing
 // for the user to wire up in the DAW at all.
