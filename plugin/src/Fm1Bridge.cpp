@@ -2,6 +2,8 @@
 
 #include "Fm1Bridge.h"
 
+#include "Fm1UnitPick.h"
+
 #include <algorithm>
 
 namespace fm1
@@ -613,7 +615,9 @@ bool Fm1Bridge::doHello()
     if (! askIdentity (who, 800))
         return false;
 
-    if (who != juce::String (kExpectedProduct))
+    // The rule itself lives in Fm1UnitPick, where the gate can reach it
+    // without a device: trimmed, case-insensitive, and NOT a prefix match.
+    if (! isExpectedUnit (who.toStdString(), kExpectedProduct))
     {
         foreignIdentity = who;
         logLine ("identity: " + who + " -- not an MD-One (" + kExpectedProduct

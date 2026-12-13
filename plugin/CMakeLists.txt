@@ -128,6 +128,7 @@ target_sources(MDOneBridge PRIVATE
     src/PluginProcessor.cpp
     src/PluginEditor.cpp
     src/Fm1Bridge.cpp
+    src/Fm1UnitPick.cpp
     src/Fm1Remote.cpp
     src/Fm1Librarian.cpp
     src/Fm1Bank.cpp
@@ -194,6 +195,7 @@ target_sources(mdone_automation_test PRIVATE
     src/PluginProcessor.cpp
     src/PluginEditor.cpp
     src/Fm1Bridge.cpp
+    src/Fm1UnitPick.cpp
     src/Fm1Remote.cpp
     src/Fm1Librarian.cpp
     src/Fm1Bank.cpp
@@ -224,7 +226,7 @@ target_link_libraries(mdone_automation_test PRIVATE
 juce_add_console_app(mdone_device_probe PRODUCT_NAME "mdone_device_probe")
 target_sources(mdone_device_probe PRIVATE tests/device_probe.cpp src/Fm1Bridge.cpp
                                       src/Fm1Librarian.cpp
-    src/Fm1Bank.cpp src/Fm1DeviceProfile.cpp)
+    src/Fm1Bank.cpp src/Fm1DeviceProfile.cpp src/Fm1UnitPick.cpp)
 target_compile_definitions(mdone_device_probe PRIVATE
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0)

@@ -155,6 +155,16 @@ run "fm1_pc_test selftest (no device)" \
 run "fm1_install selftest (no device)" \
     python3 "$R/firmware/tools/fm1_install.py" --selftest
 
+# WHICH INSTRUMENT, with two FM-1s on the bench belonging to two projects.
+# Deliberately free of JUCE so it needs no plugin host, no DAW and no device:
+# a bare g++ and the gate can run every case that is miserable to arrange on
+# a bench -- a second MD-One, a flash part that lies about its ID, two units
+# claiming the same ID, a saved unit left at home.
+run "unit identity and pick selftest (no device)" \
+    bash -c 'g++ -std=c++17 -O1 -Wall -Wextra -o "$1/unitpick" \
+                 "$2/plugin/src/Fm1UnitPick.cpp" "$2/plugin/tests/unitpick_selftest.cpp" \
+             && "$1/unitpick"' _ "$W" "$R"
+
 # --- 5. the firmware -------------------------------------------------------
 stage "firmware"
 PKG=$R/firmware/build/dinghy.fwsc
