@@ -71,6 +71,19 @@ public:
         Status       status = Status::stopped;
         juce::String detail;                // one sentence a person can act on
         juce::String portName;
+
+        // WHY THE LAST WRITE WAS TURNED AWAY, in words, or empty.
+        //
+        // doLoad refuses a patch whose size or magic does not match this
+        // firmware, and until this existed it did so through logLine() ALONE.
+        // Nobody reads a log they have no reason to open, so the only symptom
+        // was the Send button appearing to do nothing -- which reads as a
+        // broken button rather than as a patch from another firmware, and
+        // sends the reader looking in entirely the wrong place.
+        //
+        // Cleared by the next load that passes the checks, so it describes
+        // the current situation rather than accumulating history.
+        juce::String loadRefusal;
         DeviceInfo   info;
 
         bool                 patchValid = false;

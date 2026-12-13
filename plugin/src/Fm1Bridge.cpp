@@ -654,23 +654,39 @@ bool Fm1Bridge::doLoad (const std::vector<uint8_t>& patch, bool live, uint8_t co
     // gives: a patch of the right length from another firmware is the failure
     // that loads cleanly and sounds wrong, and the magic is what separates it
     // from a patch that belongs here.
+    // EVERY REFUSAL NOW LEAVES A MARK THE UI CAN SHOW.
+    //
+    // The log keeps the exact words it always had, so anything that reads it
+    // still works. What is new is that the same sentence is put where a person
+    // who has just pressed Send will actually meet it. A refusal nobody can
+    // see is indistinguishable from a button that does nothing, and that
+    // misreading sends the reader hunting through the wrong half of the system.
+    auto refuse = [this] (const juce::String& why)
+    {
+        logLine ("load: " + why);
+        const juce::ScopedLock sl (lock);
+        state.loadRefusal = why;
+        return false;
+    };
+
     if (! nfo.valid)
-    {
-        logLine ("load: no INFO yet; refusing to write");
-        return false;
-    }
+        return refuse ("no INFO yet; refusing to write");
+
     if (static_cast<int> (patch.size()) != nfo.bytes)
-    {
-        logLine ("load: this patch is " + juce::String ((int) patch.size())
-                 + " bytes, the firmware wants " + juce::String (nfo.bytes) + " -- refused");
-        return false;
-    }
+        return refuse ("this patch is " + juce::String ((int) patch.size())
+                       + " bytes, the firmware wants " + juce::String (nfo.bytes) + " -- refused");
+
     if (patch[0] != static_cast<uint8_t> (nfo.magic))
+        return refuse ("this patch was written by format 0x"
+                       + juce::String::toHexString (patch[0]).toUpperCase() + ", this firmware is 0x"
+                       + juce::String::toHexString (nfo.magic).toUpperCase() + " -- refused");
+
+    // Past the checks, so whatever was wrong before no longer is. Clearing it
+    // here rather than on the next failure keeps the banner describing the
+    // present rather than nursing a grievance from ten minutes ago.
     {
-        logLine ("load: this patch was written by format 0x"
-                 + juce::String::toHexString (patch[0]).toUpperCase() + ", this firmware is 0x"
-                 + juce::String::toHexString (nfo.magic).toUpperCase() + " -- refused");
-        return false;
+        const juce::ScopedLock sl (lock);
+        state.loadRefusal.clear();
     }
 
     // THE THIRD BYTE IS PRESENT OR IT IS NOT, and that is what the device

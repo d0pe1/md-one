@@ -2973,8 +2973,21 @@ public:
     {
         sendBtn.setEnabled (s.status == fm1::Fm1Bridge::Status::connected
                             && ! proc.projectPatch().empty());
-        const auto t = "\"" + proc.projectPatchName() + "\" is HELD and has not been sent. "
-                     + String ((int) proc.projectPatch().size()) + " bytes.";
+        auto t = "\"" + proc.projectPatchName() + "\" is HELD and has not been sent. "
+               + String ((int) proc.projectPatch().size()) + " bytes.";
+
+        // AND WHY IT DID NOT GO, when the instrument turned it away.
+        //
+        // Held is a mode, not a fault -- this bar says so every time the
+        // project keeps its own patch. But if somebody presses Send and the
+        // instrument refuses the patch for its size or its format, the bar
+        // used to go on saying exactly the same sentence, and the refusal
+        // existed only in a log with no reason to be open. The symptom was a
+        // button that appeared to do nothing, which is a far worse thing to
+        // chase than "this patch came from another firmware".
+        if (s.loadRefusal.isNotEmpty())
+            t += "  The instrument refused it -- " + s.loadRefusal;
+
         if (t != text)
         {
             text = t;
