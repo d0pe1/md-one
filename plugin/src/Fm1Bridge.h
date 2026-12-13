@@ -362,6 +362,10 @@ private:
 
     juce::CriticalSection rxLock;
     std::deque<std::vector<uint8_t>> rx;    // inner sysex bodies, ID included
+    // THE IDENTITY REPLY, AND NOTHING ELSE. It is the vendor's dialect, so
+    // parseFrame cannot read it and it must not reach the code that calls
+    // parseFrame. Short by design: it holds one answer to one question.
+    std::deque<std::vector<uint8_t>> idRx;
     juce::WaitableEvent rxReady { false };
 
     std::unique_ptr<juce::MidiInput> midiIn;

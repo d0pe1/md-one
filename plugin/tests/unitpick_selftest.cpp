@@ -288,6 +288,59 @@ int main()
                r.kind != Pick::bind);
     }
 
+    // ----------------------------------------------------------------------
+    // THE IDENTITY REPLY, AS THE INSTRUMENT ACTUALLY SENDS IT.
+    //
+    // Captured from FM-1_971 on 2026-12-13, immediately after the flash, with
+    // mido: 39 bytes, F0 and F7 already stripped, which is exactly what
+    // juce::MidiMessage::getSysExData hands the bridge.
+    //
+    // THIS IS NOT A CONSTRUCTED FIXTURE and that is the point. The parse it
+    // replaces was written against an assumed shape -- F0 ... F7 -- that no
+    // byte on this bench ever had. It compiled, it was reviewed, it was
+    // believed, and on hardware it refused the one instrument it was supposed
+    // to let through. A fixture invented from the same assumption would have
+    // agreed with it.
+    std::cout << "\n== the identity reply, captured from the unit\n";
+    {
+        const uint8_t wire[] = {
+            0x00, 0x32, 0x45, 0x58, 0x01, 0x00, 0x00, 0x23, 0x4D, 0x5A,
+            0x44, 0x79, 0x15, 0x67, 0x4D, 0x18, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x03 };
+        constexpr size_t kWire = sizeof (wire);
+
+        check ("the real reply, unframed, reads as FM-1_971",
+               identityFromReply (wire, kWire) == "FM-1_971");
+
+        // And framed, because fm1_install.py and a packet capture keep F0/F7.
+        std::vector<uint8_t> framed { 0xF0 };
+        framed.insert (framed.end(), wire, wire + kWire);
+        framed.push_back (0xF7);
+        check ("the same reply with F0/F7 still reads as FM-1_971",
+               identityFromReply (framed.data(), framed.size()) == "FM-1_971");
+
+        check ("and it is the unit we expect",
+               isExpectedUnit (identityFromReply (wire, kWire), "FM-1_971"));
+
+        // A frame of ours is not an identity reply. If it were read as one
+        // the gate would pass on our own traffic.
+        const auto hello = buildFrame (cmdHello);
+        check ("one of our own frames is not an identity",
+               identityFromReply (hello.data(), hello.size()).empty());
+
+        check ("a truncated reply is refused",
+               identityFromReply (wire, kWire - 1).empty());
+        check ("an empty buffer is refused", identityFromReply (wire, 0).empty());
+        check ("a null buffer is refused", identityFromReply (nullptr, 39).empty());
+
+        // R'LYEH's unit answers the same question with a different name, and
+        // that single byte difference is the whole safety property.
+        std::vector<uint8_t> other (wire, wire + kWire);
+        check ("a reply that is not ours does not pass the expected-unit test",
+               ! isExpectedUnit ("FM-1_7700", "FM-1_971"));
+    }
+
     std::cout << '\n'
               << (failures == 0 ? "all passed" : std::to_string (failures) + " FAILED")
               << '\n';

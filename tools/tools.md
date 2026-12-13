@@ -4,6 +4,18 @@ Every script or small program written for this repo lives under `tools/` and get
 probes too, so the next person can find what was measured and how. Columns: **Kind** = `reusable` (run it again)
 or `one-time` (kept as a record of an investigation, may not build against today's tree).
 
+## In-tree, reusable
+
+These are run against a real instrument or in the gate, and are maintained.
+
+| Tool | Kind | What it does |
+|---|---|---|
+| `fm1_bridge.py` | reusable | The reference host for the `BR_*` bridge protocol: `info`, `dump`, `load`, `verify`, `watch`, `bench`, `save`, `describe`, `get`, `set`. `bench --selftest` parses a synthetic telemetry frame with no device and is run by the gate. Defaults to `--port MD-One` so another FM-1 on the same bench cannot be written to by accident. Since 2026-12-13 `info` also prints the unit's flash UID and the USB serial it folds to, which is the only line that tells two FM-1s apart. |
+| `fm1_pc_test.py` | reusable | Places a program change a given number of milliseconds past a bar line and checks the pulse/remainder split. `--selftest` in the gate. |
+| `fm1_patch_*_to_*.py` | reusable | One patch-format migration each, walking a synthetic image of its own old format. Each has a `--selftest` in the gate — they are run **once**, by somebody who has just flashed a firmware that will not load their library, and there is no second attempt if one is wrong. |
+
+The installer lives in `firmware/tools/fm1_install.py`, not here; see the note at the end of this file.
+
 ## from-c-temp-2026-10/: rescued from `C:\temp` on 2026-12-13
 
 Written Oct 2026 during the FM-1 DSP and protocol work, left in `C:\temp`, then moved here. All are **one-time**:

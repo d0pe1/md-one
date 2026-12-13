@@ -115,6 +115,22 @@ inline std::vector<uint8_t> buildFrame (uint8_t cmd) { return buildFrame (cmd, n
 // mail -- the M-UPGRADE updater shares this port -- and is left alone.
 bool parseFrame (const uint8_t* sysex, size_t n, uint8_t& cmd, std::vector<uint8_t>& body);
 
+// THE UNIT'S OWN NAME FOR ITSELF -- "FM-1_971" -- out of the Felucca identity
+// reply. NOT one of our frames: it carries the vendor's 00 32 45 and unpacks
+// to 34 bytes headed 00 59 11, which is why parseFrame cannot see it and why
+// this lives beside parseFrame rather than inside it.
+//
+// IT TAKES THE BYTES EITHER WAY, framed or not, and that is the whole reason
+// it exists here. This parse first shipped inside Fm1Bridge.cpp demanding
+// F0 ... F7, while every byte reaching it came from juce::MidiMessage with
+// the framing already stripped -- so it could not match, the gate it guarded
+// rejected the correct instrument, and nothing in the build could tell,
+// because a static function in a JUCE translation unit is a function no test
+// can reach. Here the gate reaches it with no device and no plugin host.
+//
+// Empty string means "that was not an identity reply".
+std::string identityFromReply (const uint8_t* sysex, size_t n);
+
 // What the device says about itself. NO FIELD HERE IS EVER ASSUMED: the patch
 // layout, its size and the parameter counts all come from this reply.
 struct DeviceInfo

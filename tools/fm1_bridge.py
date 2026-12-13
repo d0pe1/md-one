@@ -54,6 +54,35 @@ R_DESC, R_PARAM = 0x47, 0x48
 
 T_CLEAR = 0x01                   # zero the peaks AFTER sampling them
 
+
+def uid_of(b):
+    """The 16-byte flash UID out of an INFO body, or None if it has none.
+
+    ALL ONE BYTE IS THE FAILURE THE PART DOES NOT REPORT. A flash without the
+    0x4B command answers all 0xFF or all 0x00 and sets no error, so a value
+    that never varies is not an identity and is refused here rather than
+    shown to somebody as one. The firmware makes the same check before it
+    remembers the UID at all (platform.c, fm1_uid_remember).
+    """
+    if len(b) < 28:
+        return None
+    u = bytes(b[12:28])
+    return None if len(set(u)) == 1 else u
+
+
+def usb_serial_from_uid(uid):
+    """The string Windows shows in Device Manager, from the raw UID.
+
+    TWELVE BYTES, NOT SIXTEEN, and the first four XORed with the last four.
+    The USB serial is a FOLD of the UID, not the UID -- see usb.c
+    usb_serial_set. Repeated here so this tool prints the exact string a
+    person can read off the device's PnP instance path and compare, instead
+    of a second spelling of the same number that only looks wrong.
+    """
+    if not uid:
+        return None
+    return "".join("%02X" % (uid[k] ^ (uid[12 + k] if k < 4 else 0)) for k in range(12))
+
 FEAT_PARAM = 0x01                # DESCRIBE / PARAM_GET / PARAM_SET are there
 FEAT_ENUM = 0x02                 # 04 ESET label sets, and a descriptor revision
 FEAT_UNIT = 0x04                 # 05 VSET value sets: what a position is WORTH
@@ -474,6 +503,13 @@ class Bridge:
             # it, so an instrument that predates it reports 0 -- which a host
             # reads as "cannot validate a cache, walk it".
             "rev": (b[10] | (b[11] << 8)) if len(b) > 11 else 0,
+            # THE FLASH PART'S FACTORY UID, 16 bytes, appended after the
+            # descriptor revision. A firmware that predates it sends 12 bytes
+            # and reports None, which is not a fault: it is every build
+            # before 2026-12-13, and the only way to tell two of those apart
+            # is still the port name.
+            "uid": uid_of(b),
+            "serial": usb_serial_from_uid(uid_of(b)),
         }
 
     def describe(self, block=None, inst=None):
@@ -2112,6 +2148,16 @@ def main():
         print("  bridge protocol %d, patch magic 0x%02X" % (nfo["proto"], nfo["magic"]))
         print("  %d voices, %d params each, %d globals, %d bytes a patch"
               % (nfo["voices"], nfo["params"], nfo["globals"], nfo["bytes"]))
+        # WHICH INSTRUMENT, not which build. Everything above is the same on
+        # every FM-1 running this firmware; this is the only line that tells
+        # two of them apart, and it is checkable -- the serial is the string
+        # Windows shows for the device.
+        if nfo["uid"]:
+            print("  unit %s  (flash UID %s)"
+                  % (nfo["serial"], nfo["uid"].hex().upper()))
+        else:
+            print("  unit: this firmware reports no UID -- units can only be "
+                  "told apart by port name")
         if nfo["feat"] & FEAT_PARAM:
             print("  %d parameter blocks, addressed as (block, instance, control)"
                   % nfo["blocks"])

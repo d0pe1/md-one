@@ -102,9 +102,25 @@ firmware**, and survives a reflash.
 > PnP container where the second never gets a MIDI endpoint. MD-One sets one,
 > and so does R'LYEH.
 
-**The plugin still cannot see it.** The UID is not in the SysEx identity reply,
-and a MIDI port name does not carry a USB serial on any host this runs on.
-Putting it in the reply is a firmware change and therefore a flash. See §7.
+**The plugin can now see it, as of the 2026-12-13 flash.** The UID is appended
+to our own `BR_R_INFO` reply — not to the Felucca identity reply, which is the
+vendor's format and the recovery path; see §7. A MIDI port name still does not
+carry a USB serial on any host this runs on, so this reply is the only way the
+plugin learns which box it is talking to.
+
+Measured on FM-1_971 immediately after that flash:
+
+| | |
+| --- | --- |
+| raw UID, 16 bytes from flash `0x4B` | `415035443333361500F1D95C0720B978` |
+| folded to 12, as `usb.c` folds it | `46708C3C3333361500F1D95C` |
+| what Windows shows for the device | `46708C3C3333361500F1D95C` |
+
+The fold is the check, and it is one a person can redo by hand: the first four
+bytes are XORed with the last four and the middle eight pass through —
+`41^07=46`, `50^20=70`, `35^B9=8C`, `44^78=3C`. Three paths that do not share
+code agree on the result: the firmware's own read of the part, the host fold in
+`tools/fm1_bridge.py`, and the plugin's `usbSerialFromUid`.
 
 **Observed, 2026-12-13:** ports enumerated as `MD-One FM-1`, `R'LYEH FM-1` and
 `R'LYEH FM-1 #2`, distinct and correctly labelled. No swapped or stale name has
@@ -341,8 +357,8 @@ Nothing is written to disk. Live's own crash reports are minidumps under
 | **CC 102–105 through the host door** | **INFERRED.** Shares a decoder with the proven path; never exercised through Live. |
 | **Remote-port intermittency** | **Open.** Six checks failed then passed with no change to that path. Timing dependent, cause unknown. |
 | **Other `doLoad` refusal paths** | **BACKLOG.** Only the held-banner path surfaces a reason; the rest still log only. |
-| **SAFETY-1 — the Bridge pins the unit** | **IMPLEMENTED 2026-12-13, INFERRED until the bench run.** `doHello` reads the identity before anything is written and accepts only `FM-1_971`; everything else is named and let go of. Covered by the gate without a device (`unitpick_selftest`: R'LYEH refused, stock refused, silence refused, no prefix match). **Not yet exercised against hardware.** The one thing to check first on the bench: that a *running* unit answers the identity query — `ota_service()` says it does, and that has been read, not run. |
-| **SAFETY-2 — `--expect` is compulsory with two units** | **IMPLEMENTED 2026-12-13, INFERRED until the bench run.** `fm1_install.py` refuses an install when more than one FM-1 is present and `--expect` was not given, before reading the package and before opening a port. Covered by `fm1_install.py --selftest` in the gate. Its unit counting strips the host's running index, and **must** require whitespace to do it: "FM-1" ends in a digit, so a careless pattern turns `MD-One FM-1` into `MD-One FM-`, counts one instrument as two, and refuses a legitimate install. That bug was written and caught by the new test. |
-| **Picking between two MD-Ones** | **PARTLY IMPLEMENTED.** The decision layer exists and is tested (`fm1::pickUnit`, 33 checks, no device): a saved unit that is absent is reported rather than silently replaced, two indistinguishable units are referred to a person, degenerate and duplicate UIDs are not treated as identities, and one unit with nothing saved binds exactly as before. **Not yet wired:** the search loop still binds to the first verified MD-One, the choice is not persisted in the `.als`, and there is no picker in the UI. Wiring it means handshaking every candidate on every scan rather than stopping at the first answer — more port traffic, on the behaviour implicated in this week's Live crashes — so it wants deliberate design. |
-| **The UID is not in the identity reply** | **BACKLOG, needs a flash.** The per-unit key exists on the device and is already used for the USB serial, but the plugin cannot see it: it is absent from the SysEx identity reply, and a MIDI port name carries no USB serial on any host this runs on. Until a firmware change ships it, every selection path falls back to the port name, used **only** to tell apart units already verified as MD-Ones. |
+| **SAFETY-1 — the Bridge pins the unit** | **VERIFIED on hardware 2026-12-13.** `doHello` reads the identity before anything is written and accepts only `FM-1_971`. Checked by running `mdone_device_probe` against FM-1_971 with R'LYEH's FM-1 attached on the same bench: it connects to `MD-One FM-1`, mirrors a 719-byte patch and walks 520 descriptors, and never writes to the other port. **The bench run earned its keep.** The first run REFUSED the correct instrument: `handleIncomingMidiMessage` dropped every SysEx not carrying `7D 4D 31`, and the identity reply is the vendor's `00 32 45` — so the answer was thrown away before anything could read it — while the parse demanded `F0 … F7` framing that `juce::MidiMessage` had already stripped. Two faults, both invisible to a test, because the parse was a `static` in a JUCE translation unit that nothing without a device could reach. The parse now lives in `Fm1Protocol` as `identityFromReply`, takes the bytes framed or not, and is pinned by the gate against the 39 bytes captured from the instrument itself. |
+| **SAFETY-2 — `--expect` is compulsory with two units** | **VERIFIED on hardware 2026-12-13.** `fm1_install.py` refuses an install when more than one FM-1 is present and `--expect` was not given, before reading the package and before opening a port. Exercised for real: with both `MD-One FM-1` and `R'LYEH FM-1` enumerated, `--info --port "MD-One FM-1"` reported `FM-1_971  [running]`, and the install ran with `--expect FM-1_971` and finished `done: the FM-1 runs FM-1_971`. R'LYEH's unit was attached throughout and was never opened or written. Its unit counting strips the host's running index, and **must** require whitespace to do it: "FM-1" ends in a digit, so a careless pattern turns `MD-One FM-1` into `MD-One FM-`, counts one instrument as two, and refuses a legitimate install. That bug was written and caught by the new test. |
+| **Picking between two MD-Ones** | **PARTLY IMPLEMENTED.** The decision layer exists and is tested (`fm1::pickUnit`, 58 checks, no device): a saved unit that is absent is reported rather than silently replaced, two indistinguishable units are referred to a person, degenerate and duplicate UIDs are not treated as identities, and one unit with nothing saved binds exactly as before. **Not yet wired:** the search loop still binds to the first verified MD-One, the choice is not persisted in the `.als`, and there is no picker in the UI. Wiring it means handshaking every candidate on every scan rather than stopping at the first answer — more port traffic, on the behaviour implicated in this week's Live crashes — so it wants deliberate design. |
+| **The unit reports its own UID** | **VERIFIED on hardware 2026-12-13.** The flash UID is appended to our own `BR_R_INFO`, which grew 12 → 28 bytes under its append-only convention; `BR_PROTO` did not move and a firmware without it still parses. **Deliberately NOT in the Felucca identity reply**, which is the vendor's format, is parsed by the vendor flasher and by the update loader — the recovery path — and is required to be exactly 34 decoded bytes by every parser here. Measured after the flash: raw UID `415035443333361500F1D95C0720B978`, folded to `46708C3C3333361500F1D95C`, which is byte-for-byte the USB serial Windows shows for the device. Three independent paths agree — the firmware's own read of the flash, the host fold in `tools/fm1_bridge.py`, and the plugin's `usbSerialFromUid` — and the plugin prints it. The serial is a FOLD, not the raw UID: 12 bytes, first four XORed with the last four (`usb.c` `usb_serial_set`). |
 | **Live crash attribution** | **Best-supported, not proven.** Both faults were inside Live's own executable on the WinMM/WDM MIDI layer, with both plugins absent from the faulting stacks. Stack scanning was unsymbolised. See rule 3. |

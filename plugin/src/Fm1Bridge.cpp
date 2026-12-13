@@ -178,8 +178,30 @@ void Fm1Bridge::handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMes
     // Only frames addressed to the bridge. The M-UPGRADE updater shares this
     // port and its dialect never carries 7D 4D 31; taking its mail here would
     // break the installer the same way it would on the device.
+    //
+    // EXCEPT THE ONE REPLY WE ASKED FOR. The identity packet is the vendor's
+    // dialect by necessity -- it is the firmware's own answer to "who are
+    // you", and the question had to be asked in the language the firmware
+    // answers. Dropping it here is what made the identity gate reject the
+    // correct instrument on the bench: the query went out, the unit answered,
+    // and this line threw the answer away before anything could read it.
+    //
+    // It goes in a queue of its own. Putting it in rx would hand a packet
+    // parseFrame cannot read to every await() in the file, and a reply nobody
+    // can parse but everybody has to step over is the shape of the 0x49 bug
+    // already recorded in tools/fm1_bridge.py.
     if (d[0] != kId0 || d[1] != kId1 || d[2] != kId2)
+    {
+        if (! identityFromReply (d, (size_t) n).empty())
+        {
+            const juce::ScopedLock sl (rxLock);
+            if (idRx.size() > 8)
+                idRx.pop_front();
+            idRx.emplace_back (d, d + n);
+            rxReady.signal();
+        }
         return;
+    }
     {
         const juce::ScopedLock sl (rxLock);
         if (rx.size() > 256)
@@ -538,37 +560,18 @@ bool Fm1Bridge::awaitAck (const char* what, int timeoutMs)
     return true;
 }
 
-/* THE UNIT'S OWN NAME FOR ITSELF.
- *
- * Not a bridge frame: this is the Felucca identity packet the installers use
- * (firmware/tools/fm1_install.py parse_identity), so it is parsed here rather
- * than by parseFrame. 34 bytes after unpacking, header 00 59 11, then 27
- * bytes of NUL-padded text: "FM-1_971".
- *
- * The firmware answers it from ota_service(), which runs in the MAIN LOOP
- * outside an update session (firmware/firmware/src/ota.c) -- so a running
- * instrument answers, not only one sitting in the loader. */
-static bool parseIdentityReply (const uint8_t* p, size_t n, juce::String& text)
-{
-    if (n < 2 || p[0] != 0xF0 || p[n - 1] != 0xF7)
-        return false;
-
-    const auto d = unpack7 (p + 1, n - 2);
-    if (d.size() != 34 || d[0] != 0x00 || d[1] != 0x59 || d[2] != 0x11)
-        return false;
-
-    juce::String s;
-    for (size_t i = 6; i < 33 && d[i] != 0; ++i)
-        s += static_cast<juce::juce_wchar> (d[i]);
-
-    text = s.trim();
-    return text.isNotEmpty();
-}
-
 bool Fm1Bridge::askIdentity (juce::String& text, int timeoutMs)
 {
     if (midiOut == nullptr)
         return false;
+
+    {
+        // Anything still sitting here is the answer to an EARLIER question,
+        // from whatever was on this port before. Reading it would let a unit
+        // that has been unplugged vouch for the one now in its place.
+        const juce::ScopedLock sl (rxLock);
+        idRx.clear();
+    }
 
     static const uint8_t query[] { 0xF0, 0x00, 0x32, 0x45, 0x00, 0x00, 0x00, 0x40, 0x7F, 0xF7 };
     midiOut->sendMessageNow (juce::MidiMessage (query, (int) sizeof (query)));
@@ -579,15 +582,22 @@ bool Fm1Bridge::askIdentity (juce::String& text, int timeoutMs)
         std::vector<uint8_t> raw;
         {
             const juce::ScopedLock sl (rxLock);
-            if (! rx.empty())
+            if (! idRx.empty())
             {
-                raw = std::move (rx.front());
-                rx.pop_front();
+                raw = std::move (idRx.front());
+                idRx.pop_front();
             }
         }
 
-        if (! raw.empty() && parseIdentityReply (raw.data(), raw.size(), text))
-            return true;
+        if (! raw.empty())
+        {
+            const auto who = identityFromReply (raw.data(), raw.size());
+            if (! who.empty())
+            {
+                text = juce::String (who);
+                return true;
+            }
+        }
 
         if (juce::Time::currentTimeMillis() > deadline)
             return false;

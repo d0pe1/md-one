@@ -81,6 +81,46 @@ bool parseFrame (const uint8_t* sysex, size_t n, uint8_t& cmd, std::vector<uint8
     return true;
 }
 
+std::string identityFromReply (const uint8_t* sysex, size_t n)
+{
+    if (sysex == nullptr || n < 4)
+        return {};
+
+    // EITHER WAY. juce::MidiMessage hands over the inner bytes with F0 and F7
+    // already gone, fm1_install.py and a packet capture keep them. Accepting
+    // only one of those was the bug; accepting both costs two lines.
+    if (sysex[0] == 0xF0u)
+    {
+        if (sysex[n - 1] != 0xF7u || n < 6)
+            return {};
+        sysex += 1;
+        n -= 2;
+    }
+
+    // The vendor's ID, not ours. A frame of ours starts 7D 4D 31 and is not
+    // an identity reply, so it must not be read as one.
+    if (sysex[0] != 0x00u || sysex[1] != 0x32u || sysex[2] != 0x45u)
+        return {};
+
+    const auto d = unpack7 (sysex, n);
+
+    // 34 DECODED BYTES, EXACTLY. The vendor flasher and the update loader --
+    // the recovery path -- parse this same reply and agree on that length, so
+    // it is checked here rather than tolerated. 39 packed bytes on the wire.
+    if (d.size() != 34 || d[0] != 0x00u || d[1] != 0x59u || d[2] != 0x11u)
+        return {};
+
+    std::string s;
+    for (size_t i = 6; i < 33 && d[i] != 0; ++i)
+        s += static_cast<char> (d[i]);
+
+    const auto a = s.find_first_not_of (" \t\r\n");
+    if (a == std::string::npos)
+        return {};
+    const auto b = s.find_last_not_of (" \t\r\n");
+    return s.substr (a, b - a + 1);
+}
+
 DeviceInfo parseInfo (const std::vector<uint8_t>& b)
 {
     DeviceInfo nfo;
