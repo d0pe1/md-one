@@ -9,6 +9,7 @@
 // whether something gets written to an instrument, so each of them is worth
 // a test that runs every time rather than a paragraph nobody re-reads.
 
+#include "../src/Fm1Protocol.h"
 #include "../src/Fm1UnitPick.h"
 
 #include <iostream>
@@ -85,6 +86,105 @@ int main()
     check ("all 00 is degenerate",            uidIsDegenerate ("000000000000000000000000"));
     check ("all FF in lower case too",        uidIsDegenerate ("ffffffffffffffffffffffff"));
     check ("a truncated UID is degenerate",   uidIsDegenerate ("FF01"));
+
+    std::cout << "\n== the serial Windows shows, from the raw UID\n";
+    {
+        // THE REAL MD-ONE, as Windows reports it: 46708C3C3333361500F1D95C.
+        // The firmware folds sixteen UID bytes to twelve by XORing the first
+        // four with the last four, so a UID whose last four bytes are zero
+        // folds to its own first twelve. That makes this vector both a real
+        // measured value and an exact check of the fold's identity case.
+        const uint8_t raw[16] = { 0x46, 0x70, 0x8C, 0x3C, 0x33, 0x33, 0x36, 0x15,
+                                  0x00, 0xF1, 0xD9, 0x5C, 0x00, 0x00, 0x00, 0x00 };
+        check ("a UID with a zero tail folds to the serial on the box",
+               usbSerialFromUid (raw) == kMdOne);
+        check ("and the result is 24 hex characters",
+               usbSerialFromUid (raw).size() == 24);
+        check ("and reads as a believable ID",
+               ! uidIsDegenerate (usbSerialFromUid (raw)));
+    }
+    {
+        // AND THE XOR ACTUALLY HAPPENS. Worked by hand: 01^10=11, 02^20=22,
+        // 03^30=33, 04^40=44, and bytes 4..11 pass through untouched. If
+        // usb.c's fold is ever changed without changing this file, this is
+        // the check that says so instead of two units quietly colliding.
+        const uint8_t raw[16] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                  0x09, 0x0A, 0x0B, 0x0C, 0x10, 0x20, 0x30, 0x40 };
+        check ("the first four bytes are XORed with the last four",
+               usbSerialFromUid (raw) == "1122334405060708090A0B0C");
+    }
+    {
+        const uint8_t ff[16] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+        const uint8_t zero[16] = {};
+        check ("a flash part with no 0x4B (all FF) yields no serial",
+               usbSerialFromUid (ff).empty());
+        check ("and the zeros the firmware sends for 'none' yield no serial",
+               usbSerialFromUid (zero).empty());
+        check ("a null pointer is not a crash", usbSerialFromUid (nullptr).empty());
+
+        // The whole point of returning empty: it flows into pickUnit as "no
+        // UID", which is the case that still binds a single unit.
+        check ("an unusable UID is treated as absent, not as an identity",
+               uidIsDegenerate (usbSerialFromUid (ff)));
+    }
+
+    std::cout << "\n== reading the UID out of an INFO reply\n";
+    {
+        // The real instrument's INFO: proto 1, magic 0xEC, 3 voices x 64
+        // params, 328 globals, 719 bytes a patch.
+        auto info = [] (int extra) {
+            std::vector<uint8_t> b { 1, 0xEC, 3, 64, 0x48, 0x01, 0xCF, 0x02,
+                                     0x01, 8, 0x34, 0x12 };
+            for (int k = 0; k < extra; ++k)
+                b.push_back (0);
+            return b;
+        };
+
+        {
+            // A FIRMWARE FROM BEFORE THIS FIELD EXISTED. It must parse
+            // exactly as it always has, and must not acquire a UID of zero.
+            const auto nfo = parseInfo (info (0));
+            check ("a 12-byte INFO still parses",
+                   nfo.valid && nfo.bytes == 719 && nfo.magic == 0xEC
+                       && nfo.descriptorRevision == 0x1234);
+            check ("and reports no UID", ! nfo.hasUid);
+        }
+        {
+            auto b = info (16);
+            const uint8_t raw[16] = { 0x46, 0x70, 0x8C, 0x3C, 0x33, 0x33, 0x36, 0x15,
+                                      0x00, 0xF1, 0xD9, 0x5C, 0x00, 0x00, 0x00, 0x00 };
+            for (int k = 0; k < 16; ++k)
+                b[12 + (size_t) k] = raw[k];
+
+            const auto nfo = parseInfo (b);
+            check ("a 28-byte INFO carries the UID", nfo.hasUid);
+            check ("the everything-else is untouched by the new field",
+                   nfo.valid && nfo.bytes == 719 && nfo.descriptorRevision == 0x1234);
+            check ("and it folds to the serial on the box",
+                   usbSerialFromUid (nfo.uid) == kMdOne);
+        }
+        {
+            // THE FIRMWARE'S WAY OF SAYING "I HAVE NONE". Zeros must not
+            // become a unit that every unit shares.
+            const auto nfo = parseInfo (info (16));
+            check ("sixteen zero bytes are not a UID", ! nfo.hasUid);
+        }
+        {
+            auto b = info (16);
+            for (size_t k = 12; k < 28; ++k)
+                b[k] = 0xFF;
+            const auto nfo = parseInfo (b);
+            check ("neither is all 0xFF", ! parseInfo (b).hasUid && ! nfo.hasUid);
+        }
+        {
+            // A reply that stops part-way through the UID is not half a UID.
+            auto b = info (8);
+            for (size_t k = 12; k < b.size(); ++k)
+                b[k] = 0x5A;
+            check ("a truncated UID is no UID", ! parseInfo (b).hasUid);
+        }
+    }
 
     std::cout << "\n== nothing plugged in\n";
     {

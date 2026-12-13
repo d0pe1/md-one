@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -95,6 +96,25 @@ bool uidIsDegenerate (const std::string& uid);
 // is NOT a prefix match: "FM-1_9710" is not "FM-1_971", and a rule that let
 // it through would be a rule that lets through whatever comes next.
 bool isExpectedUnit (const std::string& identity, const std::string& expected);
+
+// THE STRING WINDOWS ALREADY SHOWS, from the 16 raw UID bytes the instrument
+// now sends in its INFO reply.
+//
+// The USB serial is NOT the raw UID: the firmware folds it to twelve bytes,
+// XORing the first four with the last four, and renders those as 24 uppercase
+// hex characters (firmware/firmware/src/usb.c, usb_serial_set). This repeats
+// that fold deliberately, so that the identity the plugin shows is the same
+// string a person reads in Device Manager and the same one that appears in a
+// PnP instance path. An ID nobody can check by eye against the machine is an
+// ID nobody will trust at the moment it matters.
+//
+// IF usb.c's FOLD EVER CHANGES, THIS MUST CHANGE WITH IT. The selftest pins
+// the mapping with a worked vector so the two cannot drift in silence.
+//
+// Returns empty for a UID that is all one byte -- the answer a flash part
+// gives when it does not implement the 0x4B read, and what the firmware sends
+// when it has nothing to report.
+std::string usbSerialFromUid (const uint8_t* uid);
 
 // THE DECISION. Never picks silently between two units it cannot tell apart:
 // that is what Pick::ambiguous is for, and the caller asks a person.

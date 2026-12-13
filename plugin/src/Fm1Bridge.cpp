@@ -646,6 +646,11 @@ bool Fm1Bridge::doHello()
     {
         const juce::ScopedLock sl (lock);
         state.info = nfo;
+        // WHICH UNIT, not just which build. Empty unless the firmware sent a
+        // usable UID, and deliberately not defaulted to anything: a blank
+        // here means "this instrument cannot say which one it is", which is a
+        // different thing from a unit that said it is unit zero.
+        state.unitSerial = nfo.hasUid ? juce::String (usbSerialFromUid (nfo.uid)) : juce::String();
         // THE FALLBACK ONLY FILLS A VOID. A directory seeded from a cached
         // DESCRIBE walk is strictly better than positional names, and
         // overwriting it here would throw away the addresses the published
@@ -672,6 +677,18 @@ bool Fm1Bridge::doHello()
              + juce::String (nfo.voices) + " voices x " + juce::String (nfo.params)
              + " params, " + juce::String (nfo.globals) + " globals, "
              + juce::String (nfo.bytes) + " bytes a patch");
+    {
+        // LOGGED BECAUSE IT IS CHECKABLE. This is the same string Device
+        // Manager shows for the instrument, so a person reading the log can
+        // confirm the plugin bound to the unit they think it did, without
+        // trusting the plugin to be right about it.
+        juce::String ser;
+        { const juce::ScopedLock sl (lock); ser = state.unitSerial; }
+        logLine (ser.isNotEmpty()
+                     ? "unit: " + ser + " (flash UID; matches the USB serial)"
+                     : "unit: this firmware reports no UID -- units can only be told "
+                       "apart by port name");
+    }
     setStatus (Status::connected, openedName + " -- " + juce::String (nfo.bytes) + "-byte patch");
     return true;
 }

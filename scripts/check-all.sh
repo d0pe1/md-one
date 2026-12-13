@@ -162,7 +162,8 @@ run "fm1_install selftest (no device)" \
 # claiming the same ID, a saved unit left at home.
 run "unit identity and pick selftest (no device)" \
     bash -c 'g++ -std=c++17 -O1 -Wall -Wextra -o "$1/unitpick" \
-                 "$2/plugin/src/Fm1UnitPick.cpp" "$2/plugin/tests/unitpick_selftest.cpp" \
+                 "$2/plugin/src/Fm1UnitPick.cpp" "$2/plugin/src/Fm1Protocol.cpp" \
+                 "$2/plugin/tests/unitpick_selftest.cpp" \
              && "$1/unitpick"' _ "$W" "$R"
 
 # --- 5. the firmware -------------------------------------------------------

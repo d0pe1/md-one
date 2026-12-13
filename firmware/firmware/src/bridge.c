@@ -310,7 +310,36 @@ static void br_hello(void)
         br_body[10] = (uint8_t)(rev & 0xFFu);
         br_body[11] = (uint8_t)(rev >> 8);
     }
-    br_send(BR_R_INFO, br_body, 12u);
+    /* WHICH UNIT THIS IS, appended for the same reason and in the same way.
+     *
+     * Everything above describes the firmware BUILD. Two FM-1s flashed from
+     * one image answer all of it identically, including the identity string
+     * the host checks before it writes anything -- that string says the unit
+     * is an MD-One, and cannot say WHICH MD-One. This can: it is the flash
+     * part's factory UID, it names the box rather than the software on it,
+     * and it survives a reflash.
+     *
+     * DELIBERATELY NOT IN THE FELUCCA IDENTITY REPLY (src/ota.c, cmd 0x11),
+     * which would have been the obvious place. That reply is the VENDOR's
+     * wire format: the vendor's flasher parses it, and so does the update
+     * loader that is the recovery path when a flash goes wrong. Both of our
+     * own parsers require it to be exactly 34 bytes, which is a fair hint
+     * that a third-party one does too. Growing a format whose other readers
+     * cannot be tested, to carry a field that is ours alone, would be
+     * risking the rescue path to save defining a field here -- where the
+     * protocol is ours, the manufacturer ID is the non-commercial 0x7D, and
+     * growth is already a solved and documented problem.
+     *
+     * ZEROS MEAN NO UID, not a unit called zero. A part that does not answer
+     * 0x4B, and a build older than this one, are the same thing to a host:
+     * fall back to telling units apart by port name, which is what it did
+     * before this field existed. */
+    {
+        uint32_t i;
+        for (i = 0; i < 16u; i++)
+            br_body[12u + i] = fm1_uid_ok ? fm1_uid[i] : 0u;
+    }
+    br_send(BR_R_INFO, br_body, 28u);
 }
 
 static void br_dump(void)

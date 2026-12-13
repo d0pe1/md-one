@@ -81,6 +81,37 @@ namespace
     }
 }
 
+std::string usbSerialFromUid (const uint8_t* uid)
+{
+    if (uid == nullptr)
+        return {};
+
+    // The same all-bytes-equal guard usb_serial_set makes before it writes a
+    // descriptor, and platform.c before it remembers anything. A part with no
+    // 0x4B answers all 0xFF or all 0x00 and reports no error, so this is the
+    // only place the failure can be noticed.
+    int i = 1;
+    for (; i < 16 && uid[i] == uid[0]; ++i) {}
+    if (i == 16)
+        return {};
+
+    static const char HEX[] = "0123456789ABCDEF";
+    std::string s;
+    s.reserve (24);
+
+    // TWELVE BYTES, NOT SIXTEEN, and the first four XORed with the last four.
+    // This is not a design decision being made here -- it is usb.c's, copied
+    // so the two agree. See the header.
+    for (int k = 0; k < 12; ++k)
+    {
+        const uint8_t b = static_cast<uint8_t> (uid[k] ^ (k < 4 ? uid[12 + k] : 0));
+        s += HEX[(b >> 4) & 0x0F];
+        s += HEX[b & 0x0F];
+    }
+
+    return s;
+}
+
 bool isExpectedUnit (const std::string& identity, const std::string& expected)
 {
     auto trim = [] (std::string s)

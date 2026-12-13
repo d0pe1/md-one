@@ -684,6 +684,42 @@ static int cpu1_off_key(void)
     return 0;
 }
 
+/* WHICH UNIT THIS IS, kept where the bridge can reach it.
+ *
+ * The UID is read once at boot, for the USB serial, and was then thrown away
+ * -- it lived in a stack buffer inside fm1_cstart and nothing else ever saw
+ * it. Two FM-1s on one bench need more than that: a host that has verified
+ * both units are MD-Ones still has to tell them apart, and the identity
+ * string cannot do it because it is baked into the firmware IMAGE, so two
+ * units flashed from one build report the same thing. This names the BOX.
+ *
+ * REMEMBERED AT BOOT, NEVER RE-READ. fl_uid_ram holds the SPI bus and the
+ * flash is not readable while it runs, so calling it from the bridge -- in
+ * the middle of a running synthesiser, with audio streaming from XIP --
+ * would be a fault looking for somewhere to happen. Sixteen bytes of BSS is
+ * the cheaper answer by a wide margin.
+ *
+ * A PART THAT DOES NOT IMPLEMENT 0x4B ANSWERS ALL 0xFF OR ALL 0x00 and
+ * reports no error, so this makes the same all-bytes-equal check usb.c makes
+ * before deriving a serial, and for the same reason: an ID shared by every
+ * unit is worse than no ID, because a host would fold two units together
+ * while believing it had told them apart. Not usable means fm1_uid_ok stays
+ * 0 and the bridge sends zeros, which the host reads as "no UID" and falls
+ * back to exactly the behaviour it had before this existed. */
+static uint8_t fm1_uid[16];
+static uint8_t fm1_uid_ok;
+
+static void fm1_uid_remember(const uint8_t *uid)
+{
+    uint32_t i;
+    for (i = 1u; i < 16u && uid[i] == uid[0]; i++) ;
+    if (i == 16u)
+        return;                              /* every byte the same: not an identity */
+    for (i = 0; i < 16u; i++)
+        fm1_uid[i] = uid[i];
+    fm1_uid_ok = 1u;
+}
+
 void fm1_cstart(void)
 {
     extern uint32_t _data_start[], _data_end[], _data_load[], _bss_start[], _bss_end[];
@@ -744,7 +780,7 @@ void fm1_cstart(void)
      * it holds the bus. */
     if (flash_ok) {
         uint8_t uid[16];
-        if (!FL_FAR(fl_uid_ram)(uid)) usb_serial_set(uid);
+        if (!FL_FAR(fl_uid_ram)(uid)) { fm1_uid_remember(uid); usb_serial_set(uid); }
     }
     ota_boot_cleanup();
     lcd_init();

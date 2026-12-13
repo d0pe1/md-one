@@ -103,6 +103,27 @@ DeviceInfo parseInfo (const std::vector<uint8_t>& b)
     }
     if (b.size() >= 12)
         nfo.descriptorRevision = b[10] | (b[11] << 8);
+    // AND WHICH UNIT, appended the same way again. A reply that stops at 12
+    // is a firmware from before 2026-12-13 and simply has no UID to give;
+    // that is the ordinary case, not a fault, and the host falls back to
+    // telling units apart by port name as it always did.
+    if (b.size() >= 28)
+    {
+        // ALL ONE BYTE IS NOT AN IDENTITY. The firmware sends zeros when its
+        // flash part does not answer the 0x4B read, and such a part also
+        // answers all 0xFF without reporting an error. Believing either would
+        // hand every unit the same "unique" ID, which is worse than none
+        // because a host would then fold two units together while believing
+        // it had told them apart.
+        bool varies = false;
+        for (size_t i = 0; i < 16; ++i)
+        {
+            nfo.uid[i] = b[12 + i];
+            if (b[12 + i] != b[12])
+                varies = true;
+        }
+        nfo.hasUid = varies;
+    }
     return nfo;
 }
 

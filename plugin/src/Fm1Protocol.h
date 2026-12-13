@@ -140,6 +140,23 @@ struct DeviceInfo
     // forget to bump. 0 on a firmware that does not send one.
     int  descriptorRevision = 0;
 
+    // WHICH UNIT THIS IS, as opposed to which BUILD it is running.
+    //
+    // Everything above describes the firmware image, and two FM-1s flashed
+    // from one build answer all of it identically -- including the identity
+    // string checked before anything is written, which says a unit is an
+    // MD-One and cannot say WHICH MD-One. These 16 bytes are the flash
+    // part's factory UID: they name the box, not the software, and they
+    // survive a reflash.
+    //
+    // ABSENT ON ANY FIRMWARE BEFORE 2026-12-13, and absent on a flash part
+    // that does not implement the 0x4B read -- such a part answers all 0xFF
+    // or all 0x00 and reports no error, so the firmware sends zeros and the
+    // flag stays false rather than letting every unit share one "identity".
+    // Flagged rather than defaulted, for the same reason hasFeatures is.
+    bool hasUid = false;
+    uint8_t uid[16] = {};
+
     bool speaksParameterAddress() const
     {
         return hasFeatures && (features & kFeatParam) != 0 && blocks > 0;

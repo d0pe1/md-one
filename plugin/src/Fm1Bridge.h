@@ -107,6 +107,12 @@ public:
         // and this is not -- see the handshake comment in the .cpp. Nothing
         // is written to a device until this matches kExpectedProduct.
         juce::String identity;
+        // WHICH UNIT, where `identity` only says which BUILD. The 24-hex-char
+        // serial Windows shows for this instrument, folded from the flash
+        // UID the firmware now sends in INFO. Empty on a firmware from before
+        // 2026-12-13, and on a flash part that cannot report one -- in both
+        // cases the plugin tells units apart by port name, as it always did.
+        juce::String unitSerial;
 
         // FM-1s THAT ANSWERED AND WERE NOT OURS, named so a person can see
         // why the plugin is still searching with an instrument plugged in.
