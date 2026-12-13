@@ -146,6 +146,18 @@ done
 run "fm1_pc_test selftest (no device)" \
     python3 "$R/tools/fm1_pc_test.py" --selftest
 
+# AND THE ONE TOOL HERE THAT EDITS SOMEBODY ELSE'S BINARY FILE IN PLACE.
+# live_midi_prefs_prune.py rewrites Ableton's Preferences.cfg -- an
+# undocumented format, reverse-engineered, holding every preference on a
+# performance rig. Its selftest builds a file in that format, prunes it, and
+# checks the record renumbering, the count fields and that the region after
+# the lists survives byte for byte. The last one matters most: the final
+# record IS one of the entries being removed, and the first version of that
+# check compared the last 512 bytes of each file, which a CORRECT prune
+# fails. No preferences file is touched here.
+run "live_midi_prefs_prune selftest (no file)" \
+    python3 "$R/tools/live_midi_prefs_prune.py" --selftest
+
 # The installer is the one command in this repo that cannot be undone, and
 # with two FM-1s on the bench it can undo the WRONG one. Its offline selftest
 # covers the guard that makes --expect compulsory when more than one unit is
