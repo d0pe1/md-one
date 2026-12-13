@@ -254,11 +254,27 @@ void Fm1Bridge::logLine (const juce::String& line)
  *
  * The USB serial would be a better pairing key than the product string, but
  * a MIDI port name does not carry it on any host this runs on. */
+/* THE INDEX IS SEPARATED BY WHITESPACE, AND THAT IS LOAD-BEARING.
+ *
+ * "FM-1" ends in a digit itself, so stripping trailing digits unconditionally
+ * turns "MD-One FM-1" into "MD-One FM-" while "MD-One FM-1 7" also becomes
+ * "MD-One FM-". That was invisible while the result was only ever compared
+ * against another result of the same function -- both ends mangled the same
+ * way, so pairing worked. It stops being invisible the moment the value is
+ * shown to a person, or counted: the same instrument under two names counts
+ * as two instruments. The Python side had the identical bug and its selftest
+ * caught it (firmware/tools/fm1_install.py base_name). */
 static juce::String baseName (const juce::String& n)
 {
-    juce::String s = n.trim();
-    while (s.isNotEmpty() && juce::CharacterFunctions::isDigit (s.getLastCharacter()))
-        s = s.dropLastCharacters (1).trimEnd();
+    const juce::String s = n.trim();
+
+    int i = s.length();
+    while (i > 0 && juce::CharacterFunctions::isDigit (s[i - 1]))
+        --i;
+
+    if (i < s.length() && i > 0 && juce::CharacterFunctions::isWhitespace (s[i - 1]))
+        return s.substring (0, i).trimEnd();
+
     return s;
 }
 
@@ -520,8 +536,96 @@ bool Fm1Bridge::awaitAck (const char* what, int timeoutMs)
     return true;
 }
 
+/* THE UNIT'S OWN NAME FOR ITSELF.
+ *
+ * Not a bridge frame: this is the Felucca identity packet the installers use
+ * (firmware/tools/fm1_install.py parse_identity), so it is parsed here rather
+ * than by parseFrame. 34 bytes after unpacking, header 00 59 11, then 27
+ * bytes of NUL-padded text: "FM-1_971".
+ *
+ * The firmware answers it from ota_service(), which runs in the MAIN LOOP
+ * outside an update session (firmware/firmware/src/ota.c) -- so a running
+ * instrument answers, not only one sitting in the loader. */
+static bool parseIdentityReply (const uint8_t* p, size_t n, juce::String& text)
+{
+    if (n < 2 || p[0] != 0xF0 || p[n - 1] != 0xF7)
+        return false;
+
+    const auto d = unpack7 (p + 1, n - 2);
+    if (d.size() != 34 || d[0] != 0x00 || d[1] != 0x59 || d[2] != 0x11)
+        return false;
+
+    juce::String s;
+    for (size_t i = 6; i < 33 && d[i] != 0; ++i)
+        s += static_cast<juce::juce_wchar> (d[i]);
+
+    text = s.trim();
+    return text.isNotEmpty();
+}
+
+bool Fm1Bridge::askIdentity (juce::String& text, int timeoutMs)
+{
+    if (midiOut == nullptr)
+        return false;
+
+    static const uint8_t query[] { 0xF0, 0x00, 0x32, 0x45, 0x00, 0x00, 0x00, 0x40, 0x7F, 0xF7 };
+    midiOut->sendMessageNow (juce::MidiMessage (query, (int) sizeof (query)));
+
+    const auto deadline = juce::Time::currentTimeMillis() + timeoutMs;
+    for (;;)
+    {
+        std::vector<uint8_t> raw;
+        {
+            const juce::ScopedLock sl (rxLock);
+            if (! rx.empty())
+            {
+                raw = std::move (rx.front());
+                rx.pop_front();
+            }
+        }
+
+        if (! raw.empty() && parseIdentityReply (raw.data(), raw.size(), text))
+            return true;
+
+        if (juce::Time::currentTimeMillis() > deadline)
+            return false;
+
+        if (raw.empty())
+            juce::Thread::sleep (2);
+    }
+}
+
 bool Fm1Bridge::doHello()
 {
+    foreignIdentity.clear();
+
+    /* WHO, BEFORE WHAT -- and before a single byte is written.
+     *
+     * A valid INFO proves the thing at the other end speaks this protocol.
+     * It does NOT prove it is OUR instrument, and on this bench that
+     * distinction is somebody else's project. Both FM-1s share VID:PID
+     * 1209:0001 and both answer to a port whose name contains "FM-1"; what
+     * separates them is the identity baked into the firmware image.
+     *
+     * A unit that will not say who it is gets let go of exactly like one
+     * that never answered at all. */
+    juce::String who;
+    if (! askIdentity (who, 800))
+        return false;
+
+    if (who != juce::String (kExpectedProduct))
+    {
+        foreignIdentity = who;
+        logLine ("identity: " + who + " -- not an MD-One (" + kExpectedProduct
+                 + "). Letting go of the port; nothing was written.");
+        return false;
+    }
+
+    {
+        const juce::ScopedLock sl (lock);
+        state.identity = who;
+    }
+
     send (cmdHello);
     uint8_t cmd = 0;
     std::vector<uint8_t> body;
@@ -1216,7 +1320,7 @@ void Fm1Bridge::run()
             }
 
             const auto cands = candidates();
-            juce::StringArray silent;
+            juce::StringArray silent, foreign;
             bool connected = false, portHeld = false, spoke = false;
 
             for (const auto& c : cands)
@@ -1248,13 +1352,43 @@ void Fm1Bridge::run()
                     spoke = true;           // it IS one of ours, and it said what is wrong
                     break;
                 }
+                if (foreignIdentity.isNotEmpty())
+                {
+                    /* IT ANSWERED, AND IT IS SOMEBODY ELSE'S.
+                     *
+                     * Named rather than filed under silence, because
+                     * "R'LYEH FM-1 (FM-1_7700)" tells a person what they are
+                     * looking at and a silence does not -- a silence looks
+                     * exactly like a broken cable. Remembered as asked-and-
+                     * answered all the same, so the search does not knock on
+                     * another project's instrument once a second. */
+                    foreign.addIfNotAlreadyThere (baseName (c.in.name) + " (" + foreignIdentity + ")");
+                    silentIds.add (c.in.identifier);
+                    continue;
+                }
+
                 silent.add (c.in.name);
                 silentIds.add (c.in.identifier);
             }
 
+            {
+                const juce::ScopedLock sl (lock);
+                state.foreignUnits = foreign;
+            }
+
             if (! connected)
             {
-                if (! portHeld && ! spoke && ! silent.isEmpty())
+                if (! portHeld && ! spoke && ! foreign.isEmpty())
+                    setStatus (Status::searching,
+                               "found " + foreign.joinIntoString (", ")
+                                   + " -- not an MD-One (" + kExpectedProduct
+                                   + "), ignored. Nothing was written to it. "
+                                   + (silent.isEmpty()
+                                          ? juce::String ("Plug an MD-One in; I will look again the "
+                                                          "moment anything is plugged or pulled.")
+                                          : juce::String ("Also asked ") + silent.joinIntoString (", ")
+                                                + " and got no answer."));
+                else if (! portHeld && ! spoke && ! silent.isEmpty())
                     setStatus (Status::searching,
                                "asked " + silent.joinIntoString (", ")
                                    + " and got no answer. A port can say FM-1 and be running "

@@ -66,6 +66,22 @@ public:
         connected
     };
 
+    // THE ONLY UNIT THIS PLUGIN WILL WRITE TO.
+    //
+    // There is more than one FM-1 on the bench this was built on, and they
+    // belong to different people's projects. The identity is baked into the
+    // firmware image (firmware/tools/build.py PRODUCT) and reported over
+    // SysEx, so it survives a cable swap, a replug and a renamed port --
+    // none of which a port name does.
+    //
+    // PER-BUILD, NOT PER-UNIT. Two units flashed with the same build report
+    // the same string. That is enough to keep MD-One's patches away from
+    // R'LYEH's instrument, which is what this is for, and NOT enough to tell
+    // two MD-Ones apart. The per-unit key is the flash part's factory UID,
+    // which the firmware already reads for the USB serial
+    // (hal/fm1_flash.h fl_uid_ram) but does not yet report here.
+    static constexpr const char* kExpectedProduct = "FM-1_971";
+
     struct Snapshot
     {
         Status       status = Status::stopped;
@@ -84,6 +100,19 @@ public:
         // Cleared by the next load that passes the checks, so it describes
         // the current situation rather than accumulating history.
         juce::String loadRefusal;
+
+        // WHICH UNIT THIS IS, in its own words: "FM-1_971".
+        //
+        // Empty until a unit has identified itself. A port name is a claim
+        // and this is not -- see the handshake comment in the .cpp. Nothing
+        // is written to a device until this matches kExpectedProduct.
+        juce::String identity;
+
+        // FM-1s THAT ANSWERED AND WERE NOT OURS, named so a person can see
+        // why the plugin is still searching with an instrument plugged in.
+        // "R'LYEH FM-1 (FM-1_7700)" is a far better thing to read than
+        // silence, because silence looks identical to a broken cable.
+        juce::StringArray foreignUnits;
         DeviceInfo   info;
 
         bool                 patchValid = false;
@@ -268,6 +297,15 @@ private:
     void discardStaleFrames();
     void send (uint8_t cmd, const uint8_t* body = nullptr, size_t n = 0);
     bool await (uint8_t& cmd, std::vector<uint8_t>& body, int timeoutMs);
+
+    // ASK THE UNIT WHO IT IS, before anything is written to it. The reply
+    // is NOT a bridge frame -- it is the Felucca identity packet the
+    // installers use -- so it is parsed separately from await().
+    bool askIdentity (juce::String& text, int timeoutMs);
+
+    // Set by doHello when a unit answered and was somebody else's. Read by
+    // the search loop on the same thread, so it needs no lock.
+    juce::String foreignIdentity;
     bool awaitAck (const char* what, int timeoutMs = 2000);
 
     bool doHello();

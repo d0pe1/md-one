@@ -13,7 +13,8 @@ the FM-1 restarts and the installed identity is checked.
   fm1_install.py PACKAGE.fwsc --expect FM-1_971     pin the UNIT
   fm1_install.py --info [--port NAME]
 
-WITH MORE THAN ONE FM-1 PLUGGED IN, PASS --expect. The model check that
+WITH MORE THAN ONE FM-1 PLUGGED IN, --expect IS REQUIRED: the install is
+refused without it. The model check that
 guards an install compares "FM-1" against "FM-1" -- it has to, because
 installing FM-1_971 onto a device still running stock FM-1_906 is the
 ordinary first install. It therefore cannot tell two FM-1s apart, and the
@@ -143,6 +144,27 @@ def logical_image(raw):
 
 def model_of(text):
     return text.split("_")[0].removeprefix("ota-")
+
+
+def base_name(n):
+    """a port name without the host's running index: "MD-One FM-1 7" -> "MD-One FM-1".
+
+    Windows appends an index that GROWS whenever the device's descriptors
+    change, because the serial is folded into the mix. Two sightings of one
+    unit can therefore carry different numbers, so anything counting units by
+    name has to strip them or it sees two instruments where there is one.
+
+    THE INDEX IS SEPARATED BY WHITESPACE AND THAT IS LOAD-BEARING. "FM-1"
+    ends in a digit itself, so a pattern that does not demand the space eats
+    it: "MD-One FM-1" becomes "MD-One FM-", while "MD-One FM-1 7" becomes
+    "MD-One FM-1". The same instrument under two names, counted as two
+    instruments, refusing an install that should have gone ahead."""
+    return re.sub(r"\s+\d+$", "", n).strip()
+
+
+def distinct_units(names):
+    """how many physically different FM-1s those port names represent"""
+    return sorted({base_name(n) for n in names})
 
 
 # ------------------------------------------------------------------ MIDI ---
@@ -501,6 +523,27 @@ def run(a, backend, out, ask):
         mode = "update loader (update not finished)" if dev.id.loader else "running"
         print(f"{dev.id.text}  [{mode}]  port: {dev.name}", file=out)
         return 0
+    # WITH MORE THAN ONE FM-1 ON THE BUS, --expect IS NOT OPTIONAL.
+    #
+    # The fallback is model_of(), which compares "FM-1" against "FM-1" and is
+    # true of every unit ever made. It cannot tell this bench's MD-One from
+    # the R'LYEH unit sitting beside it, and the two belong to different
+    # people's projects.
+    #
+    # This used to be advice in the --help text. Advice is something a person
+    # has to remember at 2am, in front of the one command here that cannot be
+    # undone; a refusal is not. The check costs nothing when a single unit is
+    # plugged in, which is the ordinary case.
+    if not a.expect:
+        units = distinct_units(up.candidates(only_port=bool(a.port)))
+        if len(units) > 1:
+            raise InstallError(
+                "usage",
+                "more than one FM-1 is plugged in (" + ", ".join(units) + "), and they may belong "
+                "to different projects. Re-run with --expect IDENT to pin the unit, e.g. "
+                "--expect FM-1_971. Run --info first if you are not sure which is which; "
+                "the model check alone cannot tell two FM-1s apart.")
+
     product, image = load_package(a.package, a.force)
     print(f"package: {product}  ({a.package})", file=out)
     dev = up.find()
@@ -527,6 +570,80 @@ def ask_tty(prompt):
         return False
 
 
+def selftest(out=sys.stdout):
+    """No device and no package: the unit count that decides whether --expect is required.
+
+    This guards the only command in this repo that cannot be undone, so the
+    interesting case is not "does it refuse" but "does it refuse WITHOUT
+    having opened a port or read a package first"."""
+    import io as _io
+    fails = []
+
+    def check(name, cond):
+        print(f"  {'ok  ' if cond else 'FAIL'}  {name}", file=out)
+        if not cond:
+            fails.append(name)
+
+    check("the host's trailing index is not part of a unit's name",
+          base_name("MD-One FM-1 7") == "MD-One FM-1"
+          and base_name("R'LYEH FM-1 16") == "R'LYEH FM-1"
+          and base_name("MD-One FM-1") == "MD-One FM-1")
+
+    # The case that would otherwise refuse an ordinary single-unit install:
+    # one instrument whose two endpoints carry different running indices.
+    check("one unit seen twice is still one unit",
+          distinct_units(["MD-One FM-1 7", "MD-One FM-1 8"]) == ["MD-One FM-1"])
+
+    check("two units are two units",
+          distinct_units(["MD-One FM-1 7", "R'LYEH FM-1 16"])
+          == ["MD-One FM-1", "R'LYEH FM-1"])
+
+    class Fake:
+        def __init__(self, names):
+            self.names = names
+
+        def input_names(self):
+            return self.names
+
+        def output_names(self):
+            return self.names
+
+        def open(self, i, o):
+            raise AssertionError("refused too late: a port was opened")
+
+    class NS:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    def attempt(names, expect):
+        a = NS(info=False, package="must-never-be-read.fwsc", port=None,
+               yes=True, expect=expect, force=False, selftest=False)
+        try:
+            run(a, Fake(names), out=_io.StringIO(), ask=lambda _: False)
+        except InstallError as e:
+            return e.code
+        except Exception as e:                       # a missing package, etc.
+            return "other:" + type(e).__name__
+        return "no error"
+
+    check("two FM-1s and no --expect is refused",
+          attempt(["MD-One FM-1 7", "R'LYEH FM-1 16"], None) == "usage")
+
+    # Refused before load_package and before any port is opened -- the Fake
+    # asserts on open(), and the package name does not exist.
+    check("two FM-1s WITH --expect gets past the guard",
+          attempt(["MD-One FM-1 7", "R'LYEH FM-1 16"], "FM-1_971") != "usage")
+
+    check("one FM-1 and no --expect is allowed through",
+          attempt(["MD-One FM-1 7"], None) != "usage")
+
+    check("one unit on two indices is not mistaken for two",
+          attempt(["MD-One FM-1 7", "MD-One FM-1 8"], None) != "usage")
+
+    print(("\n%d failed" % len(fails)) if fails else "\nall passed", file=out)
+    return 1 if fails else 0
+
+
 def main(argv=None, backend=None, out=sys.stdout, ask=ask_tty):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("package", nargs="?", help="Felucca package (.fwsc)")
@@ -536,9 +653,13 @@ def main(argv=None, backend=None, out=sys.stdout, ask=ask_tty):
     ap.add_argument("--expect", metavar="IDENT",
                     help="refuse any unit that does not report exactly this identity "
                          "(e.g. FM-1_971). The model check alone cannot tell two FM-1s "
-                         "apart; use this whenever more than one is plugged in.")
+                         "apart, so it is REQUIRED when more than one is plugged in.")
     ap.add_argument("--force", action="store_true", help="install a package without the Felucca loader marker")
+    ap.add_argument("--selftest", action="store_true",
+                    help="run the offline checks (no device, no package) and exit")
     a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest(out)
     if bool(a.info) == bool(a.package):
         ap.error("give a PACKAGE.fwsc or --info")
     try:

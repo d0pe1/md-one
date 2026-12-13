@@ -146,6 +146,15 @@ done
 run "fm1_pc_test selftest (no device)" \
     python3 "$R/tools/fm1_pc_test.py" --selftest
 
+# The installer is the one command in this repo that cannot be undone, and
+# with two FM-1s on the bench it can undo the WRONG one. Its offline selftest
+# covers the guard that makes --expect compulsory when more than one unit is
+# plugged in -- including the case that nearly shipped broken: "FM-1" ends in
+# a digit, so a unit seen as both "MD-One FM-1" and "MD-One FM-1 7" was
+# counted as two instruments and would have refused a legitimate install.
+run "fm1_install selftest (no device)" \
+    python3 "$R/firmware/tools/fm1_install.py" --selftest
+
 # --- 5. the firmware -------------------------------------------------------
 stage "firmware"
 PKG=$R/firmware/build/dinghy.fwsc
