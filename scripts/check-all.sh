@@ -178,6 +178,17 @@ run "unit identity and pick selftest (no device)" \
                  "$2/plugin/tests/unitpick_selftest.cpp" \
              && "$1/unitpick"' _ "$W" "$R"
 
+# WHETHER A CONNECT SENDS THE SET'S PATCH -- the only decision in the plugin
+# that changes what an instrument sounds like with nobody pressing anything.
+# Every branch of it runs here, including the measured nine-byte drift from
+# two real dumps of FM-1_971 taken two hours apart, so "a day of knob-turning
+# counts as a difference" stays a checked fact rather than a comment.
+run "send-on-connect decision selftest (no device)" \
+    bash -c 'g++ -std=c++17 -O1 -Wall -Wextra -o "$1/sendonconnect" \
+                 "$2/plugin/src/Fm1SendOnConnect.cpp" \
+                 "$2/plugin/tests/sendonconnect_selftest.cpp" \
+             && "$1/sendonconnect"' _ "$W" "$R"
+
 # --- 5. the firmware -------------------------------------------------------
 stage "firmware"
 PKG=$R/firmware/build/dinghy.fwsc

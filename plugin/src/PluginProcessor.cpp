@@ -2,6 +2,7 @@
 
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "Fm1SendOnConnect.h"
 
 #include <set>
 
@@ -74,6 +75,7 @@ Fm1BridgeProcessor::Fm1BridgeProcessor()
     { wholePatchArrived (p, whole); };
     br.onDeviceValue = [this] (const fm1::Address& a, uint8_t v, bool fine)
     { deviceValueArrived (a, v, fine); };
+    br.onConnected = [this] (const std::vector<uint8_t>& p) { deviceConnected (p, true); };
     br.onProgramChange = [this] (int program, int) { handleProgramChange (program); };
     br.onDescriptorsChanged = [this] (bool renamed) { descriptorsChanged (renamed); };
     br.onPumpWrites = [this] (int budget) { return pumpWrites (budget); };
@@ -101,6 +103,7 @@ Fm1BridgeProcessor::~Fm1BridgeProcessor()
     removeListener (this);
     cancelPendingUpdate();
     br.onPatchChanged = nullptr;
+    br.onConnected = nullptr;
     br.onProgramChange = nullptr;
     br.onDeviceValue = nullptr;
     br.onDescriptorsChanged = nullptr;
@@ -995,6 +998,132 @@ void Fm1BridgeProcessor::sendProjectPatchToDevice()
     follow.store (true);
 }
 
+// --- send on connect --------------------------------------------------------
+//
+// THE ONLY PATH IN THIS PLUGIN THAT CHANGES AN INSTRUMENT'S SOUND WITH
+// NOBODY PRESSING ANYTHING. The argument for why it is allowed to exist, and
+// what it had to pay to exist, is at the top of PluginProcessor.h; the
+// decision it acts on is in Fm1SendOnConnect.h and is pinned by the gate.
+//
+// Bridge thread, inside the handshake. Everything here is either a read, a
+// file write, or a queued job -- nothing blocks the bridge waiting on the
+// instrument, and the load this may ask for is processed after the handshake
+// finishes, in the ordinary job queue, through the ordinary doLoad.
+
+juce::String Fm1BridgeProcessor::lastConnectSendReport() const
+{
+    const juce::ScopedLock sl (patchLock);
+    return connectSendReport;
+}
+
+juce::File Fm1BridgeProcessor::backUpDeviceBuffer (const std::vector<uint8_t>& devicePatch) const
+{
+    if (devicePatch.empty())
+        return {};
+
+    // DOCUMENTS, NOT A SCRATCH FOLDER. These bytes are the sound somebody had
+    // on the instrument a second ago and they exist nowhere else -- a temp
+    // directory that a reboot may clear is not where that belongs.
+    auto dir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+                   .getChildFile ("MD-One")
+                   .getChildFile ("backups");
+    if (dir.createDirectory().failed())
+        return {};
+
+    const auto stamp = juce::Time::getCurrentTime().formatted ("%Y-%m-%d-%H%M%S");
+    auto f = dir.getChildFile ("connect-" + stamp + "-device.mdpatch");
+
+    // NEVER ON TOP OF ONE THAT IS ALREADY THERE. Two connects inside the same
+    // second is a cable being wiggled, and the first buffer is the one worth
+    // keeping -- the second is already a copy of whatever the first send left.
+    for (int n = 2; f.existsAsFile() && n < 100; ++n)
+        f = dir.getChildFile ("connect-" + stamp + "-" + juce::String (n) + "-device.mdpatch");
+    if (f.existsAsFile())
+        return {};
+
+    return f.replaceWithData (devicePatch.data(), devicePatch.size()) ? f : juce::File();
+}
+
+void Fm1BridgeProcessor::deviceConnected (const std::vector<uint8_t>& devicePatch,
+                                          bool mayArmCatchUp)
+{
+    const auto r = fm1::decideSendOnConnect (projectPatch(), devicePatch,
+                                             sendOnConnect.load());
+    juce::String line (r.why);
+
+    // A CONNECT THAT THE SET WAS NOT PRESENT FOR, remembered so the state
+    // restore can finish the job. Only these two verdicts can be the race:
+    // both of them are reached without looking at the instrument at all, so
+    // both are exactly what an un-restored set looks like. Every other
+    // verdict means the set WAS there and was answered, and re-running it
+    // later -- on an A/B, say -- is the thing that must not happen.
+    if (mayArmCatchUp
+        && (r.kind == fm1::ConnectSend::disabled || r.kind == fm1::ConnectSend::noSetPatch))
+    {
+        {
+            const juce::ScopedLock sl (patchLock);
+            connectBuffer = devicePatch;
+        }
+        connectCatchUp.store (true);
+    }
+
+    switch (r.kind)
+    {
+        case fm1::ConnectSend::send:
+        {
+            // THE BACKUP IS A PRECONDITION, not a courtesy. A send whose undo
+            // does not exist is the one outcome this feature must never
+            // produce, so a backup that cannot be written cancels the send
+            // and says so loudly -- the instrument keeps what it had, which
+            // is the safe side of the failure.
+            const auto backup = backUpDeviceBuffer (devicePatch);
+            if (backup == juce::File())
+            {
+                line = "NOTHING WAS SENT. " + line
+                     + "  -- but the instrument's own buffer could not be written to "
+                       "Documents\\MD-One\\backups, and a send with no way back is not "
+                       "one this will make. The instrument keeps what it holds.";
+                break;
+            }
+
+            line += "  The instrument's own buffer is saved at " + backup.getFullPathName()
+                  + " -- recall that file to put it back.";
+            sendProjectPatchToDevice();
+            break;
+        }
+
+        case fm1::ConnectSend::alreadyMatches:
+            // AND THE BANNER MUST STOP SAYING OTHERWISE. "HELD and has not
+            // been sent" means the plugin and the instrument are telling two
+            // different stories; when they agree byte for byte it is simply
+            // false, and a banner that cries wolf on every connect is a
+            // banner nobody reads on the connect that matters.
+            //
+            // Reachable only with the opt-in on -- `disabled` returns before
+            // any comparison -- so a set that never asked for this keeps
+            // exactly the behaviour it had.
+            setFollowDevice (true);
+            break;
+
+        case fm1::ConnectSend::disabled:
+        case fm1::ConnectSend::noSetPatch:
+        case fm1::ConnectSend::deviceNotRead:
+        case fm1::ConnectSend::wrongFormat:
+        default:
+            break;
+    }
+
+    // SAID EVERY TIME, including the four that did nothing. The outcome
+    // hardest to tell from a broken feature is the one where it correctly
+    // stays its hand, and a log with no line for it is how a person decides
+    // the whole thing never ran.
+    br.log ("send on connect: " + line);
+    {
+        const juce::ScopedLock sl (patchLock);
+        connectSendReport = line;
+    }
+}
+
 // --- state ------------------------------------------------------------------
 
 // A PROGRAM CHANGE REACHED THE INSTRUMENT, which cannot answer it: the
@@ -1104,6 +1233,10 @@ void Fm1BridgeProcessor::getStateInformation (juce::MemoryBlock& dest)
     tree.setProperty ("params", nfo.params, nullptr);
     tree.setProperty ("globals", nfo.globals, nullptr);
     tree.setProperty ("follow", (bool) follow.load(), nullptr);
+    // PER SET, which is the whole point: the rig's set can ask for its sound
+    // back on every connect without arming it for every other session that
+    // happens to open this plugin.
+    tree.setProperty ("sendOnConnect", (bool) sendOnConnect.load(), nullptr);
     tree.setProperty ("telemetry", br.telemetryEnabled(), nullptr);
     tree.setProperty ("teleInterval", br.telemetryIntervalMs(), nullptr);
     tree.setProperty ("writeBudget", br.writeBudget(), nullptr);
@@ -1162,13 +1295,24 @@ void Fm1BridgeProcessor::setStateInformation (const void* data, int size)
     rem.setPortFragment (tree.getProperty ("remotePort",
                                            fm1::Fm1Remote::kDefaultPortFragment).toString());
 
+    // ABSENT IN EVERY SET SAVED BEFORE THIS EXISTED, and absent reads back
+    // as false -- which is the shipped refusal. An old set cannot acquire an
+    // automatic send by being opened in a newer plugin.
+    sendOnConnect.store ((bool) tree.getProperty ("sendOnConnect", false));
+
     br.setTelemetryEnabled ((bool) tree.getProperty ("telemetry", true));
     br.setTelemetryIntervalMs ((int) tree.getProperty ("teleInterval", 1000));
     br.setWriteBudget ((int) tree.getProperty ("writeBudget", fm1::Fm1Bridge::kDefaultWriteBudget));
 
     const auto* mb = tree.getProperty ("patch").getBinaryData();
     if (mb == nullptr || mb->getSize() == 0)
+    {
+        // No patch, but the set may still have asked for a send and a
+        // connect may still be waiting on it. Say so rather than leaving a
+        // connect armed forever against a set that has nothing to give it.
+        catchUpConnectIfWaiting();
         return;
+    }
 
     std::vector<uint8_t> p (static_cast<const uint8_t*> (mb->getData()),
                             static_cast<const uint8_t*> (mb->getData()) + mb->getSize());
@@ -1195,6 +1339,29 @@ void Fm1BridgeProcessor::setStateInformation (const void* data, int size)
         if (dirty[i].exchange (0) != 0)
             dirtyCount.fetch_sub (1);
     }
+
+    // LAST, because it may send: everything above has to be true first. The
+    // patch is in place, the opt-in is restored, and the 494 have been
+    // adopted, so the decision that runs now sees the set the host just
+    // opened rather than a half-restored one.
+    catchUpConnectIfWaiting();
+}
+
+// THE CONNECT THAT BEAT THE SET HOME. At most once per connect -- the
+// exchange is the one-shot -- and `false` forbids the re-run from arming
+// another, so no chain of state restores can keep reaching back to a
+// handshake that happened hours ago. See deviceConnected.
+void Fm1BridgeProcessor::catchUpConnectIfWaiting()
+{
+    if (! connectCatchUp.exchange (false))
+        return;
+
+    std::vector<uint8_t> buf;
+    {
+        const juce::ScopedLock sl (patchLock);
+        buf = connectBuffer;
+    }
+    deviceConnected (buf, false);
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

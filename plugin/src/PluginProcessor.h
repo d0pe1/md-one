@@ -73,11 +73,43 @@
 //
 // The patch is restored into the plugin and NOT sent to the instrument.
 // setStateInformation puts the 687 bytes in `projectPatch`, turns FOLLOW
-// DEVICE off, and raises a banner. Sending is one button. There is no timer,
-// no send-on-connect, and no preference that enables one -- a LOAD rewrites
-// every parameter on an instrument the owner may be playing, the device may
-// be holding the newer sound, and hosts restore state during scans, A/B,
-// preset switches and undo.
+// DEVICE off, and raises a banner. Sending is one button. There is no timer
+// -- a LOAD rewrites every parameter on an instrument the owner may be
+// playing, the device may be holding the newer sound, and hosts restore
+// state during scans, A/B, preset switches and undo.
+//
+// --- SEND ON CONNECT: THE ONE EXCEPTION, AND WHAT PAID FOR IT -------------
+//
+// This paragraph used to end "...no send-on-connect, and no preference that
+// enables one". There is now exactly one such preference, it is off unless a
+// set turns it on, and it is named for what it does rather than for what it
+// is for, because a checkbox whose consequence is invisible is how people
+// lose patches (UX_DESIGN §4).
+//
+// IT DOES NOT WEAKEN THE THIRD REASON -- it sidesteps it. A host restoring
+// state is not a connect. Live calls setStateInformation during a scan, an
+// A/B, a preset switch and an undo, and the bridge is already connected
+// through every one of them, so none of them produce the edge this hangs
+// off. `Fm1Bridge::onConnected` fires once per handshake and nowhere else.
+// What IS a connect: the set was opened and found the instrument, or
+// somebody plugged it in. Both mean "make this instrument match this set".
+//
+// THE FIRST AND SECOND REASONS SURVIVE AND ARE PAID FOR, not argued away:
+//
+//   * the instrument is only written when it DISAGREES with the set, byte
+//     for byte. An instrument already playing the set's sound is left
+//     alone, so the common case writes nothing at all.
+//   * the instrument's own buffer is written to a file in
+//     Documents\MD-One\backups BEFORE the send, and the send is abandoned
+//     if that file cannot be written. The bytes are free -- the connect
+//     dump is already in hand -- so there is no case where a send happens
+//     and the replaced sound is gone.
+//   * a LOAD is RAM only. Nothing reaches flash, so the instrument's SAVED
+//     patch is untouched whatever this decides.
+//
+// The decision itself is in Fm1SendOnConnect.h, deliberately JUCE-free and
+// pinned by the gate, because it is the only thing in this plugin that
+// changes what an instrument sounds like with nobody pressing anything.
 //
 // The SAME policy covers the 494 parameters: after a restore, deviceValue is
 // set equal to the restored host values, so the pump sees no disagreement and
@@ -178,6 +210,24 @@ public:
     bool projectPatchIsHeld() const { return held.load(); }
     bool followDevice() const { return follow.load(); }
     void setFollowDevice (bool shouldFollow);
+
+    // --- send on connect ----------------------------------------------------
+    //
+    // OFF UNLESS THIS SET SAYS OTHERWISE, and saved with the set, so turning
+    // it on for the live rig cannot turn it on for the next session anybody
+    // opens. See the argument at the top of this file.
+    bool sendOnConnectEnabled() const { return sendOnConnect.load(); }
+    void setSendOnConnectEnabled (bool shouldSend) { sendOnConnect.store (shouldSend); }
+
+    // WHAT THE LAST CONNECT DECIDED, in a sentence, for the face and the
+    // tooltip. Empty until a connect has happened.
+    //
+    // This is not decoration. A send on connect is the one thing here that
+    // happens with nobody pressing anything, and the outcome that is hardest
+    // to tell from a broken feature is the one where it correctly does
+    // nothing. So every verdict is kept and shown, not just the ones that
+    // wrote something.
+    juce::String lastConnectSendReport() const;
 
     void adoptPatch (const std::vector<uint8_t>& patch, const juce::String& name);
     void sendProjectPatchToDevice();
@@ -299,6 +349,28 @@ private:
     void deviceValueArrived (const fm1::Address&, uint8_t value, bool isFine);
     void wholePatchArrived (const std::vector<uint8_t>&, bool wholeImage);
     void descriptorsChanged (bool namesChanged);
+
+    // THE CONNECT EDGE. Bridge thread, inside the handshake. Decides, backs
+    // up, and -- only if both of those went well -- queues the send.
+    //
+    // `mayArmCatchUp` closes a race that would otherwise make this feature
+    // look broken at random. The bridge starts searching the moment the
+    // plugin is constructed, and a host restores plugin state some time
+    // AFTER that -- so a quick handshake can land before the set's patch and
+    // its opt-in exist, and the verdict is then `disabled` on a set that
+    // asked for a send. setStateInformation re-runs the decision against the
+    // buffer that connect carried; the flag stops that re-run from arming
+    // another one, so a state restore can catch up at most once per connect
+    // and an A/B two hours later cannot reach back to it.
+    void deviceConnected (const std::vector<uint8_t>& devicePatch, bool mayArmCatchUp);
+    void catchUpConnectIfWaiting();
+
+    // The instrument's own buffer, written to Documents\MD-One\backups
+    // before anything replaces it. Returns the file, or a nonexistent File
+    // if it could not be written -- which ABANDONS THE SEND, because a send
+    // whose undo does not exist is the one case this feature must not
+    // produce. Irreplaceable bytes go to Documents, never a scratch folder.
+    juce::File backUpDeviceBuffer (const std::vector<uint8_t>& devicePatch) const;
     // A whole patch image -- a dump, a LOAD's echo, or a recalled patch --
     // into both the parameters and the authority. ALWAYS BOTH: there is no
     // flag to take one without the other, because taking only the parameters
@@ -501,6 +573,20 @@ private:
 
     std::atomic<bool> follow { true };
     std::atomic<bool> held { false };
+
+    // OFF is the shipped default and the value an older set reads back as.
+    std::atomic<bool> sendOnConnect { false };
+    // Written on the bridge thread, read by the editor's timer, so it takes
+    // patchLock like the two strings beside it rather than being an atomic
+    // it cannot be.
+    juce::String connectSendReport;
+
+    // The connect that arrived before the set did, waiting for the state
+    // restore that will tell it what this set wanted. `connectBuffer` is
+    // what the instrument held at that moment; both are guarded by
+    // patchLock except the flag, which is the one-shot. See deviceConnected.
+    std::atomic<bool> connectCatchUp { false };
+    std::vector<uint8_t> connectBuffer;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Fm1BridgeProcessor)
 };

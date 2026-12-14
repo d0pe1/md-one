@@ -257,6 +257,25 @@ public:
     // bytes reported by onDeviceValue moved.
     std::function<void (const std::vector<uint8_t>&, bool wholeImage)> onPatchChanged;
 
+    // THE CONNECT EDGE, and nothing else.
+    //
+    // Fired once per handshake, after the mirror and the parameter set are
+    // real, carrying the patch the instrument answered the connect dump
+    // with. A reconnect after an unplug fires it again; a dump the user
+    // asked for does NOT, and neither does a load, a CHANGE frame or a host
+    // restoring plugin state.
+    //
+    // THAT NARROWNESS IS THE WHOLE POINT. It is what the opt-in send hangs
+    // off (Fm1SendOnConnect.h): a connect means a port genuinely opened --
+    // the set was loaded and found the instrument, or somebody plugged it in
+    // -- which no scan, A/B, preset switch or undo can imitate, because the
+    // bridge stays connected through all of them. Widening this to "any
+    // dump" would hand those back the ability to rewrite an instrument.
+    //
+    // Called on the bridge's own thread, inside the handshake, so a handler
+    // may queue work but must not block.
+    std::function<void (const std::vector<uint8_t>& devicePatch)> onConnected;
+
     // A MIDI program change reached the instrument, which cannot answer it:
     // the library is here. (program, channel), both as they came off the
     // wire. Called on the bridge's own thread, like onPatchChanged -- the

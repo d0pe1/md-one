@@ -129,6 +129,7 @@ target_sources(MDOneBridge PRIVATE
     src/PluginEditor.cpp
     src/Fm1Bridge.cpp
     src/Fm1UnitPick.cpp
+    src/Fm1SendOnConnect.cpp
     src/Fm1Remote.cpp
     src/Fm1Librarian.cpp
     src/Fm1Bank.cpp
@@ -196,6 +197,7 @@ target_sources(mdone_automation_test PRIVATE
     src/PluginEditor.cpp
     src/Fm1Bridge.cpp
     src/Fm1UnitPick.cpp
+    src/Fm1SendOnConnect.cpp
     src/Fm1Remote.cpp
     src/Fm1Librarian.cpp
     src/Fm1Bank.cpp

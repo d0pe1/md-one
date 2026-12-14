@@ -738,10 +738,30 @@ public:
         subBtn.setTooltip ("SUBSCRIBE: the instrument pushes what moved on its panel, every 25 ms.");
         addAndMakeVisible (subBtn);
 
+        // NAMED FOR WHAT IT DOES, not for what it is for. §4 is blunt about
+        // this -- "a checkbox with an invisible consequence is how people
+        // lose patches" -- so the label says SEND, which is the same word
+        // the two buttons above it use for the same act, and the tooltip
+        // spells out the whole of what a tick means before anything happens.
+        socBtn.setButtonText ("Send this set's patch when the instrument connects");
+        socBtn.setTooltip (
+            "Saved with this set, and off everywhere else.\n\n"
+            "When the MD-One connects -- the set is opened and finds it, or you plug "
+            "it in -- its patch is compared with this set's. If they already agree, "
+            "nothing happens. If they differ, the instrument's own buffer is written "
+            "to Documents\\MD-One\\backups first and the set's patch is then LOADed "
+            "over it.\n\n"
+            "RAM only: nothing is written to flash, so the instrument's saved patch "
+            "is untouched. If the backup cannot be written the send is abandoned.\n\n"
+            "This does NOT fire on a plug-in scan, an A/B or an undo -- the bridge "
+            "stays connected through all of those, and only a real connect counts.");
+        addAndMakeVisible (socBtn);
+
         dumpBtn.onClick  = [this] { proc.bridge().requestDump(); };
         sendBtn.onClick  = [this] { confirmSend(); };
         saveBtn.onClick  = [this] { confirmSave(); };
         subBtn.onClick   = [this] { proc.bridge().setSubscribed (subBtn.getToggleState()); };
+        socBtn.onClick   = [this] { proc.setSendOnConnectEnabled (socBtn.getToggleState()); };
 
         changes.reset (makeConsole());
         addAndMakeVisible (changes.get());
@@ -762,6 +782,11 @@ public:
         saveBtn.setEnabled (connected);
         subBtn.setEnabled (connected);
         subBtn.setToggleState (s.subscribed, dontSendNotification);
+
+        // NOT gated on `connected`: this is what the NEXT connect will do,
+        // so it has to be settable while there is nothing plugged in -- which
+        // is exactly when somebody sets up a set for a gig.
+        socBtn.setToggleState (proc.sendOnConnectEnabled(), dontSendNotification);
 
         setTextKeepingScroll (*changes,
                               s.recentChanges.isEmpty()
@@ -786,6 +811,8 @@ public:
         r.removeFromTop (6);
         auto row2 = r.removeFromTop (24);
         subBtn.setBounds (row2.removeFromLeft (230));
+        row2.removeFromLeft (12);
+        socBtn.setBounds (row2.removeFromLeft (340));
 
         r.removeFromTop (8);
         auto left = r.removeFromLeft (r.getWidth() / 2 - 4);
@@ -830,7 +857,7 @@ private:
     Fm1BridgeProcessor& proc;
     Label changesTitle, logTitle;
     TextButton dumpBtn, sendBtn, saveBtn;
-    ToggleButton subBtn;
+    ToggleButton subBtn, socBtn;
     std::unique_ptr<TextEditor> changes, log;
 };
 
@@ -2721,7 +2748,13 @@ public:
         // lose work first, the transient one next, the steady one last.
         if (held)
         {
-            secondary = "held -- not sent";
+            // ARMED IS NOT THE SAME STATE AS HELD, and the difference is
+            // whether plugging the instrument in will change its sound. §4
+            // puts anything that can lose work on the face, and "this set
+            // will send itself the moment the cable goes in" is squarely
+            // that -- a tick on page two saying it is not enough.
+            secondary = proc.sendOnConnectEnabled() ? "held -- sends on connect"
+                                                    : "held -- not sent";
             secondaryColour = fm1::colour::inFlight;
         }
         else if (pending > 0)
@@ -2767,6 +2800,14 @@ public:
 
         if (s.detail.isNotEmpty())
             tip << "\n" << s.detail;
+
+        // WHAT THE LAST CONNECT DECIDED, including the times it decided to
+        // leave the instrument alone. The log has it too, but the log is a
+        // page away and this is the place a person already looks to ask
+        // "what is going on with the instrument".
+        if (const auto soc = proc.lastConnectSendReport(); soc.isNotEmpty())
+            tip << "\nsend on connect: " << soc;
+
         setTooltip (tip);
 
         follow.setLeftSelected (proc.followDevice());

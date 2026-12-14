@@ -242,6 +242,8 @@ To observe a slot change, read the BANK page's row marker in the plugin editor
 | --- | --- | --- |
 | **The bank** (128 slots) | inside the `.als` | plugin state, per project. Not a file. |
 | Held project patch | inside the `.als` | 719 B image + its name, restored by `setStateInformation` |
+| **Send on connect** | inside the `.als` | one bool, `sendOnConnect`. **Off** unless this set turns it on; absent in older sets, which read back off. |
+| Pre-send device buffer | `C:\Users\<user>\Documents\MD-One\backups\connect-<stamp>-device.mdpatch` | written by send-on-connect *before* it replaces anything. A send is abandoned if this cannot be written. |
 | Patch library | `C:\Users\<user>\Documents\MD-One\Patches\` | `.mdpatch` files, plus `.e8`/`.ea`/`.eb` migration siblings |
 | Parameter descriptor cache | `C:\Users\<user>\Documents\MD-One\device-profile.mdprofile` | rewritten by the plugin on connect |
 | The live patch | **on the device, in flash** | one patch. The device has no library. |
@@ -324,6 +326,39 @@ device round-trips byte for byte — the gate asserts 0 of 719 bytes differing.
 its own patch and the instrument is left alone. The banner says so every time.
 Do **not** report it as "Send is broken". Pressing **Send** pushes the held
 patch; **Follow device** discards it and tracks the instrument instead.
+
+### `SEND ON CONNECT` -- the one automatic write, and what gates it
+
+Off unless a set turns it on (Device page, or the face reads `held -- sends on
+connect`). When on, a **connect** -- the set opened and found the instrument, or
+somebody plugged it in -- compares the instrument's buffer with the set's patch
+and acts on the difference:
+
+| Verdict | What happens |
+| --- | --- |
+| already matches, byte for byte | nothing is sent; the held banner is cleared, because it was saying something false |
+| differs | the instrument's own buffer is written to `Documents\MD-One\backups\` **first**, then the set's patch is LOADed |
+| the backup could not be written | **nothing is sent.** A send with no way back is not one this will make |
+| sizes or magic disagree | nothing is sent; the set was saved under another firmware (§4 Migrations) |
+| the set carries no patch | nothing is sent |
+
+Every verdict is logged, including the four that write nothing -- the outcome
+hardest to tell from a broken feature is the one where it correctly stays its
+hand. The last one is also in the status strip's tooltip.
+
+**It does not fire on a host state restore.** Live calls `setStateInformation`
+during plug-in scans, A/B, preset switches and undo, and the bridge stays
+connected through every one of them, so none of them produce the edge this
+hangs off (`Fm1Bridge::onConnected`, fired once per handshake). The one race --
+a handshake that lands *before* the host restores the set -- is closed by a
+one-shot catch-up in `setStateInformation` that cannot re-arm itself.
+
+**A LOAD is RAM only.** Nothing reaches flash, so the instrument's saved patch
+is untouched whatever this decides.
+
+The decision is `fm1::decideSendOnConnect` (`plugin/src/Fm1SendOnConnect.cpp`),
+JUCE-free and pinned by the gate at 25 checks -- including the nine-byte drift
+measured between two real dumps of FM-1_971 two hours apart on 2026-12-13.
 
 ### A refusal, when the instrument turns a patch away
 

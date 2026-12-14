@@ -1492,6 +1492,31 @@ void Fm1Bridge::run()
                 }
             }
 
+            // THE HANDSHAKE IS COMPLETE. Said once, here, and only here:
+            // the mirror is real, the parameter set is settled, and this is
+            // the one moment in the bridge's life that means "a port
+            // genuinely opened". Fm1Bridge.h has why nothing else may stand
+            // in for it.
+            //
+            // AFTER the descriptors rather than straight after the dump, so
+            // a handler that reacts by loading a patch is working against a
+            // parameter set that is already current. The load it asks for is
+            // a queued job either way, so it costs nothing to be sure.
+            if (onConnected)
+            {
+                std::vector<uint8_t> mirrored;
+                {
+                    const juce::ScopedLock sl (lock);
+                    if (state.patchValid)
+                        mirrored = state.patch;
+                }
+                // An empty vector when the dump failed, which the handler
+                // reads as "not read yet" and declines to act on. Not
+                // silently skipped: a handler that is never called cannot
+                // tell a failed dump from a connect that did not happen.
+                onConnected (mirrored);
+            }
+
             if (wantSubscribe.load())
                 doSubscribe (true);
             nextTeleAt = juce::Time::currentTimeMillis();
