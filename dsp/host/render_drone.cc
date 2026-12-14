@@ -120,7 +120,13 @@ static void apply(fm1::Drone &d, const Preset &p)
 int main(int argc, char **argv)
 {
     const char *preset = "drift", *out = "drone.wav";
-    int secs = 20, restrike_ms = 0;
+    int secs = 20, restrike_ms = 0, dirt = 0;
+    /* -1 means "leave the preset alone", which is what every existing
+     * invocation gets. The presets set no filter at all -- VoiceSetup has no
+     * filter fields and fm1_filter_init leaves mode at F_OFF -- so until
+     * these flags existed there was no way to hear the voice filter through
+     * this renderer, with or without dirt. */
+    int cut = -1, res = -1, slope = 12;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -134,6 +140,14 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--sec")      && !last) secs = atoi(argv[++i]);
         else if (!strcmp(a, "--restrike") && !last) restrike_ms = atoi(argv[++i]);
         else if (!strcmp(a, "--out")      && !last) out = argv[++i];
+        /* DIRT, 0..127. Soft saturation on the voice filters' resonating
+         * state -- 0 renders the filter that shipped, bit for bit. See
+         * fm1_tpt.h. This is a listening flag, not a parameter: the patch
+         * format does not carry it yet. */
+        else if (!strcmp(a, "--dirt")     && !last) dirt = atoi(argv[++i]);
+        else if (!strcmp(a, "--cut")      && !last) cut = atoi(argv[++i]);
+        else if (!strcmp(a, "--res")      && !last) res = atoi(argv[++i]);
+        else if (!strcmp(a, "--slope")    && !last) slope = atoi(argv[++i]);
         else {
             fprintf(stderr, "usage: render_drone [--preset NAME] [--sec S]\n"
                             "                    [--restrike MS] [--out FILE] [--list]\n");
@@ -154,6 +168,25 @@ int main(int argc, char **argv)
     drone.Init();
     apply(drone, *sel);
 
+    /* A LOWPASS ON F1, if asked for. Both filters would stack two corners
+     * and make the dirt comparison about the cascade instead of about the
+     * dirt, so this drives one. */
+    if (cut >= 0 || res >= 0) {
+        const uint8_t pole = slope == 24 ? FP_24 : (slope == 6 ? FP_6 : FP_12);
+        for (uint8_t v = 0; v < FM1_VOICES; v++) {
+            drone.SetParam(v, P_F1_TYPE, F_LP);
+            drone.SetParam(v, P_F1_POLE, pole);
+            if (cut >= 0) drone.SetParam(v, P_F1_CUT, (uint8_t)cut);
+            if (res >= 0) drone.SetParam(v, P_F1_RES, (uint8_t)res);
+        }
+    }
+
+    /* LAST. SetParam(P_F1_POLE) runs fm1_filter_set_poles, which re-solves
+     * the stages -- it leaves dirt alone, but ordering this after the filter
+     * setup means there is no version of this file where that stops being
+     * true and nobody notices. */
+    if (dirt > 0) drone.SetFilterDirt(dirt);
+
     uint32_t rs = restrike_ms > 0 ? (uint32_t)restrike_ms * SR / 1000u : 0u;
     uint32_t next = rs;
     int strikes = 0;
@@ -172,6 +205,7 @@ int main(int argc, char **argv)
     if (rc == 0) {
         printf("%s: preset '%s', %u frames @ %u Hz stereo (%d s)",
                out, sel->name, frames, SR, secs);
+        if (dirt > 0) printf(", dirt %d", dirt);
         if (strikes) printf(", %d restrikes", strikes);
         printf("\n  %s\n", sel->about);
     } else {

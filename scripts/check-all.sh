@@ -74,6 +74,19 @@ stage "host probes"
 run "saw_probe self-check (flat path reads flat)" \
     make -C "$R/dsp" -s sawprobe
 
+# THE ONLY NONLINEARITY INSIDE A FEEDBACK LOOP IN THIS ENGINE, and the only
+# code in dsp/ that reaches the FPU. Twelve claims, picked before it was
+# written: clean is bit-identical, a quiet signal is untouched even at full
+# dirt (the curve has unity slope at the origin, so DIRT cannot turn into
+# RESONANCE), the harmonics are odd and climb with playing level, the peak
+# squashes without vanishing the way FILTER.md gap 3 did, and an impulse at
+# full resonance and full dirt still dies. Two real bugs were caught here
+# before anything had been heard: a 1.5x small-signal gain that rang the
+# filter for ever, and a truncating cast bleeding 30 LSB a pass out of the
+# ringing -- gotcha 10, on schedule.
+run "filter dirt probe (no device)" \
+    make -C "$R/dsp" -s dirt
+
 # And the rest merely have to still compile. A probe that no longer builds is
 # a probe nobody reaches for on the day they need it -- which is how
 # comb_peaks.cc and fx_equiv.cc came to have no build rule at all, and how

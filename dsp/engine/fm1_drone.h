@@ -617,6 +617,27 @@ class Drone {
     const DroneVoice &VoiceState(uint8_t n) const
     { return v_[n < FM1_VOICES ? n : 0]; }
 
+    /* DIRT on every voice filter, 0..127, 0 = the filter that shipped.
+     *
+     * A STEPPING STONE, AND SAID SO. The real home for this is a parameter
+     * -- it belongs beside CUT and RES, per voice, per filter, saved in the
+     * patch -- and that costs a patch-format migration, which this repo has
+     * tooling for and which is not worth spending before somebody has heard
+     * the thing. Until then this is how the host renderer and the probes
+     * reach it, and it sets every voice alike.
+     *
+     * NOT ON THE 6 dB SLOPE. That path runs fm1_tpt1_t, a one-pole with no
+     * resonance and so nothing to lean on the ceiling; dirt there would be a
+     * waveshaper rather than a filter character. 12 and 24 dB only. */
+    void SetFilterDirt(int amount)
+    {
+        for (uint8_t v = 0; v < FM1_VOICES; v++)
+            for (uint8_t i = 0; i < FM1_FILTERS; i++) {
+                fm1_tpt_set_dirt(&v_[v].f[i].t1, amount);
+                fm1_tpt_set_dirt(&v_[v].f[i].t2, amount);
+            }
+    }
+
     q15_t LfoValue(uint8_t n) const
     { return n < FM1_LFOS ? lfo_out_[n] : 0; }
 

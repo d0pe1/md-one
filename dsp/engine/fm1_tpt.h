@@ -54,7 +54,138 @@ typedef struct {
     int32_t k;              /* damping, Q12: 1/Q */
     int32_t g;              /* tan(pi fc/fs), Q24 -- what a1..a3 were solved from */
     int32_t s1, s2;         /* the two integrators */
+
+    /* DIRT. The soft ceiling on the resonating state, in hot units, and its
+     * reciprocal. ZERO MEANS OFF and is checked first, so an untouched
+     * filter is bit-identical to the one that shipped -- which is what keeps
+     * every RES 0 claim (A1..A14, FILTER.md) true without re-measuring.
+     *
+     * WHY HERE AND NOT IN THE FEEDBACK PATH. This is a ZDF/TPT filter: a1,
+     * a2 and a3 are solved once per block, so the resonance feedback has
+     * already been resolved ALGEBRAICALLY and there is no k*v1 multiply in
+     * the sample loop to wrap a saturator around. That solve is exactly what
+     * makes the filter unconditionally stable, exactly tuned -- and sterile.
+     *
+     * s1 IS the resonating element, so that is where the nonlinearity goes,
+     * and there is already one there: the FM1_TPT_SMAX clamp below. It has
+     * simply never fired. The largest integrator excursion ever measured is
+     * 1,171,922 against a clamp at 268,435,456 -- 0.004 of it, 240x out of
+     * reach. The dirt is not a new mechanism; it is that clamp brought into
+     * range and given a curve. */
+    int32_t dirt;           /* hot-unit threshold, 0 = off */
+    float   dirt_r;         /* 1/dirt, so the sample loop never divides */
 } fm1_tpt_t;
+
+/* HOW HARD, 0..127, as a knob would read it.
+ *
+ * The threshold falls geometrically from "never fires" to well inside what
+ * the resonance actually produces, because what a player hears is the RATIO
+ * of the peak to the ceiling, and a linear ceiling would do nothing at all
+ * for the first half of the knob and everything in the last eighth.
+ *
+ * The top of the range is deliberately BELOW the measured 1,171,922
+ * excursion: at full drive the resonance is working against the ceiling the
+ * whole time, which is the point. The bottom is above it, so the first
+ * clicks of the knob are audible without being a cliff. */
+static inline void fm1_tpt_set_dirt(fm1_tpt_t *t, int amount)
+{
+    int32_t thr;
+    int i;
+
+    if (amount <= 0) { t->dirt = 0; t->dirt_r = 0.0f; return; }
+    if (amount > 127) amount = 127;
+
+    /* 8,388,608 down to about 149,000 across the knob -- a factor of 56,
+     * geometric at 248/256 a step. Both ends were found by measurement, and
+     * both were wrong first:
+     *
+     *   TOO SHALLOW. The first version decremented by `thr >> 6`, which
+     *   compounds to (63/64)^127 -- a factor of 7, not the 64 intended. The
+     *   ceiling never came within reach of the state at any setting a player
+     *   would use, and the probe measured dirt 110 producing LESS third
+     *   harmonic than clean. A range that does not reach the signal is a
+     *   knob that does nothing.
+     *
+     *   TOO DEEP. The second fell by a factor of 446, which put the ceiling
+     *   so far under the resonance that at dirt 100 the peak measured
+     *   -6.15 dB at playing level -- below unity, i.e. the resonance did not
+     *   survive being played. That is FILTER.md gap 3's failure wearing a
+     *   nicer curve, and it is not what a RESONANT filter with dirt on it is
+     *   supposed to do.
+     *
+     * The top sits above the largest integrator excursion ever measured
+     * (1,171,922, FILTER.md) so the first clicks of the knob are genuinely
+     * nothing; the bottom sits inside the resonance without swallowing it.
+     * Integer-only, so the mapping is reproducible from the source. */
+    thr = 8388608;
+    for (i = 0; i < amount; i++)
+        thr = (int32_t)(((int64_t)thr * 248) >> 8);
+    if (thr < 4096) thr = 4096;
+
+    t->dirt   = thr;
+    t->dirt_r = 1.0f / (float)thr;
+}
+
+/* THE CURVE. Odd-symmetric cubic -- the same shape fm1_saturate uses on the
+ * voice bus, for the same reason: odd symmetry means third and fifth
+ * harmonics and NO second, hence no DC.
+ *
+ * DC IS NOT A COSMETIC CONCERN HERE. This runs inside a feedback loop, and
+ * a lowpass passes DC: an asymmetric curve would inject an offset that the
+ * integrator then accumulates every pass, which is HANDOFF gotcha 10 wearing
+ * a different hat. Asymmetry is how you get the even harmonics that read as
+ * "warm" rather than "fuzzy", and it is a thing to add LATER, outside the
+ * loop, where it cannot integrate.
+ *
+ * IN FLOAT, AND THAT IS THE POINT. A cubic in the hot fixed-point domain
+ * needs x^3 at 28 bits, which is a 64-bit product and a shift whose rounding
+ * lands inside a feedback loop -- the exact arithmetic that gave this engine
+ * a reverb impulse that got LOUDER. The FPU has been enabled in both build.py
+ * and dsp/target/check.sh since 2026-12-02 and has never executed one
+ * instruction; this is the case that earns it, because 24 bits of mantissa
+ * follow the ringing down instead of sitting on a fixed LSB floor.
+ *
+ * NO DENORMAL EXPOSURE, deliberately. The STATE stays int32 and only the
+ * curve is float, so nothing float-valued survives from one sample to the
+ * next and a decaying tail cannot walk into the denormal range. That is the
+ * one real unknown about this FPU (R'LYEH's fm_flush exists because of it),
+ * and the hybrid sidesteps it rather than betting on it. */
+static inline int32_t fm1_tpt_dirty(int32_t x, int32_t thr, float thr_r)
+{
+    float u = (float)x * thr_r;
+
+    /* u - u^3/3, NOT the (3u - u^3)/2 that fm1_saturate uses.
+     *
+     * THE SLOPE AT THE ORIGIN HAS TO BE EXACTLY 1, and this is the thing the
+     * first version of this function got wrong. fm1_saturate's curve has a
+     * slope of 1.5 at zero -- deliberately, because on the voice bus that
+     * reads as gain rather than as "a gate opening onto distortion". INSIDE
+     * A FEEDBACK LOOP a small-signal gain of 1.5 on the resonating state is
+     * not a flavour, it is a 3.5 dB change in LOOP GAIN: the probe measured
+     * the resonant peak at 2.83 dB clean and 38.27 dB dirty AT THE SAME
+     * QUIET LEVEL, and an impulse at full resonance rang for ever at full
+     * scale. Turning up DIRT was turning up RESONANCE.
+     *
+     * u - u^3/3 has f(0)=0, f'(0)=1, f'(1)=0 and saturates at 2/3. So a
+     * quiet signal passes through EXACTLY as it did clean -- the knob does
+     * nothing until the resonance is big enough to lean on the ceiling,
+     * which is precisely the level dependence that makes it playable. */
+    if (u >=  1.0f) return  (int32_t)(0.666666667f * (float)thr);
+    if (u <= -1.0f) return -(int32_t)(0.666666667f * (float)thr);
+
+    {
+        /* ROUNDED, NOT TRUNCATED, and this is gotcha 10 arriving on
+         * schedule. A C cast truncates toward zero, which inside a feedback
+         * loop is an energy SINK -- it takes a fraction of an LSB out of the
+         * ringing on every single pass, and the probe saw it as 30 LSB of
+         * drift from clean on a signal nowhere near the ceiling. Rounding to
+         * nearest is unbiased. It is the choice that can grow a limit cycle
+         * instead, which is why test 5 of the probe watches the tail three
+         * seconds after an impulse at full resonance and full dirt. */
+        const float y = (u - (u * u * u) * 0.333333333f) * (float)thr;
+        return (int32_t)(y >= 0.0f ? y + 0.5f : y - 0.5f);
+    }
+}
 
 static inline void fm1_tpt_clear(fm1_tpt_t *t) { t->s1 = t->s2 = 0; }
 
@@ -264,6 +395,12 @@ static inline void fm1_tpt_init(fm1_tpt_t *t)
 {
     t->s1 = t->s2 = 0;
     t->k  = 8192;                       /* Q = 0.5, no peak */
+    /* CLEAN BY DEFAULT, set explicitly rather than left to whatever memory
+     * the struct landed on. Every filter in the instrument -- the two per
+     * voice, the slot resonators, the three EQ bands, the rack -- runs the
+     * shipped code path until something turns this up. */
+    t->dirt   = 0;
+    t->dirt_r = 0.0f;
     fm1_tpt_set_pitch(t, 64 * 128);     /* a defined corner, not zeroed coefficients */
 }
 
@@ -583,7 +720,17 @@ static inline fm1_tpt_out_t fm1_tpt_tick_hot(fm1_tpt_t *t, int32_t x)
     int32_t s2 = 2 * v2 - t->s2;
     int32_t kv1 = (int32_t)(((int64_t)t->k * v1) >> 12);
 
-    t->s1 = s1 > FM1_TPT_SMAX ? FM1_TPT_SMAX : (s1 < -FM1_TPT_SMAX ? -FM1_TPT_SMAX : s1);
+    /* THE CLAMP, OR THE CURVE IN ITS PLACE. `dirt` is 0 for every filter
+     * nobody has turned it up on, and then this is the line that shipped,
+     * bit for bit. s2 keeps the hard clamp either way: s1 carries the
+     * ringing (it is the bandpass tap) and is where the resonance lives, so
+     * bending s1 is what squashes a peak as it grows. Bending s2 as well
+     * would compress the lowpass OUTPUT, which is a different effect and one
+     * the voice bus already has at the end of the chain. */
+    if (t->dirt != 0)
+        t->s1 = fm1_tpt_dirty(s1, t->dirt, t->dirt_r);
+    else
+        t->s1 = s1 > FM1_TPT_SMAX ? FM1_TPT_SMAX : (s1 < -FM1_TPT_SMAX ? -FM1_TPT_SMAX : s1);
     t->s2 = s2 > FM1_TPT_SMAX ? FM1_TPT_SMAX : (s2 < -FM1_TPT_SMAX ? -FM1_TPT_SMAX : s2);
 
     o.lp  = v2;

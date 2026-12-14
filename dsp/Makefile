@@ -63,7 +63,7 @@ ENG_DIR := engine
 ENG_SRC := $(ENG_DIR)/fm1_drone.cc
 ENG_HDR := $(wildcard $(ENG_DIR)/*.h) $(wildcard shared/*.h)
 
-.PHONY: all test bench modbench demo target clean table braids braids-all braids-bench braids-ram plaits plaits-pitch drone drone-all gain fresp envshape verb sawprobe combpeaks fxequiv
+.PHONY: all test bench modbench demo target clean table braids braids-all braids-bench braids-ram plaits plaits-pitch drone drone-all gain fresp envshape verb sawprobe combpeaks fxequiv dirt
 all: $(BUILD)/render $(BUILD)/bench $(BUILD)/test_osc $(BUILD)/render_braids
 
 $(BUILD):
@@ -342,6 +342,16 @@ $(BUILD)/filter_resp: host/filter_resp.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_H
 
 fresp: $(BUILD)/filter_resp
 	./$(BUILD)/filter_resp
+
+# DOES THE DIRT DO WHAT DIRT IS FOR? Four claims, picked before the code was
+# written: clean is bit-identical, the curve is odd-symmetric (no 2nd, no DC
+# inside a feedback loop), the harmonics CLIMB with playing level, and the
+# resonance squashes without collapsing the way FILTER.md gap 3 did.
+$(BUILD)/dirt_probe: host/dirt_probe.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ host/dirt_probe.cc $(ENG_SRC) $(MI_SRC) -lm
+
+dirt: $(BUILD)/dirt_probe
+	./$(BUILD)/dirt_probe
 
 # ANALOG against DIGITAL: the fall itself, sampled every tenth of the way
 # down, so "same time, different shape" is checked rather than claimed.
