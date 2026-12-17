@@ -362,6 +362,15 @@ $(BUILD)/sync_probe: host/sync_probe.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR
 sync: $(BUILD)/sync_probe
 	./$(BUILD)/sync_probe
 
+# HOW MUCH OF THE DAC A PATCH USES. Not a gate stage -- it reports a
+# distribution rather than asserting a claim, and the number it produces is
+# an input to a decision about OUT GAIN, not a pass or a fail.
+$(BUILD)/headroom: host/headroom.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ host/headroom.cc $(ENG_SRC) $(MI_SRC) -lm
+
+headroom: $(BUILD)/headroom
+	./$(BUILD)/headroom
+
 # ANALOG against DIGITAL: the fall itself, sampled every tenth of the way
 # down, so "same time, different shape" is checked rather than claimed.
 $(BUILD)/env_shape: host/env_shape.cc $(ENG_HDR) | $(BUILD)
