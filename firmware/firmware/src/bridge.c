@@ -840,7 +840,7 @@ enum {
     /* BANDED, not enumerations -- see BR_EF_BANDED. They sit in the same id
      * space because they travel in the same record; what makes them
      * different is the flag, not the numbering. */
-    BR_ES_ROOM, BR_ES_FXPOLE,
+    BR_ES_ROOM, BR_ES_FXPOLE, BR_ES_SYNC,
     BR_ES_MIDICH, BR_ES_VMODE,
     BR_ES_EQMODE,                       /* + the band: one list each */
     BR_ES_N = BR_ES_EQMODE + EQ_BANDS
@@ -970,6 +970,14 @@ static uint8_t br_eset_of(uint8_t kind, uint8_t band)
     case K_MODTGT:  return BR_ES_MODTGT;
     case K_ROOM:    return BR_ES_ROOM;      /* banded */
     case K_FXPOLE:  return BR_ES_FXPOLE;    /* banded */
+    /* BANDED TOO, and its absence here is why an LFO's SYNC reached a host
+     * as a bare 127 while its MODE arrived as "SINE". br_desc_eset and
+     * br_eset_member are both generic -- they ask fm1_band_count(kind) and
+     * would have published the subdivisions unchanged -- but a kind with no
+     * id in THIS switch falls to BR_ES_NONE and never reaches either of
+     * them. Adding a kind to fm1_enum.h is therefore only half of making it
+     * speakable; this is the other half. */
+    case K_SYNC:    return BR_ES_SYNC;      /* banded */
     case K_MIDICH:  return BR_ES_MIDICH;
     case K_VMODE:   return BR_ES_VMODE;
     case K_EQMODE:  return (uint8_t)(BR_ES_EQMODE + band % (uint8_t)EQ_BANDS);
