@@ -486,7 +486,22 @@ class Drone {
      * tempo, and a stored BPM would fight the clock for the first bar. The
      * SUBDIVISION is in the patch, as FX slot 5, and that is the part that
      * belongs to the sound. */
-    void SetTempo(uint32_t fpq_q8) { fx_rack_set_tempo(&rack_, fpq_q8); }
+    void SetTempo(uint32_t fpq_q8)
+    {
+        lfo_fpq_q8_ = fpq_q8;
+        fx_rack_set_tempo(&rack_, fpq_q8);
+        /* AND EVERY SYNCED LFO. No threshold here, unlike the delay: an
+         * LFO has no buffer to jump through, so re-deriving the increment
+         * on a slightly different estimate moves its SPEED by a fraction
+         * of a percent and never its PHASE. There is nothing to click, so
+         * there is nothing to debounce -- and tracking the tempo exactly
+         * is the whole point of the control. */
+        for (uint8_t n = 0; n < FM1_LFOS; n++) {
+            if (!lfo_[n].sync) continue;
+            uint32_t inc = fm1_lfo_sync_inc(fpq_q8, lfo_[n].sync);
+            if (inc) fm1_lfo_set_inc(&lfo_[n], inc);
+        }
+    }
 
     /* Nudge a parameter by `delta` SIXTEENTH-BIT steps -- the fine gesture.
      *
@@ -1252,6 +1267,11 @@ class Drone {
     /* The FX patchbay. Shared, so its cost is paid once rather than per
      * voice, and routed per node rather than ordered. */
     fx_rack_t  rack_;
+    /* FRAMES PER QUARTER, Q8, 0 = no clock. The rack keeps its own copy
+     * because fx_rack_set_tempo is reachable without a Drone; this one is
+     * for the LFOs, and for re-deriving a rate when SYNC is turned on
+     * BETWEEN pulses rather than by one. */
+    uint32_t   lfo_fpq_q8_ = 0;
 
     /* What the voices routed to each effect channel this block. Separate from
      * bus_ because bus_ is the master output -- a voice set to DEST_OUT goes

@@ -1032,12 +1032,16 @@ enum {
      * tools/fm1_patch_e7_to_e8.py is the price, paid once, offline. */
     G_LFO1_RATE, G_LFO1_AMT, G_LFO1_PHASE, G_LFO1_MODE,
     G_LFO1_JIT,  G_LFO1_ENG,  G_LFO1_TRIG,  G_LFO1_POL,  G_LFO1_SLEW,
+    G_LFO1_SYNC,
     G_LFO2_RATE, G_LFO2_AMT, G_LFO2_PHASE, G_LFO2_MODE,
     G_LFO2_JIT,  G_LFO2_ENG,  G_LFO2_TRIG,  G_LFO2_POL,  G_LFO2_SLEW,
+    G_LFO2_SYNC,
     G_LFO3_RATE, G_LFO3_AMT, G_LFO3_PHASE, G_LFO3_MODE,
     G_LFO3_JIT,  G_LFO3_ENG,  G_LFO3_TRIG,  G_LFO3_POL,  G_LFO3_SLEW,
+    G_LFO3_SYNC,
     G_LFO4_RATE, G_LFO4_AMT, G_LFO4_PHASE, G_LFO4_MODE,
     G_LFO4_JIT,  G_LFO4_ENG,  G_LFO4_TRIG,  G_LFO4_POL,  G_LFO4_SLEW,
+    G_LFO4_SYNC,
     /* The four mix buses. Each sums whatever points at it, applies a level
      * and a pan, and goes to the main output -- there is no DEST here on
      * purpose (fm1_route.h). Appended rather than placed beside the
@@ -1321,7 +1325,23 @@ typedef char fm1_global_index_fits_a_halfword[NGPARAM <= 65534 ? 1 : -1];
 
 /* LFO n (0-based), control j. Same shape as G_FX(). */
 #define G_LFO_BASE   G_LFO1_RATE
-#define G_LFO_STRIDE 9
+/* TEN, NOT NINE, SINCE SYNC.
+ *
+ * GROWING THE STRIDE IS THE SUPPORTED MOVE and not a workaround: control
+ * indices on the wire are (block, instance, control), so every index
+ * already issued still means what it meant -- fm1_blocks.h says so in the
+ * note above its tiling assert, and SLEW grew this same stride 8 -> 9.
+ *
+ * What it DOES cost is the patch image. g[] is stored flat by index, so a
+ * tenth LFO control inserts four bytes in the MIDDLE and everything after
+ * the LFOs moves: the ENV, MIX and MOD blocks all shift. That is why
+ * fm1_patch_ec_to_ed.py has to MOVE bytes where the last two converters
+ * were "three copies and a magic byte". The alternative was four loose
+ * globals appended at the end, the way G_MACRO1..4 went in -- a trivial
+ * migration bought with a model where a knob on the LFO page does not live
+ * in the LFO block. The migration is written once; the model is read for
+ * ever. */
+#define G_LFO_STRIDE 10
 #define G_LFO(n, j)  (G_LFO_BASE + (n) * G_LFO_STRIDE + (j))
 #define G_LFO_RATE   0
 #define G_LFO_AMT    1
@@ -1330,6 +1350,7 @@ typedef char fm1_global_index_fits_a_halfword[NGPARAM <= 65534 ? 1 : -1];
 #define G_LFO_JIT    4      /* how much the period wanders, cycle to cycle */
 #define G_LFO_ENG    5      /* how far the random modes jump */
 #define G_LFO_TRIG   6      /* FREE, or restart with a voice */
+#define G_LFO_SYNC   9      /* OFF, or a subdivision: FM1_SY_* in fm1_route.h */
 #define G_LFO_POL    7      /* LFP_* -- which half of the swing comes out */
 /* EIGHT, not inserted beside ENERGY where it belongs by subject. The eight
  * offsets above are what fm1_drone_c.h mirrors, what the descriptor issues
@@ -1343,8 +1364,12 @@ typedef char fm1_global_index_fits_a_halfword[NGPARAM <= 65534 ? 1 : -1];
  *
  * A table and not arithmetic, because MODE sits at offset 3 in the middle
  * of the five continuous controls and is deliberately not a target. The
- * three skipped offsets -- MODE, TRIG, POL -- are the three enums, so this
- * array IS the refusal, written down once where the engine reads it.
+ * four skipped offsets -- MODE, TRIG, POL, SYNC -- are the four that name
+ * rather than measure, so this array IS the refusal, written down once
+ * where the engine reads it. SYNC is the newest: modulating which
+ * subdivision an LFO is locked to would sweep it through 1/8T and 1/16D on
+ * the way, which is not a modulation of anything, it is a wrong answer
+ * arriving smoothly.
  *
  * Declared here rather than beside MT_LFO_N because it needs the G_LFO_*
  * offsets, which the patchbay's layout puts below the target map. */
@@ -1903,6 +1928,16 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
      * this control in the table as it did without it, and the converter can
      * stamp the default into an old patch and change nothing. */
     [G_LFO1_SLEW]  = {"LFO1 SLEW",127, 127, K_SLEW,    0},
+    /* SYNC: OFF, or a subdivision of the clock. DEFAULT 0 = OFF, which is
+     * the compatibility decision -- an LFO that has never heard of this
+     * control runs at RATE exactly as it always did, and a converted patch
+     * is indistinguishable from the same patch on 0xEC.
+     *
+     * When it is ON, RATE DOES NOTHING, and the panel says so by printing
+     * the division rather than a frequency. That is the honest behaviour:
+     * a synced LFO's period comes from the transport, and leaving RATE
+     * live would mean two controls fighting over one number. */
+    [G_LFO1_SYNC]  = {"LFO1 SYNC",127,   0, K_SYNC,    0},
     [G_LFO2_RATE]  = {"LFO2 RATE",127,  30, K_RATE,    0},
     [G_LFO2_AMT]   = {"LFO2 AMOUNT",127,   0, K_NUM,     0},
     [G_LFO2_PHASE] = {"LFO2 PHASE",127,  32, K_NUM,     0},
@@ -1912,6 +1947,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_LFO2_TRIG]  = {"LFO2 TRIG",    3,   0, K_ENTRIG,  0},
     [G_LFO2_POL]   = {"LFO2 POL",     2,   0, K_LFOPOL,  0},
     [G_LFO2_SLEW]  = {"LFO2 SLEW",127, 127, K_SLEW,    0},
+    [G_LFO2_SYNC]  = {"LFO2 SYNC",127,   0, K_SYNC,    0},
     [G_LFO3_RATE]  = {"LFO3 RATE",127,  18, K_RATE,    0},
     [G_LFO3_AMT]   = {"LFO3 AMOUNT",127,   0, K_NUM,     0},
     [G_LFO3_PHASE] = {"LFO3 PHASE",127,  64, K_NUM,     0},
@@ -1921,6 +1957,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_LFO3_TRIG]  = {"LFO3 TRIG",    3,   0, K_ENTRIG,  0},
     [G_LFO3_POL]   = {"LFO3 POL",     2,   0, K_LFOPOL,  0},
     [G_LFO3_SLEW]  = {"LFO3 SLEW",127, 127, K_SLEW,    0},
+    [G_LFO3_SYNC]  = {"LFO3 SYNC",127,   0, K_SYNC,    0},
     [G_LFO4_RATE]  = {"LFO4 RATE",127,  36, K_RATE,    0},
     [G_LFO4_AMT]   = {"LFO4 AMOUNT",127,   0, K_NUM,     0},
     [G_LFO4_PHASE] = {"LFO4 PHASE",127,  96, K_NUM,     0},
@@ -1930,6 +1967,7 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
     [G_LFO4_TRIG]  = {"LFO4 TRIG",    3,   0, K_ENTRIG,  0},
     [G_LFO4_POL]   = {"LFO4 POL",     2,   0, K_LFOPOL,  0},
     [G_LFO4_SLEW]  = {"LFO4 SLEW",127, 127, K_SLEW,    0},
+    [G_LFO4_SYNC]  = {"LFO4 SYNC",127,   0, K_SYNC,    0},
 
     /* Last, because the mix buses are last in the enum and C++ wants
      * designated initialisers in declaration order. */

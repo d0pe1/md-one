@@ -547,6 +547,54 @@ static inline int32_t fm1_fx_sync_q8(uint32_t fpq_q8, uint8_t div)
     return t;
 }
 
+/* AN LFO'S PHASE INCREMENT FOR A SUBDIVISION, or 0 if it cannot be had.
+ *
+ * The LFO's phase is 32 bits over one cycle and `inc` is added once per
+ * BLOCK of 256 frames, so:
+ *
+ *     period_frames = fpq_q8/256 * num/den
+ *     period_blocks = period_frames / 256
+ *     inc           = 2^32 / period_blocks  =  2^48 * den / (fpq_q8 * num)
+ *
+ * FLOAT, AND DELIBERATELY. That last expression needs a 64-bit divide and
+ * dsp/target/check.sh bans __udivdi3 -- fm1_lfo_cur_inc's comment is about
+ * the same wall. The FPU has been enabled since 2026-12-02 and does a
+ * single-precision divide in one instruction, so the arithmetic that was
+ * impossible in integers is a line of float that runs ONLY when the tempo
+ * or the subdivision moves. Never in a block, never in a sample.
+ *
+ * PRECISION IS NOT A CONCERN HERE and it is worth saying why rather than
+ * hoping: a float mantissa is 24 bits and the largest increment this
+ * returns is about 6.6e8, so the quantisation is roughly 40 parts in
+ * 660 million -- six parts per hundred million of an LFO period. The rate
+ * table it sits beside interpolates to 0.1%, which is six thousand times
+ * coarser, and its comment already says nobody hears that.
+ *
+ * int32_t ON THE WAY BACK, not a direct cast to unsigned: float-to-signed
+ * is one hardware instruction, float-to-unsigned can land on a soft-float
+ * helper the gate bans. 6.6e8 fits in int32 with room to spare. */
+static inline uint32_t fm1_lfo_sync_inc(uint32_t fpq_q8, uint8_t div)
+{
+    float blocks, inc;
+    if (div == 0u || div >= (uint8_t)FM1_SY_N || fpq_q8 == 0u)
+        return 0u;
+    if (fpq_q8 > (176400u << 8)) return 0u;         /* under 15 BPM: not a tempo */
+
+    blocks = (float)fpq_q8 * (float)FM1_SY_NUM[div]
+           / ((float)FM1_SY_DEN[div] * 65536.0f);
+    if (blocks < 0.0001f) return 0u;
+    inc = 4294967296.0f / blocks;
+
+    /* A cycle shorter than two blocks is not an LFO, it is aliasing: the
+     * phase would advance more than half a turn between the only samples
+     * anything takes of it. 1/32 at 200 BPM is 6.5 blocks, so nothing
+     * musical reaches this -- it is here for the tempo that arrives
+     * garbled, not for a setting. */
+    if (inc >= 2147483648.0f) return 2147483647u;
+    if (inc < 1.0f) return 1u;
+    return (uint32_t)(int32_t)inc;
+}
+
 /* Which rate a time needs: the highest one that reaches it.
  *
  * `cur` is the stage in use, and the hysteresis is JIANT's -- move back to

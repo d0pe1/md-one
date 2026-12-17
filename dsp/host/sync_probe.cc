@@ -35,6 +35,7 @@
 
 #include "../engine/fm1_rack.h"
 #include "../engine/fm1_transport.h"
+#include "../engine/fm1_lfo.h"
 
 using namespace fm1;
 
@@ -388,6 +389,77 @@ int main(void)
                r.ch[0].d_xf ? "started" : "DID NOT START");
         ok("a real tempo change is taken at once", r.ch[0].d_xf != 0u,
            "the threshold is swallowing real changes too");
+    }
+
+    /* --- 8. THE LFOs TAKE THE SAME CLOCK -------------------------------
+     *
+     * The delay's machinery and the LFOs' share FM1_SY_NUM/DEN, so this is
+     * the same question in different units: a delay wants a TIME in
+     * samples, an LFO wants an INCREMENT per block. What is NOT shared is
+     * the route there -- fm1_lfo_sync_inc goes through the FPU, because
+     * 2^48*den/(fpq*num) needs the 64-bit divide the gate bans -- so it
+     * gets measured rather than assumed. */
+    {
+        const uint32_t fpq = 22050u << 8;           /* 120 BPM */
+        struct { uint8_t d; const char *n; double want; } T[] = {
+            { FM1_SY_16, "1/16",  22050.0 / 4.0 / 256.0 },
+            { FM1_SY_8T, "1/8T",  22050.0 / 3.0 / 256.0 },
+            { FM1_SY_8,  "1/8",   22050.0 / 2.0 / 256.0 },
+            { FM1_SY_4,  "1/4",   22050.0        / 256.0 },
+            { FM1_SY_1,  "1 BAR", 22050.0 * 4.0  / 256.0 },
+        };
+        int exact = 1;
+        printf("    LFO period at 120 BPM, in blocks of 256 frames:\n");
+        for (unsigned i = 0; i < sizeof T / sizeof *T; i++) {
+            /* COUNTED BY RUNNING THE LFO, not by inverting the increment:
+             * inverting it would agree with a wrong increment, which is
+             * recurring bug family 4. */
+            fm1_lfo_t l;
+            fm1_lfo_init(&l, 1u);
+            fm1_lfo_set_inc(&l, fm1_lfo_sync_inc(fpq, T[i].d));
+            uint32_t last = l.phase, n, got = 0;
+            for (n = 1; n < 20000u; n++) {
+                fm1_lfo_block(&l);
+                if (l.phase < last) { got = n; break; }     /* wrapped */
+                last = l.phase;
+            }
+            printf("      %-5s want %8.2f  got %5u\n", T[i].n, T[i].want, got);
+            /* Within one block: the counter is integral, so a cycle 43.07
+             * blocks long can only be seen to wrap on 43 or 44. */
+            if (!got || (double)got < T[i].want - 1.0
+                     || (double)got > T[i].want + 1.0) exact = 0;
+        }
+        ok("a synced LFO's period is the subdivision", exact,
+           "the increment is wrong, or the FPU path did not survive");
+
+        /* AND IT FOLLOWS THE TEMPO. Half the tempo is twice the period --
+         * the property that tells sync apart from a rate that merely
+         * happened to be right once. */
+        uint32_t a = fm1_lfo_sync_inc(22050u << 8, FM1_SY_4);
+        uint32_t b = fm1_lfo_sync_inc(44100u << 8, FM1_SY_4);   /* 60 BPM */
+        double ratio = b ? (double)a / (double)b : 0.0;
+        printf("    120 BPM inc %u, 60 BPM inc %u, ratio %.4f (want 2.0)\n",
+               a, b, ratio);
+        ok("halving the tempo doubles the period",
+           ratio > 1.999 && ratio < 2.001,
+           "the LFO is not tracking the clock, it was just set once");
+
+        ok("no clock means no sync, rather than a stopped LFO",
+           fm1_lfo_sync_inc(0u, FM1_SY_4) == 0u,
+           "an unplugged instrument would freeze its modulation");
+
+        {   /* SYNC OFF CHANGES NOTHING -- check 1's claim, for the LFO. */
+            fm1_lfo_t x, y;
+            int same = 1;
+            fm1_lfo_init(&x, 7u); fm1_lfo_init(&y, 7u);
+            fm1_lfo_set_rate_q8(&x, 64 << 8);
+            fm1_lfo_set_rate_q8(&y, 64 << 8);
+            if (x.base_inc != y.base_inc || x.sync != 0u) same = 0;
+            for (uint32_t i = 0; i < 500u; i++)
+                if (fm1_lfo_block(&x) != fm1_lfo_block(&y)) same = 0;
+            ok("an LFO with SYNC off is the LFO that shipped", same,
+               "the sync path is reachable with the control at zero");
+        }
     }
 
     printf("\n%d failures\n", fails);

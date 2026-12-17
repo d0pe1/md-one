@@ -5,6 +5,39 @@ explicit about what I would cut. No code.
 
 ---
 
+
+## Samples without storage: the host IS the disk
+
+Prompted by substatica/flutter-fm1 (GPL-3.0, NOT ours -- read for ideas, no
+code), which gets a USB stick into an FM-1 by putting the device in USB HOST
+mode behind a splitter. Their design notes have the hard part written down:
+`CON0 |= 0x25` with pull-downs and no pull-up, interrupt 9 on CON0 bit 11 at
+priority 4, host endpoints 1 OUT and 2 IN with MAXP 0xFF, mass storage
+matched as class 08 protocol 0x50 bulk-only, and INQUIRY / TEST UNIT READY /
+REQUEST SENSE / READ CAPACITY(10) / READ(10) / WRITE(10).
+
+THE OBVIOUS NEXT THOUGHT DOES NOT WORK. "Have the plugin present a virtual
+volume over USB so you can drag a folder in" needs the PC to be a USB
+*device*, and a desktop has no device controller -- host ports cannot do
+gadget mode. A Pi Zero in the cable can; a Windows box cannot, and no
+software fixes that.
+
+SO SKIP MASS STORAGE. The FM-1 is already a USB device to the PC and we
+already own a bidirectional bridge (`BR_*`). A granular engine does not want
+a filesystem, it wants SAMPLE BLOCKS ON DEMAND: the plugin indexes a folder,
+the device asks for block N of sample K, the plugin answers. Same drag-a-
+folder gesture, no splitter, no gadget hardware, no FAT driver on a device
+with 512 KiB, and the index lives where the CPU and the disk already are.
+
+What it needs that we do not have: a block-request opcode and a streaming
+reply path with enough depth to cover USB jitter, which is the same latency
+problem the delay line already solves locally. The device-side buffer is the
+design question, not the transport.
+
+For a LATER firmware -- Nico's words, 2026-12-17: "prob cool for another
+firmware, after md-one, but still cool. means i can build a grain synth".
+
+
 ## The control surface, counted rather than assumed
 
 | | |

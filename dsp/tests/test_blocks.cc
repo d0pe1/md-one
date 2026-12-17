@@ -126,11 +126,13 @@ static void test_bijection(void)
      * 494 until the LFOs took a ninth control, then 498, then 502 when the
      * channel map and voice mode landed, then 506 when the modulation
      * envelopes took a tenth control -- POLARITY. Then 513: P_STRUCT is
-     * three (one per voice) and the four MACRO knobs are four. It is 520
-     * now: P_GLIDE_CRV is another three, and the three note modes plus the
-     * note priority are four. */
-    sprintf(msg, "%d, and HOST_CONTROL.md section 1 says 520", total);
-    ok("... which is 520", total == 520, msg);
+     * three (one per voice) and the four MACRO knobs are four. Then 520:
+     * P_GLIDE_CRV is another three, and the three note modes plus the note
+     * priority are four. It is 524 now, because G_LFO_STRIDE went 9 -> 10
+     * for SYNC -- the same kind of move that took it 8 -> 9 and the count
+     * 494 -> 498, four controls back. */
+    sprintf(msg, "%d, and HOST_CONTROL.md section 1 says 524", total);
+    ok("... which is 524", total == 524, msg);
 
     walk_marks();
 
@@ -1136,16 +1138,20 @@ static void test_patch_offsets(void)
 
     sprintf(msg, "%d bytes, and the firmware's sizeof(patch_t) is what INFO "
                  "reports", PT_SIZE);
-    /* 719, up from 709, and it grew the same way that one did: P_GLIDE_CRV
-     * adds a byte per voice to p[] AND to fine[], six in all, and the three
-     * note modes plus the note priority add four to g[]. (709 was up from
+    /* 723, up from 719, and THIS one did NOT grow the way the others did.
+     * Every bump above was an append; this is an insertion. G_LFO_STRIDE
+     * went 9 -> 10 for SYNC, so four bytes land inside g[] -- one per LFO
+     * -- and all 189 globals above the LFO block slide up by four. That is
+     * why fm1_patch_ec_to_ed.py moves bytes where its predecessors copied
+     * them. (719 was up from 709 when P_GLIDE_CRV added a byte per voice
+     * to p[] AND fine[], and the note modes added four to g[]; 709 from
      * 699 when P_STRUCT and the MACRO knobs landed; 699 from 695 when the
      * modulation envelopes took a tenth control; 695 from 691 when the
      * channel map and voice mode landed; 691 from 687 when G_LFO_STRIDE
      * went 8 -> 9.) A literal, because the whole point of this assertion is
      * that the image size is a number a host is TOLD and must not
      * discover. */
-    ok("the image is 719 bytes", PT_SIZE == 719, msg);
+    ok("the image is 723 bytes", PT_SIZE == 723, msg);
     printf("\n");
 }
 

@@ -931,7 +931,39 @@ typedef struct {
  *
  * All four new bytes are APPENDED, so no existing index moves and
  * tools/fm1_patch_eb_to_ec.py is three copies and a magic byte. */
-#define PATCH_MAGIC 0xEC
+/* 0xEC -> 0xED, 719 -> 723 bytes, AND THE FIRST BUMP THAT IS NOT AN APPEND.
+ *
+ *   G_LFOn_SYNC   a tenth LFO control: OFF, or a subdivision of the MIDI
+ *                 clock. On SHIFT + KNOB1 of the LFO page, over the RATE
+ *                 it overrides. `g` grows by four.
+ *
+ * WHY THIS ONE IS DIFFERENT. The last three bumps were pure appends and
+ * their converters were "three copies and a magic byte", because nothing
+ * that already existed moved. This grows G_LFO_STRIDE from 9 to 10, and
+ * g[] is stored FLAT BY INDEX -- so the four new bytes land in the MIDDLE,
+ * one per LFO, and every global after the LFO block slides up by four:
+ * the modulation envelopes, the mix buses, the matrix, OUT GAIN, the
+ * channel map, the macros and the note settings. fm1_patch_ec_to_ed.py has
+ * to MOVE bytes, not copy them, and it is the first converter here that
+ * can get a patch wrong by being subtly misaligned rather than by failing
+ * outright.
+ *
+ * It was still the right trade. The alternative was four loose globals
+ * appended at the end, the way G_MACRO1..4 went in -- a trivial converter
+ * bought with a permanent lie in the model, where a knob on the LFO page
+ * does not live in the LFO block and every host that walks (block,
+ * instance, control) has to special-case it. The converter is written
+ * once; the model is read for ever.
+ *
+ * NOTHING ON THE WIRE MOVED, which is worth stating because it sounds like
+ * it should have. A host addresses a control as (block, instance, control)
+ * and the LFO block simply has one more control now -- every index already
+ * issued still means what it meant. It is only the STORED image that
+ * reshuffles. fm1_blocks.h's tiling assert is what proves the two agree.
+ *
+ * DEFAULT 0 = OFF on all four, so a converted patch runs at RATE exactly
+ * as it did and is indistinguishable from the same patch on 0xEC. */
+#define PATCH_MAGIC 0xED
 
 static void patch_store(patch_t *q)
 {

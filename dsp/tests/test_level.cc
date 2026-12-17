@@ -350,16 +350,17 @@ static void test_reachable(void)
      * So assert the index, as a literal. A test that recomputed it from the
      * enum would agree with whatever the enum produced, including a wrong
      * value -- which is recurring bug family 4 exactly. */
-    /* 315, and it was 311 until the modulation envelopes took a tenth
-     * control. THAT KIND OF MOVE IS LEGITIMATE and this assertion is not
+    /* 319, and it was 311 until the modulation envelopes took a tenth
+     * control, then 315 until the LFOs took one for SYNC (0xEC -> 0xED).
+     * THAT KIND OF MOVE IS LEGITIMATE and this assertion is not
      * trying to forbid it: growing a block's stride shifts every flat index
      * after it, which is why it costs a PATCH_MAGIC bump and why a host
      * addresses controls by (block, instance, control) instead. What the
      * line forbids is the move happening by ACCIDENT -- somebody inserting
      * a global mid-table and not noticing that every patch on every device
      * now reads one parameter as another. */
-    ok(G_GAIN == 315,
-       "OUT GAIN is still global 315",
+    ok(G_GAIN == 319,
+       "OUT GAIN is still global 319",
        "an existing global index moved, so every stored patch is wrong");
 
     /* AND THE SAME MISTAKE WAS MADE AGAIN, ONE LINE LOWER.
@@ -371,20 +372,20 @@ static void test_reachable(void)
      * the identical hazard. It fired when the four MACRO knobs were
      * appended, with the channel map exactly where it has always been.
      *
-     * So: literals, the same answer as above. 316..319 is where the channel
+     * So: literals, the same answer as above. 320..323 is where the channel
      * map and the voice mode are, and a test that recomputes an index from
      * the enum agrees with whatever the enum says, including a wrong value.
      *
      * The lesson is not about these two lines. ANY assertion of the form
      * "X is last" is a claim about the FUTURE of the table rather than
      * about X, and this file now has two scars from it. */
-    ok(G_V1_CH == 316 && G_V2_CH == 317 && G_V3_CH == 318
-           && G_VOICE_MODE == 319,
-       "the channel map and voice mode are still globals 316..319",
+    ok(G_V1_CH == 320 && G_V2_CH == 321 && G_V3_CH == 322
+           && G_VOICE_MODE == 323,
+       "the channel map and voice mode are still globals 320..323",
        "an existing global index moved, so every stored patch is wrong");
 
-    ok(G_MACRO1 == 320 && G_MACRO4 == 323,
-       "the macro knobs are still globals 320..323",
+    ok(G_MACRO1 == 324 && G_MACRO4 == 327,
+       "the macro knobs are still globals 324..327",
        "an existing global index moved, so every stored patch is wrong");
 
     ok(FM1_MTGLO_NAME[MT_GLO_GAIN] != 0 && MT_GLO_GAIN < MT_GLO_N,

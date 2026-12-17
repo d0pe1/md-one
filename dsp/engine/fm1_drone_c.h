@@ -213,23 +213,24 @@ extern "C" {
  * matrix and OUT GAIN all slid up by four. It is the reason PATCH_MAGIC is
  * 0xE8 and the reason tools/fm1_patch_e7_to_e8.py exists. */
 #define FD_G_LFO_BASE    103
-#define FD_G_LFO_STRIDE   9
+#define FD_G_LFO_STRIDE  10
 #define FD_G_LFO(n, j)   (FD_G_LFO_BASE + (n) * FD_G_LFO_STRIDE + (j))
 #define FD_G_LFO_RATE     0
 #define FD_G_LFO_AMT      1
 #define FD_G_LFO_PHASE    2
 #define FD_G_LFO_MODE     3
 #define FD_G_LFO_SLEW     8
+#define FD_G_LFO_SYNC     9
 #define FD_LFOS           4
 /* +8 for the four mix buses (LEVEL, PAN), appended after the LFOs. */
 /* Four modulation envelopes, nine controls each, between the LFOs and
  * the mix buses. */
-#define FD_G_EN_BASE     139
+#define FD_G_EN_BASE     143
 #define FD_G_EN_STRIDE   10
 #define FD_G_EN(n, j)    (FD_G_EN_BASE + (n) * FD_G_EN_STRIDE + (j))
 #define FD_MOD_ENVS       4
 
-#define FD_G_MIX_BASE    179
+#define FD_G_MIX_BASE    183
 #define FD_G_MIX_STRIDE   2
 #define FD_G_MIX(n, j)   (FD_G_MIX_BASE + (n) * FD_G_MIX_STRIDE + (j))
 #define FD_G_MIX_LEVEL    0
@@ -241,7 +242,7 @@ extern "C" {
  * Global rather than per-voice, which is why the eighteen per-voice
  * parameters above vanished: a slot NAMES its target, so one of these can
  * reach a voice, an effect channel, a mix bus or the master. */
-#define FD_G_MD_BASE     187
+#define FD_G_MD_BASE     191
 #define FD_G_MD_STRIDE     4
 #define FD_G_MD(n, j)    (FD_G_MD_BASE + (n) * FD_G_MD_STRIDE + (j))
 #define FD_G_MD_SRC        0
@@ -306,25 +307,25 @@ extern "C" {
 /* OUT GAIN, appended at the very end rather than beside FD_G_MASTER: every
  * index here is a stored patch byte, and inserting would renumber 300-odd
  * of them. See the note on G_GAIN in fm1_params.h. */
-#define FD_G_GAIN        315
+#define FD_G_GAIN        319
 
 /* THE CHANNEL MAP AND THE VOICE MODE, appended after G_GAIN. Contiguous and
  * in voice order, because drone.c indexes the map as FD_G_V1_CH + voice and
  * fm1_drone.cc static_asserts that it may. */
-#define FD_G_V1_CH       316
-#define FD_G_V2_CH       317
-#define FD_G_V3_CH       318
-#define FD_G_VOICE_MODE  319
+#define FD_G_V1_CH       320
+#define FD_G_V2_CH       321
+#define FD_G_V3_CH       322
+#define FD_G_VOICE_MODE  323
 
 /* THE NOTE MODES AND THE NOTE PRIORITY, appended after the four macros
  * (320..323). Contiguous and in voice order for the same reason the channel
  * map is: drone.c indexes them as FD_G_V1_NOTE + voice, and fm1_drone.cc
  * static_asserts that it may. */
-#define FD_G_V1_NOTE     324
-#define FD_G_V2_NOTE     325
-#define FD_G_V3_NOTE     326
-#define FD_G_NOTE_PRIO   327
-#define FD_NGPARAM       328
+#define FD_G_V1_NOTE     328
+#define FD_G_V2_NOTE     329
+#define FD_G_V3_NOTE     330
+#define FD_G_NOTE_PRIO   331
+#define FD_NGPARAM       332
 
 /* What a voice does with a note that arrives while one is still held.
  * Mirrors NM_* in fm1_params.h. */

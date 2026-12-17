@@ -1088,7 +1088,33 @@ void Drone::ApplyGlobal(fm1_gidx_t param, uint8_t value)
         uint8_t what = (uint8_t)((param - G_LFO_BASE) % G_LFO_STRIDE);
         fm1_lfo_t *l = &lfo_[n];
         switch (what) {
-        case G_LFO_RATE:  fm1_lfo_set_rate_q8(l, gacc_[param]); break;
+        /* RATE IS IGNORED WHILE SYNC IS ON. Not "applied and then
+         * overwritten" -- actually ignored, so that turning RATE on a
+         * synced LFO does nothing at all rather than nudging it for one
+         * block until the next tempo pulse puts it back. The panel prints
+         * the division rather than a frequency, so the knob already looks
+         * dead; this makes it be. */
+        case G_LFO_RATE:
+            if (!l->sync) fm1_lfo_set_rate_q8(l, gacc_[param]);
+            break;
+        case G_LFO_SYNC: {
+            uint8_t d = fm1_fx_sync_div(value);
+            l->sync = d;
+            if (d == 0u) {
+                /* BACK TO THE KNOB, and it has to be re-read rather than
+                 * remembered: RATE may well have been turned while sync
+                 * was holding the rate, and the accumulator is where that
+                 * turn went. */
+                fm1_lfo_set_rate_q8(l, gacc_[G_LFO(n, G_LFO_RATE)]);
+            } else {
+                uint32_t inc = fm1_lfo_sync_inc(lfo_fpq_q8_, d);
+                if (inc) fm1_lfo_set_inc(l, inc);
+                /* No clock yet: keep whatever rate it has and take the
+                 * subdivision on the first pulse. An instrument with
+                 * nothing plugged in does not go silent or stop. */
+            }
+            break;
+        }
         case G_LFO_JIT:   fm1_lfo_set_jitter(l, value); break;
         case G_LFO_ENG:   fm1_lfo_set_energy(l, value); break;
         case G_LFO_POL:   fm1_lfo_set_pol(l, value);    break;

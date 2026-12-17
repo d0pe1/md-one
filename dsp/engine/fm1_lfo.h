@@ -151,6 +151,11 @@ typedef struct {
     uint8_t  jitter;        /* how far the period wanders, cycle to cycle */
     uint8_t  energy;        /* how far the random modes jump */
     uint8_t  pol;           /* LFP_* */
+    /* SYNC: 0 = free, RATE decides. Non-zero is an FM1_SY_* subdivision and
+     * RATE is then dead -- the transport decides. Kept HERE rather than
+     * derived and forgotten, because a tempo change has to re-derive the
+     * increment and needs to know which LFOs asked for one. */
+    uint8_t  sync;
     /* SLEW, pre-chewed into the two numbers the block needs. The knob byte
      * itself is not kept -- the engine's gacc_ already holds it, and a
      * second copy is a second truth.
@@ -199,6 +204,7 @@ static inline void fm1_lfo_init(fm1_lfo_t *l, uint32_t seed)
     l->slew_at = 0u;
     l->slew_g  = 1u;
     l->cur = 0;
+    l->sync = 0u;
     l->nxt = (int16_t)((int32_t)(fm1_lfo_rand(l) >> 16) - 32768);
 }
 
@@ -259,6 +265,20 @@ static inline void fm1_lfo_set_rate_q8(fm1_lfo_t *l, int32_t q8)
     l->base_inc = fm1_lfo_inc_q8(q8);
     l->inc = fm1_lfo_cur_inc(l);
 }
+/* THE INCREMENT DIRECTLY, for a synced LFO whose rate came from the clock
+ * rather than from the table.
+ *
+ * Goes through base_inc and fm1_lfo_cur_inc for the same reason
+ * fm1_lfo_set_rate_q8 does: JITTER is a multiplier on the asked-for rate,
+ * and writing `inc` straight would flatten whatever wander was in flight.
+ * A synced LFO with JITTER on is a strange thing to ask for, but it is
+ * askable, and this is the one line that decides whether it behaves. */
+static inline void fm1_lfo_set_inc(fm1_lfo_t *l, uint32_t inc)
+{
+    l->base_inc = inc ? inc : 1u;
+    l->inc = fm1_lfo_cur_inc(l);
+}
+
 static inline void fm1_lfo_set_jitter(fm1_lfo_t *l, uint8_t v)
 {
     l->jitter = v;

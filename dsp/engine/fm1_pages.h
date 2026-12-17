@@ -371,13 +371,23 @@ static const fm1_page_t FM1_PG_FX[] = {
  * or an FX channel, so there is nothing new to learn about navigating them.
  */
 static const fm1_page_t FM1_PG_LFO[] = {
-    /* Nine controls over two pages, SELECT picking the LFO and ALGORITHM
+    /* Ten controls over two pages, SELECT picking the LFO and ALGORITHM
      * carrying the WAVE on both -- it is an enum, which is what that encoder
      * is for, and it is the one control you want in sight while adjusting
      * any of the others. */
     { "LFO",    { G_LFO(0, G_LFO_RATE), G_LFO(0, G_LFO_AMT),
                   G_LFO(0, G_LFO_PHASE), G_LFO(0, G_LFO_POL) },
-      { PG_NONE, PG_NONE, PG_NONE, PG_NONE },
+      /* SYNC ON SHIFT + KNOB1, ON TOP OF THE KNOB IT OVERRIDES. The same
+       * placement argument P_GLIDE_CRV makes on the PITCH page -- the
+       * shape beside the time it bends -- and here it is stronger, because
+       * SYNC does not sit NEXT to RATE, it REPLACES it: turning SYNC on
+       * makes RATE do nothing, and the one gesture that reaches it is
+       * holding SHIFT over the knob that just went dead.
+       *
+       * It also avoids a third page for one control. Nine controls fit two
+       * pages of four knobs with MODE on ALGORITHM; a tenth would have
+       * meant 3/3/3 and two half-empty rows. */
+      { G_LFO(0, G_LFO_SYNC), PG_NONE, PG_NONE, PG_NONE },
       G_LFO(0, G_LFO_MODE), SUBJ_LFO, G_LFO_STRIDE, 0, 0, 0, 0, PB_MODS },
 
     /* THE NINTH CONTROL LIVES HERE, and WAVE moved off the knob to make
