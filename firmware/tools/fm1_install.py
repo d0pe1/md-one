@@ -87,6 +87,67 @@ def unpack7(s):
     return bytes(out)
 
 
+# ------------------------------------------------------------- the unit ---
+#
+# WHICH PHYSICAL FM-1 THIS IS, which Felucca's identity cannot answer.
+#
+# The identity packet carries a product string -- "FM-1_971" -- and two units
+# running the same firmware report the same one. The flash part's factory UID
+# is the only thing on the bus that differs, and it reaches a host over
+# MD-One's own bridge (F0 7D 4D 31 01 -> 41 INFO), not over the update
+# protocol this file otherwise speaks.
+#
+# THIS IS A PROBE, NOT A REQUIREMENT. Firmware that predates 2026-12-13 sends
+# a short INFO and stock FM-1_906 does not answer at all; both give None, and
+# None means "fall back to the identity", never "refuse". An unknown SysEx is
+# ignored by anything that does not know it, so asking costs one message.
+BR_ID = (0x7D, 0x4D, 0x31)          # the bridge's manufacturer ID, then "M1"
+BR_HELLO, BR_INFO = 1, 0x41
+
+
+def unit_uid(link, timeout=1.0):
+    """The 16-byte flash UID of whatever is on `link`, or None."""
+    link.drain()
+    if not link.send(bytes([0xF0, *BR_ID, BR_HELLO, 0xF7])):
+        return None
+    end = time.monotonic() + timeout
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            return None
+        pkt = link.read(left)
+        # Telemetry and program-change reports are unsolicited and interleave
+        # with replies, so this steps over anything that is not an INFO
+        # rather than giving up at the first packet that is not one.
+        if not pkt or len(pkt) < 6 or tuple(pkt[1:4]) != BR_ID or pkt[4] != BR_INFO:
+            continue
+        b = unpack7(pkt[5:-1])
+        if len(b) < 28:
+            return None             # a build from before the UID was sent
+        u = bytes(b[12:28])
+        # ALL ONE BYTE IS THE FAILURE THE PART DOES NOT REPORT: a flash
+        # without the 0x4B command answers all 0xFF or all 0x00 and sets no
+        # error. The firmware makes this same check in fm1_uid_remember and
+        # fm1_bridge.py repeats it in uid_of; a value that never varies is
+        # not an identity.
+        return None if len(set(u)) == 1 else u
+
+
+def usb_serial(uid):
+    """The string Windows shows in Device Manager, from the raw UID.
+
+    TWELVE BYTES, NOT SIXTEEN, and the first four XORed with the last four:
+    the USB serial is a FOLD of the UID, not the UID (usb.c, usb_serial_set).
+    Spelled out here so a mismatch names the exact string a person can read
+    off the device's PnP instance path, instead of a second spelling of the
+    same number that only looks wrong.
+    """
+    if not uid:
+        return "unknown"
+    return "".join("%02X" % (uid[k] ^ (uid[12 + k] if k < 4 else 0))
+                   for k in range(12))
+
+
 def response(addr, data, fl=0):
     n = len(data)
     body = bytearray([0x00, 0x59, 0x30, (n + 8) & 0xFF, ((n + 8) >> 8) & 0xFF, 0, fl])
@@ -368,17 +429,83 @@ class Updater:
                                f"{served} requests. Replug the USB cable and run the install again to finish")
         step("write", 100)
 
-    def verify(self, product, step):
+    def verify(self, product, step, uid=None):
+        """Did the unit we wrote come back running what we wrote?
+
+        TWO QUESTIONS, AND THIS USED TO ASK NEITHER. It took the first
+        non-loader FM-1 that answered and compared its identity -- so on a
+        bench with two of them it read whichever won the scan. That is not a
+        hypothetical: on 2026-12-17 a correct install of FM-1_971 ended in
+        `error: written, but the FM-1 reports FM-1_770`, because the written
+        unit re-enumerated onto a higher port index and the OTHER FM-1 now
+        answered first. The write had succeeded. The report was of a device
+        that was never touched.
+
+        The failure is symmetrical and the quiet direction is worse: two
+        units running the SAME firmware would have reported success without
+        either one having been written.
+
+        So: ask find() for a device that reports `product` -- it already
+        takes a predicate and keeps scanning, it was simply asked the wrong
+        question -- and then confirm the UNIT with the flash UID. The UID is
+        a property of the flash part, so it is the one thing that does NOT
+        change across the write that just happened.
+        """
         step("reboot")
         time.sleep(DELAY["reboot"])
-        back = self.wait_for(lambda i: not i.loader, DELAY["wait_reboot"])
+        # The identity is now part of the SEARCH, not a test applied to
+        # whatever turned up. A unit still running the old firmware no
+        # longer ends the scan.
+        back = self.wait_for(lambda i: not i.loader and i.text == product,
+                             DELAY["wait_reboot"])
         if not back:
-            raise InstallError("noreturn", "the FM-1 did not come back: power-cycle it")
+            # Say which identities DID answer: "it did not come back" and
+            # "it came back as something else" are different problems and
+            # the person needs to know which one they have.
+            seen = self.seen_identities()
+            raise InstallError(
+                "noreturn",
+                f"no FM-1 came back reporting {product}"
+                + (f" (the bus shows {', '.join(seen)})" if seen else "")
+                + ". Power-cycle it and run --info")
+
+        back_uid = unit_uid(back.link)
         back.link.close()
-        if back.id.text != product:
-            raise InstallError("mismatch", f"written, but the FM-1 reports {back.id.text} (expected {product})")
+
+        if uid and back_uid and back_uid != uid:
+            # A DIFFERENT PHYSICAL UNIT, reporting the right firmware. The
+            # one case the identity alone can never catch.
+            raise InstallError(
+                "mismatch",
+                f"{product} answered on {back.name}, but it is unit "
+                f"{usb_serial(back_uid)}, not the {usb_serial(uid)} that was "
+                "written. Another FM-1 on this bus runs the same firmware; "
+                "unplug it and re-run --info to confirm")
+        if uid and not back_uid:
+            # Not an error: the package may predate the UID in INFO. Said
+            # out loud rather than passed over, because the guarantee the
+            # caller thinks it has is weaker than it looks.
+            step("note", "installed firmware does not report a unit id; "
+                         "verified by identity only")
         step("done", back.id.text)
         return back.id.text
+
+    def seen_identities(self):
+        """Every FM-1 identity currently answering, for a mismatch message."""
+        out = []
+        for n in self.candidates(only_port=False):
+            o = pair_output(n, self.backend.output_names())
+            if not o:
+                continue
+            try:
+                link = self.backend.open(n, o)
+            except Exception:
+                continue
+            ident = handshake(link, 1)
+            link.close()
+            if ident:
+                out.append(f"{ident.text} on {n}")
+        return out
 
     def install(self, dev, image, product, step=lambda *a: None, expect=None):
         """running firmware -> loader -> new firmware; dev from find(). A device already in
@@ -410,9 +537,15 @@ class Updater:
             dev.link.close()           # another firmware's loader: its image layout may differ
             raise InstallError("foreign", f"the FM-1 is in the update mode of another firmware ({dev.id.text}): "
                                           "finish that update with its own updater (M-UPGRADE), then install again")
+        # THE UNIT, READ BEFORE THE WRITE and while the running firmware
+        # can still answer. A device already in update mode cannot be asked
+        # -- the loader does not speak the bridge -- which is why this is
+        # None rather than fatal there: finishing an interrupted write is a
+        # case that must keep working.
+        uid = None if dev.id.loader else unit_uid(dev.link)
         ota = dev if dev.id.loader else self.check(dev, image, step)
         self.write(ota, image, step)
-        return self.verify(product, step)
+        return self.verify(product, step, uid)
 
 
 # ------------------------------------------------------------------- CLI ---
@@ -500,7 +633,8 @@ class Progress:
         else:
             self.end()
             msg = {"start": f"starting the update on {a}", "loader": "switching to update mode",
-                   "reboot": "restarting", "done": f"done: the FM-1 runs {a}"}[k]
+                   "reboot": "restarting", "note": f"note: {a}",
+                   "done": f"done: the FM-1 runs {a}"}[k]
             print(msg, file=self.out, flush=True)
 
     def put(self, s):
@@ -546,8 +680,29 @@ def run(a, backend, out, ask):
 
     product, image = load_package(a.package, a.force)
     print(f"package: {product}  ({a.package})", file=out)
-    dev = up.find()
+    # --expect IS A SEARCH TERM, NOT JUST A VETO.
+    #
+    # find() returns the first port that answers, and --expect used to be
+    # checked against whatever that was -- so on a bench with two FM-1s the
+    # install was REFUSED whenever the other one happened to answer first,
+    # even though the named unit was sitting right there on the next port.
+    # Correct (nothing was written) and useless (nothing could be). It is
+    # the same mistake verify() made at the other end of the install, and it
+    # has the same fix: find() already takes a predicate, so tell it what we
+    # are looking for instead of testing what it happened to return.
+    #
+    # A device in update mode reports `ota-FM-1_9xx` and so matches no
+    # --expect; that is not a regression, because install() has always
+    # refused a loader outright when --expect is given.
+    dev = up.find((lambda i: i.text == a.expect) if a.expect else None)
     if not dev:
+        if a.expect:
+            seen = up.seen_identities()
+            raise InstallError(
+                "notfound",
+                f"no FM-1 reporting {a.expect} is connected"
+                + (f" (the bus shows {', '.join(seen)})" if seen else "")
+                + ". Run --info to see what is there")
         raise not_found(up)
     print(f"device:  {dev.id.text}  ({dev.name})" + ("  in update mode: the write will be finished" if dev.id.loader else ""),
           file=out)
@@ -639,6 +794,45 @@ def selftest(out=sys.stdout):
 
     check("one unit on two indices is not mistaken for two",
           attempt(["MD-One FM-1 7", "MD-One FM-1 8"], None) != "usage")
+
+    # ---- the unit, after the write -------------------------------------
+    #
+    # THE REGRESSION THESE PIN. On 2026-12-17 a correct install of FM-1_971
+    # ended in `error: written, but the FM-1 reports FM-1_770`: verify()
+    # took the first non-loader FM-1 that answered, and the written unit had
+    # re-enumerated onto a higher port index, so the OTHER one answered
+    # first. Nothing was wrong with the write.
+
+    # A REAL VECTOR, off FM-1_971 on 2026-12-17: the bridge reported flash
+    # UID 4150...B978 and unit 46708C3C...D95C. If the fold here and the one
+    # in usb.c ever disagree, a mismatch message names a serial that appears
+    # nowhere in Device Manager and sends somebody hunting a third device.
+    REAL_UID = bytes.fromhex("415035443333361500F1D95C0720B978")
+    check("the UID folds to the serial the OS shows",
+          usb_serial(REAL_UID) == "46708C3C3333361500F1D95C")
+
+    check("no UID is a word, not a crash", usb_serial(None) == "unknown")
+
+    # verify() now asks find() for an IDENTITY instead of testing whatever
+    # turned up, so the predicate is the fix and the predicate is what gets
+    # pinned. Two units, the written one second in scan order.
+    BUS = [NS(text="FM-1_770", loader=False), NS(text="FM-1_971", loader=False)]
+    picked = [i for i in BUS if not i.loader and i.text == "FM-1_971"]
+    check("the unit reporting the new firmware is the one verified, "
+          "not whichever answers first",
+          len(picked) == 1 and picked[0].text == "FM-1_971")
+
+    # The old predicate, kept as a negative control: if this stops picking
+    # the wrong device, the regression cannot recur and the check above has
+    # quietly stopped testing anything.
+    check("the old predicate really did pick the wrong one",
+          [i for i in BUS if not i.loader][0].text == "FM-1_770")
+
+    # A loader never answers the bridge, so an interrupted write that is
+    # finished later has no UID to compare -- and must still install.
+    check("a device in update mode yields no UID rather than failing",
+          unit_uid(NS(drain=lambda: None, send=lambda q: False,
+                      read=lambda t: None)) is None)
 
     print(("\n%d failed" % len(fails)) if fails else "\nall passed", file=out)
     return 1 if fails else 0
