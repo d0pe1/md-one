@@ -87,6 +87,23 @@ run "saw_probe self-check (flat path reads flat)" \
 run "filter dirt probe (no device)" \
     make -C "$R/dsp" -s dirt
 
+# TEMPO SYNC, and two of its nine checks are aimed at the probe itself,
+# because that probe was wrong three times before it was right. It measured
+# SILENCE (an impulse train leaves the line mostly zero, so a moved tap
+# reads the gap between echoes); then a sine whose frequency fitted the
+# jump an exact 55 times, so the tap landed on an IDENTICAL phase; then a
+# jump across a rate-stage boundary, where the read is `d_q8 >> sh` and
+# doubling both leaves the tap on the same line position, so there is no
+# step to find at all. Every one of those passed the assertion it was
+# supposed to be testing.
+#
+# What caught them was a level guard and a NEGATIVE CONTROL: the same jump
+# with the crossfade poked off, which MUST show a click or the metric is
+# blind and a green result beside it means nothing. It reads 10016 bare
+# against 268 faded, with the signal's own steps at 306.
+run "delay tempo-sync probe (no device)" \
+    make -C "$R/dsp" -s sync
+
 # And the rest merely have to still compile. A probe that no longer builds is
 # a probe nobody reaches for on the day they need it -- which is how
 # comb_peaks.cc and fx_equiv.cc came to have no build rule at all, and how

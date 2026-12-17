@@ -230,6 +230,7 @@ void fm1_drone_note_on_at(uint8_t v, uint8_t n, uint8_t vel, uint32_t when)
 void fm1_drone_set_gate_at(uint8_t v, uint8_t on, uint32_t when)
 { g_drone.SetGate(v, on, when); }
 
+void fm1_drone_set_tempo(uint32_t fpq_q8) { g_drone.SetTempo(fpq_q8); }
 void fm1_drone_set_param(uint8_t v, uint8_t p, uint8_t val) { g_drone.SetParam(v, p, val); }
 uint8_t fm1_drone_get_param(uint8_t v, uint8_t p)           { return g_drone.GetParam(v, p); }
 uint8_t fm1_drone_nudge_param(uint8_t v, uint8_t p, int32_t d, int snap)

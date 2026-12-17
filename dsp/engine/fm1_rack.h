@@ -617,6 +617,45 @@ struct fx_chan_t {
      * 11 kHz staircase on the wet path, which is a different and much
      * worse artefact than the bandwidth limit the rate implies. */
     int32_t  d_pl, d_cl, d_pr, d_cr;
+
+    /* --- TEMPO SYNC AND THE CROSSFADE ------------------------------------
+     *
+     * d_sync is the subdivision, 0 = OFF and TIME is the knob. When it is
+     * on, the tempo decides the time and TIME does nothing -- which is the
+     * honest behaviour, and the panel prints the division so the knob that
+     * stopped working says why.
+     *
+     * WHY THESE FIVE WORDS EXIST AT ALL. Every other way of reaching a new
+     * delay time in this file GLIDES: d_q8 walks to d_tgt at FM1_FX_DSLEW
+     * and the walk is a tape bend, up to an octave across a full sweep, and
+     * that bend is the control's whole character (see FM1_FX_DSLEW). It is
+     * exactly wrong for sync. A synced delay has to be AT the subdivision,
+     * so changing subdivision has to be a JUMP -- and a jump in a delay tap
+     * is a click, because the read position moves discontinuously through
+     * a buffer full of audio.
+     *
+     * So a sync change does not move the tap. It opens a SECOND tap at the
+     * old position and fades to the new one. d_xf counts down line steps;
+     * at zero the old tap is gone and the extra reads stop. Cost while
+     * idle: one compare per line step. Cost during: two more fx_line_read,
+     * for about twenty milliseconds.
+     *
+     * d_xsh IS SEPARATE FROM d_sh AND MUST BE. A long jump changes the rate
+     * stage, and the outgoing tap's audio was WRITTEN at the old rate, so
+     * it has to be read with the old shift or the position is wrong by a
+     * factor of two. Reading it correctly still plays it back at the new
+     * rate -- the line only steps once per period and there is one period
+     * -- so a stage-crossing fade pitches its outgoing half by an octave
+     * while it dies. That is audible if you listen for it across the one
+     * boundary a sweep crosses, and it is the best available: the buffer
+     * genuinely holds two different sample rates at that moment, and the
+     * alternative is a click or a dropout. Within a stage, which is every
+     * subdivision change at a fixed tempo, the fade is clean. */
+    uint8_t  d_sync;        /* FM1_SY_*, 0 = off */
+    int32_t  d_xq8, d_xrq8; /* the OUTGOING taps, frozen where they were */
+    uint8_t  d_xsh;         /* and the rate stage they were written at */
+    uint16_t d_xf;          /* line steps left in the fade, 0 = not fading */
+
     int32_t  fb;            /* feedback, Q7, 0 .. 122 (0.95) */
     fm1_tpt1_t damp;        /* one pole in the feedback path: repeats darken */
 
@@ -714,6 +753,14 @@ struct fx_chan_t {
 struct fx_rack_t {
     fx_chan_t ch[FM1_FX_CHANS];
     uint32_t  cursor;       /* delay write position, continuous across blocks */
+
+    /* FRAMES PER QUARTER NOTE, Q8, 0 = no clock has been seen.
+     *
+     * Kept on the RACK and not on the channel because it is one fact about
+     * the world that every channel reads -- four copies could not disagree
+     * usefully, and the snap it drives is a block-rate event anyway. The
+     * delay's sample loop never looks at it. */
+    uint32_t  fpq_q8;
 
     /* What this sample's channels sent to a MIX BUS. The rack cannot write
      * the bus buffers itself -- they belong to the engine, not the patchbay
@@ -884,6 +931,63 @@ static inline int32_t fx_half(int32_t x)
 static inline int32_t fx_dly_rtgt(const fx_chan_t *c)
 {
     return (c->d_tgt >> 8) * (int32_t)c->d_rmul;
+}
+
+/* HOW LONG THE CROSSFADE IS, in LINE steps.
+ *
+ * In line steps and not in milliseconds, which makes it 5.8 ms at the full
+ * rate and 23.2 ms at a quarter. That scaling is wanted rather than
+ * tolerated: a stage-2 delay is already a 11 kHz signal and its taps are
+ * further apart, so it needs the longer fade, while a 10 ms slapback would
+ * be smeared by one. The number itself is a power of two so the mix below
+ * is a shift.
+ *
+ * LINEAR, NOT EQUAL-POWER. Two delay taps at different times are
+ * uncorrelated, so a linear fade dips about 3 dB in the middle where an
+ * equal-power one would not. It is 6 ms of a tail that is being replaced
+ * anyway, and the alternative is a sine table lookup twice per line step
+ * for the duration -- measured against what it buys, it is not worth it.
+ * It is written here so the next person does not have to rediscover that
+ * the dip is deliberate. */
+#define FM1_FX_XFADE  256u
+#define FM1_FX_XSHIFT 8
+
+/* SNAP THE DELAY TO A NEW TIME, fading rather than gliding or clicking.
+ *
+ * `t_q8` is the new left-tap time in Q8 full-rate samples. Called when the
+ * subdivision changes and when the tempo moves enough to matter -- never
+ * per sample, and never at all when SYNC is off.
+ *
+ * THE THRESHOLD IS WHY THIS DOES NOT CHATTER. The tempo estimate is a
+ * smoothed measurement of a jittery signal and it never settles exactly,
+ * so re-deriving the time every block would re-snap every block and the
+ * delay would be in a permanent crossfade. A move under 1/64 of the
+ * current time is under 1.6%, which is below what anyone hears on a delay
+ * tap and far inside the estimator's own noise, so it is ignored. A real
+ * tempo change clears it immediately.
+ *
+ * A FADE ALREADY RUNNING IS NOT RESTARTED FROM THE CURRENT TAP. If a
+ * second change lands mid-fade, the outgoing tap stays where it was: it
+ * is already dying and the new target is what matters. Restarting would
+ * make a fast sequence of changes hold a stale tap open indefinitely. */
+static inline void fx_dly_snap(fx_chan_t *c, int32_t t_q8)
+{
+    int32_t d = t_q8 - c->d_tgt;
+    if (d < 0) d = -d;
+    if (d <= (c->d_tgt >> 6)) return;
+
+    if (c->d_xf == 0u) {
+        c->d_xq8  = c->d_q8;
+        c->d_xrq8 = c->d_rq8;
+        c->d_xsh  = c->d_sh;
+    }
+    c->d_xf = FM1_FX_XFADE;
+
+    /* The target AND the position, together: this is a jump, so there is
+     * nothing left for fx_delay1's chase to do. */
+    c->d_tgt = c->d_q8 = t_q8;
+    c->d_sh  = (uint8_t)fm1_fx_delay_stage(t_q8 >> 8, c->d_sh);
+    c->d_rtgt = c->d_rq8 = fx_dly_rtgt(c);
 }
 
 /* HICUT: where the delay's feedback damping sits, from slot 3.
@@ -1340,6 +1444,16 @@ static inline void fx_rv_setgeo(fx_chan_t *c, uint8_t geo)
 static inline void fx_chan_reset_state(fx_chan_t *c)
 {
     c->taps = 0;
+    /* NO FADE IN PROGRESS, and no subdivision. d_sync is state and not a
+     * derived value, so it is reset here with everything else rather than
+     * left to the control replay -- a channel re-typed into DELAY would
+     * otherwise inherit whatever division the last delay on this channel
+     * was using, and start snapping to a tempo nobody asked it about. */
+    c->d_sync = 0u;
+    c->d_xf   = 0u;
+    c->d_xq8  = 0;
+    c->d_xrq8 = 0;
+    c->d_xsh  = 0u;
     /* Primed so the FIRST sample latches. Starting at zero would hold the
      * initial cr_hold -- silence -- for up to 220 samples at the slowest
      * rate, which reads as the effect being broken for 5 ms every time it
@@ -1487,6 +1601,32 @@ static inline void fx_rack_init(fx_rack_t *r)
     for (uint32_t i = 0; i < FM1_FX_CHANS; i++) fx_chan_init(&r->ch[i]);
     for (uint32_t i = 0; i < FM1_MIX_CHANS; i++) r->mix_l[i] = r->mix_r[i] = 0;
     r->cursor = 0;
+    r->fpq_q8 = 0u;
+}
+
+/* THE TEMPO ARRIVED, or the subdivision changed. Either way, re-derive
+ * every synced delay's time and let fx_dly_snap decide whether the move is
+ * worth a crossfade.
+ *
+ * SAFE TO CALL EVERY BLOCK and meant to be: the threshold inside
+ * fx_dly_snap is what stops a jittery estimate from re-snapping, and
+ * calling it unconditionally is what makes a tempo change take effect
+ * without anything having to notice that it happened. Four channels, a
+ * compare each when nothing is synced.
+ *
+ * A CHANNEL THAT IS NOT A DELAY IS SKIPPED BY TYPE, not by d_sync: the
+ * reverb shares the union these fields live beside, so reading d_sync on a
+ * reverb channel would be reading its tail. */
+static inline void fx_rack_set_tempo(fx_rack_t *r, uint32_t fpq_q8)
+{
+    r->fpq_q8 = fpq_q8;
+    for (uint32_t i = 0; i < FM1_FX_CHANS; i++) {
+        fx_chan_t *c = &r->ch[i];
+        int32_t t;
+        if (c->type != FX_DELAY || c->d_sync == 0u) continue;
+        t = fm1_fx_sync_q8(fpq_q8, c->d_sync);
+        if (t != 0) fx_dly_snap(c, t);
+    }
 }
 
 /* Defined below, beside the setters it dispatches to: this replays a
@@ -1979,6 +2119,16 @@ static inline void fx_chan_set_slot_as(fx_chan_t *c, uint8_t type,
             c->d_rtgt = fx_dly_rtgt(c);
         }
         break;
+    case 5:
+        /* SYNC. Only the division is stored here; the TIME it implies needs
+         * a tempo, which lives on the rack and arrives separately, so the
+         * snap happens in fx_rack_set_tempo. Setting this when no clock has
+         * been seen is therefore silent and harmless -- the delay keeps the
+         * knob's time until a transport shows up, and then takes the
+         * subdivision on the first pulse that gives it one. */
+        if (type == FX_DELAY)
+            c->d_sync = fm1_fx_sync_div(v);
+        break;
     default: break;                  /* this type does not use the slot */
     }
 }
@@ -2206,6 +2356,27 @@ static inline void fx_delay1(fx_chan_t *c, uint32_t w,
          * the left tap takes, and is what lets it be slewed at all. */
         tl = fx_line_read(c->line.s16, c->d_w, c->d_q8 >> sh);
         tr = fx_line_read(c->line.s16, c->d_w, c->d_rq8 >> sh);
+
+        /* THE OUTGOING TAP, while a sync change is dying away. See the
+         * d_xf block in fx_chan_t for why this exists and why d_xsh is
+         * read instead of sh.
+         *
+         * THE FEEDBACK TAKES THE MIXED VALUE, not the new tap: `fbk` is
+         * computed below from `tl`, which is the crossfaded result by the
+         * time it gets there. Feeding the loop the new tap while the output
+         * still carried the old one would put a step into the one path in
+         * this effect that remembers it -- the loop would circulate the
+         * discontinuity the fade exists to hide, once per repeat. */
+        if (c->d_xf != 0u) {
+            const int32_t xl = fx_line_read(c->line.s16, c->d_w,
+                                            c->d_xq8 >> c->d_xsh);
+            const int32_t xr = fx_line_read(c->line.s16, c->d_w,
+                                            c->d_xrq8 >> c->d_xsh);
+            const int32_t f = (int32_t)c->d_xf;     /* old weight, falling */
+            tl += ((xl - tl) * f) >> FM1_FX_XSHIFT;
+            tr += ((xr - tr) * f) >> FM1_FX_XSHIFT;
+            c->d_xf--;
+        }
 
         fbk = fm1_tpt1_lp(&c->damp, (tl * c->fb) >> 7);
         x = sh ? (c->d_in >> sh) : c->d_in;

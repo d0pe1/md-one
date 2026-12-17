@@ -150,6 +150,16 @@ static uint32_t midi_burst_peak;        /* most events one drain absorbed */
  * moves. Both are kept in TICKS FROM A PULSE, because a pulse is 17.2 ms at
  * 145 BPM and the jitter being measured is smaller than a pulse. */
 static uint32_t xport_pulse_t;      /* fm1_ticks() at the last pulse */
+
+/* A RUNNING FRAME STAMP, for the tempo estimator and nothing else.
+ *
+ * Built by accumulating pulse-to-pulse TICK deltas rather than by scaling
+ * fm1_ticks() directly: fm1_ticks_to_frames multiplies by 147 before it
+ * divides, so an absolute tick count overflows the product long before the
+ * counter itself wraps. A delta cannot, as long as it is bounded -- hence
+ * the one-second guard at the call site, which also happens to be exactly
+ * the "that was not a beat" case the transport wants told about. */
+static uint32_t xport_frames;
 static uint32_t pc_arrive_phase;    /* pulses into the bar when the PC landed */
 static uint32_t pc_arrive_lag;      /* ticks past that pulse */
 static uint32_t pc_commit_lag;      /* ticks from the firing pulse to applied */
@@ -1224,8 +1234,25 @@ static void midi_service(void)
         if (msg == 0xF0u) {
             switch (stt) {
             case 0xF8u:                                     /* clock */
+                {
+                    /* Unsigned wrap is the point: fm1_ticks() rolls over
+                     * every 179 s and the difference stays right across it.
+                     * Over a second between pulses is 0.1 BPM, i.e. not a
+                     * tempo -- a stall, a locate, or the first pulse after
+                     * the cable went in. */
+                    uint32_t dt = t_rx - xport_pulse_t;
+                    if (dt == 0u || dt > 24000000u)
+                        fm1_transport_tempo_gap(&xport);
+                    else
+                        xport_frames += fm1_ticks_to_frames(dt);
+                }
                 xport_pulse_t = t_rx;
-                if (fm1_transport_tick(&xport)) {
+                /* PUSHED PER PULSE, not per block. 24 a quarter is far
+                 * more often than a delay time needs re-deriving, and it
+                 * is the only moment the estimate can have changed -- so
+                 * the audio path never has to ask. */
+                fm1_drone_set_tempo(fm1_transport_fpq_q8(&xport));
+                if (fm1_transport_tick(&xport, xport_frames)) {
                     br_commit_staged();
                     pc_commit_lag = fm1_ticks() - t_rx;
                     pc_commits++;

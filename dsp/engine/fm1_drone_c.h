@@ -448,6 +448,10 @@ uint8_t fm1_drone_scope(uint8_t i);         /* oldest first, 0..255 */
 /* Mute/unmute without re-striking -- what mute and solo need. */
 void fm1_drone_set_gate(uint8_t voice, uint8_t on);
 
+/* THE MIDI TEMPO, frames per quarter note in Q8, 0 if no clock is running.
+ * Feeds the delay's SYNC slot; see Drone::SetTempo. Safe on every pulse. */
+void    fm1_drone_set_tempo(uint32_t fpq_q8);
+
 void    fm1_drone_set_param(uint8_t voice, uint8_t param, uint8_t value);
 uint8_t fm1_drone_get_param(uint8_t voice, uint8_t param);
 

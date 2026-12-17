@@ -1500,7 +1500,21 @@ enum {
     /* WHAT A VOICE DOES WITH AN OVERLAPPING NOTE. FM1_NOTEMODE_NAME below. */
     K_NOTEMODE,
     /* WHICH HELD NOTE WINS WHEN ONE IS RELEASED. FM1_PRIO_NAME below. */
-    K_PRIO
+    K_PRIO,
+
+    /* A DELAY SUBDIVISION, FM1_SY_NAME in fm1_route.h.
+     *
+     * APPENDED, AND IT HAS TO BE. THIS ENUM IS ON THE WIRE: a descriptor
+     * reply carries the kind as a NUMBER, and tools/fm1_bridge.py and the
+     * plugin both hold their own copy of this list to read it back. Adding
+     * K_SYNC next to K_DMODE, where it belongs by subject, renumbered
+     * every kind after it -- and the bridge's selftest duly reported a
+     * reverb DECAY as a CURVE. Nothing in C caught it, because nothing in
+     * C is wrong; the break is entirely on the other side of the cable.
+     *
+     * So this list grows at the END only, however badly a new kind wants
+     * to sit beside its relatives. The grouping is the comment's job. */
+    K_SYNC
 };
 
 /* The eighteen channel settings, spelled as the panel spells them. Written
@@ -2103,8 +2117,16 @@ static inline int fm1_kind_is_smoothed(uint8_t kind)
     /* And the four the FX slots resolve to. SLOPE re-points a cascade and
      * CLEARS the stages the new count does not use; ROOM re-points the
      * reverb's line bases and lengths under a sounding tail; SPREAD moves
-     * the delay's right tap; BITS is a word length. None has a between. */
-    case K_FXPOLE: case K_ROOM: case K_DMODE: case K_BITS:
+     * the delay's right tap; BITS is a word length. None has a between.
+     *
+     * SYNC joins them, and is the one with teeth: every step is a different
+     * NOTE VALUE, so a sweep through it has no meaning to interpolate --
+     * and landing between 1/8 and 1/8D would be a delay time that is not
+     * any subdivision at all, which is the single thing the control is for.
+     * It is also why fx_chan_set_sync crossfades: these steps are jumps by
+     * construction, so the discontinuity is in the control and has to be
+     * handled in the audio rather than smoothed away in the value. */
+    case K_FXPOLE: case K_ROOM: case K_DMODE: case K_BITS: case K_SYNC:
         return 0;
     default:
         return 1;

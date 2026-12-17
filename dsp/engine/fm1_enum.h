@@ -185,6 +185,7 @@ static inline uint16_t fm1_band_count(uint8_t kind)
     switch (kind) {
     case K_ROOM:    return (uint16_t)RV_NROOM;
     case K_FXPOLE:  return (uint16_t)FP_NPOLES;
+    case K_SYNC:    return (uint16_t)FM1_SY_N;
     default:        return 0u;
     }
 }
@@ -195,6 +196,7 @@ static inline uint8_t fm1_band_of(uint8_t kind, uint8_t v)
     switch (kind) {
     case K_ROOM:    return fm1_fx_room(v);
     case K_FXPOLE:  return fm1_fx_poles(v);
+    case K_SYNC:    return fm1_fx_sync_div(v);
     default:        return 0u;
     }
 }
@@ -205,6 +207,7 @@ static inline const char *fm1_band_name(uint8_t kind, uint8_t i)
     switch (kind) {
     case K_ROOM:    return FM1_RVROOM_NAME[i];
     case K_FXPOLE:  return FM1_FPOLE_NAME[i];
+    case K_SYNC:    return FM1_SY_NAME[i];
     default:        return 0;
     }
 }

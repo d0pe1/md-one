@@ -63,7 +63,7 @@ ENG_DIR := engine
 ENG_SRC := $(ENG_DIR)/fm1_drone.cc
 ENG_HDR := $(wildcard $(ENG_DIR)/*.h) $(wildcard shared/*.h)
 
-.PHONY: all test bench modbench demo target clean table braids braids-all braids-bench braids-ram plaits plaits-pitch drone drone-all gain fresp envshape verb sawprobe combpeaks fxequiv dirt
+.PHONY: sync all test bench modbench demo target clean table braids braids-all braids-bench braids-ram plaits plaits-pitch drone drone-all gain fresp envshape verb sawprobe combpeaks fxequiv dirt
 all: $(BUILD)/render $(BUILD)/bench $(BUILD)/test_osc $(BUILD)/render_braids
 
 $(BUILD):
@@ -352,6 +352,15 @@ $(BUILD)/dirt_probe: host/dirt_probe.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR
 
 dirt: $(BUILD)/dirt_probe
 	./$(BUILD)/dirt_probe
+
+# TEMPO SYNC: does the echo land on the beat, and does the subdivision
+# change without a click. Needs the MI sources only because fm1_rack.h
+# reaches the engine headers; it drives the rack alone, no voices.
+$(BUILD)/sync_probe: host/sync_probe.cc $(ENG_SRC) $(ENG_HDR) $(MI_SRC) $(MI_HDR) | $(BUILD)
+	$(CXX) $(MI_FLAGS) $(MI_INC) -o $@ host/sync_probe.cc $(ENG_SRC) $(MI_SRC) -lm
+
+sync: $(BUILD)/sync_probe
+	./$(BUILD)/sync_probe
 
 # ANALOG against DIGITAL: the fall itself, sampled every tenth of the way
 # down, so "same time, different shape" is checked rather than claimed.

@@ -209,7 +209,7 @@ static const char *const FM1_FX_PN[FX_NTYPES][FM1_FX_NPARM] = {
                  "----","----","----","----","----","----","----","----"),
 /* CRUSH  */ FXP("MIX","RATE","BITS","----","----","----","----","----",
                  "----","----","----","----","----","----","----","----"),
-/* DELAY  */ FXP("MIX","TIME","FEEDBK","DAMP","SPREAD","----","----","----",
+/* DELAY  */ FXP("MIX","TIME","FEEDBK","DAMP","SPREAD","SYNC","----","----",
                  "----","----","----","----","----","----","----","----"),
 /* REVERB */ FXP("MIX","ROOM","DECAY","DAMP","DIFFUS","SHIMMR","PREDLY","ATTACK",
                  "----","----","----","----","----","----","----","----"),
@@ -232,7 +232,7 @@ static const uint8_t FM1_FX_PKIND[FX_NTYPES][FM1_FX_NPARM] = {
                  K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
 /* CRUSH  */ FXP(K_PCT,K_SRATE,K_BITS,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,
                  K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
-/* DELAY  */ FXP(K_PCT,K_DMS,K_PCT,K_PCT,K_DMODE,K_NUM,K_NUM,K_NUM,
+/* DELAY  */ FXP(K_PCT,K_DMS,K_PCT,K_PCT,K_DMODE,K_SYNC,K_NUM,K_NUM,
                  K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
 /* REVERB */ FXP(K_PCT,K_ROOM,K_RVSEC,K_PCT,K_PCT,K_PCT,K_RVMS,K_RVMS,
                  K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM,K_NUM),
@@ -474,6 +474,77 @@ static inline int32_t fm1_fx_delay_q8(int32_t q8)
     a = (int32_t)fm1_fx_delay_tab[k];
     b = (int32_t)fm1_fx_delay_tab[k < 127 ? k + 1 : 127];
     return (a << 8) + (b - a) * f;
+}
+
+/* --- TEMPO SYNC -----------------------------------------------------------
+ *
+ * SYNC replaces what TIME says with what the clock says. Slot 5 on the
+ * delay, 0 = OFF, in which case every line below is dead code and TIME is
+ * exactly the knob it always was.
+ *
+ * WHY A RATIO OF A QUARTER NOTE AND NOT A BPM NUMBER. The transport
+ * measures frames per quarter directly (fm1_transport_fpq_q8); converting
+ * that to BPM and back would divide twice, round twice, and arrive
+ * somewhere near where it started. A subdivision is a rational multiple of
+ * a quarter, so one multiply and one divide is the whole conversion and the
+ * dotted and triplet values come out EXACT rather than nearly right.
+ *
+ * WHAT FITS. The line reaches 1.485 s (FM1_FX_DMAX), so the longest entry
+ * here -- the whole bar -- runs out below 162 BPM, and a half note below
+ * 81. fm1_fx_sync_q8 CLAMPS rather than refusing: a bar at 120 BPM asks for
+ * 2 s and gets 1.485, which is wrong but is a delay rather than a silence,
+ * and the UI can say so. Everything from 1/2 down is reachable at any tempo
+ * a person would actually set.
+ *
+ * ORDER IS SHORTEST FIRST, so turning the knob up makes the delay longer,
+ * which is the direction TIME already goes. */
+enum {
+    FM1_SY_OFF = 0,
+    FM1_SY_32, FM1_SY_16T, FM1_SY_16, FM1_SY_8T, FM1_SY_16D,
+    FM1_SY_8,  FM1_SY_4T,  FM1_SY_8D, FM1_SY_4,  FM1_SY_4D,
+    FM1_SY_2,  FM1_SY_2D,  FM1_SY_1,
+    FM1_SY_N
+};
+
+/* Numerator and denominator against ONE QUARTER NOTE. */
+static const uint8_t FM1_SY_NUM[FM1_SY_N] = { 1, 1,1,1,1,3, 1,2,3,1,3, 2,3,4 };
+static const uint8_t FM1_SY_DEN[FM1_SY_N] = { 1, 8,6,4,3,8, 2,3,4,1,2, 1,1,1 };
+
+static const char *const FM1_SY_NAME[FM1_SY_N] = {
+    "OFF",
+    "1/32", "1/16T", "1/16", "1/8T", "1/16D",
+    "1/8",  "1/4T",  "1/8D", "1/4",  "1/4D",
+    "1/2",  "1/2D",  "1 BAR"
+};
+
+/* A 0..127 KNOB to a subdivision. Same shape as fm1_fx_room, and for the
+ * same reason: the UI, the quantiser and the engine must all land on the
+ * same step boundaries, so exactly one of them owns the arithmetic. */
+static inline uint8_t fm1_fx_sync_div(uint8_t v)
+{
+    uint32_t n = ((uint32_t)v * (uint32_t)FM1_SY_N) / 128u;
+    return (uint8_t)(n < (uint32_t)FM1_SY_N ? n : (uint32_t)FM1_SY_N - 1u);
+}
+
+/* The synced time in Q8 FULL-RATE samples, or 0 if it cannot be had --
+ * SYNC is off, or no clock has arrived yet. 0 is the caller's signal to
+ * leave TIME alone, which is what makes an unplugged clock harmless rather
+ * than silent.
+ *
+ * `fpq_q8` is frames per quarter in Q8, straight from the transport. The
+ * guard below bounds it at 4 s a quarter -- 15 BPM, under anything a
+ * transport sends -- which keeps num * fpq inside int32; taking the
+ * numerator before the division is what keeps the triplets exact. */
+static inline int32_t fm1_fx_sync_q8(uint32_t fpq_q8, uint8_t div)
+{
+    int32_t t;
+    if (div == 0u || div >= (uint8_t)FM1_SY_N || fpq_q8 == 0u)
+        return 0;
+    if (fpq_q8 > (176400u << 8)) return 0;
+    t = (int32_t)((fpq_q8 * FM1_SY_NUM[div]) / FM1_SY_DEN[div]);
+    if (t < (FM1_FX_DMIN << 8)) t = FM1_FX_DMIN << 8;
+    if (t > (FM1_FX_DMAX << 8)) t = FM1_FX_DMAX << 8;
+    return t;
 }
 
 /* Which rate a time needs: the highest one that reaches it.

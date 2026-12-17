@@ -834,10 +834,16 @@ static void test_value_sets(void)
                     uint8_t k = kinds[j];
                     if (k == K_NUM) continue;
                     if (fm1_enum_count(k)) continue;
-                    /* The three that are deliberately neither: a continuous
+                    /* The four that are deliberately neither: a continuous
                      * 0..127 knob printing one of a handful of words. A host
-                     * shows the number, which is what the control is. */
-                    if (k == K_ROOM || k == K_FXPOLE || k == K_DMODE) continue;
+                     * shows the number, which is what the control is.
+                     *
+                     * K_SYNC is the newest and the clearest case for it --
+                     * "1/8D" is a name with no number behind it a host could
+                     * usefully quantise, and the knob underneath is still
+                     * the 0..127 the wire carries. */
+                    if (k == K_ROOM || k == K_FXPOLE || k == K_DMODE
+                        || k == K_SYNC) continue;
                     if (fm1_quant_of(k, &q)) { quantified++; continue; }
                     bad++;
                     if (!msg[0])

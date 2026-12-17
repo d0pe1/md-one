@@ -44,10 +44,22 @@ static void okn(const char *what, long got, long want)
 
 /* Run `n` pulses, returning the pulse index (1-based within this run) that
  * the commit fired on, or 0 if it never did. */
+/* A SYNTHETIC FRAME CLOCK, shared by every pulse in the file so the tempo
+ * estimator sees a steady stream whatever order the cases run in. 919
+ * frames a pulse is 120.0 BPM at 44.1 kHz to within a frame, which is the
+ * tempo the sync tests below assert against. */
+#define TEST_FPP 919u
+static uint32_t test_frame;
+static uint8_t tick_at(fm1_transport_t *t)
+{
+    test_frame += TEST_FPP;
+    return fm1_transport_tick(t, test_frame);
+}
+
 static uint32_t run_until_fire(fm1_transport_t *t, uint32_t n)
 {
     for (uint32_t i = 1; i <= n; i++)
-        if (fm1_transport_tick(t)) return i;
+        if (tick_at(t)) return i;
     return 0u;
 }
 

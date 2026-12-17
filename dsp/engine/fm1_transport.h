@@ -73,12 +73,48 @@ static const uint16_t FM1_CQ_PULSES[FM1_CQ_NMODES] = {
     FM1_PULSES_PER_BAR * 4u         /* 384 */
 };
 
+/* --- TEMPO ----------------------------------------------------------------
+ *
+ * HOW FAST the pulses arrive, which is a different question from where the
+ * bar is and was not asked until the delay wanted to sync to it.
+ *
+ * MEASURED IN FRAMES, NOT READ FROM A MESSAGE. MIDI clock carries no tempo
+ * number anywhere -- 0xF8 is a bare byte and the BPM is implied entirely by
+ * how often it turns up. So the caller stamps each pulse with the engine's
+ * running frame counter and the interval IS the tempo.
+ *
+ * SMOOTHED, BECAUSE THE RAW INTERVAL IS NOT USABLE. Pulses are handled on
+ * whatever thread the MIDI arrives on and get stamped with the frame count
+ * at that moment, so each one carries the host's scheduling jitter -- tens
+ * of frames, easily, and ClyphX's own comment in this file's header says
+ * the same jitter is why commits are counted rather than timed. A delay
+ * time taken from one raw interval would wobble audibly. The one-pole below
+ * has a time constant of 16 pulses, two thirds of a quarter note, which
+ * settles well inside the first bar and then ignores everything.
+ *
+ * OUTLIERS ARE DROPPED, NOT AVERAGED IN. A pulse that arrives more than
+ * twice or less than half the expected interval did not describe the tempo;
+ * it describes a scheduling hiccup, a Stop/Start, or a locate. Feeding it
+ * to the filter would drag the estimate off for half a bar. The first pulse
+ * after any gap is therefore used to re-seed, not to update.
+ *
+ * Q8, because a quarter note at 44.1 kHz is 22050 frames at 120 BPM and the
+ * per-pulse interval is 918.75 -- the fraction is three quarters of a frame
+ * and dropping it would put the quarter note 18 frames out, which is a
+ * tenth of a semitone of pitch error on a delay that glides to it. */
+#define FM1_TEMPO_SMOOTH  16u       /* one-pole, in pulses */
+
 typedef struct {
     uint32_t pulses;        /* since the last Start / SPP, only while running */
     uint32_t due;           /* the pulse an armed commit fires on */
     uint8_t  running;       /* Start or Continue seen, no Stop since */
     uint8_t  synced;        /* the phase is KNOWN: Start or SPP seen */
     uint8_t  armed;         /* something is waiting for `due` */
+
+    uint8_t  have_tempo;    /* spp_q8 is worth reading */
+    uint32_t last_frame;    /* frame stamp of the previous pulse */
+    uint8_t  have_last;     /* last_frame is worth subtracting from */
+    uint32_t spp_q8;        /* FRAMES PER PULSE, Q8 -- the whole estimate */
 } fm1_transport_t;
 
 static inline void fm1_transport_reset(fm1_transport_t *t)
@@ -88,6 +124,24 @@ static inline void fm1_transport_reset(fm1_transport_t *t)
     t->running = 0u;
     t->synced = 0u;
     t->armed = 0u;
+    t->have_tempo = 0u;
+    t->last_frame = 0u;
+    t->have_last = 0u;
+    t->spp_q8 = 0u;
+}
+
+/* A GAP IN THE PULSES INVALIDATES THE INTERVAL, not the tempo.
+ *
+ * Start, Continue and SPP all mean the next pulse's distance from the last
+ * one we saw measures a locate rather than a beat. So `have_last` is
+ * dropped and the next pulse re-seeds the subtraction -- while `spp_q8`
+ * SURVIVES, for the same reason `synced` survives a Stop: a transport that
+ * loops round is still at the tempo it was, and throwing the estimate away
+ * would make every loop point re-learn it from scratch and slide a synced
+ * delay for half a bar each time round. */
+static inline void fm1_transport_tempo_gap(fm1_transport_t *t)
+{
+    t->have_last = 0u;
 }
 
 /* 0xFA. "From the top": the position is zero and now known. */
@@ -96,6 +150,7 @@ static inline void fm1_transport_start(fm1_transport_t *t)
     t->pulses = 0u;
     t->running = 1u;
     t->synced = 1u;
+    fm1_transport_tempo_gap(t);
 }
 
 /* 0xFB. Resume WITHOUT restating the position, so it keeps whatever phase we
@@ -105,6 +160,7 @@ static inline void fm1_transport_start(fm1_transport_t *t)
 static inline void fm1_transport_continue(fm1_transport_t *t)
 {
     t->running = 1u;
+    fm1_transport_tempo_gap(t);
 }
 
 /* 0xF2, in MIDI beats (sixteenths). Sent while STOPPED, before Continue, so
@@ -113,6 +169,7 @@ static inline void fm1_transport_spp(fm1_transport_t *t, uint16_t beats)
 {
     t->pulses = (uint32_t)beats * FM1_PULSES_PER_SPP;
     t->synced = 1u;
+    fm1_transport_tempo_gap(t);
 }
 
 /* 0xFC. Returns 1 if an armed commit should fire NOW.
@@ -131,17 +188,76 @@ static inline uint8_t fm1_transport_stop(fm1_transport_t *t)
     uint8_t fire = t->armed;
     t->running = 0u;
     t->armed = 0u;
+    fm1_transport_tempo_gap(t);
     return fire;
+}
+
+/* ONE PULSE'S WORTH OF TEMPO, from the frame it arrived on.
+ *
+ * Called for every 0xF8 whether or not the transport is running, because
+ * the question it answers -- how fast are these arriving -- does not depend
+ * on whether anybody pressed play.
+ *
+ * THE WINDOW IS WHY THIS IS NOT JUST A ONE-POLE. Accepting any interval
+ * would let a Stop/locate/USB stall drag the estimate; rejecting outright
+ * would mean a genuine tempo change never took. So: inside half-to-double,
+ * filter it; outside, treat the chain as broken and re-seed from the NEXT
+ * interval. A tempo jump therefore costs one dropped pulse and then tracks
+ * normally, and a hiccup costs one dropped pulse and nothing else.
+ *
+ * `d` is computed with unsigned wraparound, which is correct across the
+ * frame counter's own wrap -- the same arithmetic fm1_stamp_frames uses. */
+static inline void fm1_transport_tempo_pulse(fm1_transport_t *t, uint32_t frame)
+{
+    uint32_t d_q8;
+
+    if (!t->have_last) {
+        t->last_frame = frame;
+        t->have_last  = 1u;
+        return;
+    }
+    d_q8 = (frame - t->last_frame) << 8;
+    t->last_frame = frame;
+
+    /* Nothing sane is under one frame a pulse or over a second of them;
+     * 44100 frames a pulse is 0.1 BPM. Guarding both ends keeps the
+     * division in frames_per_quarter from meeting a zero. */
+    if (d_q8 < (1u << 8) || d_q8 > (44100u << 8))
+        return;
+
+    if (!t->have_tempo) {
+        t->spp_q8 = d_q8;
+        t->have_tempo = 1u;
+        return;
+    }
+    if (d_q8 > t->spp_q8 * 2u || d_q8 < t->spp_q8 / 2u) {
+        t->have_last = 0u;          /* re-seed: this was not a beat */
+        return;
+    }
+    t->spp_q8 += ((int32_t)d_q8 - (int32_t)t->spp_q8) / (int32_t)FM1_TEMPO_SMOOTH;
+}
+
+/* FRAMES PER QUARTER NOTE, Q8, or 0 if the tempo is not known yet. The one
+ * number anything downstream actually wants: 24 pulses to the quarter. */
+static inline uint32_t fm1_transport_fpq_q8(const fm1_transport_t *t)
+{
+    return t->have_tempo ? t->spp_q8 * FM1_PPQN : 0u;
 }
 
 /* 0xF8. Returns 1 on the pulse an armed commit is due -- and that return is
  * the whole point of the file: the caller commits RIGHT HERE, inside the
  * handler for the pulse that crossed the line, not on a later loop pass that
  * would add its own jitter back on top. */
-static inline uint8_t fm1_transport_tick(fm1_transport_t *t)
+static inline uint8_t fm1_transport_tick(fm1_transport_t *t, uint32_t frame)
 {
-    if (!t->running)
+    if (!t->running) {
+        /* A pulse while stopped still says what the tempo is -- Live sends
+         * clock continuously when "sync" is on -- but it must not advance
+         * the position, so the estimator runs and the counter does not. */
+        fm1_transport_tempo_pulse(t, frame);
         return 0u;
+    }
+    fm1_transport_tempo_pulse(t, frame);
     t->pulses++;
     if (t->armed && t->pulses >= t->due) {
         t->armed = 0u;

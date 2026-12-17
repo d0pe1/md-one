@@ -1,0 +1,396 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * TEMPO-SYNCED DELAY: does it land on the beat, and does it get there
+ * without a click?
+ *
+ * THE CLAIMS, WRITTEN BEFORE THE MEASUREMENTS. HANDOFF gotcha 9 is that a
+ * full suite of passing assertions can miss the only property that matters,
+ * so these are stated as the things that would make the feature worthless
+ * if they turned out to be false:
+ *
+ *   1. SYNC OFF changes nothing. Bit for bit, against a rack built without
+ *      ever touching slot 5. If this fails the feature is a regression on
+ *      every patch that already exists.
+ *   2. The tempo estimator converges on a JITTERED pulse stream -- because
+ *      a real one is jittered, and an estimator that only works on a
+ *      perfect stream works nowhere.
+ *   3. The echo lands on the subdivision. 1/4 at 120 BPM is 22050 frames.
+ *   4. Triplets and dots are EXACT, not nearly right: 1/8T is exactly two
+ *      thirds of a quarter and 1/8D exactly three quarters.
+ *   5. A subdivision change does not CLICK. This is what the crossfade is
+ *      for and what a naive implementation gets wrong.
+ *   6. A subdivision change ARRIVES, at once, rather than gliding -- which
+ *      is what the unmodified tap chase would do, taking 11.8 s to cross
+ *      the range (FM1_FX_DSLEW).
+ *   7. Tempo jitter inside the threshold does not re-snap for ever.
+ *
+ * Gotcha 8 applies throughout: when a number looks wrong, suspect this file
+ * before suspecting the engine.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <stdint.h>
+
+#include "../engine/fm1_rack.h"
+#include "../engine/fm1_transport.h"
+
+using namespace fm1;
+
+#define MAXF  200000u
+
+static int fails;
+static void ok(const char *what, int pass, const char *why)
+{
+    printf("  [%s] %s\n", pass ? "ok" : "FAIL", what);
+    if (!pass) { printf("         %s\n", why); fails++; }
+}
+
+static int32_t *buf;            /* interleaved stereo, MAXF frames */
+
+/* Run the rack for `frames`, with an impulse on frame `at` (or never). */
+static void run(fx_rack_t *r, uint32_t frames, int32_t amp, uint32_t at)
+{
+    int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+    for (uint32_t i = 0; i < frames; i++) {
+        for (uint32_t n = 0; n < FM1_FX_CHANS; n++) in_l[n] = in_r[n] = 0;
+        if (i == at) { in_l[0] = amp; in_r[0] = amp; }
+        buf[2*i] = buf[2*i+1] = 0;
+        uint8_t act[FM1_FX_CHANS];
+        uint32_t nact = fx_rack_active(r, act);
+        fx_rack_sample(r, r->cursor, act, nact, in_l, in_r,
+                       &buf[2*i], &buf[2*i+1]);
+        r->cursor = (r->cursor + 1u) & FM1_FX_LMASK;
+    }
+}
+
+/* The same, driven by a sine, returning the phase so a later call can
+ * carry on from it -- a seam in the INPUT would be a step in the output
+ * and this file's whole business is measuring steps. */
+static uint32_t run_sine(fx_rack_t *r, uint32_t frames, int32_t amp,
+                         double w, uint32_t ph0,
+                         uint32_t chg_at, int chg_knob, int keep_fade)
+{
+    int32_t in_l[FM1_FX_CHANS], in_r[FM1_FX_CHANS];
+    uint32_t ph = ph0;
+    for (uint32_t i = 0; i < frames; i++) {
+        /* THE CHANGE HAPPENS INSIDE THE LOOP, which is the only place it
+         * can be measured. Done between two run() calls, the step lands
+         * between the last sample of one buffer and the first of the next
+         * -- and max_step, which starts at from+1, never looks there. The
+         * negative control read 50 against a signal that should have
+         * jumped 6000, which is what exposed it. */
+        if (i == chg_at && chg_knob >= 0) {
+            fx_chan_set_slot_q8(&r->ch[0], 5, (int32_t)chg_knob << 8);
+            fx_rack_set_tempo(r, 22050u << 8);
+            if (!keep_fade) r->ch[0].d_xf = 0u;
+        }
+        for (uint32_t n = 0; n < FM1_FX_CHANS; n++) in_l[n] = in_r[n] = 0;
+        int32_t s = (int32_t)(amp * sin(w * (double)ph));
+        ph++;
+        in_l[0] = s; in_r[0] = s;
+        buf[2*i] = buf[2*i+1] = 0;
+        uint8_t act[FM1_FX_CHANS];
+        uint32_t nact = fx_rack_active(r, act);
+        fx_rack_sample(r, r->cursor, act, nact, in_l, in_r,
+                       &buf[2*i], &buf[2*i+1]);
+        r->cursor = (r->cursor + 1u) & FM1_FX_LMASK;
+    }
+    return ph;
+}
+
+static uint32_t peak_at(uint32_t from, uint32_t to)
+{
+    uint32_t best = from; int32_t mag = -1;
+    for (uint32_t i = from; i < to; i++) {
+        int32_t v = buf[2*i]; if (v < 0) v = -v;
+        if (v > mag) { mag = v; best = i; }
+    }
+    return best;
+}
+
+/* The largest jump between adjacent output samples -- a click, measured. */
+static int32_t max_step(uint32_t from, uint32_t to)
+{
+    int32_t worst = 0;
+    for (uint32_t i = from + 1; i < to; i++) {
+        int32_t d = buf[2*i] - buf[2*(i-1)];
+        if (d < 0) d = -d;
+        if (d > worst) worst = d;
+    }
+    return worst;
+}
+
+static void delay_chan(fx_rack_t *r, uint8_t timeknob, uint8_t fbk)
+{
+    fx_rack_init(r);
+    fx_chan_set_slot_q8(&r->ch[0], 1, (int32_t)timeknob << 8);
+    fx_chan_set_slot_q8(&r->ch[0], 2, (int32_t)fbk << 8);
+    fx_chan_set_type(&r->ch[0], FX_DELAY);
+    fx_chan_set_dest(&r->ch[0], DEST_OUT);
+}
+
+/* The knob value that selects subdivision `d`, asked of the engine's own
+ * mapping rather than computed here -- the file it would disagree with is
+ * the one under test. */
+static uint8_t knob_for(uint8_t d)
+{
+    for (uint32_t v = 0; v < 128u; v++)
+        if (fm1_fx_sync_div((uint8_t)v) == d) return (uint8_t)v;
+    return 0;
+}
+
+int main(void)
+{
+    buf = (int32_t *)malloc(sizeof(int32_t) * 2u * MAXF);
+    if (!buf) return 1;
+    printf("tempo-synced delay\n\n");
+
+    /* --- 1. SYNC OFF IS THE ENGINE THAT WAS THERE BEFORE ---------------- */
+    {
+        fx_rack_t a, b;
+        const size_t N = sizeof(int32_t) * 2u * 40000u;
+        delay_chan(&a, 70, 60);
+        run(&a, 40000u, 20000, 0u);
+        int32_t *ref = (int32_t *)malloc(N);
+        memcpy(ref, buf, N);
+
+        delay_chan(&b, 70, 60);
+        fx_chan_set_slot_q8(&b.ch[0], 5, 0);        /* SYNC = OFF, explicitly */
+        fx_rack_set_tempo(&b, 22050u << 8);         /* and a tempo it must ignore */
+        run(&b, 40000u, 20000, 0u);
+
+        printf("    40000 frames, feedback 60, a tempo pushed at a SYNC-OFF delay\n");
+        ok("SYNC off is bit-identical to the delay that shipped",
+           memcmp(ref, buf, N) == 0,
+           "the sync path is reachable with the knob at zero");
+        free(ref);
+    }
+
+    /* --- 2. THE ESTIMATOR, ON A JITTERED STREAM ------------------------- */
+    {
+        fm1_transport_t t;
+        fm1_transport_reset(&t);
+        fm1_transport_start(&t);
+
+        /* 120 BPM at 44.1 kHz: 22050 frames a quarter, 918.75 a pulse. The
+         * jitter is +-40 frames, about a millisecond, which is the order
+         * this file's own header blames on ClyphX and Live's main thread.
+         * Deterministic, so a failure reproduces. */
+        const double TRUE_FPP = 22050.0 / 24.0;
+        uint32_t frame = 0, seed = 12345u;
+        for (uint32_t p = 0; p < 96u; p++) {          /* one bar */
+            seed = seed * 1103515245u + 12345u;
+            int32_t j = (int32_t)((seed >> 16) % 81u) - 40;
+            frame = (uint32_t)((double)(p + 1) * TRUE_FPP + j);
+            fm1_transport_tick(&t, frame);
+        }
+        double got = (double)fm1_transport_fpq_q8(&t) / 256.0;
+        double err = fabs(got - 22050.0) / 22050.0 * 100.0;
+        printf("    after one bar of jittered pulses: %.1f frames/quarter"
+               " (want 22050, %.3f%% off)\n", got, err);
+        ok("the tempo estimate converges inside one bar", err < 1.0,
+           "the smoothing is too slow, or the jitter is getting through");
+
+        /* An outlier must not drag it: one pulse at four times the gap. */
+        uint32_t before = fm1_transport_fpq_q8(&t);
+        frame += 4u * (uint32_t)TRUE_FPP;
+        fm1_transport_tick(&t, frame);
+        printf("    one pulse arriving 4x late: %u -> %u (Q8)\n",
+               before, fm1_transport_fpq_q8(&t));
+        ok("an outlying pulse is dropped, not averaged in",
+           fm1_transport_fpq_q8(&t) == before,
+           "a USB stall would drag the delay time off for half a bar");
+
+        /* And the estimate survives stop/start: a loop point is not a
+         * tempo change. */
+        uint32_t kept = fm1_transport_fpq_q8(&t);
+        fm1_transport_stop(&t);
+        fm1_transport_start(&t);
+        ok("the tempo survives stop/start",
+           fm1_transport_fpq_q8(&t) == kept,
+           "every loop would re-learn the tempo and slide for half a bar");
+    }
+
+    /* --- 3 & 4. THE ARITHMETIC: WHERE EACH SUBDIVISION ASKS TO SIT ------ */
+    {
+        const uint32_t fpq = 22050u << 8;           /* 120 BPM */
+        struct { uint8_t d; const char *n; double want; } T[] = {
+            { FM1_SY_16, "1/16",  22050.0 / 4.0 },
+            { FM1_SY_8T, "1/8T",  22050.0 / 3.0 },
+            { FM1_SY_8,  "1/8",   22050.0 / 2.0 },
+            { FM1_SY_8D, "1/8D",  22050.0 * 3.0 / 4.0 },
+            { FM1_SY_4,  "1/4",   22050.0 },
+            { FM1_SY_4D, "1/4D",  22050.0 * 1.5 },
+        };
+        int exact = 1;
+        printf("    at 120 BPM:\n");
+        for (unsigned i = 0; i < sizeof T / sizeof *T; i++) {
+            double g = (double)fm1_fx_sync_q8(fpq, T[i].d) / 256.0;
+            printf("      %-5s want %9.2f  got %9.2f\n", T[i].n, T[i].want, g);
+            if (fabs(g - T[i].want) > 1.0) exact = 0;
+        }
+        ok("every subdivision, triplets and dots included, is exact", exact,
+           "the numerator is being divided before it is multiplied");
+
+        /* The long end clamps rather than wrapping: a bar at 120 BPM is
+         * 2 s and the line reaches 1.485. */
+        int32_t bar = fm1_fx_sync_q8(fpq, FM1_SY_1);
+        printf("      1 BAR wants %9.2f  got %9.2f (the line's limit)\n",
+               22050.0 * 4.0, (double)bar / 256.0);
+        ok("a subdivision past the line's reach clamps, it does not wrap",
+           bar == (FM1_FX_DMAX << 8),
+           "a long sync would alias onto some short delay time");
+
+        ok("no clock means no sync, rather than a zero-length delay",
+           fm1_fx_sync_q8(0u, FM1_SY_4) == 0,
+           "an unplugged instrument would snap its delay to nothing");
+    }
+
+    /* --- 3 & 6. THE AUDIO: LANDING, AND ARRIVING AT ONCE ---------------- */
+    {
+        fx_rack_t r;
+        delay_chan(&r, 70, 0);                      /* one echo, no tail */
+        fx_chan_set_slot_q8(&r.ch[0], 5, (int32_t)knob_for(FM1_SY_8) << 8);
+        fx_rack_set_tempo(&r, 22050u << 8);
+
+        run(&r, 30000u, 20000, 0u);
+        uint32_t at = peak_at(100u, 30000u);
+        printf("    1/8 at 120 BPM: echo at frame %u (want 11025)\n", at);
+        ok("the echo lands on the subdivision", at > 11000u && at < 11060u,
+           "the tap is not where the tempo says it is");
+
+        /* IMMEDIACY. Change to 1/4 and look for the echo at 22050 on the
+         * very next impulse. A glide at FM1_FX_DSLEW would still be most
+         * of a sweep away from it. */
+        fx_chan_set_slot_q8(&r.ch[0], 5, (int32_t)knob_for(FM1_SY_4) << 8);
+        fx_rack_set_tempo(&r, 22050u << 8);
+        run(&r, 40000u, 20000, 0u);
+        at = peak_at(100u, 40000u);
+        printf("    changed to 1/4: echo at frame %u (want 22050)\n", at);
+        ok("a subdivision change arrives at once, it does not glide there",
+           at > 21900u && at < 22200u,
+           "the tap is still walking: sync is gliding instead of snapping");
+    }
+
+    /* --- 5. THE CLICK --------------------------------------------------- */
+    {
+        /* A SINE, AND NOT AN IMPULSE TRAIN, which is the second thing this
+         * test was. With impulses the line is mostly ZERO, so moving the
+         * tap lands in a gap between echoes and the window comes out
+         * silent -- the assertion passed, the level check beside it did
+         * not, and silence having no clicks in it was all it had ever
+         * proved. Gotcha 8, found by the guard rather than by listening.
+         *
+         * A sine fills the line everywhere, so both taps read real audio
+         * whatever the subdivision, and its own sample-to-sample steps are
+         * small and bounded -- which is what makes a discontinuity stand
+         * out instead of hiding among the signal's own jumps.
+         *
+         * MEASURED AGAINST THE SIGNAL'S OWN LARGEST STEP, not an absolute
+         * number: the question is only whether the CHANGE adds one bigger
+         * than the audio already had. */
+        /* 1/16 TO 1/8, AND NOT 1/8 TO 1/4, which is the third thing this
+         * test was and the most interesting failure of the three.
+         *
+         * 1/8 is 11025 samples (rate stage 0) and 1/4 is 22050 (stage 1).
+         * Crossing that boundary does not click AT ALL, and the negative
+         * control is what proved it: the read offset is `d_q8 >> sh`, so
+         * doubling the time and the shift together leaves the tap on the
+         * SAME LINE POSITION. What changes is the rate the line is written
+         * at from then on, so the delay arrives at its new time gradually,
+         * as the buffer refills -- audible as a slow re-rating over one
+         * delay length, never as a step. Worth knowing and not what this
+         * test is for.
+         *
+         * 1/16 (5512) to 1/8 (11025) stays inside stage 0, so the tap
+         * really does jump through a line written at one consistent rate.
+         * That is the case the crossfade exists for.
+         *
+         * 220 Hz, deliberately: the worst case is half a period of offset
+         * across the 5512.5-sample jump, which wants f = 8n + 4, and 220
+         * is n = 27. The tap lands at the opposite phase, so a bare jump
+         * makes the largest step this signal can produce. An earlier
+         * version used 220 Hz against the 11025 jump, where it fits
+         * exactly 55 times and lands on an IDENTICAL phase -- a click test
+         * whose click had been tuned away by accident. */
+        const double W = 2.0 * 3.14159265358979 * 220.0 / 44100.0;
+        uint32_t ph = 0;
+        fx_rack_t r;
+        delay_chan(&r, 70, 100);
+        fx_chan_set_slot_q8(&r.ch[0], 5, (int32_t)knob_for(FM1_SY_16) << 8);
+        fx_rack_set_tempo(&r, 22050u << 8);
+
+        /* Fill the line and let the feedback settle. */
+        ph = run_sine(&r, 30000u, 12000, W, ph, 0u, -1, 1);
+        int32_t quiet = max_step(20000u, 30000u);
+
+        /* THE NEGATIVE CONTROL. Make the same jump with the crossfade
+         * switched off and confirm this measurement can SEE a click --
+         * otherwise a green result below says nothing about the fade, only
+         * that the metric is blind. The state is poked directly because
+         * there is no supported way to ask for a bad delay. */
+        {
+            fx_rack_t bad = r;
+            run_sine(&bad, 4000u, 12000, W, ph,
+                     2000u, (int)knob_for(FM1_SY_8), 0);   /* no fade */
+            int32_t naked = max_step(0u, 4000u);
+            printf("    the same jump with the fade disabled: max step %d"
+                   " (steady %d)\n", naked, quiet);
+            ok("the measurement can detect a click when there is one",
+               naked > quiet * 3 + 64,
+               "this metric is blind: a green result below would mean nothing");
+        }
+
+        run_sine(&r, 4000u, 12000, W, ph,
+                 2000u, (int)knob_for(FM1_SY_8), 1);       /* with the fade */
+        int32_t during = max_step(0u, 4000u);
+
+        /* THE WINDOW MUST CONTAIN AUDIO, or this measures nothing. */
+        int32_t lvl = 0;
+        for (uint32_t i = 0; i < 4000u; i++) {
+            int32_t v = buf[2*i]; if (v < 0) v = -v;
+            if (v > lvl) lvl = v;
+        }
+        printf("    steady tail max step %d, across the change %d"
+               " (peak in the window %d)\n", quiet, during, lvl);
+        ok("the crossfade window actually contains audio", lvl > 500,
+           "this test is measuring silence and proving nothing");
+        ok("a subdivision change adds no step the audio did not already have",
+           during <= quiet * 3 + 64,
+           "the crossfade is not covering the jump: this is the click");
+    }
+
+    /* --- 7. JITTER DOES NOT RE-SNAP FOR EVER ---------------------------- */
+    {
+        fx_rack_t r;
+        delay_chan(&r, 70, 0);
+        fx_chan_set_slot_q8(&r.ch[0], 5, (int32_t)knob_for(FM1_SY_4) << 8);
+        fx_rack_set_tempo(&r, 22050u << 8);
+        run(&r, 2000u, 0, MAXF);                    /* let any fade finish */
+
+        /* Wobble the tempo by a quarter of a percent, a hundred times --
+         * which is what a live estimator does for ever. */
+        int snapped = 0;
+        for (uint32_t i = 0; i < 100u; i++) {
+            fx_rack_set_tempo(&r, (22050u + (i & 1u ? 50u : 0u)) << 8);
+            if (r.ch[0].d_xf != 0u) snapped++;
+        }
+        printf("    100 tempo wobbles of 0.23%%: %d started a crossfade\n",
+               snapped);
+        ok("jitter inside the threshold does not re-snap", snapped == 0,
+           "the delay would sit in a permanent crossfade");
+
+        /* But a real change does take, immediately. */
+        fx_rack_set_tempo(&r, (22050u * 3u / 2u) << 8);     /* 80 BPM */
+        printf("    a genuine 50%% tempo change: crossfade %s\n",
+               r.ch[0].d_xf ? "started" : "DID NOT START");
+        ok("a real tempo change is taken at once", r.ch[0].d_xf != 0u,
+           "the threshold is swallowing real changes too");
+    }
+
+    printf("\n%d failures\n", fails);
+    free(buf);
+    return fails != 0;
+}

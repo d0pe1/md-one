@@ -474,6 +474,20 @@ class Drone {
     void SetParam(uint8_t voice, uint8_t param, uint8_t value);
     void SetGlobal(fm1_gidx_t param, uint8_t value);
 
+    /* THE TEMPO, in frames per quarter note, Q8. 0 means no clock.
+     *
+     * Straight from fm1_transport_fpq_q8. Cheap enough to call on every
+     * MIDI clock pulse and meant to be -- it walks four channels and
+     * compares -- and harmless to call with 0, which is what an instrument
+     * with nothing plugged into it reports for ever.
+     *
+     * NOT A PARAMETER, deliberately. The tempo is not the patch's to
+     * remember: a set saved at 120 and reopened at 140 must take the new
+     * tempo, and a stored BPM would fight the clock for the first bar. The
+     * SUBDIVISION is in the patch, as FX slot 5, and that is the part that
+     * belongs to the sound. */
+    void SetTempo(uint32_t fpq_q8) { fx_rack_set_tempo(&rack_, fpq_q8); }
+
     /* Nudge a parameter by `delta` SIXTEENTH-BIT steps -- the fine gesture.
      *
      * 256 of these make one coarse step, so one click here is 1/32768 of the
