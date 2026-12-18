@@ -1088,33 +1088,51 @@ void Drone::ApplyGlobal(fm1_gidx_t param, uint8_t value)
         uint8_t what = (uint8_t)((param - G_LFO_BASE) % G_LFO_STRIDE);
         fm1_lfo_t *l = &lfo_[n];
         switch (what) {
-        /* RATE IS IGNORED WHILE SYNC IS ON. Not "applied and then
-         * overwritten" -- actually ignored, so that turning RATE on a
-         * synced LFO does nothing at all rather than nudging it for one
-         * block until the next tempo pulse puts it back. The panel prints
-         * the division rather than a frequency, so the knob already looks
-         * dead; this makes it be. */
+        /* RATE AND SYNC ARE ONE PAIR, exactly as the delay's TIME and SYNC
+         * are (fm1_route.h): SYNC says WHETHER the clock is followed, RATE
+         * says either the frequency or -- when it is -- WHICH subdivision.
+         *
+         * RATE USED TO BE IGNORED WHILE SYNCED, and the knob was genuinely
+         * dead. It is not any more, and nothing was given up to do it: the
+         * raw knob position still sits in gacc_, so sync going off hands
+         * back the frequency that was there before rather than a default.
+         *
+         * l->sync != 0 IS "synced". It holds the subdivision when on and 0
+         * when off, so a second flag could only ever disagree with it. */
         case G_LFO_RATE:
-            if (!l->sync) fm1_lfo_set_rate_q8(l, gacc_[param]);
-            break;
-        case G_LFO_SYNC: {
-            uint8_t d = fm1_fx_sync_div(value);
-            l->sync = d;
-            if (d == 0u) {
-                /* BACK TO THE KNOB, and it has to be re-read rather than
-                 * remembered: RATE may well have been turned while sync
-                 * was holding the rate, and the accumulator is where that
-                 * turn went. */
-                fm1_lfo_set_rate_q8(l, gacc_[G_LFO(n, G_LFO_RATE)]);
+            if (l->sync) {
+                uint32_t inc;
+                l->sync = fm1_sy_from_knob(value);
+                inc = fm1_lfo_sync_inc(lfo_fpq_q8_, l->sync);
+                if (inc) fm1_lfo_set_inc(l, inc);
             } else {
-                uint32_t inc = fm1_lfo_sync_inc(lfo_fpq_q8_, d);
+                fm1_lfo_set_rate_q8(l, gacc_[param]);
+            }
+            break;
+        case G_LFO_SYNC:
+            if (fm1_fx_sync_on(value)) {
+                uint32_t inc;
+                /* The COARSE byte of the rate knob, which is what the
+                 * subdivision is chosen by -- the Q8 fraction underneath
+                 * is a frequency's worth of resolution and there are only
+                 * thirteen divisions to land on. */
+                l->sync = fm1_sy_from_knob(
+                    (uint8_t)(gacc_[G_LFO(n, G_LFO_RATE)] >> 8));
+                inc = fm1_lfo_sync_inc(lfo_fpq_q8_, l->sync);
                 if (inc) fm1_lfo_set_inc(l, inc);
                 /* No clock yet: keep whatever rate it has and take the
                  * subdivision on the first pulse. An instrument with
                  * nothing plugged in does not go silent or stop. */
+            } else {
+                l->sync = 0u;
+                /* BACK TO THE KNOB, re-read rather than remembered. The
+                 * accumulator has been tracking the player's turns all
+                 * along -- including the ones that were choosing
+                 * subdivisions a moment ago -- so it is the one place that
+                 * knows where the control actually is. */
+                fm1_lfo_set_rate_q8(l, gacc_[G_LFO(n, G_LFO_RATE)]);
             }
             break;
-        }
         case G_LFO_JIT:   fm1_lfo_set_jitter(l, value); break;
         case G_LFO_ENG:   fm1_lfo_set_energy(l, value); break;
         case G_LFO_POL:   fm1_lfo_set_pol(l, value);    break;

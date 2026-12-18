@@ -962,8 +962,41 @@ typedef struct {
  * reshuffles. fm1_blocks.h's tiling assert is what proves the two agree.
  *
  * DEFAULT 0 = OFF on all four, so a converted patch runs at RATE exactly
- * as it did and is indistinguishable from the same patch on 0xEC. */
-#define PATCH_MAGIC 0xED
+ * as it did and is indistinguishable from the same patch on 0xEC.
+ *
+ * --- 0xED -> 0xEE: THE SAME 723 BYTES, TWO OF THEM MEANING SOMETHING ELSE
+ *
+ * THE FIRST BUMP THAT MOVES NOTHING. Every previous one grew the image and
+ * could be spotted with a ruler: 699, 709, 719, 723. This one leaves all
+ * 723 bytes exactly where they are and changes what two of them SAY, which
+ * is the one kind of break a length check is blind to. The magic is the
+ * only thing standing between an old patch and a wrong one.
+ *
+ * WHAT CHANGED. SYNC used to hold the subdivision -- fourteen bands across
+ * the knob -- and TIME was inert while it was on. SYNC is now a plain
+ * switch and the subdivision lives on the TIME knob it modifies, for the
+ * reason fm1_route.h gives at length: a control marked TIME should not be
+ * dead, and the owner asked for "just 0/1 ... and when it's on, time
+ * should show the actual division". The same split applies to each LFO's
+ * SYNC and RATE.
+ *
+ * SO AN UNCONVERTED PATCH READS WRONG BOTH WAYS. A delay saved at 1/8T
+ * stored SYNC = 59, which is now below the switch's threshold: it would
+ * come back FREE-RUNNING. One saved at 1/2D stored SYNC = 100, which is
+ * now simply "on", with the division read off a TIME knob that was never
+ * chosen for one. Neither fails to load. Both play, and both are wrong,
+ * which is precisely why this is a magic bump and not a quiet edit.
+ *
+ * fm1_patch_ed_to_ee.py moves the division from the SYNC byte onto the
+ * TIME byte and sets the switch, which is LOSSLESS for everything audible:
+ * when sync was on the free time was not being used, so there is nothing
+ * in that byte worth keeping. A patch that was not synced is untouched.
+ *
+ * ONLY DELAY CHANNELS. The converter rewrites an FX channel's slot pair
+ * only where the TYPE is FX_DELAY, because on a chorus the same P2 byte is
+ * RATE and rewriting it would be the one way this conversion could destroy
+ * something. The LFOs have no such ambiguity and are always converted. */
+#define PATCH_MAGIC 0xEE
 
 static void patch_store(patch_t *q)
 {

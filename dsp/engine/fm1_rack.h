@@ -1822,6 +1822,15 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
          * middle of the knob while the screen goes on reading what the
          * player set. */
         fx_chan_set_slot_as(c, t, 3, (int32_t)c->p[3] << 8);
+        /* SYNC, replayed for the same reason as MODE and DAMP, and it was
+         * MISSING: fx_chan_reset_state clears d_sync, so a channel switched
+         * into DELAY came up free-running however the slot read, and the
+         * panel went on showing ON. Nothing caught it because the slot
+         * survives the type change -- only the derived field does not.
+         *
+         * LAST, because it derives from the TIME slot, and the lines above
+         * have already put that back. */
+        fx_chan_set_slot_as(c, t, 5, (int32_t)c->p[5] << 8);
     }
     if (FX_IS_VERB(t)) {
         /* Which room, and what the second knob does in it. The geometry,
@@ -2091,7 +2100,23 @@ static inline void fx_chan_set_slot_as(fx_chan_t *c, uint8_t type,
     }
 
     switch (k) {
-    case 1: fx_chan_set_p1_q8(c, q8); break;
+    case 1:
+        /* TIME -- and on a synced delay, the SUBDIVISION as well.
+         *
+         * The milliseconds are set either way. The byte keeps that meaning
+         * whether or not SYNC is on, which is the whole reason switching
+         * SYNC back off hands the player the exact time they had before
+         * rather than a default: there is no second store to go stale.
+         *
+         * d_sync != 0 IS "sync is on". Slot 5 writes 0 there when the
+         * switch is off and a subdivision when it is on, so the state is
+         * already recorded and a second flag could only disagree with it.
+         * On a channel that is not a delay the field belongs to the reverb
+         * and is not read here. */
+        fx_chan_set_p1_q8(c, q8);
+        if (type == FX_DELAY && c->d_sync != 0u)
+            c->d_sync = fm1_sy_from_knob(v);
+        break;
     case 2: fx_chan_set_p2_q8(c, q8); break;
     case 3:
         /* DAMP on a delay, SLOPE on a filter. It reached fx_chan_set_p3
@@ -2120,14 +2145,19 @@ static inline void fx_chan_set_slot_as(fx_chan_t *c, uint8_t type,
         }
         break;
     case 5:
-        /* SYNC. Only the division is stored here; the TIME it implies needs
-         * a tempo, which lives on the rack and arrives separately, so the
-         * snap happens in fx_rack_set_tempo. Setting this when no clock has
-         * been seen is therefore silent and harmless -- the delay keeps the
-         * knob's time until a transport shows up, and then takes the
-         * subdivision on the first pulse that gives it one. */
+        /* SYNC, A SWITCH: whether to follow the clock at all. WHICH
+         * subdivision is the TIME knob's business now, and it is read from
+         * c->p[1] here exactly the way the reverb above reads c->p[1] to
+         * learn its room -- one slot's meaning resolved from a sibling, the
+         * pattern this file already runs on.
+         *
+         * The time it implies still needs a tempo, which lives on the rack
+         * and arrives separately, so the snap happens in fx_rack_set_tempo.
+         * Setting this with no clock yet is silent and harmless: the delay
+         * keeps the knob's milliseconds until a transport shows up, and
+         * takes the subdivision on the first pulse that gives it one. */
         if (type == FX_DELAY)
-            c->d_sync = fm1_fx_sync_div(v);
+            c->d_sync = fm1_fx_sync_on(v) ? fm1_sy_from_knob(c->p[1]) : 0u;
         break;
     default: break;                  /* this type does not use the slot */
     }

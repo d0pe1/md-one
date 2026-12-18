@@ -444,15 +444,20 @@ static void ui_dms(int32_t q8, char *s)
  * obvious replacement -- the knob's own 0..100% -- would have read 0% at
  * the end of the knob where the two taps are TOGETHER, i.e. backwards from
  * the control's name. The division is what the player is placing and it is
- * what the loop is running on: fm1_fx_dly_spread_d10 reads the same mapper
- * fx_chan_set_slot_q8 sets the ratio from, the way K_ROOM and K_FXPOLE
- * print through fm1_fx_room and fm1_fx_poles. */
+ * what the loop is running on, the way K_ROOM and K_FXPOLE print through
+ * fm1_fx_room and fm1_fx_poles.
+ *
+ * AND NOT "T/1.5" ANY MORE. A decimal denominator is exact and is not how
+ * anybody counts a rhythm; the owner asked for the fraction a delay plugin
+ * would show. So it reads "1/2", "2/3", "3/4" -- with a leading '~' on
+ * every position that is not exactly the fraction named, because the knob
+ * is still 128 continuous places and most of them are not. The marker is
+ * the point: an unmarked approximation is the lie K_CENTS and K_SLEW exist
+ * to refuse. fm1_fx_dly_spread_str is the one formatter, shared with the
+ * descriptor the plugin reads, so both surfaces spell it the same. */
 static void ui_spread(uint8_t knob, char *s)
 {
-    uint32_t d10 = fm1_fx_dly_spread_d10(knob & 127u);
-    s[0] = 'T';
-    s[1] = '/';
-    ui_sig4(d10 * 100u, "", s + 2);
+    fm1_fx_dly_spread_str(knob & 127u, s);
 }
 
 /* WHAT IS LOADED IN AN EFFECT CHANNEL.
@@ -861,6 +866,43 @@ static uint8_t ui_fx_room_of(int id)
     return 64;
 }
 
+/* IS THE DELAY THAT OWNS THIS SLOT FOLLOWING THE CLOCK?
+ *
+ * The SECOND slot whose reading depends on a sibling, after K_RVSEC's room
+ * -- and the first where the sibling changes the UNIT rather than the
+ * scale. TIME is milliseconds when this is off and a note value when it is
+ * on; see fm1_route.h for why the pair is split that way round.
+ *
+ * Same walk as ui_fx_room_of. An id that is not an FX slot answers 0, which
+ * reads as "not synced" and leaves the control showing its own unit -- the
+ * honest answer for a knob that is not a delay's. */
+static uint8_t ui_fx_sync_of(int id)
+{
+    uint8_t n;
+    for (n = 0; n < FM1_FX_CHANS; n++) {
+        int off = id - G_FX(n, 0);
+        if (off >= G_FX_P1 && off < G_FX_P1 + FM1_FX_NPARM)
+            return (uint8_t)fm1_drone_get_global(
+                       (uint16_t)G_FX(n, G_FX_P(6)));
+    }
+    return 0;
+}
+
+/* THE SAME QUESTION FOR AN LFO'S RATE KNOB.
+ *
+ * K_RATE is not the LFOs' alone -- the chorus has one -- so this matches the
+ * four global LFO RATE ids exactly and answers 0 for everything else, which
+ * leaves every other rate knob printing a frequency. */
+static uint8_t ui_lfo_sync_of(int id)
+{
+    uint8_t n;
+    for (n = 0; n < FM1_LFOS; n++)
+        if (id == (int)G_LFO(n, G_LFO_RATE))
+            return (uint8_t)fm1_drone_get_global(
+                       (uint16_t)G_LFO(n, G_LFO_SYNC));
+    return 0;
+}
+
 static void ui_fmt(int id, char *out)
 {
     const fm1_pdef_t *d = fm1_page_def(&ui_nav, id);
@@ -938,8 +980,17 @@ static void ui_fmt(int id, char *out)
         ui_ms(q8, fm1_quant_ms_ctx(fm1_page_scope(&ui_nav) == SCOPE_VOICE,
                                    (uint16_t)id), out);
         break;
+    /* AN LFO'S RATE READS AS A NOTE VALUE WHILE IT IS SYNCED, and as a
+     * frequency the rest of the time. One knob, two units, and the unit
+     * shown is the one the engine is actually using -- fm1_drone.cc takes
+     * the subdivision off this same byte. */
     case K_RATE:
-        ui_rate(q8, out);
+        if (fm1_fx_sync_on(ui_lfo_sync_of(id))) {
+            ui_str(out, &i, FM1_SY_NAME[fm1_sy_from_knob(v)]);
+            out[i] = 0;
+        } else {
+            ui_rate(q8, out);
+        }
         break;
     case K_SRATE:
         ui_srate(v, out);
@@ -947,8 +998,16 @@ static void ui_fmt(int id, char *out)
     case K_BITS:
         ui_bits(v, out);
         break;
+    /* THE DELAY'S TIME, in milliseconds or in notes depending on the SYNC
+     * slot beside it. This is the knob the owner asked for: "when it's on,
+     * time should show the actual division/note length of the delay". */
     case K_DMS:
-        ui_dms(q8, out);
+        if (fm1_fx_sync_on(ui_fx_sync_of(id))) {
+            ui_str(out, &i, FM1_SY_NAME[fm1_sy_from_knob(v)]);
+            out[i] = 0;
+        } else {
+            ui_dms(q8, out);
+        }
         break;
     /* EVERY PLAIN ENUMERATION, through the one resolver.
      *
@@ -1019,6 +1078,15 @@ static void ui_fmt(int id, char *out)
         break;
     case K_ROOM:
         ui_str(out, &i, FM1_RVROOM_NAME[fm1_fx_room(v)]);
+        out[i] = 0;
+        break;
+    /* SYNC, A SWITCH. It had NO CASE AT ALL until now and fell through to
+     * the unitless default, so the panel printed "045" for a control whose
+     * every position means one of two things -- the owner's "sync is
+     * somehow 0-127". It is banded rather than enumerated, like the two
+     * above it, because an FX slot stays 0..127 whatever is loaded in it. */
+    case K_SYNC:
+        ui_str(out, &i, FM1_ONOFF_NAME[fm1_fx_sync_on(v)]);
         out[i] = 0;
         break;
     case K_RVMS:

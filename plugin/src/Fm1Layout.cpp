@@ -289,6 +289,25 @@ Widget Layout::automaticWidget (const ParameterEntry& e)
     // (the narrowest is DETUNE at a hundred and one).
     if (e.maxValue == 1)
         return Widget::toggle;
+    // A TWO-MEMBER BAND IS A SWITCH, even though its range is 0..127.
+    //
+    // SYNC is the case this exists for. An FX slot keeps the full range
+    // whatever is loaded in it -- narrowing it to max 1 would change the
+    // slot's range when the channel switched type and drag every
+    // automation lane with it -- so the device says "two bands, OFF and
+    // ON" instead, which fm1_enum.h calls display information rather than
+    // a type change. A two-item drop-down would be an honest rendering of
+    // that and a poor one: there is no third thing to choose, and the
+    // owner asked for "a little graphic of a switch".
+    //
+    // BEFORE hasLabels(), which would otherwise claim it for a combo.
+    //
+    // The stock ButtonParameterAttachment is correct here without help:
+    // it switches at normalised 0.5, which on a 0..127 parameter is value
+    // 64 -- the same threshold fm1_fx_sync_on uses on the device -- and it
+    // writes 0 or 127, both of which land squarely inside their band.
+    if (e.isBanded() && e.bandFirsts.size() == 2)
+        return Widget::toggle;
     if (e.hasLabels())
         return Widget::combo;
     if (e.maxValue <= 24)

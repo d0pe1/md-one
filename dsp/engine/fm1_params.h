@@ -1350,7 +1350,7 @@ typedef char fm1_global_index_fits_a_halfword[NGPARAM <= 65534 ? 1 : -1];
 #define G_LFO_JIT    4      /* how much the period wanders, cycle to cycle */
 #define G_LFO_ENG    5      /* how far the random modes jump */
 #define G_LFO_TRIG   6      /* FREE, or restart with a voice */
-#define G_LFO_SYNC   9      /* OFF, or a subdivision: FM1_SY_* in fm1_route.h */
+#define G_LFO_SYNC   9      /* a SWITCH; the division is on RATE (fm1_route.h) */
 #define G_LFO_POL    7      /* LFP_* -- which half of the swing comes out */
 /* EIGHT, not inserted beside ENERGY where it belongs by subject. The eight
  * offsets above are what fm1_drone_c.h mirrors, what the descriptor issues
@@ -1527,7 +1527,12 @@ enum {
     /* WHICH HELD NOTE WINS WHEN ONE IS RELEASED. FM1_PRIO_NAME below. */
     K_PRIO,
 
-    /* A DELAY SUBDIVISION, FM1_SY_NAME in fm1_route.h.
+    /* THE SYNC SWITCH: FM1_ONOFF_NAME through fm1_fx_sync_on, two bands.
+     *
+     * IT WAS THE SUBDIVISION ITSELF until 0xEE, which is why the name is
+     * K_SYNC and not K_SWITCH -- the kind is on the wire and renaming it
+     * buys nothing. The subdivision moved to the TIME knob beside it; see
+     * fm1_route.h.
      *
      * APPENDED, AND IT HAS TO BE. THIS ENUM IS ON THE WIRE: a descriptor
      * reply carries the kind as a NUMBER, and tools/fm1_bridge.py and the
@@ -1928,15 +1933,20 @@ static const fm1_pdef_t FM1_GDEF[NGPARAM] = {
      * this control in the table as it did without it, and the converter can
      * stamp the default into an old patch and change nothing. */
     [G_LFO1_SLEW]  = {"LFO1 SLEW",127, 127, K_SLEW,    0},
-    /* SYNC: OFF, or a subdivision of the clock. DEFAULT 0 = OFF, which is
-     * the compatibility decision -- an LFO that has never heard of this
-     * control runs at RATE exactly as it always did, and a converted patch
-     * is indistinguishable from the same patch on 0xEC.
+    /* SYNC: A SWITCH. Whether this LFO follows the clock at all. DEFAULT
+     * 0 = OFF, which is the compatibility decision -- an LFO that has
+     * never heard of this control runs at RATE exactly as it always did.
      *
-     * When it is ON, RATE DOES NOTHING, and the panel says so by printing
-     * the division rather than a frequency. That is the honest behaviour:
-     * a synced LFO's period comes from the transport, and leaving RATE
-     * live would mean two controls fighting over one number. */
+     * WHICH SUBDIVISION IS THE RATE KNOB'S JOB, as of 0xEE. SYNC held the
+     * division until 0xED and RATE was dead while it was on; now the pair
+     * splits the way a delay's TIME and SYNC do (fm1_route.h), so RATE is
+     * live in both modes and the panel prints a note value instead of a
+     * frequency while this is on. The two readings come off the same byte,
+     * so turning SYNC back off restores the exact rate that was there.
+     *
+     * STILL 0..127 AND NOT max 1. A two-member band is display
+     * information; narrowing the range would move every automation lane
+     * bound to it. fm1_enum.h publishes OFF/ON so a host draws a switch. */
     [G_LFO1_SYNC]  = {"LFO1 SYNC",127,   0, K_SYNC,    0},
     [G_LFO2_RATE]  = {"LFO2 RATE",127,  30, K_RATE,    0},
     [G_LFO2_AMT]   = {"LFO2 AMOUNT",127,   0, K_NUM,     0},

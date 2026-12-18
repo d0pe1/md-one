@@ -83,7 +83,7 @@ static uint32_t run_sine(fx_rack_t *r, uint32_t frames, int32_t amp,
          * negative control read 50 against a signal that should have
          * jumped 6000, which is what exposed it. */
         if (i == chg_at && chg_knob >= 0) {
-            fx_chan_set_slot_q8(&r->ch[0], 5, (int32_t)chg_knob << 8);
+            fx_chan_set_slot_q8(&r->ch[0], 1, (int32_t)chg_knob << 8);
             fx_rack_set_tempo(r, 22050u << 8);
             if (!keep_fade) r->ch[0].d_xf = 0u;
         }
@@ -134,12 +134,25 @@ static void delay_chan(fx_rack_t *r, uint8_t timeknob, uint8_t fbk)
 
 /* The knob value that selects subdivision `d`, asked of the engine's own
  * mapping rather than computed here -- the file it would disagree with is
- * the one under test. */
+ * the one under test.
+ *
+ * IT IS THE TIME KNOB NOW, not SYNC. SYNC became a plain switch and the
+ * subdivision moved onto the control it modifies, so "which knob position
+ * is 1/8" is a question about slot 1. */
 static uint8_t knob_for(uint8_t d)
 {
     for (uint32_t v = 0; v < 128u; v++)
-        if (fm1_fx_sync_div((uint8_t)v) == d) return (uint8_t)v;
+        if (fm1_sy_from_knob((uint8_t)v) == d) return (uint8_t)v;
     return 0;
+}
+
+/* Put channel 0 on subdivision `d`: the switch on, and TIME where that
+ * division lives. Slot 1 FIRST, because slot 5 reads it to decide which
+ * division the switch is turning on. */
+static void sync_to(fx_rack_t *r, uint8_t d)
+{
+    fx_chan_set_slot_q8(&r->ch[0], 1, (int32_t)knob_for(d) << 8);
+    fx_chan_set_slot_q8(&r->ch[0], 5, 127 << 8);
 }
 
 int main(void)
@@ -253,7 +266,7 @@ int main(void)
     {
         fx_rack_t r;
         delay_chan(&r, 70, 0);                      /* one echo, no tail */
-        fx_chan_set_slot_q8(&r.ch[0], 5, (int32_t)knob_for(FM1_SY_8) << 8);
+        sync_to(&r, FM1_SY_8);
         fx_rack_set_tempo(&r, 22050u << 8);
 
         run(&r, 30000u, 20000, 0u);
@@ -265,7 +278,7 @@ int main(void)
         /* IMMEDIACY. Change to 1/4 and look for the echo at 22050 on the
          * very next impulse. A glide at FM1_FX_DSLEW would still be most
          * of a sweep away from it. */
-        fx_chan_set_slot_q8(&r.ch[0], 5, (int32_t)knob_for(FM1_SY_4) << 8);
+        sync_to(&r, FM1_SY_4);
         fx_rack_set_tempo(&r, 22050u << 8);
         run(&r, 40000u, 20000, 0u);
         at = peak_at(100u, 40000u);
@@ -320,7 +333,7 @@ int main(void)
         uint32_t ph = 0;
         fx_rack_t r;
         delay_chan(&r, 70, 100);
-        fx_chan_set_slot_q8(&r.ch[0], 5, (int32_t)knob_for(FM1_SY_16) << 8);
+        sync_to(&r, FM1_SY_16);
         fx_rack_set_tempo(&r, 22050u << 8);
 
         /* Fill the line and let the feedback settle. */
@@ -367,7 +380,7 @@ int main(void)
     {
         fx_rack_t r;
         delay_chan(&r, 70, 0);
-        fx_chan_set_slot_q8(&r.ch[0], 5, (int32_t)knob_for(FM1_SY_4) << 8);
+        sync_to(&r, FM1_SY_4);
         fx_rack_set_tempo(&r, 22050u << 8);
         run(&r, 2000u, 0, MAXF);                    /* let any fade finish */
 
@@ -459,6 +472,100 @@ int main(void)
                 if (fm1_lfo_block(&x) != fm1_lfo_block(&y)) same = 0;
             ok("an LFO with SYNC off is the LFO that shipped", same,
                "the sync path is reachable with the control at zero");
+        }
+    }
+
+    /* --- 9. THE SPREAD FRACTION ----------------------------------------
+     *
+     * The knob stays 128 continuous positions and the label is the NEAREST
+     * small fraction, so this answers the question the choice was made
+     * without a number for: how far off can the printed fraction be?
+     *
+     * MEASURED, NOT ASSERTED. The bound is not uniform -- fractions are
+     * dense around 1/2 and sparse just under 1/1 -- so a figure written
+     * into a comment would be a guess about the worst corner. The pass
+     * condition is the one that is actually an invariant: the fraction
+     * returned is the CLOSEST one available, found by brute force here and
+     * by a single pass there. The error is printed as a fact.
+     *
+     * The three anchors must come out EXACT and unmarked. A '~' in front
+     * of "1/2" at the ping-pong setting would be a bug in the marker
+     * rather than in the arithmetic, and it is the marker the honesty of
+     * the whole label rests on. */
+    {
+        double worst = 0.0;
+        int worst_v = 0, marked = 0, nearest = 1, marks_ok = 1;
+        unsigned wn = 1u, wd = 1u;
+
+        for (uint32_t v = 0; v < 128u; v++) {
+            uint8_t n = 1u, d = 1u;
+            uint8_t bare = fm1_fx_dly_spread_frac((uint8_t)v, &n, &d);
+            double want = (double)fm1_fx_dly_spread((uint8_t)v) / 256.0;
+            double got  = (double)n / (double)d;
+            double err  = fabs(got - want) / want;
+            char s[FM1_SPF_STRMAX];
+
+            if (!bare) marked++;
+            if (err > worst) { worst = err; worst_v = (int)v; wn = n; wd = d; }
+
+            /* Is anything closer? */
+            for (uint32_t dd = 1u; dd <= FM1_SPF_DMAX; dd++)
+                for (uint32_t nn = 1u; nn <= dd; nn++)
+                    if (fabs((double)nn / (double)dd - want) < fabs(got - want) - 1e-12)
+                        nearest = 0;
+
+            /* The marker must agree with exactness, both ways round. */
+            fm1_fx_dly_spread_str((uint8_t)v, s);
+            if ((s[0] == '~') == (bare != 0u)) marks_ok = 0;
+        }
+
+        printf("    worst case: knob %d prints %u/%u, off by %.2f%%\n",
+               worst_v, wn, wd, worst * 100.0);
+        printf("    %d of 128 positions are past the %u%% threshold"
+               " and carry '~'\n", marked, (unsigned)FM1_SPF_MARK_PCT);
+
+        /* THE LONGEST THING THIS CAN PRINT, measured rather than reasoned
+         * about, because it is what decides whether the label fits the
+         * knob column on the panel. "~13/16" is six characters; so was the
+         * "T/1.50" it replaces. */
+        {
+            size_t widest = 0;
+            int wide_v = 0;
+            char s[FM1_SPF_STRMAX], wide[FM1_SPF_STRMAX];
+            wide[0] = 0;
+            for (uint32_t v = 0; v < 128u; v++) {
+                fm1_fx_dly_spread_str((uint8_t)v, s);
+                if (strlen(s) > widest) {
+                    widest = strlen(s);
+                    wide_v = (int)v;
+                    strcpy(wide, s);
+                }
+            }
+            printf("    widest label: knob %d prints \"%s\", %u characters\n",
+                   wide_v, wide, (unsigned)widest);
+            ok("the widest SPREAD label still fits a knob column",
+               widest <= 6u,
+               "the label is wider than the T/1.50 it replaced");
+        }
+
+        ok("the fraction printed is the closest one there is", nearest,
+           "a nearer fraction exists at the same denominator limit");
+        ok("the '~' marks exactly the positions past the threshold", marks_ok,
+           "an audible rounding is printed bare, or a close one is hedged");
+
+        {
+            const uint8_t land[3] = { 0u, 64u, 127u };
+            const char *want[3]   = { "1/1", "1/2", "1/4" };
+            int land_ok = 1;
+            for (int k = 0; k < 3; k++) {
+                char s[FM1_SPF_STRMAX];
+                fm1_fx_dly_spread_str(land[k], s);
+                printf("    knob %3d -> %-6s (want %s)\n",
+                       land[k], s, want[k]);
+                if (strcmp(s, want[k]) != 0) land_ok = 0;
+            }
+            ok("the three anchors read as exact fractions", land_ok,
+               "a landmark is hedged, or is the wrong fraction entirely");
         }
     }
 

@@ -417,6 +417,108 @@ static inline uint32_t fm1_fx_dly_spread_d10(uint8_t v)
     return (256u * 10u + r / 2u) / r;
 }
 
+/* THE SAME TAP PLACEMENT, AS A FRACTION OF TIME -- "1/2", "2/3", "3/4".
+ *
+ * WHY A FRACTION AND NOT THE RATIO. "T/2.0" is exact and it is what the
+ * panel printed, but a decimal denominator is not how anyone counts a
+ * rhythm, and the plugin was showing a bare 0..127 for this knob because
+ * K_DMODE publishes neither a value set nor a name set. The owner asked for
+ * the Serum spelling -- a fraction -- and this is where it comes from, so
+ * that the panel and the plugin read the same words.
+ *
+ * IT IS AN APPROXIMATION AND IT SAYS SO. The knob is 128 continuous
+ * positions and stays that way, so most of them do not land on any small
+ * fraction at all: the exact value is r/256 with r coprime to 256 more
+ * often than not, and "171/256" is a true answer nobody can read. So this
+ * returns the NEAREST fraction with a denominator up to FM1_SPF_DMAX, and
+ * returns 0 when that is not the value itself. Every caller must print the
+ * difference -- ui_spread writes a leading '~' -- because an unmarked
+ * approximation is exactly the class of lie K_CENTS and K_SLEW exist to
+ * refuse. The landmarks are exact and unmarked: 1/1, 3/4, 1/2, 1/4.
+ *
+ * HOW CLOSE. The error is worst where the fractions are sparsest, which is
+ * just under 1/1 and just over 1/4, and dsp/host/sync_probe.cc measures the
+ * bound across all 128 positions rather than this comment asserting one.
+ *
+ * NO DIVISION IN THE LOOP, and none needed: comparing n1/d1 against n2/d2
+ * for closeness to r/256 is a cross-multiply, and every product here is
+ * under 4096. Runs on a display refresh, never in a block. */
+#define FM1_SPF_DMAX 16u
+
+/* How far off the printed fraction may be before it is marked, in percent
+ * of the ratio. See the end of fm1_fx_dly_spread_frac for why it is 1 and
+ * why that is a judgement rather than a measurement. */
+#define FM1_SPF_MARK_PCT 1u
+
+static inline uint8_t fm1_fx_dly_spread_frac(uint8_t v,
+                                             uint8_t *num, uint8_t *den)
+{
+    uint32_t r = fm1_fx_dly_spread(v);
+    uint32_t bn = 1u, bd = 1u, be = 0u;
+    uint32_t d, first = 1u;
+
+    for (d = 1u; d <= FM1_SPF_DMAX; d++) {
+        uint32_t n = (r * d + 128u) / 256u;
+        uint32_t e;
+        if (n == 0u || n > d) continue;          /* the ratio is 0.25 .. 1 */
+        e = (n * 256u > r * d) ? n * 256u - r * d : r * d - n * 256u;
+        /* e is in units of 1/(256*d), so the comparison scales both. */
+        if (first || e * bd < be * d) {
+            bn = n; bd = d; be = e; first = 0u;
+        }
+    }
+
+    *num = (uint8_t)bn;
+    *den = (uint8_t)bd;
+
+    /* CLOSE ENOUGH TO PRINT BARE? -- not "exact", and the difference is a
+     * judgement rather than a fact, so it is written down here once.
+     *
+     * Marking every inexact position put a '~' on 116 of the 128, measured
+     * by sync_probe.cc. A marker that is on ninety-one percent of a knob
+     * is not a marker, it is texture: it stops being read, and the few
+     * places where the label really is between two note values get the
+     * same glyph as the ones that are a thousandth off. So the tilde is
+     * spent only where the fraction is audibly not the thing it names.
+     *
+     * ONE PERCENT, AND IT IS A CHOICE, NOT A MEASUREMENT. It is roughly
+     * where a tap placement inside a repeat stops being the rhythm that
+     * was asked for -- far coarser than the 0.1% the delay's own rate
+     * table interpolates to, and far finer than the 3.2% worst case this
+     * function can produce. The probe prints how many positions it marks,
+     * so the consequence of the number is visible rather than assumed.
+     *
+     * be is the absolute error in units of 1/(256*bd) and the value is
+     * r/256, so the relative error is be/(bd*r) -- a comparison, no
+     * division, and nothing wider than 32 bits. */
+    return (uint8_t)(be * 100u <= (uint32_t)bd * r * FM1_SPF_MARK_PCT);
+}
+
+/* THE ONE SPELLING OF IT: "1/2", "3/4", "~2/3". Longest is "~16/16".
+ *
+ * Here rather than in fm1_enum.h because TWO surfaces need it -- the panel
+ * and the descriptor the plugin reads -- and a shared `const char *` would
+ * have to point at a static buffer that the second caller overwrites while
+ * the first is still holding it. A formatter that writes into the caller's
+ * own space cannot have that bug, and both ends still spell from one place.
+ *
+ * NO stdio. This header is plain arithmetic and runs on the device. */
+#define FM1_SPF_STRMAX 8
+
+static inline void fm1_fx_dly_spread_str(uint8_t v, char *out)
+{
+    uint8_t n = 1u, d = 1u;
+    uint32_t i = 0u;
+
+    if (!fm1_fx_dly_spread_frac(v, &n, &d)) out[i++] = '~';
+    if (n >= 10u) out[i++] = (char)('0' + (uint32_t)n / 10u);
+    out[i++] = (char)('0' + (uint32_t)n % 10u);
+    out[i++] = '/';
+    if (d >= 10u) out[i++] = (char)('0' + (uint32_t)d / 10u);
+    out[i++] = (char)('0' + (uint32_t)d % 10u);
+    out[i] = 0;
+}
+
 /* --- DELAY time, and the three rates that reach it ------------------------
  *
  * 371 ms was a slapback unit and nothing else. At 120 BPM a quarter note is
@@ -478,9 +580,12 @@ static inline int32_t fm1_fx_delay_q8(int32_t q8)
 
 /* --- TEMPO SYNC -----------------------------------------------------------
  *
- * SYNC replaces what TIME says with what the clock says. Slot 5 on the
- * delay, 0 = OFF, in which case every line below is dead code and TIME is
- * exactly the knob it always was.
+ * SYNC replaces what TIME MEANS with what the clock says. Slot 5 on the
+ * delay is the switch; when it is off every line below is dead code and
+ * TIME is exactly the knob it always was. When it is on, TIME stops being
+ * a number of milliseconds and becomes a choice among the subdivisions
+ * listed here -- see fm1_fx_sync_on and fm1_sy_from_knob below for why the
+ * two readings share one byte.
  *
  * WHY A RATIO OF A QUARTER NOTE AND NOT A BPM NUMBER. The transport
  * measures frames per quarter directly (fm1_transport_fpq_q8); converting
@@ -517,13 +622,50 @@ static const char *const FM1_SY_NAME[FM1_SY_N] = {
     "1/2",  "1/2D",  "1 BAR"
 };
 
-/* A 0..127 KNOB to a subdivision. Same shape as fm1_fx_room, and for the
- * same reason: the UI, the quantiser and the engine must all land on the
- * same step boundaries, so exactly one of them owns the arithmetic. */
-static inline uint8_t fm1_fx_sync_div(uint8_t v)
+/* --- SYNC IS A SWITCH, AND THE TIME KNOB SAYS WHICH DIVISION -------------
+ *
+ * IT USED TO BE ONE CONTROL. SYNC held the subdivision -- fourteen bands
+ * from OFF to 1 BAR spread across the knob -- and TIME went inert whenever
+ * it was anything but OFF. That is defensible, and it is what shipped at
+ * 0xED, but it spends a whole control saying one word and leaves the one
+ * marked TIME dead. The owner put it plainly: SYNC should be "just 0/1 ...
+ * and when it's on, time should show the actual division".
+ *
+ * So the pair now divides the way a hardware delay has always divided it:
+ * SYNC says WHETHER, TIME says WHICH. One knob for the time, live in both
+ * modes, reading milliseconds when free and a note value when not.
+ *
+ * NOTHING ON THE WIRE NARROWED. An FX slot is 0..127 for every type -- the
+ * NAME and the KIND come from whatever is loaded, the RANGE does not -- so
+ * a SYNC that declared max 1 would change a slot's range when the channel
+ * switched type, and drag every automation lane bound to it with it. SYNC
+ * is still a 0..127 control that happens to have two bands, which is
+ * fm1_enum.h's own rule: a band is display information, not a type change.
+ *
+ * THE FREE TIME SURVIVES THE ROUND TRIP. Both readings come off the SAME
+ * byte, so switching SYNC back off hands back the exact millisecond value
+ * that was there before. There is no second store to drift out of step with
+ * the first, and no "which one is showing" to get wrong. */
+static inline uint8_t fm1_fx_sync_on(uint8_t v)
 {
-    uint32_t n = ((uint32_t)v * (uint32_t)FM1_SY_N) / 128u;
-    return (uint8_t)(n < (uint32_t)FM1_SY_N ? n : (uint32_t)FM1_SY_N - 1u);
+    return (uint8_t)(v >= 64u);
+}
+
+/* The TIME knob -- or an LFO's RATE -- to a subdivision, 1..FM1_SY_N-1.
+ *
+ * OFF IS NOT REACHABLE HERE, AND MUST NOT BE. Whether the clock is followed
+ * is the switch's business; a TIME knob with a silent dead zone at the
+ * bottom would be the old problem wearing the other knob's hat. So the
+ * thirteen real divisions spread across the whole travel.
+ *
+ * Same shape as fm1_fx_room, and for the same reason: the UI, the quantiser
+ * and the engine must all land on the same step boundaries, so exactly one
+ * of them owns the arithmetic. */
+static inline uint8_t fm1_sy_from_knob(uint8_t v)
+{
+    uint32_t n = ((uint32_t)v * (uint32_t)(FM1_SY_N - 1u)) / 128u;
+    if (n >= (uint32_t)(FM1_SY_N - 1u)) n = (uint32_t)(FM1_SY_N - 2u);
+    return (uint8_t)(n + 1u);
 }
 
 /* The synced time in Q8 FULL-RATE samples, or 0 if it cannot be had --

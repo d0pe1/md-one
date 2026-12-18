@@ -167,12 +167,27 @@ static inline const char *fm1_enum_name(uint8_t kind, uint8_t inst, uint8_t v)
  *
  *     K_ROOM    FM1_RVROOM_NAME[fm1_fx_room(v)]     4 rooms
  *     K_FXPOLE  FM1_FPOLE_NAME[fm1_fx_poles(v)]     FP_NPOLES slopes
+ *     K_SYNC    FM1_ONOFF_NAME[fm1_fx_sync_on(v)]   2 -- a switch
  *
- * Deliberately NOT the other four kinds the enumeration rule excludes.
+ * K_SYNC IS TWO MEMBERS, NOT FOURTEEN, AND THAT IS THE POINT. It carried
+ * the subdivision until 0xED and published all fourteen names here; the
+ * subdivision now lives on the TIME knob it modifies (fm1_route.h), and
+ * what is left is a plain switch. A host that sees a two-member set should
+ * draw a switch rather than a two-item list -- there is no third thing to
+ * choose, and the owner asked for "a little graphic of a switch".
+ *
+ * Deliberately NOT the other three kinds the enumeration rule excludes:
  * K_BITS, K_SRATE and K_CURVE already publish real NUMBERS through
- * fm1_quant.h's value sets, which is a better answer than a word; and
- * K_DMODE is composed by ui_spread rather than read out of a name table, so
- * it has no members to publish.
+ * fm1_quant.h's value sets, which is a better answer than a word.
+ *
+ * K_DMODE IS THE ONE LEFT OUT, AND IT COST SOMETHING. It is composed by
+ * ui_spread rather than read out of a name table, so there were no members
+ * to publish and the plugin could only draw it as a bare 0..127 -- the
+ * owner's "the spread also needs a better label". A 128-position fraction
+ * is still not an enumeration a host should turn into a dropdown, so the
+ * answer is not here: fm1_fx_dly_spread_str in fm1_route.h is the one
+ * formatter, and the panel and the wire each spell from it into their own
+ * buffer rather than this file handing out a pointer to a shared one.
  *
  * THE BREAKPOINTS ARE SCANNED, NOT DECLARED -- the same discipline
  * fm1_quant_width already follows for the value sets' field width. A second
@@ -185,7 +200,7 @@ static inline uint16_t fm1_band_count(uint8_t kind)
     switch (kind) {
     case K_ROOM:    return (uint16_t)RV_NROOM;
     case K_FXPOLE:  return (uint16_t)FP_NPOLES;
-    case K_SYNC:    return (uint16_t)FM1_SY_N;
+    case K_SYNC:    return 2u;
     default:        return 0u;
     }
 }
@@ -196,7 +211,7 @@ static inline uint8_t fm1_band_of(uint8_t kind, uint8_t v)
     switch (kind) {
     case K_ROOM:    return fm1_fx_room(v);
     case K_FXPOLE:  return fm1_fx_poles(v);
-    case K_SYNC:    return fm1_fx_sync_div(v);
+    case K_SYNC:    return fm1_fx_sync_on(v);
     default:        return 0u;
     }
 }
@@ -207,7 +222,7 @@ static inline const char *fm1_band_name(uint8_t kind, uint8_t i)
     switch (kind) {
     case K_ROOM:    return FM1_RVROOM_NAME[i];
     case K_FXPOLE:  return FM1_FPOLE_NAME[i];
-    case K_SYNC:    return FM1_SY_NAME[i];
+    case K_SYNC:    return FM1_ONOFF_NAME[i];
     default:        return 0;
     }
 }
