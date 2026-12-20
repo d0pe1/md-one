@@ -72,7 +72,7 @@ about trusting a test.
     `test_pages.c` is what that looks like.
 13. **A counter that runs off the end of its type instead of its array.**
     `fm1_ccmap_build` guarded `cc < 128` on the WRITE and let its `next`
-    counter keep incrementing — correct while there were 127 globals, and a
+    counter keep incrementing — correct while there were 127 globals <!-- doc-check: history -->, and a
     wrap to 0 at 255. The bounds check was on the right variable in the
     wrong place. Prefer `int` for anything that counts past an array.
 14. **A value DERIVED from the descriptor and cached, while the descriptor
@@ -124,8 +124,11 @@ about trusting a test.
   interrupts off and a drone never goes quiet, so the old idle autosave was a
   guaranteed dropout. It now writes on SHIFT+PATCH or when every voice is muted,
   and the header shows `*` while unsaved.
-- **`PATCH_MAGIC` is `0xEA`** (this line said `0xDB` long after it stopped being
-  true — the dated section at the top of this file is the one that is kept
-  current). It has been bumped three times in one session before now. Bump it
-  whenever a stored byte changes meaning, and write the migration in the same
-  session.
+- **Never quote `PATCH_MAGIC` from memory.** It lives in
+  `firmware/firmware/src/drone.c` and nowhere else is authoritative. This line
+  used to name the value, and was wrong twice: it said `0xDB` long after that
+  stopped being true, then `0xEA` <!-- doc-check: history --> for the same
+  reason. The gate's `docs` stage
+  now derives it. It has been bumped three times in one session before now —
+  bump it whenever a stored byte changes meaning, and write the migration in
+  the same session.

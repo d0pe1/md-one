@@ -35,35 +35,40 @@ Licensing is **GPL-3.0-only**, inherited from Dinghy, with `dsp/` deliberately
 MIT and free of GPL code so the engine stays reusable — see
 [LICENSING.md](LICENSING.md).
 
+**Putting it on your own FM-1:** [docs/INSTALL.md](docs/INSTALL.md). Read its
+first section before you start — you **cannot** take a backup off an FM-1, and
+that changes what "try it and see" costs.
+
 **Driving the instrument from an agent or a DAW:** start at
 [CAPABILITIES.md](CAPABILITIES.md). It is the contract for anything automating
 the MD-One Bridge — the full command surface with a proven/inferred status on
-every row, the exact Ableton routing recipe, what is saved where, and the hard
-rules. One of those rules protects a **second physical FM-1** on this bench
-that must never be written to, so read it before sending the instrument
-anything.
+every row, the exact Ableton routing recipe, and what is saved where.
 
 ## Status
+
+**It runs on hardware, and this is what that currently means.**
 
 | Layer | State |
 | --- | --- |
 | pi32v2 toolchain | **verified** — compiles and disassembles |
 | Firmware build | **verified** — reproduces Dinghy 0.3 *byte for byte* |
 | Emulator | **verified** — runs stock and our own builds, with audio and screen |
-| Host DSP harness | **verified** — 5 tests pass, target rule check clean |
+| Host DSP harness | **verified** — the gate is green, target rule check clean |
 | Braids port | **verified** — all 48 shapes build for pi32v2, in tune at 44.1 kHz |
-| Drone engine | **working** — 4 voices, two filters, two insert slots, EQ, patchbay |
+| Drone engine | **working** — 3 voices, two filters, a 4-channel FX rack, EQ, patchbay |
+| Modulation | **working** — 4 LFOs, 4 envelopes, a 32-slot matrix, tempo sync |
 | Our firmware | **running on the device** — 9 menus, every parameter reachable |
 | Physical hardware | **flashed and playing** — 42% CPU, peak 45%, measured on the unit |
 
-The instrument we are building is a **drone machine using Mutable Instruments'
-Braids engines**: several always-on voices with detune and slow spectral
-evolution, keys latching notes in and out. See `docs/BRAIDS_PORT.md`.
+What it costs, measured rather than estimated:
+[docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
 
 ## The three layers
 
-Each is independently testable and catches a different class of bug. Hardware,
-when it arrives, becomes a fourth layer that confirms rather than discovers.
+Each is independently testable and catches a different class of bug. The
+device is the fourth layer, and it confirms rather than discovers — every
+timing claim in `docs/` is checked against it, because the emulator is
+**1.92x optimistic** on timing.
 
 ```
 dsp/            the mathematics            < 1 s     no device, no firmware
@@ -119,7 +124,30 @@ artifacts/     builds, downloads, rendered audio, screenshots (gitignored)
 tools/         empty -- toolchains live outside the tree, see tools/README.md
 ```
 
-## What the bootstrap established
+## The documentation
+
+Roughly 1.2 MB of it, and the DSP write-ups are the bulk. They are design
+documents rather than API references: each effect records what was built, what
+was measured, and what was rejected.
+
+| If you want to | Read |
+|---|---|
+| put this on your FM-1 | [docs/INSTALL.md](docs/INSTALL.md) |
+| understand what can go wrong first | [docs/FIRMWARE_SAFETY.md](docs/FIRMWARE_SAFETY.md) |
+| drive it from a DAW or an agent | [CAPABILITIES.md](CAPABILITIES.md) |
+| know how the instrument is built | [docs/DRONE_ENGINE.md](docs/DRONE_ENGINE.md) |
+| read the DSP in depth | [docs/dsp/](docs/dsp/) — reverb, delay, chorus, comb, filter, EQ, saturation, bitcrush, granular, width |
+| see what any of it costs | [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md) |
+| build and test it | [docs/BUILD_AND_TEST.md](docs/BUILD_AND_TEST.md) |
+| avoid the traps this codebase sets | [docs/BUG_FAMILIES.md](docs/BUG_FAMILIES.md) |
+
+**The documentation is checked by the build.** `scripts/check-all.sh` has a
+`docs` stage: `tools/fm1_doc_check.py` derives the patch magic, the patch image
+size, the global count and the migration chain from the sources and fails the
+gate if the prose disagrees. It was written after this README's own status
+table had been wrong in public for weeks.
+
+## How the platform was verified, rather than assumed
 
 **The toolchain is real.** JieLi's clang 4.0.1 with the `pi32v2` backend
 compiles C to `ELF32-pi32v2` (`e_machine 0xf1`) and the vendor objdump
@@ -148,51 +176,7 @@ Our *own* build runs there too, so edit → build → emulate → listen works t
 enforced by compiling `dsp/shared/` with the actual target compiler. Tuning
 holds to 0.0009 cents; fixed point tracks a double reference at 84.5 dB.
 
-## Two decisions already forced
-
-**1. Licence.** Dinghy is **GPL-3.0-only**, so our firmware will be too, and
-everyone we hand a build to is entitled to the complete source. If the engine
-must ever be proprietary, that has to be decided *now* — the alternative is
-writing the USB stack, update path, rescue mode and HAL from scratch.
-`docs/LICENSE_REGISTER.md`.
-
-`dsp/` is kept MIT and free of GPL code so the synthesis engine stays reusable.
-
-**2. Flashing, and how to come back.** Single flash bank, no recovery button,
-no test pads, no debug header, and updates authenticated by CRC-16 with no
-signature. One SysEx byte separates "upgrade" from "mask-ROM download mode".
-
-This section used to say *"No flashing"* and list the gate that had to be
-satisfied first. That gate has been satisfied and the device has been flashed
-many times since. What replaced it is a rescue reachable from a running
-firmware — OCT− and OCT+ held for five seconds — walked end to end on the
-device: `running → rescue → flash → running`. A build that boots but
-misbehaves is provably recoverable; a build that does not boot at all rests on
-a path nobody here has exercised. `docs/FIRMWARE_SAFETY.md` has both.
-
-## The Braids vertical slice
-
-`docs/BRAIDS_PORT.md` has the detail. The three results that matter:
-
-* **Braids is the one MI module that fits.** It was written for a 72 MHz
-  STM32F1 with no FPU and contains **zero** `float` tokens in 8,019 lines.
-  Plaits, Rings, Elements and Clouds assume an FPU and would need full
-  fixed-point rewrites.
-* **It compiles for pi32v2** — 48 shapes, ~97 KB, no soft-float, no 64-bit
-  division — and renders **in tune at 44.1 kHz** via a constant pitch offset
-  of 13.47 semitones, with no regenerated tables. Measured: MIDI 36/48/60 →
-  65.1 / 131.1 / 261.5 Hz.
-* **CPU is not a constraint either.** Measured on the emulated pi32v2, one
-  voice costs **1.1%–3.2%** of the 256-frame audio budget depending on shape
-  (15,129–45,139 cycles of 1,393,152). Four voices of the most expensive shape
-  is **12.9%**.
-* **Memory is not the constraint.** The device has **512 KiB** of RAM, of
-  which Dinghy uses ~42 KiB, leaving ~390 KiB across `.bss` (84 KiB) and the
-  `.pool` region for big buffers (306 KiB). Four `MacroOscillator` voices is
-  68.6 KiB — and four voices is already twelve oscillators, since the
-  `TRIPLE_*` shapes are three detuned oscillators each.
-
-## Why Dinghy, checked rather than assumed
+## Why Dinghy
 
 Dinghy came into this project as an outside suggestion, so it was surveyed
 against nine other firmwares (`docs/PLATFORM_SURVEY.md`):
@@ -209,28 +193,15 @@ against nine other firmwares (`docs/PLATFORM_SURVEY.md`):
 * Dinghy has **no MIDI CC parsing**, so the parameter layer will be modelled
   on obervave's `pdef_t` table instead of invented.
 
-## Recommended first milestone
+## Licensing
 
-**A single harmonic-spectrum oscillator with a desktop reference renderer.**
+**GPL-3.0-only**, inherited from Dinghy — everyone handed a build is entitled
+to the complete source. `dsp/` is deliberately **MIT and free of GPL code**, so
+the synthesis engine stays reusable outside this device. Neither M-VAVE's stock
+firmware nor the JieLi toolchain is redistributed here.
 
-Concretely: extend `scripts/gen_sine_table.py` to synthesise a wavetable from a
-list of partial amplitudes, add `fm1_osc_table()` alongside the existing sine,
-and render sine / saw / square from their harmonic series.
-
-It is the right next step because:
-
-* every later goal — the Operator-style spectrum editor, FM with non-sine
-  operators, wavetable morphing — is this plus interpolation;
-* it needs no new infrastructure: the generator, the Q15 oscillator, the WAV
-  renderer, the SNR test and the target rule check all exist and pass;
-* it is measurable. A band-limited saw from 32 partials can be checked against
-  its analytic spectrum, so "is it right?" has a numeric answer;
-* it will immediately produce the one number we are missing — what a table
-  oscillator costs per voice — which feeds Q2 and Q7 in
-  `docs/OPEN_QUESTIONS.md`.
-
-**Not** a firmware rewrite. The firmware stays unmodified Dinghy until the
-oscillator sounds right on the host.
+Details, and the per-file register: [LICENSING.md](LICENSING.md),
+[docs/LICENSE_REGISTER.md](docs/LICENSE_REGISTER.md).
 
 ## Open questions
 
