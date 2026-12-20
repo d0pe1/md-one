@@ -1544,7 +1544,24 @@ enum {
      *
      * So this list grows at the END only, however badly a new kind wants
      * to sit beside its relatives. The grouping is the comment's job. */
-    K_SYNC
+    K_SYNC,
+
+    /* THE SUBDIVISION THE TIME KNOB SELECTS WHILE SYNC IS ON -- thirteen
+     * bands through fm1_sy_from_knob, spelled from FM1_SY_NAME.
+     *
+     * NO CONTROL IS DECLARED THIS KIND, and none can be. It is a DISPLAY
+     * kind: the delay's TIME slot is K_DMS in FM1_FX_PKIND and stays K_DMS,
+     * because milliseconds are what it means whenever the switch is off.
+     * br_ctrl_kind substitutes this one in the descriptor when that
+     * channel is actually synced, the same way and in the same place it
+     * already substitutes a slot's name and kind for the loaded TYPE.
+     *
+     * Which is why it needs no FM1_GDEF row, no smoothing answer that
+     * anything consults, and no storage: the byte on the wire is still the
+     * same 0..127 TIME byte. Only its spelling changes.
+     *
+     * Appended, under the rule directly above. */
+    K_SYDIV
 };
 
 /* The eighteen channel settings, spelled as the panel spells them. Written

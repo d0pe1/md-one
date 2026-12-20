@@ -1020,8 +1020,9 @@ int Drone::GSmoothed(fm1_gidx_t param) const
              * measurement are in fm1_route.h, beside the kind table it
              * overrides. Sync is channel state, which is why this caller --
              * the one holding the rack -- is where it gets resolved. */
-            return fm1_fx_slot_is_smoothed_live(rack_.ch[ch].type, slot,
-                                                rack_.ch[ch].d_sync);
+            return fm1_fx_slot_is_smoothed_live(
+                       rack_.ch[ch].type, slot,
+                       (uint8_t)(rack_.ch[ch].d_sync != 0u));
         }
     }
     return fm1_gparam_is_smoothed(param);

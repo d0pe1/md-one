@@ -840,7 +840,7 @@ enum {
     /* BANDED, not enumerations -- see BR_EF_BANDED. They sit in the same id
      * space because they travel in the same record; what makes them
      * different is the flag, not the numbering. */
-    BR_ES_ROOM, BR_ES_FXPOLE, BR_ES_SYNC,
+    BR_ES_ROOM, BR_ES_FXPOLE, BR_ES_SYNC, BR_ES_SYDIV,
     BR_ES_MIDICH, BR_ES_VMODE,
     BR_ES_EQMODE,                       /* + the band: one list each */
     BR_ES_N = BR_ES_EQMODE + EQ_BANDS
@@ -978,6 +978,7 @@ static uint8_t br_eset_of(uint8_t kind, uint8_t band)
      * them. Adding a kind to fm1_enum.h is therefore only half of making it
      * speakable; this is the other half. */
     case K_SYNC:    return BR_ES_SYNC;      /* banded */
+    case K_SYDIV:   return BR_ES_SYDIV;     /* banded */
     case K_MIDICH:  return BR_ES_MIDICH;
     case K_VMODE:   return BR_ES_VMODE;
     case K_EQMODE:  return (uint8_t)(BR_ES_EQMODE + band % (uint8_t)EQ_BANDS);
@@ -1322,7 +1323,21 @@ static uint8_t br_ctrl_kind(uint8_t id, uint8_t inst, uint8_t ctl,
         if (!br_digging) {
             uint8_t t = ui_fx_type(inst), slot = (uint8_t)(ctl - G_FX_P1);
             *nm = fm1_fx_pname(t, slot, ui_fx_room(inst));
-            kind = FM1_FX_PKIND[t][slot];
+            /* _display_kind, not the raw table: a synced delay's TIME
+             * selects a note value rather than a duration, and a host
+             * drawing it as 0..186 ms would be inventing a number the
+             * device does not have. The rule is in fm1_route.h, beside the
+             * kind table it overrides and beside the smoothing rule that
+             * is its twin.
+             *
+             * SAFE UNDER THE DIGEST because the whole branch is inside
+             * `if (!br_digging)`. The revision must be a property of the
+             * firmware and not of the patch -- turning SYNC on changes what
+             * a host should draw, and it already learns that from the
+             * CHANGE byte and BR_CF_DYNAMIC, which this slot has carried
+             * since FX slots became type-dependent. */
+            kind = fm1_fx_slot_display_kind(
+                t, slot, fm1_fx_sync_on(ui_fx_sync(inst)));
             if ((*nm)[0] == '-') *cf |= BR_CF_INERT;
         }
     }

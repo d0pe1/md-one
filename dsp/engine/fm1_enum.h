@@ -201,6 +201,12 @@ static inline uint16_t fm1_band_count(uint8_t kind)
     case K_ROOM:    return (uint16_t)RV_NROOM;
     case K_FXPOLE:  return (uint16_t)FP_NPOLES;
     case K_SYNC:    return 2u;
+    /* THIRTEEN, NOT FOURTEEN. FM1_SY_NAME's first entry is OFF, and
+     * fm1_sy_from_knob cannot return it -- "OFF IS NOT REACHABLE HERE, AND
+     * MUST NOT BE", says fm1_route.h, because whether the clock is followed
+     * is the SWITCH's business. Publishing OFF anyway would put a member in
+     * the host's list that no position of the knob selects. */
+    case K_SYDIV:   return (uint16_t)(FM1_SY_N - 1u);
     default:        return 0u;
     }
 }
@@ -212,6 +218,7 @@ static inline uint8_t fm1_band_of(uint8_t kind, uint8_t v)
     case K_ROOM:    return fm1_fx_room(v);
     case K_FXPOLE:  return fm1_fx_poles(v);
     case K_SYNC:    return fm1_fx_sync_on(v);
+    case K_SYDIV:   return (uint8_t)(fm1_sy_from_knob(v) - 1u);
     default:        return 0u;
     }
 }
@@ -223,6 +230,8 @@ static inline const char *fm1_band_name(uint8_t kind, uint8_t i)
     case K_ROOM:    return FM1_RVROOM_NAME[i];
     case K_FXPOLE:  return FM1_FPOLE_NAME[i];
     case K_SYNC:    return FM1_ONOFF_NAME[i];
+    /* +1 for the OFF that fm1_band_count leaves out. */
+    case K_SYDIV:   return FM1_SY_NAME[i + 1u];
     default:        return 0;
     }
 }

@@ -277,15 +277,47 @@ static inline int fm1_fx_slot_is_smoothed(uint8_t type, uint8_t slot)
  * Measured before this existed: TIME from knob 20 to 110 with SYNC on walked
  * NINE divisions over 198 ms, crossfading at every one.
  *
- * `d_sync` is the channel's live sync state -- 0 free-running, otherwise the
- * division. It is a parameter rather than a lookup because this header does
- * not own the rack, and because a pure function is the one that can be
- * tested. Drone::GSmoothed is the caller that holds the channel. */
+ * `synced` IS A RESOLVED YES/NO, and that is not fussiness. The two callers
+ * hold sync in two different representations: the rack's `d_sync` is the
+ * SUBDIVISION (0 means off), while the patch global these knobs are stored
+ * in is a raw 0..127 that only means "on" at 64 and above -- fm1_fx_sync_on
+ * is the one place that threshold lives. A parameter that silently accepted
+ * either would be right for one caller and wrong for the other at every
+ * value from 1 to 63. So each caller resolves, and this takes the answer.
+ *
+ * A parameter rather than a lookup because this header does not own the
+ * rack, and because a pure function is the one that can be tested. */
 static inline int fm1_fx_slot_is_smoothed_live(uint8_t type, uint8_t slot,
-                                               uint8_t d_sync)
+                                               uint8_t synced)
 {
-    if (type == FX_DELAY && slot == 1u && d_sync != 0u) return 0;
+    if (type == FX_DELAY && slot == 1u && synced) return 0;
     return fm1_fx_slot_is_smoothed(type, slot);
+}
+
+/* AND WHAT THAT SLOT SHOULD BE CALLED A KIND OF, given the same live state.
+ *
+ * FM1_FX_PKIND is the answer for a slot in isolation. It says K_DMS for a
+ * delay's TIME, and that is right: milliseconds are what the knob means the
+ * instant the sync switch goes off. But while the channel is following the
+ * clock, the same byte SELECTS A NOTE VALUE, and a surface drawing it as a
+ * duration would be inventing a number the device does not have -- the
+ * screen showed `1/8D` while the plugin beside it showed `186 ms`.
+ *
+ * K_SYDIV IS A DISPLAY KIND AND NOTHING ELSE. No FM1_GDEF or FM1_FX_PKIND
+ * row declares it, nothing stores it, and the byte on the wire is the same
+ * 0..127 it has always been. Only the spelling changes, which is why this
+ * is a function OVER the table rather than a change to it.
+ *
+ * Paired with fm1_fx_slot_is_smoothed_live above, and deliberately: the two
+ * consequences of a synced TIME -- it must not glide, and it must not read
+ * as milliseconds -- are the same fact, and a reader who finds one should
+ * fall over the other. `synced` means the same resolved yes/no there. */
+static inline uint8_t fm1_fx_slot_display_kind(uint8_t type, uint8_t slot,
+                                               uint8_t synced)
+{
+    if (type >= FX_NTYPES || slot >= FM1_FX_NPARM) return K_NUM;
+    if (type == FX_DELAY && slot == 1u && synced) return (uint8_t)K_SYDIV;
+    return (uint8_t)FM1_FX_PKIND[type][slot];
 }
 
 static inline uint8_t fm1_fx_poles(uint8_t p3)

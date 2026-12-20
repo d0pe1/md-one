@@ -34,6 +34,7 @@
 #include <stdint.h>
 
 #include "../engine/fm1_rack.h"
+#include "../engine/fm1_enum.h"   /* fm1_band_* for K_SYDIV */
 #include "../engine/fm1_transport.h"
 #include "../engine/fm1_lfo.h"
 
@@ -603,7 +604,7 @@ int main(void)
                walked, blocks, blocks * 1000 / 172);
 
         ok("a synced delay's TIME is not smoothed",
-           fm1_fx_slot_is_smoothed_live(FX_DELAY, 1u, 4u) == 0,
+           fm1_fx_slot_is_smoothed_live(FX_DELAY, 1u, 1u) == 0,
            "TIME is slewed while synced, so a change walks the divisions");
 
         ok("the same TIME IS smoothed when the delay runs free",
@@ -613,17 +614,66 @@ int main(void)
         /* The negative control, and the one that matters: slot 1 is TIME on
          * a delay and RATE on a chorus. A rule written for the delay must
          * not reach a chorus that has never heard of d_sync. */
-        ok("a chorus keeps its slot-1 glide whatever d_sync says",
-           fm1_fx_slot_is_smoothed_live(FX_CHORUS, 1u, 4u) ==
+        ok("a chorus keeps its slot-1 glide whatever sync says",
+           fm1_fx_slot_is_smoothed_live(FX_CHORUS, 1u, 1u) ==
            fm1_fx_slot_is_smoothed(FX_CHORUS, 1u),
            "the delay's rule leaked onto another type's slot 1");
 
         ok("no other delay slot changed with sync",
-           fm1_fx_slot_is_smoothed_live(FX_DELAY, 0u, 4u) ==
+           fm1_fx_slot_is_smoothed_live(FX_DELAY, 0u, 1u) ==
                fm1_fx_slot_is_smoothed(FX_DELAY, 0u) &&
-           fm1_fx_slot_is_smoothed_live(FX_DELAY, 2u, 4u) ==
+           fm1_fx_slot_is_smoothed_live(FX_DELAY, 2u, 1u) ==
                fm1_fx_slot_is_smoothed(FX_DELAY, 2u),
            "the rule is too wide -- it caught a slot that is still a level");
+    }
+
+    /* --- 11. AND IT MUST NOT READ AS MILLISECONDS EITHER ----------------
+     *
+     * The twin of check 10. A synced TIME does not glide, and it also does
+     * not mean what K_DMS means. The panel already knew -- it prints the
+     * subdivision -- but the descriptor handed the plugin K_DMS, so the
+     * screen read `1/8D` while the plugin beside it read `186 ms` from the
+     * same byte.
+     *
+     * K_SYDIV is banded through fm1_sy_from_knob, which is why the band
+     * table is checked here too: thirteen members and not fourteen, because
+     * fm1_route.h says OFF "IS NOT REACHABLE HERE, AND MUST NOT BE" on this
+     * knob, and a host must not be shown a member no position selects. */
+    {
+        int i, named = 0, round = 0;
+        const uint16_t n = fm1_band_count(K_SYDIV);
+
+        printf("\n  11. a synced TIME reads as a division\n");
+        printf("    K_SYDIV publishes %u bands: ", (unsigned)n);
+        for (i = 0; i < (int)n; i++) {
+            const char *nm = fm1_band_name(K_SYDIV, (uint8_t)i);
+            if (nm) named++;
+            if (fm1_band_of(K_SYDIV, fm1_band_first(K_SYDIV, (uint8_t)i))
+                == (uint8_t)i) round++;
+            printf("%s%s", nm ? nm : "?", i + 1 < (int)n ? " " : "\n");
+        }
+
+        ok("a synced delay's TIME is published as a subdivision",
+           fm1_fx_slot_display_kind(FX_DELAY, 1u, 1u) == (uint8_t)K_SYDIV,
+           "the descriptor still calls it K_DMS -- the plugin will show ms");
+
+        ok("the same slot IS milliseconds when the delay runs free",
+           fm1_fx_slot_display_kind(FX_DELAY, 1u, 0u) == (uint8_t)K_DMS,
+           "sync off must give the duration back");
+
+        ok("OFF is not offered as a division",
+           n == (uint16_t)(FM1_SY_N - 1u) && named == (int)n,
+           "the host is shown a member no knob position can select");
+
+        ok("every division is reachable from the knob",
+           round == (int)n,
+           "a band the knob cannot land on, or two that collide");
+
+        /* The negative control again: slot 1 is RATE on a chorus. */
+        ok("a chorus's slot 1 is unaffected by d_sync",
+           fm1_fx_slot_display_kind(FX_CHORUS, 1u, 1u) ==
+           FM1_FX_PKIND[FX_CHORUS][1],
+           "the delay's rule leaked onto another type's slot 1");
     }
 
     printf("\n%d failures\n", fails);

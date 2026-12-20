@@ -486,6 +486,22 @@ static uint8_t ui_fx_room(uint8_t n)
     return (uint8_t)fm1_drone_get_global((uint16_t)G_FX(n, G_FX_P(2)));
 }
 
+/* AND WHETHER IT IS FOLLOWING THE CLOCK, raw 0..127 as the knob reads.
+ *
+ * The third of the same two-line read, for the same reason as the first
+ * two: once the answer changes what a control is CALLED or what unit it is
+ * in, every surface that draws it has to get the answer from one place. A
+ * synced delay's TIME is a subdivision rather than a duration, so the FX
+ * page, the descriptor and the matrix all need this and must agree.
+ *
+ * ui_fx_sync_of() answers the same question from a global ID, by walking
+ * the channels to find which one owns it. This takes the channel directly,
+ * which is what a caller that already has one should use. */
+static uint8_t ui_fx_sync(uint8_t n)
+{
+    return (uint8_t)fm1_drone_get_global((uint16_t)G_FX(n, G_FX_P(6)));
+}
+
 /* A MATRIX TARGET -- "V2 F1CUT", "ALL PITCH", "FX3 DECAY", "MIX2 LVL",
  * "MASTER".
  *
