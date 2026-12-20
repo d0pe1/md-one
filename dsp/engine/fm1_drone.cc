@@ -1013,8 +1013,15 @@ int Drone::GSmoothed(fm1_gidx_t param) const
         uint32_t off = (uint32_t)(param - G_FX_BASE) % G_FX_STRIDE;
         if (off >= (uint32_t)G_FX_P1) {
             uint8_t ch = (uint8_t)((param - G_FX_BASE) / G_FX_STRIDE);
-            return fm1_fx_slot_is_smoothed(rack_.ch[ch].type,
-                                           (uint8_t)(off - G_FX_P1));
+            uint8_t slot = (uint8_t)(off - G_FX_P1);
+            /* _live, not the plain predicate: a SYNCED delay's TIME selects
+             * a note value rather than a duration, and slewing it walks the
+             * delay through every division in between. The rule and the
+             * measurement are in fm1_route.h, beside the kind table it
+             * overrides. Sync is channel state, which is why this caller --
+             * the one holding the rack -- is where it gets resolved. */
+            return fm1_fx_slot_is_smoothed_live(rack_.ch[ch].type, slot,
+                                                rack_.ch[ch].d_sync);
         }
     }
     return fm1_gparam_is_smoothed(param);

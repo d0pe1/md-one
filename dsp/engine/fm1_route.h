@@ -262,6 +262,32 @@ static inline int fm1_fx_slot_is_smoothed(uint8_t type, uint8_t slot)
     return fm1_kind_is_smoothed(FM1_FX_PKIND[type][slot]);
 }
 
+/* THE SAME QUESTION, WITH THE ONE ANSWER THE KIND TABLE CANNOT GIVE.
+ *
+ * A synced delay's TIME is not a time. It selects a NOTE VALUE, and K_DMS --
+ * a duration -- is exactly the kind you slew. So the table above answers
+ * "slew" for the one slot where slewing is worst.
+ *
+ * fm1_params.h's smoothing rule already states why, and states it about
+ * K_SYNC: "landing between 1/8 and 1/8D would be a delay time that is not
+ * any subdivision at all, which is the single thing the control is for."
+ * That was written when SYNC ITSELF was the subdivision. Moving the
+ * subdivision onto TIME moved the hazard and left the guard behind.
+ *
+ * Measured before this existed: TIME from knob 20 to 110 with SYNC on walked
+ * NINE divisions over 198 ms, crossfading at every one.
+ *
+ * `d_sync` is the channel's live sync state -- 0 free-running, otherwise the
+ * division. It is a parameter rather than a lookup because this header does
+ * not own the rack, and because a pure function is the one that can be
+ * tested. Drone::GSmoothed is the caller that holds the channel. */
+static inline int fm1_fx_slot_is_smoothed_live(uint8_t type, uint8_t slot,
+                                               uint8_t d_sync)
+{
+    if (type == FX_DELAY && slot == 1u && d_sync != 0u) return 0;
+    return fm1_fx_slot_is_smoothed(type, slot);
+}
+
 static inline uint8_t fm1_fx_poles(uint8_t p3)
 {
     uint32_t n = ((uint32_t)p3 * (uint32_t)FP_NPOLES) / 128u;

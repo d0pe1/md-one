@@ -676,6 +676,23 @@ a whole bar is 4 s and the line reaches 1.485.
 
 The same switch drives each LFO's RATE, by the same rule.
 
+**TIME stops being slewed while SYNC is on, and that is not a detail.** Every
+other continuous slot glides: a one-pole at block rate, so a knob move takes
+about 46 ms to land instead of clicking. A synced TIME is not continuous — it
+selects a note value — so gliding it means passing through the divisions in
+between. Measured before the guard existed, a move from knob 20 to 110 crossed
+**nine divisions over 197 ms**, crossfading at every one.
+
+The engine already knew this rule and had it filed under the wrong control.
+`fm1_params.h` lists SYNC as unsmoothed and explains why in exactly these
+terms — because SYNC *used to be* the subdivision. Moving the subdivision onto
+TIME moved the hazard and left the guard behind. It cannot live in the kind
+table either, since the answer depends on whether that channel is synced right
+now, so it is `fm1_fx_slot_is_smoothed_live` in `fm1_route.h`, resolved by the
+one caller that holds the rack. `sync_probe` check 10 asserts it, together with
+the control that matters: slot 1 is TIME on a delay and **RATE on a chorus**,
+and a chorus must keep its glide.
+
 ---
 
 ## 3. Cost, per parameter

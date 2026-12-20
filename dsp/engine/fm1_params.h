@@ -2167,10 +2167,20 @@ static inline int fm1_kind_is_smoothed(uint8_t kind)
      * reverb's line bases and lengths under a sounding tail; SPREAD moves
      * the delay's right tap; BITS is a word length. None has a between.
      *
-     * SYNC joins them, and is the one with teeth: every step is a different
-     * NOTE VALUE, so a sweep through it has no meaning to interpolate --
-     * and landing between 1/8 and 1/8D would be a delay time that is not
-     * any subdivision at all, which is the single thing the control is for.
+     * SYNC joins them, now as a plain on/off switch: slewing a switch only
+     * delays the moment it flips, and the flip is the whole gesture.
+     *
+     * THE TEETH MOVED, AND THIS COMMENT USED TO BE WHERE THEY WERE. It read:
+     * "every step is a different NOTE VALUE, so a sweep through it has no
+     * meaning to interpolate -- and landing between 1/8 and 1/8D would be a
+     * delay time that is not any subdivision at all, which is the single
+     * thing the control is for." All of that is still true, but it is no
+     * longer true OF SYNC: the subdivision now lives on the TIME knob it
+     * modifies, whose kind is K_DMS -- a duration, the canonical thing to
+     * slew. The guard therefore cannot live in this table at all, because
+     * the answer depends on whether that channel is synced right now. It is
+     * fm1_fx_slot_is_smoothed_live in fm1_route.h, and sync_probe check 10.
+     *
      * It is also why fx_chan_set_sync crossfades: these steps are jumps by
      * construction, so the discontinuity is in the control and has to be
      * handled in the audio rather than smoothed away in the value. */

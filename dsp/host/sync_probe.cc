@@ -569,6 +569,63 @@ int main(void)
         }
     }
 
+    /* --- 10. A SYNCED TIME MUST NOT BE SLEWED ---------------------------
+     *
+     * This check exists because the SYNC redesign created the bug it tests
+     * for, and nothing caught it. The subdivision used to live on SYNC,
+     * which fm1_params.h lists as unsmoothed for exactly the right reason:
+     * every step is a different note value, so there is nothing between two
+     * of them to interpolate. Moving the subdivision onto TIME moved that
+     * hazard onto a slot whose kind is K_DMS -- a duration, which is the
+     * canonical thing to slew.
+     *
+     * The walk below is what the slew actually does: a one-pole at block
+     * rate, shift 3, snapping when the gap is under one whole step. It is
+     * reproduced here rather than driven through Drone because the decision
+     * is a pure function of (type, slot, d_sync), and because a probe that
+     * needed a whole engine to ask a yes/no question would not get written.
+     */
+    {
+        int walked = 0, last = -1, blocks = 0;
+        int32_t cur = 20 * 256, tgt = 110 * 256;
+
+        while (cur - tgt > 255 || tgt - cur > 255) {
+            cur += (tgt - cur) >> FM1_SLEW_SHIFT;
+            if (++blocks > 500) break;
+            {
+                int d = (int)fm1_sy_from_knob((uint8_t)(cur >> 8));
+                if (d != last) { walked++; last = d; }
+            }
+        }
+        printf("\n  10. a synced TIME is applied, not slewed\n");
+        printf("    if TIME were slewed, knob 20 -> 110 would cross %d "
+               "divisions over %d blocks (%d ms)\n",
+               walked, blocks, blocks * 1000 / 172);
+
+        ok("a synced delay's TIME is not smoothed",
+           fm1_fx_slot_is_smoothed_live(FX_DELAY, 1u, 4u) == 0,
+           "TIME is slewed while synced, so a change walks the divisions");
+
+        ok("the same TIME IS smoothed when the delay runs free",
+           fm1_fx_slot_is_smoothed_live(FX_DELAY, 1u, 0u) != 0,
+           "sync off must restore the glide -- TIME is a duration again");
+
+        /* The negative control, and the one that matters: slot 1 is TIME on
+         * a delay and RATE on a chorus. A rule written for the delay must
+         * not reach a chorus that has never heard of d_sync. */
+        ok("a chorus keeps its slot-1 glide whatever d_sync says",
+           fm1_fx_slot_is_smoothed_live(FX_CHORUS, 1u, 4u) ==
+           fm1_fx_slot_is_smoothed(FX_CHORUS, 1u),
+           "the delay's rule leaked onto another type's slot 1");
+
+        ok("no other delay slot changed with sync",
+           fm1_fx_slot_is_smoothed_live(FX_DELAY, 0u, 4u) ==
+               fm1_fx_slot_is_smoothed(FX_DELAY, 0u) &&
+           fm1_fx_slot_is_smoothed_live(FX_DELAY, 2u, 4u) ==
+               fm1_fx_slot_is_smoothed(FX_DELAY, 2u),
+           "the rule is too wide -- it caught a slot that is still a level");
+    }
+
     printf("\n%d failures\n", fails);
     free(buf);
     return fails != 0;
