@@ -88,7 +88,7 @@ parameter.
 
 ```
 0      proto        1
-1      magic        the patch format's own byte -- 0xEC today
+1      magic        the patch format's own byte -- 0xEE today
 2      voices
 3      params       per voice
 4-5    globals      little endian

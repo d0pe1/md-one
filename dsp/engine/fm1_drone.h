@@ -453,7 +453,7 @@ class Drone {
      * through an insert would comb-filter at 172 Hz.
      *
      * Off by default. The instrument goes to a DAW and 5.8 ms is a feel
-     * decision, not an engineering one -- see docs/HANDOFF.md. With the
+     * decision, not an engineering one -- see docs/MEASUREMENTS.md. With the
      * worker unbound or the split disabled this flag does nothing at all:
      * the rack runs where it always ran, on this core, on this block.
      *
@@ -989,14 +989,14 @@ class Drone {
      * ApplyParam and ApplyGlobal both short-circuit on an unchanged byte,
      * and the value is the one already in force in any case. */
 #define FM1_PEND_VW ((NPARAM  + 31) / 32)       /* words per voice: 2 */
-#define FM1_PEND_GW ((NGPARAM + 31) / 32)       /* words of globals: 10 */
+#define FM1_PEND_GW ((NGPARAM + 31) / 32)       /* words of globals: 11 */
 #define FM1_PEND_W  (FM1_VOICES * FM1_PEND_VW + FM1_PEND_GW)    /* 16 */
 
     /* HOW MANY APPLIES ONE BLOCK MAY PAY FOR.
      *
      * Deferring the applies moves their cost out of the main loop and INTO
      * the audio interrupt, where the steady-state peak is already 96% and
-     * the margin is four points (docs/HANDOFF.md; the figures are in
+     * the margin is four points (docs/MEASUREMENTS.md; the figures are in
      * test_change_cost). The most expensive single apply measured is a type
      * load onto a used delay line at 26,274 instructions, 1.89% of a block.
      * Two of them is 3.8% and fits; three does not.

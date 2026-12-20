@@ -1,13 +1,15 @@
 # The drone engine
 
-Four always-on Braids voices, each through a tuned comb, with slow independent
-drift, mixed to stereo. Built 2026-10-16. Runs on the host today; compiles for
-pi32v2 and measured in the emulator.
+Three always-on Braids voices, each through a tuned comb, with slow independent
+drift, into a four-channel effects rack and out as stereo. **It runs on the
+device** — see [FIRMWARE_SAFETY.md](FIRMWARE_SAFETY.md) for how it gets there,
+and [MEASUREMENTS.md](MEASUREMENTS.md) for what it costs.
 
 ```
 dsp/engine/fm1_params.h   the parameter table: label, range, default, MIDI CC
 dsp/engine/fm1_comb.h     tuned feedback comb -- the resonator
 dsp/engine/fm1_drift.h    slow random walk, block rate
+dsp/engine/fm1_route.h    the effects rack: types, routing, tempo sync
 dsp/engine/fm1_drone.h/cc the engine: voices, mix, control
 dsp/host/render_drone.cc  host renderer with four presets
 dsp/target/probe_drone.cc the same engine, measured on the emulated CPU
@@ -15,7 +17,7 @@ dsp/target/probe_drone.cc the same engine, measured on the emulated CPU
 
 All MIT and written here. It links the MIT Braids port in `dsp/mi/` and
 contains no GPL-derived code, so the engine stays reusable outside this device
-(`docs/LICENSE_REGISTER.md`).
+([LICENSE_REGISTER.md](LICENSE_REGISTER.md)).
 
 ## Hear it
 
@@ -37,12 +39,88 @@ make drone-all                   # all four, with restrikes
 Check them with `python scripts/wavmotion.py <wav>`, which reports stereo width
 and whether the sound is actually evolving.
 
+## The signal path, as built
+
+**Signal path**
+
+```
+voice 1..3 ─┐                           ┌─ CH1..4 ─┐
+            ├─ 4 cables each, DEST+GAIN ┤          ├─ SUM ─ master ─ OUT
+FX 1..4   ──┘                           └──────────┘
+```
+
+- Every node has **four output cables**, each with a destination and a gain.
+  `DEST = ---` unplugs one. Mixer channels have no DEST — they always sum to SUM,
+  which is the last stage.
+- FX rack runs **block-at-a-time** unless a cable points backward (proven
+  bit-identical to the per-sample path via `dsp/host/fx_equiv.cc`).
+
+**Filters** — all trapezoidal (Simper TPT), no Chamberlin left anywhere.
+6/12/24 dB all land on the stated cutoff; RES 0 is Butterworth.
+
+**Modulators** — 4 LFOs (rate/amount/phase/wave/jitter/energy/trig/polarity,
+waves SINE·TRI·SAW·RAMP·SQR·S&H·SMOOTH) and **4 modulation envelopes** (AHDSR +
+per-segment curves + trigger + loop), all available as matrix sources.
+
+**The modulation matrix** — **32 global slots**, each `SOURCE / TARGET /
+CURVE / AMOUNT`, one per knob on one page (MOD → MATRIX), ALGORITHM walking
+the rows in a seven-row window with a live bar per row.
+
+- Sources: `---`, LFO1-4, DRIFT, VCA, EN1-4, VEL, KEY, RND, RNDQ
+  (`MD_SRC_*`, `MD_SRC_COUNT` 15). The last four are per-voice and sampled
+  at the note-on EDGE — the `strikes` counter, not the gate level — and held
+  without slewing until the next note. RND is a continuous random, RNDQ the
+  same thing quantised to `MD_RNDQ_LEVELS` (7) steps with an exact zero in
+  the middle. Appended, so stored SOURCE bytes keep their meaning and
+  `PATCH_MAGIC` does not move.
+- Targets: a flat byte, **139 of them** (`MT_NTARGET` is 140 counting NONE),
+  grouped so SHIFT + the target knob jumps an INSTANCE — 3 voices × 16
+  destinations (`MD_NDEST`), an **ALL VOICES** run of 16, 4 FX channels × 16
+  slots (`MT_FX_N`), 4 mix buses × (LEVEL, PAN), and MASTER / SPREAD / GAIN.
+  `fm1_modtgt_decode()` owns the layout; nothing else may. The SHIFT stops
+  are `FM1_MTJUMP` (14 of them, one per instance), **not** `FM1_MTCAT_BASE`,
+  which is the six category bases.
+- **PUSH, not pull.** `ModBlock()` runs once a block, before any voice, and
+  sums every slot into `DroneVoice::mod[]` and `Drone::gmod_`. A use site
+  reads one array entry. Pulling — which is what the per-voice block it
+  replaced did — would mean scanning all 32 slots per destination.
+- `ALL` re-reads its source per voice, so `DRIFT → ALL PITCH` is three
+  independent wanders and `LFO1 → ALL PITCH` is one shared movement. That
+  distinction is the reason drift is a source at all.
+- Global targets split two ways: FX P1/P2/MIX and SPREAD are **pushed**
+  through their setters every block (and once more when a row is unplugged —
+  `gmod_live_`, or the parameter freezes where the source left it); mix
+  levels, pan and master are **read through `ModGlobal()`** where they are
+  used.
+
+**It replaced the per-voice block**, which was nine fixed destinations with
+the source hidden under SHIFT and no reach outside a voice. Removing it
+renumbered 18 per-voice parameters — `PATCH_MAGIC` was `0xDD` at the time. <!-- doc-check: history -->
+
+**Effects** — `FX_NTYPES` is `NONE, CHORUS, FOLD, DRIVE, WIDTH, LP, HP,
+CRUSH, DELAY, VERB, PLATE, SHIMR` — the last three are one reverb in three rooms,
+shown as HALL / PLATE / SHIMMER and selected on ALGORITHM like any other
+type. Each channel owns one **32 KiB line**, handed to whichever
+effect is loaded: the chorus keeps a 1024-sample window at each end, the
+delay takes the whole thing as int16 (371 ms), and the reverb carves it
+into ten lines totalling 16,375 of the 16,384.
+
+The reverb is the **Griesinger/Dattorro** topology — four input diffusers
+into a figure-of-eight loop of two halves, each a long delay, a damping low
+pass and two more allpasses — following Clouds
+(`references/eurorack/clouds/dsp/fx/reverb.h`, MIT, same source as Braids),
+reimplemented in integer. Its first version was a Hadamard FDN that passed
+every test and sounded like a chirpy resonator; see bug family 9.
+
+PLATE is the same topology at two thirds the size with more diffusion — a
+
 ## Design decisions, and why
 
-**Four voices, full `MacroOscillator` each.** Measurement said neither CPU nor
-memory constrains this (below), so every voice keeps all 48 shapes rather than
-being specialised to the cheap ones. Four is already twelve oscillators, since
-the `TRIPLE_*` shapes are three detuned oscillators apiece.
+**Three voices, full `MacroOscillator` each.** Every voice keeps all 48 shapes
+rather than being specialised to the cheap ones. Three is already nine
+oscillators, since the `TRIPLE_*` shapes are three detuned oscillators apiece.
+The count is `FD_VOICES` in `dsp/engine/fm1_drone_c.h`; it was four while the
+engine ran only on the host, and the device settled it at three.
 
 **A tuned comb instead of reverb.** The output goes straight into a DAW over
 USB audio, where reverb is better and free. Reverb also smears everything into
@@ -67,75 +145,3 @@ and the oscillator already carries `inc = 2^32·f/fs`, so `delay = 2^32/inc`.
 `2^32` does not fit in 32 bits, but `0xFFFFFFFF/inc` differs by less than one
 part in four billion, and a second 32-bit division of the remainder gives the
 fractional part to 1/256 of a sample.
-
-## Cost on the target
-
-Measured with `scripts/measure-drone-cycles.sh` — the whole engine, not a bare
-oscillator, so it includes the combs, drift, per-sample panning and the
-saturating stereo mix. Shape TRIPLE_SAW, comb mix 50%, feedback 0.7:
-
-| Voices | cycles/block | µs | % of budget | marginal |
-| --- | --- | --- | --- | --- |
-| 1 | 117,082 | 487.8 | 8.4% | — |
-| 2 | 193,811 | 807.5 | 13.9% | 76,729 |
-| 3 | 270,583 | 1127.4 | 19.4% | 76,772 |
-| 4 | **347,188** | **1446.6** | **24.9%** | 76,606 |
-
-The marginal cost is flat to within 166 cycles across the sweep, so the engine
-scales linearly and there is no hidden per-voice overhead.
-
-A bare TRIPLE_SAW oscillator is 35,341 cycles, so **Braids is only 46% of a
-voice** — the other 41,000 is the comb slot, the filters, drift, the envelope,
-panning and the mix. That is where the instrument's character lives, and also
-where any per-voice saving would have to come from.
-
-**Four voices is 24.9% of the audio budget on the emulator, about 50% on the
-device** at the 1.96× ratio measured independently twice. That is the floor
-before a single effect is switched on, and it is why CPU is now the binding
-constraint — see docs/HANDOFF.md.
-
-> These figures replace an earlier table that read 202,277 cycles and 14.5%
-> for four voices. That was measured before the insert slots, the channel EQ,
-> the second filter, the modulation envelopes and the patchbay existed; the
-> per-voice cost has gone from 48,880 to 76,606 since. The old numbers were
-> not wrong when they were taken, they were stale — which is the more
-> dangerous kind, because they read as current. Re-measure before quoting any
-> figure in this file.
-
-Flash: the whole engine plus Braids is **101,864 B (~99 KB)** of the ~526 KB
-free, of which our engine is 3,700 B.
-
-## Verification
-
-`scripts/wavmotion.py` checks the two things that matter for a drone and that
-neither peak nor RMS reveals: whether it is genuinely stereo, and whether it is
-actually evolving. It measures *level* (per-second RMS) and *brightness*
-(per-second zero-crossing rate, a cheap stand-in for spectral centroid)
-separately, because a drone can hold a steady level while its spectrum moves —
-measuring only amplitude would call that static.
-
-That distinction caught a real bug. The first version of `Render()` applied
-drift to timbre but not pitch, despite a comment claiming both; `glass` read as
-"static" at 0.8% level spread. With pitch drift added:
-
-```
-drone-drift.wav   level 7.6% subtle   bright 9.8% clearly moving
-drone-glass.wav   level 4.1% subtle   bright 3.7% subtle
-```
-
-Note `drift` reports side/mid = +2.1 dB — the voices are hard-panned and
-largely uncorrelated, so the stereo image is very wide. That is a preset
-choice, not a fault, but anything summed to mono will lose a few dB.
-
-## Not done yet
-
-* **MIDI is not wired.** The parameter table carries the CC assignments
-  (`docs/MIDI_SPEC.md`) and `fm1_ccmap_build()` builds the lookup, but nothing
-  parses MIDI yet — that belongs in the firmware, where `midi_get()` lives.
-* **No parameter smoothing.** 7-bit CC is 128 steps, which will zipper on a
-  slowly automated cutoff over a sustained drone. A one-pole slew at block rate
-  is the fix; it is not written.
-* **No unison, binaural or Haas.** The globals exist in the table; only
-  `SPREAD` and `MASTER` are implemented.
-* **No glide.** `P_GLIDE` is in the table and ignored.
-* **Not on hardware.** Nothing has been flashed; no device exists yet.

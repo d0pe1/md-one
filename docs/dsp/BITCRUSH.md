@@ -193,7 +193,7 @@ Four invariants, and each is a failure if violated:
   subtract is provably enough while the bound holds.
 - **The remainder is kept.** `acc = 0` instead of `acc -= 65536` quantises M
   to an integer. That is the collapse DRIFT and GLIDE were both caught doing
-  (HANDOFF.md, bug family 3), and here it is severe: M = 1 would cover every
+  (BUG_FAMILIES.md, bug family 3), and here it is severe: M = 1 would cover every
   rate above fs/2 and M = 2 a whole octave below it, so the **top half of the
   RATE knob would contain two distinct settings.**
 - **The latch instants never drift.** With the remainder kept, the k-th latch

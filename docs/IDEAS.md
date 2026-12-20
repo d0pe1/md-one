@@ -51,7 +51,7 @@ firmware, after md-one, but still cool. means i can build a grain synth".
 | free matrix target bytes | **48** before the 255 wall |
 | free FX slots per channel | **8** — P9-P16, already declared, CC'd and matrix-addressable |
 | free **per-voice** destinations | **0** — `MD_NDEST` is 16 and `fm1_voice_dests_fit_the_ladder` asserts `MD_NDEST <= MT_FX_N` |
-| off-panel | **CC pages on channels 5-7 reach all 308 globals** (`fm1_cc_page_global`, shipped), plus channels 1-3 for the voices, plus the VST3 |
+| off-panel | **CC pages on channels 5-7 reach all 332 globals** (`fm1_cc_page_global`, shipped), plus channels 1-3 for the voices, plus the VST3 |
 
 **A correction worth making precisely, because it points the design somewhere.**
 The silkscreen's ARP, SEQ, PLAY and REC are unused *as labels*, but the keys
@@ -221,11 +221,12 @@ targets.
 
 ### The clock comes with it, and unblocks three things already written down
 
-An internal tempo plus lock to incoming MIDI clock. That single piece of
-plumbing closes **delay time in tempo divisions** (HANDOFF §2; DELAY.md's slot
-12 is reserved and inert for exactly this), **LFO sync** (HANDOFF §3), and
-CHORUS.md's SYNC, which is recorded as *"out for a non-cycle reason: there is no
-clock."*
+An internal tempo plus lock to incoming MIDI clock. **This shipped.** That
+single piece of plumbing closed **delay time in tempo divisions** and **LFO
+sync**: both are live, SYNC is an on/off switch and the subdivision sits on the
+knob it modifies — the delay's TIME and each LFO's RATE. What remains open is
+CHORUS.md's SYNC, which was recorded as *"out for a non-cycle reason: there is
+no clock"* and now has one.
 
 ### What it sounds like
 
@@ -312,7 +313,7 @@ And because a macro is just a matrix row, you get for nothing:
   inverted. That is a morph.
 - **a scene morph** is the same thing with twenty rows pointed at one knob.
 - **the MIDImix**: map the same four sources to CC and his faders become macros.
-  Channels 5-7 already reach all 308 globals, so the controller can do the deep
+  Channels 5-7 already reach all 332 globals, so the controller can do the deep
   editing and the panel can stop trying to be a complete editor.
 - **the VST3** automates them like any parameter.
 - **idea 1 can sequence a macro**, because a lane and a macro are both sources
@@ -604,7 +605,7 @@ A voice cannot be a destination: `DEST_*` lists FX, MIX and OUT, and `MD_NDEST`
 is at a hard compile-time ceiling of 16. Real work, real payoff, not next.
 
 The structural move that unblocks per-voice work generally: **folding FM and MOD
-into the matrix** (HANDOFF §3, agreed, not done) removes two destinations as well
+into the matrix** (agreed, not done) removes two destinations as well
 as two knobs, taking `MD_NDEST` from 16 to 14 and reopening a ceiling that today
 blocks *every* new voice destination. Worth doing on its own account.
 
@@ -620,7 +621,7 @@ blocks *every* new voice destination. Worth doing on its own account.
   the line; four channels carry 128 KiB regardless. One shared delay line, one
   reverb line and small per-channel chorus windows is ~100 KiB, freeing **~28
   KiB** on top of the ~30 KiB already spare in `.pool` — and reaching a 2.97 s
-  delay on the way. HANDOFF §2 writes the arithmetic out. This is the cut to make
+  delay on the way. `docs/MEASUREMENTS.md` writes the arithmetic out. This is the cut to make
   when something needs RAM.
 - **`fm1_comb_t` inside every slot** — 24,576 bytes of `.pool`, most of it in
   slots that are DRIVE or FOLD and never read it.
@@ -637,7 +638,7 @@ blocks *every* new voice destination. Worth doing on its own account.
   behind a page turn; it is a better fit for eight faders than for four knobs on
   page six. Do not delete pages — but stop treating panel reachability as the
   design constraint, because it stopped being one.
-- **`FM1_RV_MAX` stays at 2.** HANDOFF says 3 would be defensible. It would, and
+- **`FM1_RV_MAX` stays at 2.** The working notes said 3 would be defensible. It would, and
   I would spend those 7.3 points on idea 10. Two reverbs and a sprayer is a
   better instrument than three reverbs.
 

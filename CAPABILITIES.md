@@ -18,8 +18,8 @@ has checked" and do not report it to a user as fact.
 | --- | --- |
 | Device | **FM-1_971** (M-VAVE FM-1, JieLi AC7911B8) |
 | MIDI port | **`MD-One FM-1`** |
-| Patch format | **719 bytes, magic `0xEC`** (`PATCH_MAGIC`, `firmware/firmware/src/drone.c:924`) |
-| Device INFO | proto 1, magic `0xEC`, 3 voices × 64 params, 328 globals |
+| Patch format | **723 bytes, magic `0xEE`** (`PATCH_MAGIC`, `firmware/firmware/src/drone.c`) |
+| Device INFO | proto 1, magic `0xEE`, 3 voices × 64 params, 332 globals |
 | Plugin | **MD-One Bridge**, VST3 + Standalone, audio-effect (`Fx|Analyzer`) |
 | Install path | `C:\Program Files\Common Files\VST3\MD-One Bridge.vst3` |
 | Host track | **`59-Audio`** — an **audio** track, device slot 0 |
@@ -94,9 +94,8 @@ R'LYEH FM-1   USB\VID_1209&PID_0001\4670973C333336100073FB5C
 > out not to be enough.
 
 Two physical boxes, two distinct, non-degenerate values. Confirmed three ways:
-this reading; an independent reading by the R'LYEH agent with both units
-attached at once; and `docs/HANDOFF.md`, which recorded the same R'LYEH value
-on **2026-12-07** and read the shared `4670…333336…5C` as *two Puya parts off
+this reading; an independent reading with both units attached at once; and the
+project's working notes, which recorded the same second value on **2026-12-07** and read the shared `4670…333336…5C` as *two Puya parts off
 one lot* — evidence the `0x4B` read is genuine rather than a stub.
 
 The firmware already reads this UID at boot and sets the **USB serial** from it
@@ -149,7 +148,7 @@ nothing above depends on the names being stable.
 | Previous slot | CC **105** | any | ≥ 64 | slot − 1 | current policy | **VERIFIED** 2026-12-13, bench, remote port |
 | Select slot | plugin param `PROGRAM` | — | `0..127` | selects that slot | boundary (bank page policy) | **VERIFIED** 2026-12-13, bench |
 | Edit a device control | plugin param (520 of them) | — | per control | writes the control to the instrument | immediate | **VERIFIED**, pre-existing |
-| Patch dump / load | SysEx on `MD-One FM-1` | — | 719 B, magic `0xEC` | plugin ↔ device only | — | **VERIFIED** |
+| Patch dump / load | SysEx on `MD-One FM-1` | — | 723 B, magic `0xEE` | plugin ↔ device only | — | **VERIFIED** |
 | Note On on channels 1–15 | Note On | 1–15 | any | **nothing** — treated as somebody playing | — | **VERIFIED** 2026-12-13, bench |
 | Note Off / velocity 0 | Note Off | 16 | — | **nothing** — not a request | — | **VERIFIED** 2026-12-13, bench |
 | CC 102–105 over the **host** door | CC | any | as above | expected identical to the remote port | as above | **INFERRED** — both doors share `decodeRemote`, but only notes have been exercised through Live |
@@ -241,7 +240,7 @@ To observe a slot change, read the BANK page's row marker in the plugin editor
 | What | Where | Notes |
 | --- | --- | --- |
 | **The bank** (128 slots) | inside the `.als` | plugin state, per project. Not a file. |
-| Held project patch | inside the `.als` | 719 B image + its name, restored by `setStateInformation` |
+| Held project patch | inside the `.als` | 723 B image + its name, restored by `setStateInformation` |
 | **Send on connect** | inside the `.als` | one bool, `sendOnConnect`. **Off** unless this set turns it on; absent in older sets, which read back off. |
 | Pre-send device buffer | `C:\Users\<user>\Documents\MD-One\backups\connect-<stamp>-device.mdpatch` | written by send-on-connect *before* it replaces anything. A send is abandoned if this cannot be written. |
 | Patch library | `C:\Users\<user>\Documents\MD-One\Patches\` | `.mdpatch` files, plus `.e8`/`.ea`/`.eb` migration siblings |
@@ -255,13 +254,21 @@ The format has moved `e7 → e8 → ea → eb → ec`. Each step has a migration
 under `tools/`, each with a self-test in the gate:
 
 ```
-fm1_patch_e7_to_e8   fm1_patch_e8_to_ea   fm1_patch_ea_to_eb   fm1_patch_eb_to_ec
+fm1_patch_e7_to_e8   fm1_patch_e8_to_ea   fm1_patch_ea_to_eb
+fm1_patch_eb_to_ec   fm1_patch_ec_to_ed   fm1_patch_ed_to_ee
 ```
 
-**The chain ends at `ec` (719 bytes).** Any document or agent describing 709 B /
-`0xEB`, or 691 B / `0xE8`, as what this firmware wants is reading from an
-earlier state of the world. 691 B / `0xE7` **is** correct for the *stock*
+**The chain ends where `PATCH_MAGIC` says it does**, and `scripts/check-all.sh`
+checks that this sentence is still true rather than asking you to believe it.
+Earlier formats -- 691 B, 699 B, 709 B, 719 B <!-- doc-check: history --> are
+what the converters above exist to carry forward.
+
+691 B / `0xE7` <!-- doc-check: history --> **is** correct for the *stock*
 M-VAVE firmware and appears legitimately in `docs/dsp/HOST_CONTROL.md`.
+
+> This paragraph used to say "the chain ends at `ec` (719 bytes)" <!-- doc-check: history --> and warned
+> that any document disagreeing was stale. The format moved twice; the warning
+> did not. That is why the gate now derives these numbers from the code.
 
 Migrations were run across the library on 2026-12-02. They could not reach
 patch state embedded **inside** `.als` project files.
@@ -269,7 +276,7 @@ patch state embedded **inside** `.als` project files.
 ### Backups and restore
 
 Patches are plain files; copy the `Patches` folder. A patch pulled off the
-device round-trips byte for byte — the gate asserts 0 of 719 bytes differing.
+device round-trips byte for byte — the gate asserts 0 of 723 bytes differing.
 **Flashing firmware is a separate, dangerous operation. See §5.**
 
 ---
@@ -319,7 +326,7 @@ device round-trips byte for byte — the gate asserts 0 of 719 bytes differing.
 ### `HOLD PROJECT` and the held banner
 
 ```
-"Chordster 2" is HELD and has not been sent. 719 bytes.
+"Chordster 2" is HELD and has not been sent. 723 bytes.
 ```
 
 **This is a mode working, not a fault.** `HOLD PROJECT` means the project keeps
@@ -357,7 +364,7 @@ one-shot catch-up in `setStateInformation` that cannot re-arm itself.
 is untouched whatever this decides.
 
 The decision is `fm1::decideSendOnConnect` (`plugin/src/Fm1SendOnConnect.cpp`),
-JUCE-free and pinned by the gate at 25 checks -- including the nine-byte drift
+JUCE-free and pinned by the gate -- including the nine-byte drift
 measured between two real dumps of FM-1_971 two hours apart on 2026-12-13.
 
 ### A refusal, when the instrument turns a patch away
@@ -366,8 +373,8 @@ measured between two real dumps of FM-1_971 two hours apart on 2026-12-13.
 firmware. Since 2026-12-13 the reason is appended to the held banner:
 
 ```
-"X" is HELD and has not been sent. 691 bytes.
-  The instrument refused it -- this patch is 691 bytes, the firmware wants 719 -- refused
+"X" is HELD and has not been sent. 691 bytes. <!-- doc-check: history -->
+  The instrument refused it -- this patch is 691 bytes <!-- doc-check: history -->, the firmware wants 723 -- refused
 ```
 
 Before that change the refusal existed only in the in-memory log, and the
@@ -402,7 +409,7 @@ Nothing is written to disk. Live's own crash reports are minidumps under
 | **Other `doLoad` refusal paths** | **BACKLOG.** Only the held-banner path surfaces a reason; the rest still log only. |
 | **SAFETY-1 — the Bridge pins the unit** | **VERIFIED on hardware 2026-12-13.** `doHello` reads the identity before anything is written and accepts only `FM-1_971`. Checked by running `mdone_device_probe` against FM-1_971 with R'LYEH's FM-1 attached on the same bench: it connects to `MD-One FM-1`, mirrors a 719-byte patch and walks 520 descriptors, and never writes to the other port. **The bench run earned its keep.** The first run REFUSED the correct instrument: `handleIncomingMidiMessage` dropped every SysEx not carrying `7D 4D 31`, and the identity reply is the vendor's `00 32 45` — so the answer was thrown away before anything could read it — while the parse demanded `F0 … F7` framing that `juce::MidiMessage` had already stripped. Two faults, both invisible to a test, because the parse was a `static` in a JUCE translation unit that nothing without a device could reach. The parse now lives in `Fm1Protocol` as `identityFromReply`, takes the bytes framed or not, and is pinned by the gate against the 39 bytes captured from the instrument itself. |
 | **SAFETY-2 — `--expect` is compulsory with two units** | **VERIFIED on hardware 2026-12-13.** `fm1_install.py` refuses an install when more than one FM-1 is present and `--expect` was not given, before reading the package and before opening a port. Exercised for real: with both `MD-One FM-1` and `R'LYEH FM-1` enumerated, `--info --port "MD-One FM-1"` reported `FM-1_971  [running]`, and the install ran with `--expect FM-1_971` and finished `done: the FM-1 runs FM-1_971`. R'LYEH's unit was attached throughout and was never opened or written. Its unit counting strips the host's running index, and **must** require whitespace to do it: "FM-1" ends in a digit, so a careless pattern turns `MD-One FM-1` into `MD-One FM-`, counts one instrument as two, and refuses a legitimate install. That bug was written and caught by the new test. |
-| **Picking between two MD-Ones** | **PARTLY IMPLEMENTED.** The decision layer exists and is tested (`fm1::pickUnit`, 58 checks, no device): a saved unit that is absent is reported rather than silently replaced, two indistinguishable units are referred to a person, degenerate and duplicate UIDs are not treated as identities, and one unit with nothing saved binds exactly as before. **Not yet wired:** the search loop still binds to the first verified MD-One, the choice is not persisted in the `.als`, and there is no picker in the UI. Wiring it means handshaking every candidate on every scan rather than stopping at the first answer — more port traffic, on the behaviour implicated in this week's Live crashes — so it wants deliberate design. |
+| **Picking between two MD-Ones** | **PARTLY IMPLEMENTED.** The decision layer exists and is tested (`fm1::pickUnit`, covered by the gate, no device): a saved unit that is absent is reported rather than silently replaced, two indistinguishable units are referred to a person, degenerate and duplicate UIDs are not treated as identities, and one unit with nothing saved binds exactly as before. **Not yet wired:** the search loop still binds to the first verified MD-One, the choice is not persisted in the `.als`, and there is no picker in the UI. Wiring it means handshaking every candidate on every scan rather than stopping at the first answer — more port traffic, on the behaviour implicated in this week's Live crashes — so it wants deliberate design. |
 | **The unit reports its own UID** | **VERIFIED on hardware 2026-12-13.** The flash UID is appended to our own `BR_R_INFO`, which grew 12 → 28 bytes under its append-only convention; `BR_PROTO` did not move and a firmware without it still parses. **Deliberately NOT in the Felucca identity reply**, which is the vendor's format, is parsed by the vendor flasher and by the update loader — the recovery path — and is required to be exactly 34 decoded bytes by every parser here. Measured after the flash: raw UID `415035443333361500F1D95C0720B978`, folded to `46708C3C3333361500F1D95C`, which is byte-for-byte the USB serial Windows shows for the device. Three independent paths agree — the firmware's own read of the flash, the host fold in `tools/fm1_bridge.py`, and the plugin's `usbSerialFromUid` — and the plugin prints it. The serial is a FOLD, not the raw UID: 12 bytes, first four XORed with the last four (`usb.c` `usb_serial_set`). |
 | **Two FM-1s on one VID:PID** | **FIXED AND VERIFIED ON HARDWARE 2026-12-13.** Ableton Live keys a MIDI port as `name{VID-PID-ordinal-direction-port}` — e.g. `MidiOut/External.Dev:MD-One FM-1{1209-0001-0-out-0}/0`, read out of a saved `.als`. **There is no serial in that key.** With both instruments on `1209:0001` — the pid.codes *test* id, inherited as a placeholder by both projects — the only discriminator was the ordinal, assigned by enumeration order, which moves whenever either unit is replugged or reflashed; Live then resolved a saved routing to whichever FM-1 held that slot regardless of the name in front of it. Observed: the morning's reflash left a set playing into nothing, and pruning Live's remembered devices did not fix it — nothing remembered was wrong. The per-unit USB serial was correct throughout and is simply not consulted. **MD-One now builds and runs `idProduct` 0x0971**; R'LYEH moved to 0x7700 the same day; the loader keeps 0x0002 through its own define, so the recovery path is untouched. Measured after the flash: `USB\VID_1209&PID_0971&MI_00` and `USB\VID_1209&PID_7700&MI_00`, two distinct devices. The identity, the flash UID and the USB serial `46708C3C3333361500F1D95C` all came through the PID change unchanged — independent evidence that the serial names the **box**, not the firmware. The PIDs are **not registered** with pid.codes; they are unique on this bench, which is the requirement. |
 | **Live crash attribution** | **Best-supported, not proven.** Both faults were inside Live's own executable on the WinMM/WDM MIDI layer, with both plugins absent from the faulting stacks. Stack scanning was unsymbolised. See rule 3. |

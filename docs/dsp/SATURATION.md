@@ -694,7 +694,7 @@ audibly a different, detuned instrument. If `N = 2` is wanted later it costs
 ### 3.4 Cost, and what fits
 
 Counted as pi32v2 instructions and **doubled for the device**, the convention
-`docs/dsp/CHORUS.md` §3 and `GRANULAR.md` use (HANDOFF measures device against
+`docs/dsp/CHORUS.md` §3 and `GRANULAR.md` use (`docs/MEASUREMENTS.md` measures device against
 emulator at 1.90x on the heavy config). One "frame" is one **stereo** frame,
 both sides, because the rack is stereo.
 

@@ -3,7 +3,7 @@
  * TEMPO-SYNCED DELAY: does it land on the beat, and does it get there
  * without a click?
  *
- * THE CLAIMS, WRITTEN BEFORE THE MEASUREMENTS. HANDOFF gotcha 9 is that a
+ * THE CLAIMS, WRITTEN BEFORE THE MEASUREMENTS. docs/BUG_FAMILIES.md item 9 is that a
  * full suite of passing assertions can miss the only property that matters,
  * so these are stated as the things that would make the feature worthless
  * if they turned out to be false:

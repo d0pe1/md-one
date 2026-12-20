@@ -132,7 +132,7 @@ static inline void fm1_tpt_set_dirt(fm1_tpt_t *t, int amount)
  *
  * DC IS NOT A COSMETIC CONCERN HERE. This runs inside a feedback loop, and
  * a lowpass passes DC: an asymmetric curve would inject an offset that the
- * integrator then accumulates every pass, which is HANDOFF gotcha 10 wearing
+ * integrator then accumulates every pass, which is docs/BUG_FAMILIES.md item 10 wearing
  * a different hat. Asymmetry is how you get the even harmonics that read as
  * "warm" rather than "fuzzy", and it is a thing to add LATER, outside the
  * loop, where it cannot integrate.

@@ -11,7 +11,7 @@ only what qualifies.
 
 The converter exists because the LFOs grew a ninth control (SLEW) *inside*
 the per-LFO stride, which slid every global above them up by four and moved
-`PATCH_MAGIC` to 0xE8. The instrument refuses an E7 image rather than
+`PATCH_MAGIC` to 0xE8 <!-- doc-check: history -->. The instrument refuses an E7 image rather than
 migrating one: a migration is a code path that runs at boot on the one input
 nobody can re-supply. Here it is a file in and a file out, on a machine with
 a debugger.

@@ -112,7 +112,7 @@ printf '  %-38s %12s %9s\n' -------------------------------------- ------------ 
 # rather than pretending: those events change what the channel IS, so the
 # blocks rendered after them cost a different amount per sample, and that
 # difference lands in the subtraction alongside the setter. FX_DELAY alone is
-# about 42,000 instructions a block more than FX_NONE (docs/HANDOFF.md), and
+# about 42,000 instructions a block more than FX_NONE (docs/MEASUREMENTS.md), and
 # half the repetitions render it. The DIRECT_ rows at the bottom render
 # nothing and are the figures to quote for a setter's own cost.
 #

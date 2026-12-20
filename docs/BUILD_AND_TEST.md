@@ -33,11 +33,14 @@ wsl -d archlinux -- bash scripts/check-all.sh
 == host tools       render_drone, render_braids
 == target probes    probe_drone, probe_fx, probe_braids
 == firmware         compile, link, brick checks, package
+== docs             the prose agrees with the code
 == emulator         boots, runs 3 s
                     250368 samples, peak 10557, rms 3228,
                     98.6% non-zero, 0 pinned
 
-10 passed, nothing failed
+...then a tally, and `nothing failed`. The tally is deliberately not quoted
+here: it moves every time a check is added, and a document that names it is
+wrong within the week.
 ```
 
 **Why it exists.** `make test` covers `dsp/` only. Three consumers of the

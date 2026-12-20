@@ -35,7 +35,7 @@ struct UnitSeen
     // This is the only per-unit value on the instrument. The identity string
     // below is baked into the firmware IMAGE, so two units flashed from one
     // build report the same thing; the UID comes from the flash part and
-    // names the BOX, surviving a reflash (docs/HANDOFF.md).
+    // names the BOX, surviving a reflash (docs/MEASUREMENTS.md).
     //
     // EMPTY ON TODAY'S FIRMWARE. The UID is read at boot and used for the USB
     // serial, but it is not yet in the SysEx identity reply, so the plugin

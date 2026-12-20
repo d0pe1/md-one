@@ -657,7 +657,7 @@ what it got — at 60 BPM a 1/1 is 4 s and the line reaches 1.485.
 
 This is the deciding section.
 
-**The conversion.** `docs/HANDOFF.md` measures `FX_DELAY` at **159,231 cycles a
+**The conversion.** `docs/MEASUREMENTS.md` measures `FX_DELAY` at **159,231 cycles a
 block against `FX_NONE`'s 117,082** — 42,149 emulator cycles per 256-frame
 block, 3.31 % of the emulator's budget and **6.6 % of the device's**, device
 against emulator being 1.90× measured on the three-voice bench. Of that, about
@@ -1205,7 +1205,7 @@ Writing the gap down is not fixing it and is not meant to be.
    and has never been reported; T11 is where it would show.
 6. **The block path duplicates the per-sample path** and `FX_DELAY` pays the
    phase counter and the output interpolation at stage 0, where every input
-   sample is already a line step. `docs/HANDOFF.md` prices recovering it at 1.3
+   sample is already a line step. `docs/MEASUREMENTS.md` prices recovering it at 1.3
    points and leaves it alone deliberately. Still the right call, and it is
    worth noting that **every control in §2 is per-line-step**, so none of them
    makes that duplicate worse.

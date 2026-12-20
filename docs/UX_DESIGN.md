@@ -729,7 +729,7 @@ problems with three different fixes and a silent voice looks identical in all
 of them. Underneath: headroom, and the unsaved marker in words.
 
 **STORE** is the decision, not a file browser — there is one slot, because a
-patch is **719 bytes** and the settings sector is 256 (section 10, open
+patch is **723 bytes** and the settings sector is 256 (section 10, open
 decision 4). It says whether the sound on the instrument right now survives the power
 being pulled, how to make it survive, and **why that is not automatic**: a
 flash erase masks interrupts for 17.4 ms and a drone never stops to let it

@@ -566,7 +566,7 @@ struct fx_chan_t {
      * -- which is what lets the rate be FRACTIONAL. A "hold for N samples"
      * counter would have given eight usable settings across the knob and
      * then eight more that all read 1, which is the collapse DRIFT and
-     * GLIDE were both caught doing (docs/HANDOFF.md, bug family 3).
+     * GLIDE were both caught doing (docs/BUG_FAMILIES.md, bug family 3).
      *
      * cr_inc and cr_step are derived when a knob moves, not per sample:
      * cr_step needs a divide to get from the knob to a bit count. */
@@ -1724,7 +1724,7 @@ static inline void fx_lphp_set_res(fx_chan_t *c, uint8_t res)
  * Measured on pi32v2 (scripts/measure-change-cycles.sh), against a block
  * budget of 1,393,152 instructions at one per cycle -- and the device has
  * measured about TWICE the emulator's count, against a steady-state peak
- * that docs/HANDOFF.md puts at 96% for three voices and four effects. The
+ * that docs/MEASUREMENTS.md puts at 96% for three voices and four effects. The
  * margin a type change has to fit inside is four points, not ninety-six.
  *
  *     loading a type that reads no line    68,822  ->   2,925   (23.5x)
@@ -1878,7 +1878,7 @@ static inline void fx_chan_set_type(fx_chan_t *c, uint8_t t)
  * The number comes from measurement and nothing else: a reverb channel
  * costs FM1_RV_MAX_* of the device, four voices cost about half of it, and
  * the rest of a full rack perhaps a tenth. See the table in
- * docs/HANDOFF.md and re-derive this if either figure moves.
+ * docs/MEASUREMENTS.md and re-derive this if either figure moves.
  *
  * The three reverb types are the LAST entries in the type list, which is
  * why refusing them needs no special handling in the UI: ALGORITHM simply

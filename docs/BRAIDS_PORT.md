@@ -293,7 +293,7 @@ says 2.7% more of a block. **It also gets the order wrong**: STRUCK BELL
 ranks above TRIPLE SAW here and below it — tied with the cheapest shape —
 on hardware.
 
-`HANDOFF.md` already warns that the emulator is a lower bound, because it
+`docs/MEASUREMENTS.md` already warns that the emulator is a lower bound, because it
 counts one instruction per cycle where the device averages ~2.9. This is a
 second and separate effect: **that ratio is not uniform across shapes.**
 Braids' digital shapes read `braids/resources.o`'s 55 KB of wavetables,

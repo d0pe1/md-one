@@ -219,6 +219,25 @@ run "send-on-connect decision selftest (no device)" \
                  "$2/plugin/tests/sendonconnect_selftest.cpp" \
              && "$1/sendonconnect"' _ "$W" "$R"
 
+# --- 4b. the documentation -------------------------------------------------
+#
+# The code is checked by everything above. The PROSE describing it was checked
+# by nobody, and on 2026-12-20 -- with the repository public -- CAPABILITIES.md
+# still advertised a patch format two bumps out of date, while its own line 261
+# declared that any document saying so was stale. Four files quoted four
+# different gate counts.
+#
+# A document cannot notice that the code moved. This stage notices for it, and
+# only for facts with one machine-readable source: the patch magic and image
+# size, the global count, the migration chain, and whether a link resolves. It
+# deliberately does not grade prose about DSP behaviour -- that is what the
+# probes measure.
+stage "docs"
+run "fm1_doc_check matchers (no repository)" \
+    python3 "$R/tools/fm1_doc_check.py" --selftest
+run "documentation agrees with the code" \
+    python3 "$R/tools/fm1_doc_check.py"
+
 # --- 5. the firmware -------------------------------------------------------
 stage "firmware"
 PKG=$R/firmware/build/dinghy.fwsc

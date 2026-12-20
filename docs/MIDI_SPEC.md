@@ -17,7 +17,7 @@ the CC number. Nothing is addressable in two places.
 | --- | --- |
 | **1–3** | voices 1–3: notes, and that voice's own parameters |
 | 4 | **reserved for a fourth voice**, currently ignored |
-| **5–7** | the **global pages**: all 312 globals, 118 per page |
+| **5–7** | the **global pages**: all 332 globals, 118 per page |
 | **16** | global, **legacy**: the first 109 globals, General MIDI pins |
 | 8–15 | unused |
 
@@ -56,7 +56,7 @@ arrives. Automate on channels 5–7; use 16 for a knob box.
 docs/dsp/HOST_CONTROL.md §2 has the full write-up.
 
 What CC still cannot do, and what SysEx is therefore for: a patch dump or
-load (719 bytes at magic `0xEC`, and it needs to be atomic), the sub-step `fine[]` fraction
+load (723 bytes at magic `0xEE`, and it needs to be atomic), the sub-step `fine[]` fraction
 that 7 bits cannot carry, and a **descriptor dump** — the device reporting
 its own parameter table so a host never hardcodes an index, what each step of
 an enumeration is *called*, and what each position of a numeric control is

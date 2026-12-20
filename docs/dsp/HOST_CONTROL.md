@@ -6,7 +6,7 @@ nobody had checked what a host can actually touch.
 
 The short answer, now that §4's channel paging is implemented: **all 524
 parameters are reachable over plain MIDI CC.** The 186 voice parameters sit
-on channels 1–3 as they always have, and all 312 globals are addressed across
+on channels 1–3 as they always have, and all 332 globals are addressed across
 three pages on channels 5, 6 and 7. No SysEx in the live path at all.
 
 And now that §4's second half is implemented too: **all 524 are also
@@ -63,9 +63,9 @@ fine[3][64] 192
            723 bytes
 ```
 
-**723, not 622.** The comment above the struct (`drone.c:328`), `MIDI_SPEC.md`
-and `HANDOFF.md` all still say 622, computed from 60 voice parameters and 255
-globals. A plugin must take the size from the bridge's INFO reply, never from
+**723, not 622.** 622 was computed from 60 voice parameters and 255
+globals <!-- doc-check: history --> and was never right; it survived in prose for
+months, which is why the gate now derives the figure from the code. A plugin must take the size from the bridge's INFO reply, never from
 the prose. At `BR_CHUNK` 112 a dump is 7 DATA frames.
 
 ## 2. MIDI CC coverage
@@ -149,7 +149,7 @@ fourth page on channel 8. Channels 8–15 are still free.
 
 `dsp/tests/test_ccmap.cc` asserts the bijection by observation: it drives
 every one of the 3 × 128 (channel, CC) pairs through the real handler and
-scans all 312 globals for the one that moved. No global answers to two
+scans all 332 globals for the one that moved. No global answers to two
 addresses, every global answers to one, no address moves two parameters, and
 none of the reserved ten moves anything.
 
@@ -200,7 +200,8 @@ The `uint8_t` wrap is genuinely fixed. `next` and `i` are `int`, the auto
 counter runs to 19 + 312 = 331 without wrapping, and everything at or past 128
 is discarded rather than folded back onto CC 0. The map is a bijection in
 every table: 62 occupied voice slots for 62 voice parameters, 109 occupied
-channel-16 slots for 109 globals, and 312 page addresses for 312 globals.
+channel-16 slots for the first 109 globals, and 354 page addresses for 332
+globals.
 **No two parameters share a (channel, CC), and no parameter's number is
 overwritten by another's pin.**
 
@@ -643,7 +644,7 @@ happens to have a crusher in it today. One branch in the walk's collection
 pass does it, and it depends on the firmware alone.
 
 Every count in INFO is identical across that rename — 3 voices, 62, 312, 691
-bytes, 10 blocks, magic `0xE7`. The thing the counts cannot see, the
+bytes, 10 blocks, magic `0xE7` <!-- doc-check: history -->. The thing the counts cannot see, the
 revision does.
 
 ### What the labels cost
@@ -903,7 +904,7 @@ base-plus-stride:
 | `G_MD` | 179 | 4 | 32 | SRC, TGT, CRV, AMT |
 | — | 0–2, 307 | — | — | MASTER, SPREAD, HAAS, GAIN |
 
-**308 of 312 globals live in a strided block; only 4 are singletons.** The
+**All but 4 of the 332 globals live in a strided block; only 4 are singletons.** The
 voice table is the same shape: `P_EQ` (base 17, stride 5), `P_OUT` (base 41,
 stride 2), `P_SL` (base 51, stride 4).
 
@@ -1109,5 +1110,5 @@ belongs.
 7. A **global `fine[]` block** in `patch_t`, or an explicit decision that
    global sub-step resolution is panel-only — and `HasFineGlobal` bounded so
    it stops claiming it for 22 enum parameters. *Open.* Note the pages make
-   this more visible, not less: all 312 globals are now host-writable at 7
+   this more visible, not less: all 332 globals are now host-writable at 7
    bits and the Q8 fraction still has no route off the device.

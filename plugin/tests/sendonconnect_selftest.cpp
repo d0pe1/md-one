@@ -102,7 +102,7 @@ int main()
 
     // --- a set from another firmware ----------------------------------------
     //
-    // The 709-byte image is the real previous patch format (docs/HANDOFF.md).
+    // The 709-byte image is the real previous patch format (docs/MEASUREMENTS.md).
     // A set saved before the 719-byte change must be refused rather than
     // sent, and refused HERE rather than by the load, so that no backup is
     // written and nobody is told a send is happening.

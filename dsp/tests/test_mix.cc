@@ -7930,7 +7930,7 @@ static void test_reso_tracks_the_note(void)
  *     a voice cascade resonance solve 3,970  ->       0   likewise, x6 filters
  *
  * and the device has measured about twice the emulator's instruction count,
- * against a steady-state peak of 96% (docs/HANDOFF.md). The margin a gesture
+ * against a steady-state peak of 96% (docs/MEASUREMENTS.md). The margin a gesture
  * has to fit inside is four points.
  */
 static void test_change_cost(void)

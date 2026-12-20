@@ -638,14 +638,14 @@ budget** with three voices and four FX channels, so there are roughly **15 %**
 spare. The frame budget is **5,442 cycles** (1,393,152 per 256-frame block), so
 15 % is **816 device cycles a frame, for everything**.
 
-`docs/HANDOFF.md` records the band this figure sits in: `3V +4FX` measured
+`docs/MEASUREMENTS.md` records the band this figure sits in: `3V +4FX` measured
 **96 %** on one core and **~75 %** split across two, and the matrix adds 0.7
 points. 85 % is the working number; it is not a measurement of one
 configuration, and anything here that lands within a couple of points of the
 ceiling must be re-measured on the device with `GLO → BENCH` before it ships.
 
-Counted as instructions on the pi32v2 and **doubled for the device**. HANDOFF
-measures device-against-emulator at **1.90×** on the heavy config; GRANULAR
+Counted as instructions on the pi32v2 and **doubled for the device**.
+`docs/MEASUREMENTS.md` measures device-against-emulator at **1.90×** on the heavy config; GRANULAR
 budgets at 2× and so does this. One "frame" is one **stereo** frame — both sides
 — because the rack is stereo and a per-side figure invites exactly one
 double-counting error.
@@ -664,7 +664,7 @@ double-counting error.
 | | | **190** | **3.5 %** |
 
 Which sits where it should between `FX_WIDTH` (2.1 %) and `FX_DELAY` (6.6 %) in
-HANDOFF's measured table.
+the measured table in `docs/MEASUREMENTS.md`.
 
 ### 3.2 The two unit costs everything else is built from
 

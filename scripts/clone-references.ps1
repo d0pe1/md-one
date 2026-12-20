@@ -42,7 +42,7 @@ $repos = @(
 
     # THE THREE DUAL-CORE FIRMWARES. All GPL-3.0, all Felucca-lineage, all
     # running audio on cpu1 -- which is the one thing this project has not
-    # done and the largest remaining lever (docs/HANDOFF.md).
+    # done and the largest remaining lever (docs/MEASUREMENTS.md).
     #
     # firmware/ is GPL-3.0 and MAY borrow from these; dsp/ is MIT and must
     # not. The cpu1 bring-up is firmware/hal/ work, so it falls on the right

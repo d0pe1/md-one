@@ -1848,7 +1848,7 @@ def describe(br, nfo, block=None, inst=None, full=False):
     # control's `max + 1` means either the host offers a step the device will
     # clamp away or -- the one this project has already paid for -- members
     # that exist and are named become unreachable. Recurring bug family 12,
-    # docs/HANDOFF.md: the matrix SOURCE declared max 5 against eleven named
+    # docs/MEASUREMENTS.md: the matrix SOURCE declared max 5 against eleven named
     # sources and five of them were unselectable for as long as they existed.
     if sets:
         for i, e in sorted(sets.items()):

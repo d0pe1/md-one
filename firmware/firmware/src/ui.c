@@ -149,7 +149,7 @@ static uint8_t rescue_count;
  * written down because if this key ever feels wasted, THAT is the thing to
  * try instead, and the reasoning should not have to be rebuilt.
  *
- * NOTE for anyone reading the second-core notes in docs/HANDOFF.md: the
+ * NOTE for anyone reading the second-core notes in docs/MEASUREMENTS.md: the
  * power-on escape hatch that keeps core 1 down is `BTN_FX` in platform.c,
  * which is the PHYSICAL top-1 key -- the one this overlay prints EDIT on. It
  * has never been the key the overlay calls FX.

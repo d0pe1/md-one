@@ -2,7 +2,7 @@
  *
  * DOES THE DIRT DO WHAT DIRT IS FOR?
  *
- * HANDOFF gotcha 9 is the reason this file exists and the reason it measures
+ * docs/BUG_FAMILIES.md item 9 is the reason this file exists and the reason it measures
  * what it measures. The first reverb in this engine passed seven assertions
  * -- it made a tail, honoured DECAY and DAMP, decorrelated its sides, stayed
  * bounded, agreed across both code paths -- and sounded like "a broken
