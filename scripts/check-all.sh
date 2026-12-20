@@ -219,6 +219,15 @@ run "send-on-connect decision selftest (no device)" \
                  "$2/plugin/tests/sendonconnect_selftest.cpp" \
              && "$1/sendonconnect"' _ "$W" "$R"
 
+# THE DESCRIPTOR, DECODED THE WAY THE PLUGIN DECODES IT. CMake has had this
+# as a ctest since the plugin existed, which meant it ran when somebody built
+# the plugin and never in the gate -- so the one binary that reads the
+# firmware's descriptor byte for byte was the one thing here nobody checked on
+# every change. It links the same JUCE-free `mdone_protocol` sources CMake
+# does, and it is where a label set, a value set and the widget each control
+# resolves to are asserted against hand-built descriptor bytes.
+run "plugin protocol selftest (no device, no JUCE)"     bash -c 'g++ -std=c++17 -O1 -o "$1/protosel"                  "$2/plugin/tests/protocol_selftest.cpp"                  "$2/plugin/src/Fm1Bank.cpp" "$2/plugin/src/Fm1Protocol.cpp"                  "$2/plugin/src/Fm1Telemetry.cpp"                  "$2/plugin/src/Fm1ParameterDirectory.cpp"                  "$2/plugin/src/Fm1Value.cpp" "$2/plugin/src/Fm1Layout.cpp"              && "$1/protosel"' _ "$W" "$R"
+
 # --- 4b. the documentation -------------------------------------------------
 #
 # The code is checked by everything above. The PROSE describing it was checked

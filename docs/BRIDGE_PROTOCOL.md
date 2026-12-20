@@ -111,6 +111,65 @@ magic, note[voices], on[voices], p[voices][params], g[globals], fine[voices][par
 and the derived size must equal bytes 6-7. If they disagree the struct grew a
 field this host does not know about, and every offset after it is wrong.
 
+## How a host knows what to DRAW
+
+`DESCRIBE` returns the instrument's own account of itself: blocks, controls,
+and the two kinds of set a control can point at. A control is always a plain
+`0..max` byte on the wire, in the patch and in every automation lane — none of
+what follows changes that. All of it is *display* information.
+
+| record | what it carries |
+| --- | --- |
+| `0x04` `ESET` | a **label** set — words for the values |
+| `0x05` `VSET` | a **value** set — the device's own numbers, with a unit |
+
+### The ESET flags
+
+| bit | name | what it obliges a host to do |
+| --- | --- | --- |
+| `0x01` | `DYNAMIC` | the members follow what is loaded. Re-read the block when a TYPE moves; never cache across one. |
+| `0x02` | `BANDED` | members are **ranges**. Each member record gains one **leading byte**, the lowest value that selects it. Find the current member by taking the last breakpoint at or below the value — *not* `names[value]`. |
+| `0x04` | `CONT` | members are **one per value**, all 128. `names[value]` is correct. Draw a **knob with the member as its readout**, never a list. |
+
+`BANDED` changes the record's *layout*, so ignoring it decodes to rubbish —
+that leading byte gets read as a name length. `CONT` does not: the record is
+the plain one, and a host that ignores the flag decodes every name correctly
+and then draws a 128-item drop-down. That is the weaker guarantee, and it is
+the honest one — there is no byte layout to hide behind, only a widget choice.
+
+Two flags, two sizes, two different widgets, and the device says which:
+
+- a **two-member** banded set is a switch (`SYNC`), not a two-item list
+- a **wide** banded set is a drop-down (`ROOM`, four names over 128 steps)
+- a **continuous** set is a knob that prints words (`SPREAD`, a fraction per
+  position)
+
+### A kind can change under a control
+
+A control's `kind` byte is normally a property of its position. For an FX
+slot it is a property of what is **loaded**, which is what `BR_CF_DYNAMIC`
+on the control record announces — and since `0xEE` it can also follow a
+*setting* rather than a type:
+
+> A delay's **TIME** slot reports `K_DMS` (milliseconds) while the channel
+> runs free, and `K_SYDIV` (a subdivision, thirteen bands) while `SYNC` is
+> on. The byte is the same `0..127` either way; only its meaning and its
+> spelling change.
+
+A host that caches the descriptor across a `SYNC` change will draw
+milliseconds over a control that is selecting note values. The `CHANGE` byte
+a subscribed host already receives is the signal to re-read.
+
+### What the revision does and does not cover
+
+`INFO` carries a descriptor **revision**: a digest of the whole walk, taken
+with the patch-dependent parts skipped so that turning a knob cannot move it.
+A host may cache a descriptor for the life of a revision.
+
+Skipped means *dynamic* parts only. Everything that comes from a compile-time
+table — including every banded and continuous set's member **names** — is in
+the digest, so renaming one moves the revision and no host keeps a stale word.
+
 ## The program change path
 
 This is the part that is new, and the reason this document exists.

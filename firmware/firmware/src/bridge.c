@@ -801,6 +801,25 @@ static void br_save(void)
  * already understood is unchanged to the byte. */
 #define BR_EF_BANDED  0x02u
 
+/* CONTINUOUS: the set has ONE MEMBER PER CONTROL VALUE -- member i is the
+ * label for value i, all 128 of them -- and a host must draw a KNOB with
+ * the member as its readout, NOT a list.
+ *
+ * The delay's SPREAD is the case and the reason. It is a fraction composed
+ * per value by fm1_fx_dly_spread_str, not a word looked up in a table, so
+ * fm1_enum.h deliberately does not serve it: "a 128-position fraction is
+ * still not an enumeration a host should turn into a dropdown". Without
+ * members the plugin could only draw a bare 0..127 while the panel beside
+ * it read `3/4`.
+ *
+ * A FLAG RATHER THAN A SET THAT MERELY HAPPENS TO HAVE 128 MEMBERS, because
+ * the two call for different widgets and nothing else on the wire says
+ * which. The record layout is the plain one -- no leading value byte, since
+ * the member index IS the control value -- so a host that ignores the flag
+ * degrades to a 128-item list rather than to garbage, which is the weaker
+ * half of what BR_EF_BANDED promises but is the honest outcome here. */
+#define BR_EF_CONT    0x04u
+
 /* The value set's flags ARE fm1_quant.h's, passed through unchanged rather
  * than translated into a second vocabulary: FM1_QF_DYNAMIC is bit 0 and
  * FM1_QF_INTERP bit 1, which is what BR_EF_DYNAMIC already is. FM1_QF_SIGNED
@@ -841,6 +860,7 @@ enum {
      * space because they travel in the same record; what makes them
      * different is the flag, not the numbering. */
     BR_ES_ROOM, BR_ES_FXPOLE, BR_ES_SYNC, BR_ES_SYDIV,
+    BR_ES_SPREAD,                       /* continuous -- see BR_EF_CONT */
     BR_ES_MIDICH, BR_ES_VMODE,
     BR_ES_EQMODE,                       /* + the band: one list each */
     BR_ES_N = BR_ES_EQMODE + EQ_BANDS
@@ -979,6 +999,7 @@ static uint8_t br_eset_of(uint8_t kind, uint8_t band)
      * speakable; this is the other half. */
     case K_SYNC:    return BR_ES_SYNC;      /* banded */
     case K_SYDIV:   return BR_ES_SYDIV;     /* banded */
+    case K_DMODE:   return BR_ES_SPREAD;    /* continuous */
     case K_MIDICH:  return BR_ES_MIDICH;
     case K_VMODE:   return BR_ES_VMODE;
     case K_EQMODE:  return (uint8_t)(BR_ES_EQMODE + band % (uint8_t)EQ_BANDS);
@@ -993,6 +1014,19 @@ static uint8_t br_eset_of(uint8_t kind, uint8_t band)
 static uint8_t br_kind_banded(uint8_t kind)
 {
     return (uint8_t)(fm1_band_count(kind) != 0u);
+}
+
+/* Is this kind's label COMPOSED per value rather than looked up?
+ *
+ * Not asked of the engine the way br_kind_banded is, and it cannot be:
+ * fm1_enum.h has no answer for SPREAD on purpose, because answering would
+ * mean handing out a pointer to a shared buffer. So the list lives here,
+ * beside br_eset_of's -- which is already the one place that maps a kind to
+ * what a host should be shown -- rather than becoming a second opinion in a
+ * header that has declined to have one. */
+static uint8_t br_kind_cont(uint8_t kind)
+{
+    return (uint8_t)(kind == K_DMODE);
 }
 
 /* MEMBER `v` OF SET `s`, SPELLED THE WAY THE PANEL SPELLS IT.
@@ -1028,6 +1062,14 @@ static const char *br_eset_member(uint8_t s, uint8_t kind, uint8_t v, char *out)
         nm = fm1_band_name(kind, v);
         return nm ? nm : "?";
     }
+    /* SPELLED FROM THE ONE FORMATTER, into the caller's buffer. fm1_route.h
+     * owns the arithmetic; the panel does exactly this into a buffer of its
+     * own. FM1_SPF_STRMAX is 8 and BR_NAME_MAX is 16, so it cannot overrun
+     * -- the widest it produces is "~15/16", six. */
+    if (br_kind_cont(kind)) {
+        fm1_fx_dly_spread_str(v, out);
+        return out;
+    }
     nm = fm1_enum_name(kind, band, v);
     return nm ? nm : "?";
 }
@@ -1035,9 +1077,14 @@ static const char *br_eset_member(uint8_t s, uint8_t kind, uint8_t v, char *out)
 static void br_desc_eset(uint8_t s, uint8_t kind)
 {
     uint8_t  banded = br_kind_banded(kind);
-    uint16_t total = banded ? fm1_band_count(kind) : fm1_enum_count(kind);
+    uint8_t  cont   = br_kind_cont(kind);
+    /* 128 BY DEFINITION, not by a table: one member per control value is
+     * what BR_EF_CONT means. */
+    uint16_t total = cont   ? 128u
+                   : banded ? fm1_band_count(kind)
+                            : fm1_enum_count(kind);
     uint16_t first = 0;
-    uint8_t  flags = banded ? BR_EF_BANDED : 0u;
+    uint8_t  flags = banded ? BR_EF_BANDED : cont ? BR_EF_CONT : 0u;
 
     if (!total) return;
     /* THE COMPOSED SET IS A SNAPSHOT. 64 of its 203 members name an FX slot
@@ -1056,8 +1103,22 @@ static void br_desc_eset(uint8_t s, uint8_t kind)
      * the revision has to be a property of the firmware and not of the
      * patch, or it would move every time somebody changed an effect and a
      * host would throw away a cache that was perfectly good. Growing the
-     * target map still moves it -- `total` is in the digest. */
-    if (br_digging && flags) {
+     * target map still moves it -- `total` is in the digest.
+     *
+     * OF A DYNAMIC SET, AND THE TEST HAS TO SAY SO. This read `br_digging &&
+     * flags`, which is every flagged set -- and BR_EF_BANDED is a flag. So a
+     * banded set's member NAMES never entered the digest, and renaming one
+     * (FM1_RVROOM_NAME, FM1_FPOLE_NAME, FM1_SY_NAME) changed the firmware
+     * without moving the revision: a host would keep showing the old word
+     * out of a cache it had no reason to doubt. `total` was in the digest,
+     * so adding or removing a band was caught; only renames were invisible.
+     *
+     * The comment directly above already said banded sets are "safe in the
+     * digest with its members", and br_desc_vset 120 lines down already
+     * tests `flags & BR_VF_DYNAMIC` rather than bare `flags`. The ESET path
+     * was the odd one out. Bug family 14: a cached value whose source could
+     * change. */
+    if (br_digging && (flags & BR_EF_DYNAMIC)) {
         uint8_t h[5];
         h[0] = BR_D_ESET; h[1] = 3u; h[2] = s; h[3] = flags;
         h[4] = (uint8_t)total;

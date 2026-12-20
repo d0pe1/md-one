@@ -308,6 +308,22 @@ Widget Layout::automaticWidget (const ParameterEntry& e)
     // writes 0 or 127, both of which land squarely inside their band.
     if (e.isBanded() && e.bandFirsts.size() == 2)
         return Widget::toggle;
+    // A CONTINUOUS SET IS A KNOB WITH WORDS ON IT, not a list of words.
+    //
+    // SPREAD is the case. Its 128 labels are fractions composed per knob
+    // position, so hasLabels() is true and would claim it for a drop-down of
+    // a hundred and twenty-eight items -- which is both unusable and a lie
+    // about the control: a spread is swept, not chosen from a menu.
+    //
+    // BEFORE hasLabels(), for the same reason the two-member band is: the
+    // general rule is right about everything except the case that carries a
+    // flag saying so.
+    //
+    // The readout needs no help. Fm1Parameter::getText already prefers the
+    // label set by index, which for a one-per-value set is the fraction, so
+    // the knob prints `3/4` where it used to print `95`.
+    if (e.isContinuous())
+        return Widget::knob;
     if (e.hasLabels())
         return Widget::combo;
     if (e.maxValue <= 24)

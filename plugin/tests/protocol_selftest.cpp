@@ -1259,6 +1259,26 @@ static void testLabelReferenceMoves()
 // A banded label set, which the plain `eset` helper above cannot write: one
 // extra LEADING byte per member, the lowest control value that selects it.
 // REVERB ROOM is four items spread over 128 steps and is the real case.
+// A CONTINUOUS SET: the plain record, one member per knob position, with the
+// flag that says "knob, not list". No leading value byte -- the member index
+// IS the value, which is the whole difference from banded above.
+static void contEset (std::vector<uint8_t>& s, int id, int first,
+                      std::vector<const char*> members)
+{
+    std::vector<uint8_t> p { (uint8_t) id, (uint8_t) fm1::kEsetCont,
+                             (uint8_t) 128, (uint8_t) first,
+                             (uint8_t) members.size() };
+    for (const char* m : members)
+    {
+        const size_t k = std::strlen (m);
+        p.push_back ((uint8_t) k);
+        p.insert (p.end(), m, m + k);
+    }
+    s.push_back (0x04);
+    s.push_back ((uint8_t) p.size());
+    s.insert (s.end(), p.begin(), p.end());
+}
+
 static void bandedEset (std::vector<uint8_t>& s, int id, int total,
                         std::vector<std::pair<int, const char*>> members)
 {
@@ -1295,6 +1315,66 @@ static void bandedEset (std::vector<uint8_t>& s, int id, int total,
 // This is the assertion the page now makes for any entry the DEVICE flagged
 // dynamic. It lives here rather than beside the page because Fm1SynthPages.cpp
 // needs JUCE and this binary deliberately does not.
+// A CONTINUOUS SET IS A KNOB, and the one that proves the flag is load-bearing.
+//
+// SPREAD publishes 128 labels. Every other set with labels is an enumeration,
+// so automaticWidget's "labels prove it is an enumeration however wide its
+// range is" would hand this a drop-down of a hundred and twenty-eight
+// fractions -- unusable, and wrong about the control: a spread is swept.
+//
+// The bytes decode identically with or without the flag; names[value] is
+// right either way. Only the WIDGET differs, which is why nothing but a
+// widget test can catch it going missing.
+static void testContinuousSetIsAKnob()
+{
+    std::printf ("\na continuous label set draws a knob with words, not a list\n");
+
+    std::vector<uint8_t> s;
+    layout (s);
+    blockRec (s, 5, 0, 0, 4, 25, "FX");
+    // Four records of 32, the way a real one arrives: the LEN byte caps a
+    // record and 128 names do not fit in one.
+    const char* frac[4] = { "1/1", "~7/8", "3/4", "1/2" };
+    for (int lo = 0; lo < 128; lo += 32)
+    {
+        std::vector<const char*> m;
+        for (int k = 0; k < 32; ++k)
+            m.push_back (frac[((lo + k) / 32) % 4]);
+        contEset (s, 7, lo, m);
+    }
+    ctrlSets (s, 5, 0, 13, 127, 64, 9, 0x01, 204, "SPREAD", 7, 0);
+
+    fm1::ParameterDirectory d;
+    CHECK (d.buildFromDescriptors (realInfo(), s));
+    const int sp = d.indexForAddress ({ 5, 0, 13 });
+    CHECK (sp >= 0);
+
+    CHECK (d[sp].hasLabels());          // it does have labels ...
+    CHECK (! d[sp].isBanded());         // ... and it is not banded ...
+    CHECK (d[sp].isContinuous());       // ... and THIS is what says knob.
+
+    // Resolved by index, with no breakpoint walk: one-per-value means the
+    // same lookup a plain enumeration uses is already correct.
+    SHOW ("SPREAD @0  ", d[sp].labelFor (0));
+    SHOW ("SPREAD @80 ", d[sp].labelFor (80));
+    CHECK (d[sp].labelFor (0)   == "1/1");
+    CHECK (d[sp].labelFor (80)  == "3/4");
+    CHECK (d[sp].labelFor (127) == "1/2");
+
+    // THE ASSERTION THE FLAG EXISTS FOR.
+    CHECK (fm1::Layout::automaticWidget (d[sp]) == fm1::Widget::knob);
+
+    // And the control it would have been mistaken for still gets a list, so
+    // the new branch has not swallowed the general rule.
+    bandedEset (s, 9, 2, { { 0, "OFF" }, { 64, "ON" } });
+    ctrlSets (s, 5, 0, 14, 127, 0, 38, 0x01, 205, "SYNC", 9, 0);
+    fm1::ParameterDirectory d2;
+    CHECK (d2.buildFromDescriptors (realInfo(), s));
+    const int sy = d2.indexForAddress ({ 5, 0, 14 });
+    CHECK (sy >= 0 && ! d2[sy].isContinuous());
+    CHECK (fm1::Layout::automaticWidget (d2[sy]) == fm1::Widget::toggle);
+}
+
 static void testWidgetFollowsTheLoadedType()
 {
     std::printf ("\nand the WIDGET follows the loaded type, not the first one seen\n");
@@ -2030,6 +2110,7 @@ int main()
     testRecallHoldsAndDoesNotSend();
     vsetmerge::testSlotKindMovesUnderTheReference();
     vsetmerge::testLabelReferenceMoves();
+    vsetmerge::testContinuousSetIsAKnob();
     vsetmerge::testWidgetFollowsTheLoadedType();
     testLayout();
     testNoFeedbackLoop();

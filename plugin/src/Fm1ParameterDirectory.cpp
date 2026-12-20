@@ -544,6 +544,9 @@ bool ParameterDirectory::takeEset (const std::vector<uint8_t>& p, bool* changed)
     // that selects it. Reading the flag is not optional -- without it that
     // byte is taken for a name length and the whole set decodes to rubbish.
     set.banded = (p[1] & kEsetBanded) != 0;
+    // No layout consequence -- a continuous set is the plain record. This
+    // reaches the widget chooser and nothing else.
+    set.continuous = (p[1] & kEsetCont) != 0;
     if (static_cast<int> (set.names.size()) < total)
         set.names.resize (static_cast<size_t> (total));
     if (set.banded && static_cast<int> (set.firsts.size()) < total)
@@ -768,6 +771,7 @@ void ParameterDirectory::joinLabels()
         // widgets that draw a control do not hold the set map.
         if (it->second.banded)
             e.bandFirsts = it->second.firsts;
+        e.continuousLabels = it->second.continuous;
         // A set shorter than the control's range leaves the top values
         // unnamed; labelFor() falls back to the number for those rather than
         // showing an empty box.

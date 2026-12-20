@@ -108,6 +108,19 @@ CF_INERT = 0x02                  # ... and this type does not use the slot
 EF_DYNAMIC = 0x01                # a label set whose members follow the TYPEs
 EF_BANDED  = 0x02                # members are RANGES of a 0..127 knob, each
                                  # carrying the lowest value that selects it
+EF_CONT    = 0x04                # ONE MEMBER PER CONTROL VALUE -- member i
+                                 # labels value i, all 128. A host draws a
+                                 # KNOB with the member as its readout, not a
+                                 # list. The delay's SPREAD: a fraction
+                                 # composed per value, so there is no table to
+                                 # enumerate and a dropdown would be the wrong
+                                 # widget for a continuous control.
+                                 #
+                                 # The LOOKUP needs nothing special -- the
+                                 # member index IS the value, which is what
+                                 # label_of already does for an unbanded set.
+                                 # Only the widget differs, which is the whole
+                                 # reason the flag is on the wire.
 VF_DYNAMIC = 0x01                # a value set computed from the patch (the
                                  # reverb's decay needs the channel's ROOM)
 VF_INTERP = 0x02                 # the Q8 fine layer interpolates linearly
@@ -1502,6 +1515,30 @@ def desc_selftest():
     assert member_name(ls, lc[1], 2) == "FX1 DECAY"
     assert member_name(ls, lc[0], 9) is None, "a value past the set has no name"
     assert member_name(ls, controls[0], 0) is None, "set 0 names nothing"
+    # A CONTINUOUS SET, which is the delay's SPREAD: 128 members, one per
+    # knob position, spelled as fractions. The point of the case is that it
+    # needs NO new lookup -- member index is the value, so the same
+    # member_name() that serves a plain enumeration serves this, and the
+    # flag exists only to tell a host to draw a knob instead of a list.
+    sp = b""
+    frac = ["1/1", "~7/8", "3/4", "~5/8", "1/2"]
+    for lo in range(0, 128, 32):
+        sp += eset(7, EF_CONT, 128, lo,
+                   [frac[(lo + k) % len(frac)] for k in range(32)])
+    sp += ctrl_s(5, 0, 4, 127, 64, 18, 0, 197, "SPREAD", 7)
+    _, cc, _, cs, _ = parse_desc(sp)
+    assert cs[7]["flags"] & EF_CONT, cs[7]["flags"]
+    assert cs[7]["total"] == 128 and len(cs[7]["names"]) == 128, cs[7]["total"]
+    assert not (cs[7]["flags"] & EF_BANDED), "continuous is not banded"
+    # The join, by index, with no banded breakpoint walk in sight.
+    assert member_name(cs, cc[0], 0) == "1/1", member_name(cs, cc[0], 0)
+    assert member_name(cs, cc[0], 2) == "3/4", member_name(cs, cc[0], 2)
+    # And it satisfies the max + 1 rule the generic check applies, which is
+    # why that check needed no exemption for it the way banded did.
+    assert cs[7]["total"] == cc[0]["max"] + 1
+    print("    a continuous set: 128 members over %d records, resolved by "
+          "index, max + 1 holds" % 4)
+
     print("    label sets: %d sets reassembled from %d records, a value "
           "resolved to a word" % (len(ls), 3))
 
@@ -1873,6 +1910,23 @@ def describe(br, nfo, block=None, inst=None, full=False):
                 "extra members unreachable."
                 % (c["block"], c["inst"], c["ctl"], c["name"], c["max"],
                    c["max"] + 1, e["total"]))
+        # A CONTINUOUS SET MUST COVER THE KNOB, every value, no gaps. Its
+        # whole contract is that member i labels value i, so a missing
+        # member is a value the host can only draw as a bare number -- the
+        # exact complaint SPREAD existed to answer. The generic max + 1
+        # check above already catches a short set; this catches a set that
+        # is the right LENGTH with a hole in it.
+        for i, e in sorted(sets.items()):
+            if not (e["flags"] & EF_CONT):
+                continue
+            gaps = [v for v in range(e["total"]) if v not in e["names"]]
+            if gaps or e["total"] != 128:
+                raise SystemExit(
+                    "  label set %d is continuous but holds %d members with "
+                    "%d missing (%s) -- a continuous set labels every one of "
+                    "the 128 knob positions"
+                    % (i, e["total"], len(gaps), gaps[:8]))
+
         # THE BANDED EQUIVALENT: breakpoints must ascend, start at 0 and
         # stay inside the control's range, because a host finds the current
         # member by taking the last one at or below the knob. A set that

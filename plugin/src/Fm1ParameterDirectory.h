@@ -148,6 +148,8 @@ struct PatchField
 // br_desc_eset's flag byte.
 inline constexpr uint8_t kEsetDynamic = 0x01;   // members follow the loaded TYPEs
 inline constexpr uint8_t kEsetBanded  = 0x02;   // members are RANGES of the knob
+inline constexpr uint8_t kEsetCont    = 0x04;   // ONE MEMBER PER VALUE -- a knob
+                                                // with a readout, never a list
 
 // One enumeration's member names, assembled from however many records it took.
 struct EnumSet
@@ -167,6 +169,17 @@ struct EnumSet
     // it look like it worked. Use bandAt() / bandFirst(), never names[value].
     bool banded = false;
     std::vector<int> firsts;    // same length as names when banded
+
+    // CONTINUOUS: member i is the label for value i, all 128 of them.
+    //
+    // The opposite problem to banded, and it needs the opposite care. A
+    // banded set decodes wrongly without its flag; this one decodes
+    // perfectly without it -- names[value] is exactly right -- and then gets
+    // drawn as a 128-item drop-down, because a set with labels looks like an
+    // enumeration and nothing else on the wire says otherwise. The flag is
+    // about the WIDGET, not the bytes. The delay's SPREAD is the case: a
+    // fraction composed per knob position, swept rather than chosen.
+    bool continuous = false;
 
     // Which member a control value lands in: the LAST breakpoint at or below
     // it. -1 when the set is not banded or carries no breakpoints.
@@ -238,6 +251,16 @@ struct ParameterEntry
     // isBanded() so it writes bandValue(i) rather than i.
     std::vector<int> bandFirsts;
     bool isBanded() const { return ! bandFirsts.empty(); }
+
+    // CONTINUOUS: the labels are one-per-value and this is a SWEPT control.
+    //
+    // hasLabels() is true, exactly as it is for a banded control, and
+    // labelFor() is already right -- an unbanded set resolves by index,
+    // which is what one-per-value means. The only caller that must know is
+    // the one choosing a widget: without this it reads "has labels" as
+    // "is an enumeration" and builds a drop-down of 128 fractions.
+    bool continuousLabels = false;
+    bool isContinuous() const { return continuousLabels; }
 
     // Which labelled member `value` falls in, or -1 when not banded.
     int bandIndexFor (int value) const
