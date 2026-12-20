@@ -722,9 +722,9 @@ within 3 dB. A single-level resonance test cannot see this at all.
 ## 5. Current implementation: known gaps
 
 Measured 2026-10-24 against `dsp/engine/fm1_tpt.h` and `fm1_filter.h` at
-44.1 kHz. **These are recorded, not fixed** — except where a row says
-otherwise. Gap 8 has since closed; gaps 1-7 have not been re-measured since
-that date, so treat the figures as of then rather than as of today.
+44.1 kHz, and **re-measured 2026-12-20**. The table below is the gap list as
+it was found; the section after it records what happened to each. Six of the
+eight are now closed.
 
 What already holds: the corner tracks the knob to within **0.25 %** across the
 whole range on the 6 dB and 12 dB slopes, from 13.0 Hz at knob 0 to 16.7 kHz at
@@ -759,9 +759,29 @@ skirt. For the record beside it, the loss at 20 kHz is **−3.34 / −3.70 /
 | 7 | **`fm1_tpt_recip`'s stated invariant is wrong.** The comment claims "den stays below 1 << 27". The real maximum over the whole cutoff × resonance grid is **835,388,569 ≈ 2^29.64**, six times larger. The function is still exact and `r <<= 1` still peaks below 2^31, so it is safe — but the margin is **one bit, not four**, and anyone optimising the loop on the strength of that comment will break it. | max den 835,388,569; worst error 0.000000 % | — |
 | 8 | ~~**There is no parameter smoothing.**~~ **CLOSED.** A block-rate slew was written: `fm1_gparam_is_smoothed` makes smoothing the default for globals, with only an LFO's RATE and PHASE opting out (slewing those would make the knob feel laggy to steer something already smooth). | — | **closed** |
 
-Gaps 1 and 2 are the two that change what a player hears. Gap 1 is a tuning
-decision that needs the `+3.83` semitone offset applied to the cascade's stages
-plus the clamp rule from 2.2; gap 2 needs a derating curve derived from the
-peak-gain requirement rather than the `2/3` that is there now. Gaps 3 and 4
-are structural and should be settled before either, because both change what
-"the peak gain" even measures.
+### Where those gaps stand now
+
+Re-measured 2026-12-20 with `make -C dsp fresp` and the assertions in
+`test_voice_filter_passband()`. **Six of the eight are closed**, and the
+closures are guarded by tests rather than recorded in prose:
+
+| # | Was | Now |
+|---|---|---|
+| 1 | the 24 dB cascade sat **0.802x** of the stated corner, 3.83 semitones flat, so switching SLOPE moved the corner by a third of an octave | **closed.** `casc_g`, a Q24 multiplier applied to both stages, derived rather than offset by a constant — which matters, because the ratio is not constant. All three slopes now read **-3.01 dB at the stated corner**, worst corner-gain error **-0.00 dB** |
+| 2 | the 24 dB resonant peak overshot the 12 dB one by **6 dB** (+38.06 against +31.94) | **closed.** `casc_k` derates both stages from the peak-gain requirement. **+32.07 against +32.06 dB** — slope is no longer loudness |
+| 3 | inter-stage requantisation collapsed the 24 dB resonance at playing level, +38.06 dB falling to **+14.48 dB** | **closed.** **+32.06 dB at amp 512, +32.05 at amp 200** — the peak is the same at both drive levels |
+| 4 | `F_BP` was the raw `v1` tap, so RESONANCE acted as a **35 dB volume control** on the bandpass | **closed.** **-0.01 dB at RES 0, 64 and 127** — the tap is normalised |
+| 5 | a non-decaying limit cycle: **5 LSB** (12 dB) and **10 LSB** (24 dB) three seconds after an impulse | **much smaller, and no longer a cycle.** Worst residual **1 LSB**, asserted settled rather than oscillating, and silence in gives exactly zero out for 10 s |
+| 6 | the top knob position is **5.9 cents flat** — `MAX_OF_FS = 0.45` clamps note 135, so entries 127 and 128 are identical and the last step is 94 cents | **still stands.** Inaudible, and recorded because it is the only place the table is not exact |
+| 7 | `fm1_tpt_recip`'s comment claimed `den` stays below `1 << 27`; the real maximum is **835,388,569 ~= 2^29.64** | **closed.** `fm1_tpt.h:232` now states the invariant that actually holds, including that the cascade compensation calls it with `den` as low as `2^23.4`, and that the margin is **one bit, not four** |
+| 8 | no parameter smoothing, so an automated cutoff zippered | **closed.** `fm1_gparam_is_smoothed` makes a block-rate slew the default |
+
+Gaps 1 and 2 were the two that changed what a player hears, and 3 and 4 were
+the structural ones underneath them. They were settled in the order this
+section recommended: 3 and 4 first, because both changed what "the peak gain"
+even measures, then the two tunings on top.
+
+Fully open, the filter is transparent to 16 kHz on every slope — **-0.49 /
+-0.06 / -0.12 dB** at 16 kHz for 6 / 12 / 24 — and within 1.5 dB at 18 kHz.
+At 20 kHz the loss is **-3.34 / -3.70 / -7.39 dB**, which is not a bar and
+cannot be made one at this sample rate.
