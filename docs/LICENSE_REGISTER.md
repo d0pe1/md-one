@@ -206,8 +206,8 @@ __udivdi3 __divdi3 __umoddi3 __moddi3 __muldi3
 ```
 
 So **"no float, no 64-bit division" is a property of our build, not of the
-chip.** The AC791N still has no FPU, and a float still fails to *link* in our
-tree today — that part was always true. But the runtime library that fixes it
+chip.** A float still fails to *link* in our tree today -- the chip's FPU is real
+but our flags do not emit float ops — that part was always true. But the runtime library that fixes it
 exists, is permissively licensed, and is redistributable.
 
 This is not an argument for rewriting `dsp/` in float. Soft-float costs tens

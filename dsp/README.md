@@ -11,10 +11,12 @@ tests/    deterministic tests
 
 ## The split, and why it matters
 
-`shared/` is the code that ships on the device. The chip has **no FPU and no
-libgcc soft-float**, so a single `float` fails the *link*, not the compile —
-an error that surfaces late and points at a missing libgcc symbol rather than
-at the line that caused it.
+`shared/` is the code that ships on the device. It is **integer throughout**,
+so the host tests can compare bit-for-bit with the device. The chip's FPU is
+real (2.84 cycles an op against 1.77 for an integer ALU op), but our build
+does not emit float ops and carries **no libgcc soft-float**, so a single
+`float` fails the *link*, not the compile — an error that surfaces late and
+points at a missing libgcc symbol rather than at the line that caused it.
 
 So `shared/` is integer-only and `host/` holds everything floating-point: the
 reference oscillator we measure against, and the file and timing plumbing.

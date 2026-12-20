@@ -2045,7 +2045,7 @@ static int32_t ui_band_db(uint8_t band, uint8_t mode, int32_t dx,
  * is roughly what a segment covers before its step rounds to nothing and the
  * stage ends (the `delta == 0` snap), so that is the span drawn.
  *
- * A table and not a formula because the chip has no FPU: an exp() here would
+ * A table and not a formula because this build has no float runtime: an exp() here would
  * be a soft-float call per pixel, on a redraw that happens while the player
  * is turning the very knob it is drawing. */
 static const uint8_t ENV_CURVE[17] = {

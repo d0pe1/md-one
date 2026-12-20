@@ -12,8 +12,10 @@
  *   - no reverb: the output goes to a DAW over USB audio where space is free
  *     and better. The pool buys tuned combs instead.
  *
- * Everything here is integer: the chip has no FPU and a single float fails the
- * link. dsp/target/check.sh enforces that.
+ * Everything here is integer, so the host tests compare bit-for-bit with the
+ * device. The chip's FPU is real, but this build does not emit float ops and
+ * has no soft-float, so a single float fails the link. dsp/target/check.sh
+ * enforces that.
  */
 #ifndef FM1_DRONE_H
 #define FM1_DRONE_H

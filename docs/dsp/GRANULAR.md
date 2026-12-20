@@ -47,7 +47,7 @@ There are three ways to change the playback rate of a buffer without changing
 its pitch, or the pitch without the rate, and only one of them fits here.
 
 * **A phase vocoder** is the correct answer and costs an FFT, a magnitude, an
-  atan2 and a resynthesis per hop. There is no FPU, no 64-bit division and
+  atan2 and a resynthesis per hop, against fixed point, no 64-bit division and
   about 1,360 spare cycles a frame (§5). It is not a close call.
 * **A pitch-synchronous method** (PSOLA) tracks the period of the input and
   places grains on it. It is cheap and it is superb on a monophonic voice. It

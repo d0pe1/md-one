@@ -5,7 +5,7 @@
  * Everything in dsp/shared/ compiles for BOTH the host and the pi32v2 target,
  * so it obeys the target's rules (references/dinghy/docs/RULES.md):
  *
- *   - no float and no double: the AC791N has no FPU and the toolchain ships no
+ *   - no float and no double: this build emits no float ops and ships no
  *     libgcc soft-float, so a single float operation fails the link;
  *   - no 64-bit division or modulo: __udivdi3 does not exist. 64-bit
  *     MULTIPLICATION is fine and is used freely below;

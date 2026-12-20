@@ -4,10 +4,12 @@ Each of these has bitten **more than once** in this codebase. They are listed
 because the second occurrence of a bug is a failure of memory, not of skill,
 and a list is cheaper than the memory.
 
-Most are consequences of the target: a 32-bit integer CPU with no reachable
-FPU, where a shift stands in for a divide and a byte stands in for a
-continuous control. The last two are not about the target at all -- they are
-about trusting a test.
+Most are consequences of how the engine is written rather than of the chip:
+fixed point throughout, where a shift stands in for a divide and a byte stands
+in for a continuous control. That is a choice — the FPU is real and measures
+2.84 cycles an op against 1.77 for an integer ALU op — made so the host tests
+can compare bit-for-bit with the device. The last two families are not about
+the target at all; they are about trusting a test.
 
 1. **`>>` on a negative value floors, it does not divide.** Six instances so far:
    detune, comb tuning, resonator tuning, envelope decay, the fine-detune Q8
