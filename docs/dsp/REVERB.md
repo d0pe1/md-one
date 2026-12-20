@@ -1247,6 +1247,9 @@ four *input* diffusers, and LFO1's smear is applied to it. Gap 2 holds:
 MIX occupies slot 1 for every effect type. Eight slots are in use. The
 proposal fills the other eight and renames one.
 
+*Numbered from one as a list, not as slot indices: `MIX` is row 1 and
+**slot 0**. The slot numbers the device uses are in `FM1_FX_PN`.*
+
 | # | Name | Range | At minimum | At maximum | Must NOT |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `MIX` | 0…127 | dry, **bit-identical** (T1) | wet only | scale, filter or delay the dry at 0 — §2.4 |

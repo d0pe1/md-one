@@ -450,26 +450,43 @@ stands for every path except FREEZE, where it is wrong and §2.11 says why.
 
 ## 2. The controls
 
-Thirteen of sixteen slots, three left. Each row says what it does at both ends
-and what it must not do, because every one of them is a knob a player will move
-while a drone is sounding.
+Each row says what a control does at both ends and what it must not do,
+because every one of them is a knob a player will move while a drone is
+sounding.
 
-| slot | name | kind | status |
+**What is built.** Six slots, from `FM1_FX_PN` and `FM1_FX_PKIND` in
+`fm1_route.h` — the two tables the device itself reads:
+
+| slot | name | kind | |
 | ---: | --- | --- | --- |
-| 0 | MIX | K_PCT | exists |
-| 1 | TIME | K_DMS | exists |
-| 2 | FEEDBK | K_PCT | exists |
-| 3 | HICUT | K_HZ | **slot exists, knob is dead** (§7 gap 1) |
-| 4 | SPREAD | K_PCT | replaces MODE; reads as the nearest fraction |
-| 5 | DETUNE | K_CENT (new) | new |
-| 6 | DRIFT | K_RATE | new |
-| 7 | LOCUT | K_HZ | new |
-| 8 | WIDTH | K_BIP | new |
-| 9 | MOD | K_PCT | new |
-| 10 | DIFFUS | K_PCT | new |
-| 11 | FREEZE | K_ONOFF (new) | new |
-| 12 | SYNC | K_SYNC (new) | **shipped** — a switch; the division sits on TIME |
-| 13–15 | ---- | | free |
+| 0 | MIX | `K_PCT` | |
+| 1 | TIME | `K_DMS` | milliseconds when free, the **subdivision** when synced (§2.13) |
+| 2 | FEEDBK | `K_PCT` | |
+| 3 | DAMP | `K_PCT` | a one-pole in the feedback path |
+| 4 | SPREAD | `K_DMODE` | replaces MODE; reads as the nearest fraction (§2.4) |
+| 5 | SYNC | `K_SYNC` | a switch (§2.13) |
+| 6–15 | `----` | | free |
+
+**What was proposed and not built.** The list below is this document's
+original design, kept because the reasoning in §2.5–§2.12 and the costings in
+§3 are what make the case for each. **Its slot numbers are not the shipped
+ones** — SYNC was specified at slot 12 and landed at 5, taking the number this
+table had pencilled in for DETUNE, and slot 3 shipped as DAMP rather than
+HICUT:
+
+| proposed | name | kind |
+| ---: | --- | --- |
+| 5 | DETUNE | `K_CENT` |
+| 6 | DRIFT | `K_RATE` |
+| 7 | LOCUT | `K_HZ` |
+| 8 | WIDTH | `K_BIP` |
+| 9 | MOD | `K_PCT` |
+| 10 | DIFFUS | `K_PCT` |
+| 11 | FREEZE | `K_ONOFF` |
+
+> A design table that outlives its design drifts silently, because nothing
+> compiles it. This one claimed SYNC sat at slot 12 for as long as SYNC has
+> existed at slot 5.
 
 ### 2.1 TIME
 

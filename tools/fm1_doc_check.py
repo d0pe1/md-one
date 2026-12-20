@@ -97,6 +97,89 @@ def _define(text, name):
     return int(m.group(1), 0)
 
 
+# Which DSP document describes which FX type. Only these are checked against
+# the slot table; a document covering something that is not a rack type (the
+# voice filter, the comb) has no row here and is skipped.
+DOC_FX = {
+    "docs/dsp/DELAY.md": "DELAY",
+    "docs/dsp/REVERB.md": "REVERB",
+    "docs/dsp/CHORUS.md": "CHORUS",
+    "docs/dsp/BITCRUSH.md": "CRUSH",
+    "docs/dsp/WIDTH.md": "WIDTH",
+}
+
+# "| 4 | SPREAD | ..." -- a table row that places a named control at a slot.
+SLOT_ROW_RE = re.compile(r"^\|\s*(\d{1,2})\s*\|\s*`?([A-Z][A-Z0-9_]{1,7})`?\s*\|")
+
+
+def fx_slot_names():
+    """{type: {slot: NAME}} from FM1_FX_PN -- the table the device reads."""
+    s = _read("dsp/engine/fm1_route.h")
+    blk = s[s.index("FM1_FX_PN["):]
+    blk = blk[:blk.index("};")]
+    out = {}
+    for name, body in re.findall(r"/\*\s*(\w+)\s*\*/\s*FXP\((.*?)\)", blk, re.S):
+        names = [t.strip().strip('"') for t in body.replace("\n", " ").split(",")]
+        out[name] = {i: n for i, n in enumerate(names) if n and n != "----"}
+    return out
+
+
+def check_slot_tables(bad):
+    """A control that EXISTS must be documented at the slot it exists at.
+
+    This is the error that prompted the whole tool and then survived it:
+    DELAY.md placed SYNC at slot 12 for as long as SYNC has existed at slot 5,
+    and HICUT at slot 3 where the build has DAMP. Neither is a number the
+    other checks can see.
+
+    Only a name the build actually HAS is checked. A document is entitled to
+    propose controls that do not exist -- DELAY.md's DETUNE, LOCUT and FREEZE
+    are a design, and a design is not a lie -- so an unknown name is skipped
+    rather than flagged. What is not allowed is placing a REAL control at the
+    wrong number, because a reader cannot tell that from a proposal.
+
+    AND ONLY A TABLE THAT CLAIMS TO BE NUMBERING SLOTS. The first version of
+    this check reported all eight of REVERB.md's controls as misplaced. They
+    are not: that table is headed `| # | Name |` and numbers its ROWS from
+    one, so MIX is row 1 and slot 0. The check now fires only where the first
+    column is actually called `slot`, which is what DELAY.md's says. A
+    checker that reports a true table as wrong gets switched off, and then it
+    protects nothing.
+    """
+    table = fx_slot_names()
+    for rel, fx in DOC_FX.items():
+        slots = table.get(fx)
+        if not slots:
+            continue
+        where = {n: i for i, n in slots.items()}
+        try:
+            lines = _read(rel).split("\n")
+        except OSError:
+            continue
+        if any(MARK in l for l in lines[:40]):
+            continue
+        in_slot_table = False
+        for n, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if stripped.startswith("|"):
+                head = stripped.split("|")[1].strip().lower() if "|" in stripped[1:] else ""
+                if head in ("slot", "slot #", "#slot"):
+                    in_slot_table = True
+                    continue
+            elif not stripped:
+                in_slot_table = False
+            if not in_slot_table or MARK in line:
+                continue
+            m = SLOT_ROW_RE.match(stripped)
+            if not m:
+                continue
+            slot, name = int(m.group(1)), m.group(2)
+            if name in where and where[name] != slot:
+                bad.append((rel, n,
+                            "%s is slot %d on %s, documented at %d"
+                            % (name, where[name], fx, slot), line.strip()))
+
+
 def derive():
     """Read the facts out of the code, the way the firmware computes them."""
     drone_c = _read("firmware/firmware/src/drone.c")
@@ -204,6 +287,8 @@ def check(facts):
                 bad.append((rel, 0,
                             "migration chain omits %s" % ", ".join(missing),
                             "names %d of %d" % (len(named), len(facts["chain"]))))
+
+    check_slot_tables(bad)
     return bad
 
 
