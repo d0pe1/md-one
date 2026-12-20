@@ -91,6 +91,20 @@ the target at all; they are about trusting a test.
     *conclusion* about it did not. **Ask of every cached value: what did I
     derive this from, and can that thing change?** Prefer re-deriving at the
     point of use when the answer is yes and the derivation is a function call.
+    * **And the other end of the same cache: a digest that did not cover what
+      it claimed to.** A host may cache the whole descriptor for the life of
+      the REVISION, which is a CRC over the descriptor walk taken with the
+      patch-dependent parts skipped. `br_desc_eset` skipped on
+      `br_digging && flags` — but `BR_EF_BANDED` is a flag, so a banded set's
+      member *names* never entered the revision, and renaming one changed the
+      firmware without moving it. `total` was digested, so adding or removing
+      a band was caught; only renames were invisible. The comment directly
+      above the line already said banded sets are "safe in the digest with
+      its members", and `br_desc_vset` 120 lines below already tested
+      `flags & BR_VF_DYNAMIC` rather than bare `flags`. **When a cache has an
+      invalidation signal, the question is not whether the signal works but
+      exactly which changes it covers** — and the answer should be written as
+      a mask, not as "is it flagged at all".
 15. **Two names that were distinct collapse into one when a second vendored
     tree arrives.** Both of these landed within an hour of each other when
     Plaits was added beside Braids, and neither error named its cause.
