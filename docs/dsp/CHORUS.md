@@ -759,7 +759,7 @@ frame** over today. It does not fit and the cap is why it cannot be asked for.
 | **4-point Lagrange on every tap** | +16 cycles per tap-side = **+96, 1.8 %** at 6 tap-sides, plus a 2 KiB table | **Conditional.** Fits at `1TAP` and `2TAP`, does not fit alongside `SYMPH` inside the 12-tap cap. Buy it only if CA10 shows the sidebands audible; §1.3's one-pole is a sixth of the price for most of the result |
 | **`OverMod`** — modulating the modulator at audio rate | the wet path needs ≥ 4× oversampling or the interpolator's own error becomes the signal: ~**144 cycles per tap-side** | **Out by a factor of four** |
 | **`DRIVE` / `WARP`** | — | **Out on duplication.** `FX_DRIVE` and `FX_FOLD` are rack channels already and cost 2 % each |
-| **`SYNC`** | — | **Out for a non-cycle reason: there is no clock.** The instrument has no tempo and no transport. Adding one is a project, not a slot |
+| **`SYNC`** | — | **Still out, but the reason has expired.** This read "there is no clock"; the delay and the LFOs are tempo-synced now, so the clock exists and a chorus SYNC is a slot rather than a project. It is unbuilt, not blocked |
 
 ---
 

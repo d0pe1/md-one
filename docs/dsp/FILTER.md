@@ -722,7 +722,9 @@ within 3 dB. A single-level resonance test cannot see this at all.
 ## 5. Current implementation: known gaps
 
 Measured 2026-10-24 against `dsp/engine/fm1_tpt.h` and `fm1_filter.h` at
-44.1 kHz. **These are recorded, not fixed.**
+44.1 kHz. **These are recorded, not fixed** — except where a row says
+otherwise. Gap 8 has since closed; gaps 1-7 have not been re-measured since
+that date, so treat the figures as of then rather than as of today.
 
 What already holds: the corner tracks the knob to within **0.25 %** across the
 whole range on the 6 dB and 12 dB slopes, from 13.0 Hz at knob 0 to 16.7 kHz at
@@ -755,7 +757,7 @@ skirt. For the record beside it, the loss at 20 kHz is **−3.34 / −3.70 /
 | 5 | **A non-decaying limit cycle at high resonance.** After an impulse the output never reaches zero again. Within the ≤16 LSB bound A10 sets, so this is a recorded floor rather than a failure — but it is the mechanism behind 4.5 and it should not be allowed to grow. | 3–4 s after an impulse at RES 127: **5 LSB peak** (12 dB), **10 LSB** (24 dB). RES 32 and 112 show 1 LSB; RES 0, 64, 96 show 0 | **Q4 / A10** |
 | 6 | **The top knob position is 5.9 cents flat.** `MAX_OF_FS = 0.45` in `gen_tpt_table.py` clamps note 135 (19912 Hz, 0.4515 fs), so table entries 127 and 128 are identical at `g = 6.313752` and the filter tunes to **19845 Hz** while the screen prints 19912. The last knob step is 94 cents, not 100. | inaudible; recorded because it is the only place the table is not exact | **C2 / A4** |
 | 7 | **`fm1_tpt_recip`'s stated invariant is wrong.** The comment claims "den stays below 1 << 27". The real maximum over the whole cutoff × resonance grid is **835,388,569 ≈ 2^29.64**, six times larger. The function is still exact and `r <<= 1` still peaks below 2^31, so it is safe — but the margin is **one bit, not four**, and anyone optimising the loop on the strength of that comment will break it. | max den 835,388,569; worst error 0.000000 % | — |
-| 8 | **There is no parameter smoothing.** 7-bit CC is 128 steps and the coefficients are solved at block rate, so a slowly automated cutoff zippers over a sustained note. A one-pole slew at block rate is the fix; it is not written. | not measured | — |
+| 8 | ~~**There is no parameter smoothing.**~~ **CLOSED.** A block-rate slew was written: `fm1_gparam_is_smoothed` makes smoothing the default for globals, with only an LFO's RATE and PHASE opting out (slewing those would make the knob feel laggy to steer something already smooth). | — | **closed** |
 
 Gaps 1 and 2 are the two that change what a player hears. Gap 1 is a tuning
 decision that needs the `+3.83` semitone offset applied to the cascade's stages

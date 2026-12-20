@@ -460,7 +460,7 @@ while a drone is sounding.
 | 1 | TIME | K_DMS | exists |
 | 2 | FEEDBK | K_PCT | exists |
 | 3 | HICUT | K_HZ | **slot exists, knob is dead** (§7 gap 1) |
-| 4 | SPREAD | K_PCT | replaces MODE |
+| 4 | SPREAD | K_PCT | replaces MODE; reads as the nearest fraction |
 | 5 | DETUNE | K_CENT (new) | new |
 | 6 | DRIFT | K_RATE | new |
 | 7 | LOCUT | K_HZ | new |
@@ -468,7 +468,7 @@ while a drone is sounding.
 | 9 | MOD | K_PCT | new |
 | 10 | DIFFUS | K_PCT | new |
 | 11 | FREEZE | K_ONOFF (new) | new |
-| 12 | SYNC | K_DIV (new) | reserved, inert |
+| 12 | SYNC | K_SYNC (new) | **shipped** — a switch; the division sits on TIME |
 | 13–15 | ---- | | free |
 
 ### 2.1 TIME
@@ -518,6 +518,21 @@ entries.
 | **At 127** | `T/4`: the right tap lands twice inside each left repeat's period, which reads as a gallop rather than an alternation. |
 | **Where DUAL went** | `171/256` is `2/3`, which on a monotone map from 256 to 64 lands at **knob ≈ 43**. A continuous knob cannot preserve the old MODE ordering, because `{256, 128, 171}` is not monotone. This is the one compatibility break and it affects only patches saved with MODE at the top of the knob. |
 | **Must not** | **move the left tap.** The feedback is taken from it and the loop period is TIME. `test_delay_mode` already asserts this and the assertion must survive. |
+| **Reads as** | the **nearest fraction** of TIME, not a percentage — `1/2`, `2/3`, `3/4`. See below. |
+
+**The display.** A continuous control over 128 positions has no natural label:
+a percentage says nothing about rhythm, and the knob's whole purpose is the
+ratio between the two taps. So the panel shows the nearest fraction with a
+denominator of 16 or less, found by brute force over all 128 positions.
+
+Exactness is the wrong bar. Requiring the fraction to be exact marked **116 of
+128** positions as approximate, which is the same as marking none of them: a
+reader learns to ignore the symbol. The threshold is **1%** instead, which
+marks **44 of 128** with a leading `~`, and the worst error anywhere on the
+knob is **3.23%** — below what the ear resolves as a rhythmic placement.
+
+The widest label is `~15/16`, six characters against the seven the value
+column fits, which is why TIME did not need a row of its own.
 | **Must not** | **exceed 256.** A ratio above 1 puts the right tap past the left and therefore past `FM1_FX_DSPAN`, where `fx_line_read` clamps `di` silently — a knob whose top is a plateau the panel does not mention. |
 | **Must not** | **reach 0.** The floor of 64 keeps the right tap at `T/4 ≥ 110 samples` even at the shortest TIME, so it can never collapse onto the write head and leak the dry input into the wet. |
 | **Must not** | **step.** The right tap's offset must be slewed, not the ratio. Slewing `d_rmul` by 1 per sample moves the tap by `TIME/256` samples per sample — 78 samples a sample at a 20000-sample TIME, which is a tear. Carry a second current/target pair in Q8 *samples* and slew it at `FM1_FX_DSLEW`, exactly as `d_q8` is slewed. That makes the right tap glide like the left and costs §3's four cycles. |
@@ -631,25 +646,35 @@ It is declined on the record rather than omitted, so that it does not get
 re-proposed. If the instrument ever grows a percussive mode it comes back with
 its own specification.
 
-### 2.13 SYNC — reserved, and honestly blocked
+### 2.13 SYNC — shipped
 
-Tempo divisions cost **nothing per sample** — SYNC is a different map from the
-knob to `d_tgt`, run at knob rate — and they cannot be implemented, because
-there is no tempo in the engine to divide. `docs/MIDI_SPEC.md` lists MIDI clock
-as an open option ("free-running and slightly irrational is usually better for
-drones. Make it an option, default off") and `fm1_params.h` records that "a
-tempo division for the delay" was one of three things blocked when the global
-index table filled.
+Tempo divisions cost **nothing per sample**: SYNC is a different map from the
+knob to `d_tgt`, run at knob rate. This section used to say they could not be
+implemented because there was no tempo in the engine to divide. A clock
+receiver exists now, and they are live.
 
-So slot 12 is reserved and inert: it reads `----` and does nothing until a
-clock receiver exists. Reserving it now is worth doing because the alternative
-is renumbering slots in saved patches later, and `fm1_route.h`'s own first
-comment is that renumbering silently reinterprets every patch after the
-insertion point.
+**SYNC is a switch, and the division lives on the knob it modifies.** That is
+the second design of this control; the first made SYNC itself the subdivision,
+which meant one knob answered two unrelated questions and the panel could only
+show one of them. Now:
 
-When it arrives: divisions `1/1, 1/2d, 1/2, 1/4d, 1/4, 1/8d, 1/8t, 1/8, 1/16`
-and the clamp must be to the **nearest reachable** time with the panel showing
-what it got — at 60 BPM a 1/1 is 4 s and the line reaches 1.485.
+| | |
+|---|---|
+| **SYNC** | off or on. On the wire it is still an 0..127 slot, read as on at **>= 64** |
+| **TIME** | milliseconds when free, the **subdivision** when synced — same byte, so switching sync off restores the time that was set |
+
+The slot keeps its 0..127 range rather than declaring `max 1` because an FX
+slot's name and kind follow the loaded TYPE but its **range does not**.
+Narrowing it would change a slot's range on a type switch and drag any
+automation lane with it. So SYNC is a two-member band instead — display
+information, not a type change — and 64 is exactly normalised 0.5 on a 0..127
+parameter, which is where a host's stock toggle already switches.
+
+Divisions run `1/16 … 1 BAR` including dotted and triplet forms. The clamp is
+to the **nearest reachable** time with the panel showing what it got: at 60 BPM
+a whole bar is 4 s and the line reaches 1.485.
+
+The same switch drives each LFO's RATE, by the same rule.
 
 ---
 
@@ -690,7 +715,7 @@ Ranked by value per cycle, which is the order they should be built in.
 | 6 | **WIDTH** (mid/side on the wet) | +8 | **+16** | 0.29 | **cheap** |
 | 7 | **MOD** (output taps only) | +10 | **+20** | 0.37 | **cheap** |
 | 8 | **DIFFUS** (two allpasses in the loop) | +20 | **+40** | 0.74 | **expensive** |
-| 9 | **SYNC** | 0 | **0** | 0.00 | free, and blocked |
+| 9 | **SYNC** | 0 | **0** | 0.00 | free, **and shipped** |
 | — | *DUCK* | +12 | +24 | 0.44 | cheap, **declined** (§2.12) |
 | — | *DETUNE as a crossfaded shifter* | +31 | +62 | 1.14 | **does not fit** (§3.3) |
 | — | *true cross-feedback ping-pong* | +25, **and half the maximum time** | +48 | 0.88 | **does not fit** (§3.3) |
